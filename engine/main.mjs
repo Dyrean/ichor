@@ -21,20 +21,19 @@ import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-searc
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { createCrew } from "./crew.mjs";
 import * as git from "./git.mjs";
-import { chooseModel, createLent, lenderOf } from "./lent.mjs";
 import { liveEvents, settledEvent } from "./live.mjs";
 import { createPermissions, MODES } from "./permissions.mjs";
 import { createPiHost } from "./pi-host.mjs";
 import { createDocuments } from "./documents.mjs";
 import { createPlanner } from "./plan.mjs";
 import { loadPlugins } from "./plugins.mjs";
-import { createProjectStore, runChecks } from "./project.mjs";
+import { createProjectStore, detectSuggestedChecks, runChecks } from "./project.mjs";
 import { loadRoles } from "./roles.mjs";
 import { createScouts } from "./scouts.mjs";
 import { createUndo } from "./undo.mjs";
 
 const { values: args } = parseArgs({
-  options: { session: { type: "string" }, dir: { type: "string" }, cwd: { type: "string" }, after: { type: "string", default: "0" }, model: { type: "string" }, context: { type: "string", default: "" }, legacy: { type: "string" }, extension: { type: "string" }, plugins: { type: "string", default: "[]" }, lent: { type: "string", default: "[]" }, import: { type: "string", default: "" }, role: { type: "string", default: "" }, name: { type: "string", default: "" }, mode: { type: "string", default: "edit" } },
+  options: { session: { type: "string" }, dir: { type: "string" }, cwd: { type: "string" }, after: { type: "string", default: "0" }, model: { type: "string" }, context: { type: "string", default: "" }, legacy: { type: "string" }, extension: { type: "string" }, plugins: { type: "string", default: "[]" }, import: { type: "string", default: "" }, role: { type: "string", default: "" }, name: { type: "string", default: "" }, mode: { type: "string", default: "edit" } },
 });
 const emit = (record) => process.stdout.write(`${JSON.stringify(record)}\n`);
 
@@ -50,10 +49,7 @@ lock.exec("BEGIN EXCLUSIVE");
 const isNew = !existsSync(file);
 const models = await pi.ModelRuntime.create({});
 const hosted = await models.getAvailable();
-const lent = createLent({ models, emit });
-lent.update(JSON.parse(args.lent));
-/** Every model there is: this server's own, and what people lend from their computers. */
-const available = () => [...hosted, ...lent.models()];
+const available = () => hosted;
 const registry = createRegistry();
 const builtins = [
   CodingTools,
@@ -161,7 +157,6 @@ const plugins = loadPlugins(JSON.parse(args.plugins));
 if (plugins.refused.length) emit({ type: "held_back", titles: plugins.refused });
 const roles = loadRoles(args.cwd, undefined, plugins.roleDirs);
 const crew = createCrew({
-  guest: () => permissions.guest(),
   roles,
   session: args.session, cwd: args.cwd, root: join(dirname(args.dir), "worktrees"),
   choice: () => ({ model: agent.model ? `${agent.model.provider}/${agent.model.modelId}` : "", thinking: agent.thinkingLevel }),
@@ -188,6 +183,8 @@ await root.configure({ extensions: { remove: [scouting.reviewer] } }, context);
 let lastReview;
 let lastChecks = null;
 let checkAttempts = 0;
+let turnTouched = false;
+const READ_ONLY_TOOLS = new Set(["read", "ls", "grep", "find", "tool_search", "scout", "list_helpers", "review_helper", "list_documents", "read_document", "propose_plan", "update_plan_step"]);
 const MAX_CHECK_RETRIES = 3;
 async function sessionCost() {
   const usage = await harness.snapshot(UsageDoc, root.id, context);
@@ -204,7 +201,7 @@ const setModel = async (m) => {
   const levels = getSupportedThinkingLevels(m);
   const level = levels.includes(agent.thinkingLevel) ? agent.thinkingLevel : levels.includes("medium") ? "medium" : levels.at(-1);
   await configure({ model: ref(m), thinkingLevel: level });
-  if (lenderOf(m) === undefined) remember({ model: ref(m) });
+  remember({ model: ref(m) });
 };
 const setThinking = async (level) => { await configure({ thinkingLevel: level }); remember({ thinking: level }); };
 const host = await createPiHost({
@@ -257,12 +254,6 @@ function trackUndo(entry) {
 }
 const undoEvent = () => { const { entry, ...event } = lastUndo; return event; };
 const remembered = async () => undo.take().catch((err) => { console.error(`files not remembered: ${err.message}`); });
-/** Noted in the conversation, so work that goes on after a restart is still a guest's. */
-async function setGuest(on) {
-  if (on === permissions.guest()) return;
-  permissions.setGuest(on);
-  await note("bloodroam.guest", { on });
-}
 const note = (kind, data) => root.submit({ type: "write", entry: { kind, data } }, context);
 
 const SAID = new Set(["pi.user", "pi.assistant", "pi.tool-result", "bloodroam.injected", "bloodroam.message"]);
@@ -321,7 +312,6 @@ for await (const entry of entriesAfter(0)) {
   host.replay(entry);
   trackUndo(entry);
   planner.replay(entry);
-  if (entry.kind === "bloodroam.guest") permissions.setGuest(entry.data.on);
   if (entry.kind === "bloodroam.allowed") permissions.allow(entry.data.rules);
   if (entry.kind === "bloodroam.review") lastReview = entry.data;
   if (entry.id > reported) reportEntry(entry);
@@ -370,7 +360,10 @@ async function report(view) {
   const next = view.docs["pi.live"] ?? {};
   const before = live;
   live = next;
-  for (const event of liveEvents(before, next)) emit(event.type === "tool_execution_start" ? { ...event, detail: toolDetail(event.toolCallId) } : event);
+  for (const event of liveEvents(before, next)) {
+    if (event.type === "tool_execution_start" && !READ_ONLY_TOOLS.has(event.toolName)) turnTouched = true;
+    emit(event.type === "tool_execution_start" ? { ...event, detail: toolDetail(event.toolCallId) } : event);
+  }
   if (next.run && !before.run) await host.emit({ type: "agent_start" });
   if (!next.run && before.run) {
     permissions.clear();
@@ -379,7 +372,9 @@ async function report(view) {
     const settled = settledEvent(next);
     const cfg = project.get();
     const awaitingPlanApproval = planner.state().plan?.status === "draft";
-    if (!settled.aborted && !settled.error && !awaitingPlanApproval && args.role !== "helper" && !permissions.guest() && cfg.checks.length) {
+    const shouldCheck = turnTouched && !settled.aborted && !settled.error && !awaitingPlanApproval && args.role !== "helper" && cfg.checks.length;
+    turnTouched = false;
+    if (shouldCheck) {
       const checkRes = await runChecks(args.cwd, cfg.checks, (ev) => { lastChecks = ev; emit({ type: "checks_state", ...ev }); });
       if (!checkRes.ok && checkAttempts < MAX_CHECK_RETRIES) {
         const overBudget = cfg.budgetUsd > 0 && (await sessionCost()) >= cfg.budgetUsd;
@@ -411,7 +406,7 @@ harness.resume();
 
 // `resumed` marks a prompt the server sends again after a restart, because its run hadn't ended. Durable knows it by
 // its `requestId`, so it is never submitted twice.
-async function prompt({ message, images = [], prefix = "", model: choice, thinking, requestId, resumed, sender = 0, guest = false }) {
+async function prompt({ message, images = [], prefix = "", model: choice, thinking, requestId, resumed }) {
   requestId ||= undefined;
   const earlier = requestId && (await harness.commit((tx) => tx.submissionByRequest(root.id, requestId), context));
   // Sent again after a restart, and already part of a run that is still going.
@@ -422,8 +417,6 @@ async function prompt({ message, images = [], prefix = "", model: choice, thinki
   }
   if (earlier) return { disposition: "started" };
   await importPiSession();
-  // What a guest adds to work that is going on makes all of it a guest's, but its model stays: whoever started it pays.
-  await setGuest(guest || (live.run !== undefined && permissions.guest()));
   if (!live.run) {
     const budget = project.get().budgetUsd;
     if (budget > 0) {
@@ -431,11 +424,9 @@ async function prompt({ message, images = [], prefix = "", model: choice, thinki
       if (spent >= budget) throw new Error(`Session spending limit ($${budget.toFixed(2)}) reached ($${spent.toFixed(2)} spent). Raise or clear the limit in Project settings to continue.`);
     }
     checkAttempts = 0;
+    turnTouched = false;
     const before = model();
-    const chosen = chooseModel({
-      wanted: choice && available().find((m) => `${m.provider}/${m.id}` === choice), current: before, sender, ownOnly: guest,
-      own: lent.models().filter((m) => lenderOf(m) === sender), fallback: lenderOf(before) === undefined ? before : await defaultModel(),
-    });
+    const chosen = (choice && available().find((m) => `${m.provider}/${m.id}` === choice)) || before || (await defaultModel());
     if (chosen && (chosen.provider !== before?.provider || chosen.id !== before?.id)) await setModel(chosen);
     if (thinking && getSupportedThinkingLevels(model()).includes(thinking)) await setThinking(thinking);
   }
@@ -467,7 +458,7 @@ const commands = {
   abort: () => root.abort(context).then(() => undefined),
   compact: ({ customInstructions }) => compact(customInstructions),
   get_state: () => ({ model: model(), thinkingLevel: agent.thinkingLevel, questions: [...questions.values()].map((q) => q.request), permissions: permissions.requests(), canRedo: lastUndo?.type === "undone", review: lastReview, reviewing: scouting.reviewing(), project: project.get(), plan: planner.state(), checks: lastChecks }),
-  get_project_settings: () => project.get(),
+  get_project_settings: () => ({ ...project.get(), suggestedChecks: detectSuggestedChecks(args.cwd) }),
   set_project_settings: ({ checks, memory, scoutModel, reviewModel, budgetUsd }) => project.save({
     ...(checks !== undefined && { checks }),
     ...(memory !== undefined && { memory }),
@@ -518,7 +509,7 @@ const commands = {
   git_changes: () => git.changes(args.cwd),
   git_diff: ({ path }) => git.diff(args.cwd, path),
   git_commit: ({ message, paths }) => git.commit(args.cwd, message, paths),
-  get_available_models: () => ({ models: available().map((m) => ({ provider: m.provider, id: m.id, name: m.name, levels: getSupportedThinkingLevels(m), ...(lenderOf(m) !== undefined && { lentBy: lenderOf(m), lender: lent.nameOf(lenderOf(m)) }) })) }),
+  get_available_models: () => ({ models: available().map((m) => ({ provider: m.provider, id: m.id, name: m.name, levels: getSupportedThinkingLevels(m) })) }),
   get_commands: () => ({ commands: host.commands() }),
   async set_model({ provider, modelId }) {
     const found = available().find((m) => m.provider === provider && m.id === modelId);
@@ -528,15 +519,8 @@ const commands = {
   },
   set_thinking_level: ({ level }) => setThinking(level),
   async get_session_stats() {
-    const usage = await harness.snapshot(UsageDoc, root.id, context);
-    const cost = Object.values(usage?.models ?? {}).concat(Object.values(usage?.tools ?? {})).reduce((sum, u) => sum + (u.cost?.total ?? 0), 0);
-    // What each lender's own account paid, by name.
-    const lenders = {};
-    for (const [key, u] of Object.entries(usage?.models ?? {})) {
-      const by = lenderOf({ provider: key.split("/")[0] });
-      if (by !== undefined) lenders[lent.nameOf(by) ?? "Someone"] = (lenders[lent.nameOf(by) ?? "Someone"] ?? 0) + (u.cost?.total ?? 0);
-    }
-    return { contextUsage: contextUsage(), cost, lenders, budgetUsd: project.get().budgetUsd };
+    const cost = await sessionCost();
+    return { contextUsage: contextUsage(), cost, budgetUsd: project.get().budgetUsd };
   },
 };
 
@@ -547,9 +531,6 @@ async function handle(line) {
     questions.delete(command.id);
     return;
   }
-  // From the server itself; it waits for no answer.
-  if (command.type === "model_events") return lent.receive(command);
-  if (command.type === "lent") { lent.update(command.people); return emit({ type: "models_changed" }); }
   const reply = { type: "response", id: command.id, command: command.type };
   try {
     if (!Object.hasOwn(commands, command.type)) throw new Error(`Unknown command: ${command.type}`);

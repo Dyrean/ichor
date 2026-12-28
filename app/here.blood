@@ -193,30 +193,3 @@ pub fn start_server(folder: str, ours: u64) -> Started needs { std.sys.Fs, std.s
     }
     Started { pid, error: "Bloodroam didn't give a sign-in link." }
 }
-
-/// Lends this computer's models to the server `link` leads to. Returns the lender's process, or 0.
-pub fn start_lending(folder: str, link: str) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    let script = std.path.join(folder, "engine/lend.mjs")
-    if !is_there(script) {
-        return 0
-    }
-    let node = find_node()
-    let extra = path_with(node)
-    extra.push("BLOODROAM_LINK=$link")
-    extra.push("BLOODROAM_PARENT=${std.sys.Process.pid()}")
-    launch([node, script], folder, "/dev/null", extra)
-}
-
-pub fn is_lending(pid: u64) -> bool needs { std.sys.Fs } {
-    if pid == 0 {
-        return false
-    }
-    let args = std.sys.Fs.read_text("/proc/$pid/cmdline") catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
-    args.contains("lend.mjs")
-}
-
-pub fn stop_lending(pid: u64) needs { std.sys.Fs, std.sys.Process } {
-    if is_lending(pid) {
-        end(pid)
-    }
-}

@@ -32,9 +32,7 @@ priv fn link_text(url: str, secret: str) -> str {
 priv fn prepare_access(token: Option<str>) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { RoamError } {
     let owner = ensure_owner()?
     // Connections of an earlier run are gone.
-    for statement in ["DELETE FROM streams", "DELETE FROM model_calls", "UPDATE lenders SET slot = 0, gen = 0"] {
-        let _ = sql.exec(statement, []) catch { err => fail map_sql_err(err) }
-    }
+    let _ = sql.exec("DELETE FROM streams", []) catch { err => fail map_sql_err(err) }
     if token is .Some(key) {
         let _ = bootstrap_default(key)?
         return .None
@@ -86,7 +84,7 @@ pub fn main() -> u8 {
                 return write_out_line(usage_text())
             }
             if cmd == "version" || cmd == "--version" || cmd == "-V" {
-                return write_out_line("bloodroam 0.15.0\n")
+                return write_out_line("bloodroam 0.16.0\n")
             }
         }
 
@@ -229,7 +227,7 @@ priv fn serve_with_page(port: u16, db_path: str, owner_token: Option<str>, url: 
                     return 1
                 }
             }
-            let _ = write_out_line("bloodroam v0.15 listening on http://127.0.0.1:$port\nresumed runs: $resumed\n")
+            let _ = write_out_line("bloodroam v0.16 listening on http://127.0.0.1:$port\nresumed runs: $resumed\n")
             if first_link is .Some(secret) {
                 let _ = write_out_line(link_text(url, secret))
             }

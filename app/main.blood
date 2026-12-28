@@ -20,8 +20,6 @@ struct Saved {
     folder: str = ""
     keep_running: bool = true
     pid: u64 = 0
-    /// Servers that may use this computer's models for this person's messages.
-    lending: Vec<str> = []
 }
 
 /// What the list of servers shows.
@@ -30,7 +28,6 @@ struct Shown {
     servers: Vec<str>
     folder: str
     keep_running: bool
-    lending: Vec<str>
     trouble: str
     here: str
 }
@@ -65,7 +62,6 @@ struct App {
     job: str = ""
     job_for: i64 = 0
     timer: u32 = 0
-    lender: u64 = 0
     clicks: Obj
     notes: Vec<Obj> = []
 }
@@ -126,14 +122,8 @@ fn refuse(app: App, id: i64, why: str) needs { Gtk } {
     answer(app, id, false, std.json.encode(why))
 }
 
-fn end_lending(mut app: App) needs { std.sys.Fs, std.sys.Process } {
-    stop_lending(app.lender)
-    app.lender = 0
-}
-
 /// Goes to the list of servers.
-fn show_own(mut app: App) needs { Gtk, std.sys.Fs, std.sys.Process } {
-    end_lending(mut app)
+fn show_own(mut app: App) needs { Gtk } {
     app.open = ""
     provide { std.mem.Arena } {
         let html = std.ffi.CStr.from_str(app.page) catch { std.Malformed { .. } => c"" }
@@ -141,8 +131,7 @@ fn show_own(mut app: App) needs { Gtk, std.sys.Fs, std.sys.Process } {
     }
 }
 
-fn show_server(mut app: App, to: Address) needs { Gtk, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    end_lending(mut app)
+fn show_server(mut app: App, to: Address) needs { Gtk, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     app.open = to.origin.clone()
     let servers: Vec<str> = [to.origin.clone()]
     for s in app.saved.servers {
@@ -243,7 +232,7 @@ fn is_key(text: str) -> bool {
 fn from_own_page(mut app: App, asked: Asked) needs { Gtk, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     match asked.name {
         "state" => {
-            let shown = Shown { servers: app.saved.servers.clone(), folder: app.saved.folder.clone(), keep_running: app.saved.keep_running, lending: app.saved.lending.clone(), trouble: app.trouble.clone(), here: HERE }
+            let shown = Shown { servers: app.saved.servers.clone(), folder: app.saved.folder.clone(), keep_running: app.saved.keep_running, trouble: app.trouble.clone(), here: HERE }
             app.trouble = ""
             answer(app, asked.id, true, std.json.encode(shown))
         }
@@ -253,7 +242,6 @@ fn from_own_page(mut app: App, asked: Asked) needs { Gtk, std.sys.Env, std.sys.F
         }
         "forget_server" => {
             app.saved.servers = app.saved.servers.filter { s => s != asked.address }
-            app.saved.lending = app.saved.lending.filter { s => s != asked.address }
             if app.saved.last == asked.address {
                 app.saved.last = ""
             }
@@ -266,20 +254,12 @@ fn from_own_page(mut app: App, asked: Asked) needs { Gtk, std.sys.Env, std.sys.F
             save(app)
             answer(app, asked.id, true, "null")
         }
-        "set_lending" => {
-            app.saved.lending = app.saved.lending.filter { s => s != asked.address }
-            if asked.on {
-                app.saved.lending.push(asked.address.clone())
-            }
-            save(app)
-            answer(app, asked.id, true, "null")
-        }
         _ => refuse(app, asked.id, "The app can't do that.")
     }
 }
 
 /// What a server's page may ask for. Nothing else, whatever that page does.
-fn from_server(mut app: App, asked: Asked) needs { Gtk, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+fn from_server(mut app: App, asked: Asked) needs { Gtk, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     match asked.name {
         "notify" => notify(mut app, asked)
         "home" => {
@@ -294,17 +274,6 @@ fn from_server(mut app: App, asked: Asked) needs { Gtk, std.sys.Env, std.sys.Fs,
             app.saved.last = ""
             save(app)
             show_own(mut app)
-        }
-        "lend" => {
-            let wanted = app.saved.lending.contains(app.open) && is_key(asked.secret)
-            if wanted && !is_lending(app.lender) {
-                app.lender = start_lending(app.saved.folder, "${app.open}/#token=${asked.secret}")
-                if app.lender == 0 {
-                    refuse(app, asked.id, "To use your own models, first say where Bloodroam is on this computer, under “Use this computer”.")
-                    return
-                }
-            }
-            answer(app, asked.id, true, if wanted { "true" } else { "false" })
         }
         _ => refuse(app, asked.id, "The app can't do that here.")
     }
@@ -375,7 +344,7 @@ fn server_script(key: str, device: str) -> str {
         constructor(title, { body = "", tag = String(Math.random()) } = {}) { this.onclick = null; shown.set(tag, this); tell("notify", { title: String(title), body: String(body), tag }); }
         close() {}
       };
-      window.bloodroamApp = { device: ${std.json.encode(device)}, home: async () => tell("home"), lend: (secret) => ask("lend", { secret }), clicked: (tag) => shown.get(tag)?.onclick?.() };
+      window.bloodroamApp = { device: ${std.json.encode(device)}, home: async () => tell("home"), clicked: (tag) => shown.get(tag)?.onclick?.() };
       fetch("/api/health").then((r) => r.json()).then((h) => { if (!String(h.engine).includes("pi-durable")) throw 0; }).catch(() => { if (navigator.onLine) tell("stranger"); });
     })();
     """
@@ -480,7 +449,6 @@ pub fn main() -> u8 {
             }
             look_at_job(mut app)
         }
-        end_lending(mut app)
         if !app.saved.keep_running {
             stop_server(app.saved.pid, app.saved.folder)
         }

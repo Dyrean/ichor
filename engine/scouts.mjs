@@ -3,7 +3,6 @@
 import { arr, int, obj, opt, str } from "@earendil-works/pi-schema";
 import { AssistantEntry, defineExtension, defineTool, section, UsageDoc } from "@earendil-works/pi-durable";
 import { changes, diff } from "./git.mjs";
-import { lenderOf } from "./lent.mjs";
 
 const MAX_DIFF = 150_000;
 const MAX_TURNS = 40;
@@ -33,7 +32,7 @@ export function createScouts({ cwd, harness, context, roles, lookTools, modelFor
     return {
       extensions: { remove: [scouts, ...crew] },
       tools, modelTools: null, instructions: role.prompt, cwd, maxTurns: MAX_TURNS,
-      model: (wanted && lenderOf(own().model) === undefined && modelFor(wanted)) || own().model,
+      model: (wanted && modelFor(wanted)) || own().model,
       thinkingLevel: role.thinking ?? own().thinkingLevel,
     };
   };

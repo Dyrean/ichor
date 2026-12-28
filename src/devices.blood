@@ -250,7 +250,6 @@ pub fn remove_person(actor: Participant, id: i64) needs { sql.Db, http.SseHub, P
         let _ = sql.exec(statement, [sql.text(person.value)]) catch { err => fail map_sql_err(err) }
     }
     cut_off(actor.workspace_id, "person = ?", person.value)?
-    forget_lender(id)?
 }
 
 /// Stops the open event streams of someone who may no longer listen, and tells them.

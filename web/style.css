@@ -448,6 +448,11 @@ select,dialog select{appearance:none;padding-right:26px!important;background-ima
 .proj-check-row .mono{font-family:var(--mono)}
 .proj-empty{font-size:13.5px;margin:0 0 6px!important}
 .proj-inline{display:flex;gap:8px;align-items:center;margin-bottom:4px}
+.proj-presets{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:8px;font-size:12.5px}
+.proj-preset-label{color:var(--muted)}
+.proj-preset{font-size:12.5px;padding:2px 9px;border:1px dashed var(--line);border-radius:99px}
+.proj-preset:hover{border-style:solid;border-color:var(--accent);color:var(--accent)}
+#usage.loud{color:var(--accent)}
 .proj-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .proj-grid label{display:grid;gap:4px;font-size:13px;color:var(--muted)}
 .proj-grid label:last-child{grid-column:1/-1}

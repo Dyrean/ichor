@@ -801,7 +801,6 @@ pub fn turn_request(actor: Participant, session_id: str) -> AgentTurnRequest nee
         workspace_id: actor.workspace_id.clone()
         // The engine works for the workspace, whoever wrote first. `sender` says who asked.
         actor_token: workspace_owner(actor.workspace_id)?.token
-        lent: lent_models()?
         system_context: build_agent_context(actor)?
         cwd: session_root(session)?
         after_entry: last_entry(session_id)?
@@ -838,20 +837,17 @@ pub fn start_durable_turn(actor: Participant, session_id: str, prompt: str, choi
     req.prompt = prompt.clone()
     req.choice = choice.clone()
     req.images = images.clone()
-    req.sender = person_id(actor)?
-    req.guest = !participant_role(actor).can_decide()
     if several_people(actor.workspace_id)? {
         req.prefix = "[${actor.name}]: "
     }
     start_turn(actor, mut req)?
 }
 
-/// A lead's message to its helper: nobody's own model is due, and what a guest asked for stays a guest's.
-pub fn start_lead_turn(lead: Participant, session_id: str, prompt: str, choice: ModelChoice, guest: bool) -> Option<AgentRun> needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } fails { RoamError } {
+/// A lead's message to its helper.
+pub fn start_lead_turn(lead: Participant, session_id: str, prompt: str, choice: ModelChoice, _guest: bool) -> Option<AgentRun> needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } fails { RoamError } {
     let req = turn_request(lead, session_id)?
     req.prompt = prompt.clone()
     req.choice = choice.clone()
-    req.guest = guest
     start_turn(lead, mut req)?
 }
 

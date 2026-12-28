@@ -460,7 +460,7 @@ test "RoamExchange routes compile with SSE and RPC endpoints" {
         let b = http.RouterBuilder.new()
         http.Exchange.routes(mut b)?
         let router = b.compile()?
-        assert router.len() == 63
+        assert router.len() == 58
     }
 }
 
@@ -689,38 +689,6 @@ test "guests use Pi without deciding for others" {
         assert (try message_helper(guest, shared.id, "x")) is .Err(.Forbidden { .. })
         // What the engine runs with is the workspace's, not the guest's.
         assert turn_request(guest, shared.id)?.actor_token == owner.token
-    }
-}
-
-test "a model call reaches only its lender, and goes away with them" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, http.SseHub.Memory(http.SseHubConfig {}), FakePiRpc([]) } {
-        init_schema()?
-        let owner = ensure_owner()?
-        let ali = create_invite(owner, "Ali", "guest")?
-        let eve = create_invite(owner, "Eve", "viewer")?
-        let id = person_id(ali)?
-        let line = "{\"type\":\"model_call\",\"callId\":\"c1\",\"person\":$id,\"context\":{}}"
-        assert pass_call("sess_welcome", line)? is .Some(_)
-
-        let conn = http.ConnId { slot: 3, gen: 9 }
-        assert (try lender_came(eve, conn)) is .Err(.Forbidden { .. })
-        lender_came(ali, conn)?
-        offer_models(ali, std.bytes.of_str("[{\"id\":\"x/one\"}]"))?
-        assert (try offer_models(ali, std.bytes.of_str("{}"))) is .Err(_)
-        assert lent_models()? == "[{\"id\":$id,\"name\":\"Ali\",\"models\":[{\"id\":\"x/one\"}]}]"
-        assert lenders_here()?.contains(id)
-
-        assert pass_call("sess_welcome", line)? is .None
-        assert read_call(ali, "c1")? == line
-        assert (try read_call(owner, "c1")) is .Err(.NotFound { .. })
-        assert (try answer_call(owner, "c1", std.bytes.of_str("{\"events\":[]}"))) is .Err(.NotFound { .. })
-        answer_call(ali, "c1", std.bytes.of_str("{\"events\":[],\"last\":true}"))?
-        assert (try read_call(ali, "c1")) is .Err(.NotFound { .. })
-
-        assert pass_call("sess_welcome", line)? is .None
-        assert lender_left(conn)?
-        assert (try read_call(ali, "c1")) is .Err(.NotFound { .. })
-        assert lenders_here()?.is_empty()
     }
 }
 

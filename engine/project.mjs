@@ -4,7 +4,7 @@
 // - scoutModel / reviewModel: optional "provider/id" overrides for scouts and the reviewer
 // - budgetUsd: optional per-session spending cap in USD (0 = no limit)
 import { execFile } from "node:child_process";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { defineExtension, defineTool, section } from "@earendil-works/pi-durable";
 import { obj, opt, str } from "@earendil-works/pi-schema";
@@ -117,6 +117,32 @@ export function runOneCheck(cwd, check) {
       });
     });
   });
+}
+
+/** Inspects `cwd` for common project files and returns 1-click check presets. */
+export function detectSuggestedChecks(cwd) {
+  const out = [];
+  const has = (name) => existsSync(join(cwd, name));
+  if (has("package.blood")) {
+    out.push({ name: "Blood check", command: "blood check" });
+    out.push({ name: "Blood tests", command: "blood test" });
+  }
+  if (has("package.json")) {
+    try {
+      const pkg = JSON.parse(readFileSync(join(cwd, "package.json"), "utf8"));
+      const scripts = pkg.scripts ?? {};
+      for (const [key, label] of [["typecheck", "Typecheck"], ["lint", "Lint"], ["test", "Tests"], ["build", "Build"]]) {
+        if (typeof scripts[key] === "string" && scripts[key].trim()) out.push({ name: label, command: `npm run ${key}` });
+      }
+    } catch {}
+  }
+  if (has("Cargo.toml")) {
+    out.push({ name: "Cargo check", command: "cargo check" });
+    out.push({ name: "Cargo test", command: "cargo test" });
+  }
+  if (has("go.mod")) out.push({ name: "Go test", command: "go test ./..." });
+  if (has("pyproject.toml") || has("pytest.ini")) out.push({ name: "Pytest", command: "pytest" });
+  return out;
 }
 
 /** Runs all configured checks sequentially, calling `onProgress` as each starts/finishes. */
