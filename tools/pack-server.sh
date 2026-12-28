@@ -20,7 +20,7 @@ trap 'rm -r "$pack"' EXIT
 mkdir "$pack/bloodroam"
 BLOOD_MUSL_SYSROOT=$libc blood build --target x86_64-unknown-linux-musl -o "$pack/bloodroam/bloodroam"
 # Only files git knows, so nothing private in these folders comes along.
-git ls-files web engine extensions plugins themes docs/server.md | grep -v '\.test\.mjs$' | tar -cf - -T - | tar -xf - -C "$pack/bloodroam"
+git ls-files web engine extensions plugins themes docs | grep -v '\.test\.mjs$' | tar -cf - -T - | tar -xf - -C "$pack/bloodroam"
 cp deploy/setup.sh "$pack/bloodroam/"
 tar -czf target/bloodroam-server.tar.gz -C "$pack" bloodroam
 echo "target/bloodroam-server.tar.gz"

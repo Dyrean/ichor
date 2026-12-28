@@ -1,0 +1,93 @@
+namespace bloodroam
+
+// Documents of plugin panels, such as boards. Each belongs to one session and one plugin, and goes
+// when the session does. A writer says which version it read, so two writers never undo each other.
+
+priv const MAX_DOCUMENT_BYTES: u64 = 2000000
+priv const MAX_PICTURE_BYTES: u64 = 2000000
+priv const MAX_DOCUMENTS: i64 = 50
+
+/// `version` is the one the writer read, or 0 for a new document.
+@derive(std.Json)
+pub struct WriteDocumentBody {
+    pub plugin: str
+    pub name: str
+    pub text: str
+    pub version: i64 = 0
+    /// How it looks, as base64 PNG, for a model to see. Empty when the writer can't draw it.
+    pub picture: str = ""
+}
+
+@derive(std.Json, sql.Row)
+pub struct DocumentInfo {
+    pub plugin: str
+    pub name: str
+    pub version: i64
+    pub updated_by: str
+    pub updated_at: str
+}
+
+@derive(std.Json, sql.Row)
+pub struct Document {
+    pub plugin: str
+    pub name: str
+    pub version: i64
+    pub text: str
+    pub picture: str
+}
+
+pub fn list_documents(actor: Participant, session_id: str) -> Vec<DocumentInfo> needs { sql.Db } fails { RoamError } {
+    let _ = get_session(actor, session_id)?
+    sql.query_as<DocumentInfo>("SELECT plugin, name, version, updated_by, updated_at FROM documents WHERE session_id = ? ORDER BY plugin, rowid", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+}
+
+pub fn read_document(actor: Participant, session_id: str, plugin: str, name: str) -> Document needs { sql.Db } fails { RoamError } {
+    let _ = get_session(actor, session_id)?
+    let found = sql.query_opt<Document>("SELECT plugin, name, version, text, picture FROM documents WHERE session_id = ? AND plugin = ? AND name = ?", [sql.text(session_id), sql.text(plugin), sql.text(name)]) catch { err => fail map_sql_err(err) }
+    match found {
+        .Some(doc) => doc
+        .None => fail .NotFound { message: "there is no \"$name\" here" }
+    }
+}
+
+/// Saves a document and returns its new version. Fails with a conflict when someone else saved since.
+pub fn write_document(actor: Participant, session_id: str, body: WriteDocumentBody) -> i64 needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    if !participant_role(actor).can_write() {
+        fail .Forbidden { message: "viewers can only look" }
+    }
+    let _ = get_session(actor, session_id)?
+    let name = body.name.trim()
+    if name.is_empty() || name.len() > 80 || body.plugin.is_empty() || body.plugin.len() > 60 {
+        fail .BadRequest { message: "a document needs a name of at most 80 letters" }
+    }
+    if body.text.len() > MAX_DOCUMENT_BYTES || body.picture.len() > MAX_PICTURE_BYTES {
+        fail .BadRequest { message: "that document is too large; 2 MB is the most" }
+    }
+    let now = now_iso()
+    let changed = if body.version == 0 {
+        sql.exec(
+            """
+            INSERT INTO documents(session_id, plugin, name, version, text, picture, updated_by, updated_at) SELECT ?, ?, ?, 1, ?, ?, ?, ?
+            WHERE (SELECT COUNT(*) FROM documents WHERE session_id = ? AND plugin = ?) < ? ON CONFLICT DO NOTHING
+            """,
+            [sql.text(session_id), sql.text(body.plugin), sql.text(name), sql.text(body.text), sql.text(body.picture), sql.text(actor.name), sql.text(now), sql.text(session_id), sql.text(body.plugin), sql.int(MAX_DOCUMENTS)],
+        ) catch { err => fail map_sql_err(err) }
+    } else {
+        sql.exec(
+            "UPDATE documents SET version = version + 1, text = ?, picture = ?, updated_by = ?, updated_at = ? WHERE session_id = ? AND plugin = ? AND name = ? AND version = ?",
+            [sql.text(body.text), sql.text(body.picture), sql.text(actor.name), sql.text(now), sql.text(session_id), sql.text(body.plugin), sql.text(name), sql.int(body.version)],
+        ) catch { err => fail map_sql_err(err) }
+    }
+    if changed == 0 {
+        fail .Conflict { message: "it changed meanwhile, or that name is taken; read it again" }
+    }
+    body.version + 1
+}
+
+pub fn delete_document(actor: Participant, session_id: str, plugin: str, name: str) needs { sql.Db } fails { RoamError } {
+    if !participant_role(actor).can_write() {
+        fail .Forbidden { message: "viewers can only look" }
+    }
+    let _ = get_session(actor, session_id)?
+    let _ = sql.exec("DELETE FROM documents WHERE session_id = ? AND plugin = ? AND name = ?", [sql.text(session_id), sql.text(plugin), sql.text(name)]) catch { err => fail map_sql_err(err) }
+}

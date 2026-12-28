@@ -65,10 +65,15 @@ another. To run it on a server and use it from anywhere, see [docs/server.md](do
 - **Themes.** Pick one in *Settings*, or import any VS Code theme by name or file; code takes its colours
   too. A theme is one file in `themes/`; copy one to make your own.
 - **Code** is highlighted in chats, diffs and files.
-- **Apps.** An app is a folder, `plugins/<id>/`, with `plugin.json` and `index.html`. Ask Pi to build
-  one and it appears for everyone. `plugins/kanban` is an example.
+- **Draw.** Every session has Excalidraw boards that you and Pi draw on together, at the same time. *Ask Pi*
+  puts a picture of the board in your message; *Save to project* makes a normal `.excalidraw` file.
+- **Plugins.** Add panels, apps, roles, themes and Pi extensions from a git address or a folder, or ask Pi to
+  build one. You see what a plugin contains and may do before it is installed. See
+  [docs/plugins.md](docs/plugins.md).
 - **Devices.** Each browser has its own key. A new one shows a code that you enter under *Settings*, *Add a
   device*. Removing a device or a person there signs them out at once.
+- **App.** `./app/install.sh` adds Bloodroam to your programs on Linux: a window of its own, the system's
+  notifications, and a list of servers, on this computer or elsewhere.
 - **Sharing.** Owners create invite links that let someone watch or use Pi.
 
 ## Security
@@ -81,10 +86,13 @@ another. To run it on a server and use it from anywhere, see [docs/server.md](do
   you trust that much. People who can only watch still see everything in the conversations.
 - The server listens on `127.0.0.1` only. [docs/server.md](docs/server.md) explains how to reach it
   through a private network. Don't put it on the open internet.
+- The desktop app only opens encrypted addresses, this computer and Tailscale's. A server's page can show
+  notifications and go back to the list of servers; it can't use anything else of the app.
 - Keys of devices are stored as hashes, and travel in a header, never in an address. The database also
   holds invite links and conversations, so keep it private.
-- Apps run in a sandboxed frame without network access or your token. They can only read and write
-  the workspace's shared objects.
+- Apps and panels of plugins run in a sandboxed frame without network access or your key. A Pi extension in
+  a plugin is different: it is real code with all your rights, so it needs your explicit yes, and again when
+  it changes.
 
 ## How it fits together
 
@@ -109,6 +117,8 @@ copy. A ref under `refs/bloodroam/` in your repository remembers where each one 
 | `src/devices.blood` | Codes, links and keys that sign devices in |
 | `tools/pack-server.sh`, `deploy/setup.sh` | Building the server package, and installing it there |
 | `src/store.blood` | SQLite: sessions, messages, runs, invites, shared objects, apps |
+| `src/plugins.blood`, `engine/plugins.mjs` | Finding, installing and loading plugins |
+| `src/documents.blood`, `engine/documents.mjs` | Documents of panels, such as boards, and Pi's tools for them |
 | `src/queue.blood`, `src/search.blood`, `src/images.blood`, `src/themes.blood` | Waiting messages, search, attached images, themes |
 | `engine/scouts.mjs`, `engine/roles/` | Scouts, the reviewer and the built-in roles |
 | `src/crew.blood` | Captains, helpers and their reports |
@@ -117,6 +127,9 @@ copy. A ref under `refs/bloodroam/` in your repository remembers where each one 
 | `web/vscode-theme.js` | Turns VS Code themes into Bloodroam's |
 | `web/faces.js` | Draws the faces |
 | `web/` | The interface, plain HTML, CSS and JavaScript, read from disk on each load |
+| `app/` | The desktop app: a small Rust program around the system's web view ([Tauri](https://tauri.app)) |
+| `tools/excalidraw/` | Builds `plugins/excalidraw/panel.html` |
+| `tools/fake-model.mjs` | A pretend model, for testing without an account |
 | `tools/highlighter/` | Builds `web/vendor/highlighter.js` from [Shiki](https://shiki.style) |
 | `extensions/bloodroam-control.ts` | Tools Pi gets for apps and shared objects |
 

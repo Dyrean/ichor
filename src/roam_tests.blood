@@ -7,6 +7,8 @@ priv layer FakePiRpc(busy: Vec<str>): PiRpc {
     fn abort(_session_id: str) fails { RoamError } { () }
     fn stop(_session_id: str) { () }
     fn forget(_session_id: str) { () }
+    fn refresh() { () }
+    fn run_script(_args: Vec<str>) fails { RoamError } { () }
     fn busy_sessions() -> Vec<str> { busy.clone() }
     fn poll_events() -> u64 { 0 }
 }
@@ -457,7 +459,7 @@ test "RoamExchange routes compile with SSE and RPC endpoints" {
         let b = http.RouterBuilder.new()
         http.Exchange.routes(mut b)?
         let router = b.compile()?
-        assert router.len() == 49
+        assert router.len() == 61
     }
 }
 
@@ -552,7 +554,7 @@ test "imported themes are kept apart, and only under safe names" {
         let viewer = create_invite(owner, "Bob", "viewer")?
         let theme = std.bytes.of_str("{\"name\":\"Night\"}")
         save_theme(owner, "vscode-night", theme)?
-        assert list_themes() == "[{\"id\":\"vscode-night\",\"theme\":{\"name\":\"Night\"}}]"
+        assert list_themes()? == "[{\"id\":\"vscode-night\",\"theme\":{\"name\":\"Night\"}}]"
         for bad in ["night", "vscode-../../x", "vscode-A", ""] {
             assert (try save_theme(owner, bad, theme)) is .Err(_)
         }
@@ -560,6 +562,74 @@ test "imported themes are kept apart, and only under safe names" {
         assert (try save_theme(viewer, "vscode-x", theme)) is .Err(_)
         assert (try remove_theme(viewer, "vscode-night")) is .Err(_)
         remove_theme(owner, "vscode-night")?
-        assert list_themes() == "[]"
+        assert list_themes()? == "[]"
+    }
+}
+
+test "a document is saved only over the version its writer read" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
+        init_schema()?
+        let owner = ensure_owner()?
+        let viewer = create_invite(owner, "Bob", "viewer")?
+        let first = WriteDocumentBody { plugin: "draw", name: "Plan", text: "one" }
+        assert write_document(owner, "sess_welcome", first)? == 1
+        // A new one doesn't replace one that is there.
+        assert (try write_document(owner, "sess_welcome", first)) is .Err(.Conflict { .. })
+        assert write_document(owner, "sess_welcome", WriteDocumentBody { text: "two", version: 1, ..first.clone() })? == 2
+        assert (try write_document(owner, "sess_welcome", WriteDocumentBody { text: "late", version: 1, ..first.clone() })) is .Err(.Conflict { .. })
+        assert read_document(viewer, "sess_welcome", "draw", "Plan")?.text == "two"
+        assert (try write_document(viewer, "sess_welcome", WriteDocumentBody { text: "no", version: 2, ..first.clone() })) is .Err(.Forbidden { .. })
+        assert (try read_document(owner, "sess_welcome", "other", "Plan")) is .Err(.NotFound { .. })
+        assert list_documents(owner, "sess_welcome")?.len() == 1
+        delete_session(owner, "sess_welcome")?
+        let left = sql.query_one<CountRow>("SELECT COUNT(*) AS total FROM documents", [])?
+        assert left.total == 0
+    }
+}
+
+test "plugins with code need the owner's word, and code in plugins/ never counts" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
+        init_schema()?
+        let owner = ensure_owner()?
+        let editor = create_invite(owner, "Alice", "editor")?
+        std.sys.Fs.make_dir_all("plugins/own")?
+        std.sys.write_text("plugins/own/plugin.json", "{\"id\":\"own\",\"title\":\"Own\"}")?
+        std.sys.write_text("plugins/own/extension.ts", "x")?
+        assert !all_plugins()?[0].code
+
+        assert (try fetch_plugin(editor, "https://example.com/x")) is .Err(.Forbidden { .. })
+        let token = fetch_plugin(owner, "https://example.com/x")?
+        let dir = ".bloodroam/plugins-new/$token"
+        assert (try install_fetched(owner, token, true)) is .Err(_)
+        std.sys.Fs.make_dir_all("$dir/files")?
+        std.sys.write_text("$dir/files/plugin.json", "{\"id\":\"extra\",\"title\":\"Extra\",\"needs\":[\"read-files\"]}")?
+        std.sys.write_text("$dir/files/extension.ts", "x")?
+        std.sys.write_text("$dir/state.json", "{\"status\":\"ready\",\"id\":\"extra\",\"code\":true,\"hash\":\"h\",\"commit\":\"c\",\"source\":\"s\"}")?
+        assert (try install_fetched(owner, token, false)) is .Err(.Forbidden { .. })
+        assert (try install_fetched(editor, token, true)) is .Err(.Forbidden { .. })
+        assert install_fetched(owner, token, true)? == "extra"
+        let extra = all_plugins()?[1].clone()
+        assert extra.code && extra.enabled && extra.hash == "h"
+        assert extra.needs.len() == 1
+
+        enable_plugin(owner, "extra", false)?
+        assert !plugins_for_engine()?.contains("extra")
+        assert (try remove_plugin(owner, "own")) is .Err(_)
+        remove_plugin(owner, "extra")?
+        assert all_plugins()?.len() == 1
+    }
+}
+
+test "a panel saves only inside the session's folder, and asks before replacing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work/docs")?
+        std.sys.Fs.make_dir_all("/work/.git")?
+        std.sys.Fs.make_dir_all("/other")?
+        save_project_file("/work", "docs/a.excalidraw", "1", false)?
+        assert (try save_project_file("/work", "docs/a.excalidraw", "2", false)) is .Err(.Conflict { .. })
+        save_project_file("/work", "docs/a.excalidraw", "2", true)?
+        for bad in ["../other/x", ".env", ".git/x", "docs/", "nowhere/x"] {
+            assert (try save_project_file("/work", bad, "x", true)) is .Err(_)
+        }
     }
 }

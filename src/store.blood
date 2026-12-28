@@ -149,6 +149,25 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
         images TEXT NOT NULL,
         created_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS documents (
+        session_id TEXT NOT NULL,
+        plugin TEXT NOT NULL,
+        name TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        picture TEXT NOT NULL,
+        updated_by TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (session_id, plugin, name)
+    );
+    CREATE TABLE IF NOT EXISTS plugins_installed (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        commit_id TEXT NOT NULL,
+        hash TEXT NOT NULL,
+        installed_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS plugins_off (id TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS devices (
         id TEXT PRIMARY KEY,
         key_hash TEXT NOT NULL UNIQUE,
@@ -401,6 +420,7 @@ pub fn delete_session(actor: Participant, session_id: str) needs { sql.Db, std.s
     PiRpc.forget(session_id)
     disband(actor, session_id)?
     let _ = sql.exec("DELETE FROM message_images WHERE message_id IN (SELECT id FROM messages WHERE session_id = ?)", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    let _ = sql.exec("DELETE FROM documents WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     let _ = sql.exec("DELETE FROM queued WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     std.sys.Fs.remove_tree(std.path.join(IMAGES_DIR, session_id)) catch { std.sys.IoError { .. } => fail .Storage { message: "could not delete this session's images" } }
     let _ = sql.exec("DELETE FROM run_messages WHERE message_id IN (SELECT id FROM messages WHERE session_id = ?)", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
@@ -634,51 +654,31 @@ pub fn delete_object(actor: Participant, id: str) needs { sql.Db, std.sys.Clock 
     let _ = append_event(actor.workspace_id, "object.deleted", "{\"id\":\"$id\"}")?
 }
 
-/// Lists installed plugins in a workspace (merging on-disk `plugins/<id>/plugin.json` + SQLite).
-pub fn list_plugins(workspace_id: str, plugins_dir: str = "plugins") -> Vec<PluginRecord> needs { sql.Db, std.sys.Fs } fails { RoamError } {
+/// The apps in use, with their pages: those of plugins first, then ones Pi's tool saved here.
+pub fn list_plugins(workspace_id: str) -> Vec<PluginRecord> needs { sql.Db, std.sys.Fs } fails { RoamError } {
     let result: Vec<PluginRecord> = []
     let seen_ids: Vec<str> = []
-
-    // 1. Load on-disk plugins from `plugins/<id>/plugin.json` + `index.html`
-    let has_dir = std.sys.Fs.exists(plugins_dir) catch { std.sys.IoError { .. } => false }
-    if has_dir {
-        let entries = std.sys.Fs.list(plugins_dir) catch { std.sys.IoError { .. } => [] }
-        for entry in entries {
-            let folder = std.path.join(plugins_dir, entry.name)
-            let manifest_path = std.path.join(folder, "plugin.json")
-            let has_manifest = std.sys.Fs.exists(manifest_path) catch { std.sys.IoError { .. } => false }
-            if !has_manifest {
-                continue
-            }
-            let manifest_raw = std.sys.Fs.read_text(manifest_path) catch {
-                std.sys.IoError { .. } => continue
-                std.Malformed { .. } => continue
-            }
-            let mbytes = std.bytes.of_str(manifest_raw)
-            let cur = std.json.Cursor.new(mbytes)
-            let pid = (cur.opt_str("id") catch { std.json.Bad { .. } => .None }) ?? entry.name.clone()
-            let title = (cur.opt_str("title") catch { std.json.Bad { .. } => .None }) ?? pid.clone()
-            let desc = (cur.opt_str("description") catch { std.json.Bad { .. } => .None }) ?? ""
-            let html_path = std.path.join(folder, "index.html")
-            let html_view = std.sys.Fs.read_text(html_path) catch {
-                std.sys.IoError { .. } => "<div class='plugin-card'><h3>$title</h3><p class='muted'>Missing index.html</p></div>"
-                std.Malformed { .. } => "<div class='plugin-card'><h3>$title</h3><p class='muted'>Invalid UTF-8 in index.html</p></div>"
-            }
-            seen_ids.push(pid.clone())
-            result.push(PluginRecord {
-                id: pid
-                workspace_id: workspace_id.clone()
-                title
-                description: desc
-                html_view
-                enabled: 1
-                created_by: "disk"
-                created_at: "disk"
-            })
+    for p in all_plugins()? {
+        seen_ids.push(p.id.clone())
+        if !p.enabled || !p.app {
+            continue
         }
+        let html_view = std.sys.Fs.read_text(std.path.join(p.dir, "index.html")) catch {
+            std.sys.IoError { .. } => "<p>This app's page could not be read.</p>"
+            std.Malformed { .. } => "<p>This app's page is not a text file.</p>"
+        }
+        result.push(PluginRecord {
+            id: p.id.clone()
+            workspace_id: workspace_id.clone()
+            title: p.title.clone()
+            description: p.description.clone()
+            html_view
+            enabled: 1
+            created_by: "disk"
+            created_at: "disk"
+        })
     }
 
-    // 2. Merge SQLite-installed plugins
     let db_plugins = sql.query_as<PluginRecord>(
         "SELECT id, workspace_id, title, description, html_view, enabled, created_by, created_at FROM plugins WHERE workspace_id = ? ORDER BY created_at ASC",
         [sql.text(workspace_id)],
@@ -782,6 +782,7 @@ pub fn list_runs(workspace_id: str) -> Vec<AgentRun> needs { sql.Db } fails { Ro
 /// Builds the workspace context appended to Pi's system prompt.
 pub fn build_agent_context(actor: Participant) -> str needs { sql.Db, std.sys.Fs } fails { RoamError } {
     let plugins_dir = std.sys.Fs.resolve("plugins") catch { std.sys.IoError { .. } => "plugins" }
+    let docs = std.sys.Fs.resolve("docs/plugins.md") catch { std.sys.IoError { .. } => "docs/plugins.md" }
     let plugin_names: Vec<str> = []
     for p in list_plugins(actor.workspace_id)? {
         plugin_names.push("${p.id} (${p.title})")
@@ -794,6 +795,7 @@ pub fn build_agent_context(actor: Participant) -> str needs { sql.Db, std.sys.Fs
         "You are running inside Bloodroam, a shared workspace people use from a browser."
         "People: ${std.text.join(people, ", ")}. When several people take part, each message starts with [Name]."
         "Installed apps: ${std.text.join(plugin_names, ", ")}."
+        "Apps are the simplest plugins. Plugins can also add a panel beside each session with its own documents, roles, themes and more: read $docs before you build one."
         "An app is a folder $plugins_dir/<id>/ with plugin.json ({\"id\",\"title\",\"description\"}) and index.html, a full page or a fragment with its own <style> and <script>. Write those files to create or change an app; it reloads for everyone when your turn ends."
         "Apps run in a sandboxed iframe without network, cookies or localStorage. They keep shared data through these async globals: bloodroam.list(kind) returns [{id, kind, title, data}], bloodroam.save({id?, kind, title, data}) creates or updates, bloodroam.remove(id), and bloodroam.onChange(fn) runs fn when anyone changes data. Colours follow the theme through the CSS variables --bg, --fg, --muted, --line, --panel and --accent."
     ]
@@ -814,6 +816,7 @@ pub fn turn_request(actor: Participant, session_id: str) -> AgentTurnRequest nee
         role: crew_role(session)
         name: session.title.clone()
         mode: session.mode.clone()
+        plugins: plugins_for_engine()?
     }
 }
 

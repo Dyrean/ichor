@@ -209,8 +209,9 @@ export function judgeCommand(command, cwd, root = cwd) {
   return verdicts.some((v) => v.level === "work") ? work : look;
 }
 
-const LOOKING_TOOLS = words("read ls grep find tool_search list_helpers review_helper list_mcp_resources list_mcp_resource_templates read_mcp_resource bloodroam_plugin_list bloodroam_object_list");
-const FREE_TOOLS = words("codemode stop_helper scout report_findings"); // what a script calls is asked about by itself
+const LOOKING_TOOLS = words("read ls grep find tool_search list_helpers review_helper list_mcp_resources list_mcp_resource_templates read_mcp_resource bloodroam_plugin_list bloodroam_object_list list_documents read_document");
+// What a script calls is asked about by itself. Documents belong to the session and touch no files.
+const FREE_TOOLS = words("codemode stop_helper scout report_findings write_document edit_document");
 
 /** Whether a tool call may run in `mode`: undefined, or why it needs a person and which rules would allow it. */
 export function needsPerson({ mode, name, args, cwd, readOnly = false, allowed = new Set() }) {

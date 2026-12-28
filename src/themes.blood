@@ -6,10 +6,17 @@ priv const MAX_THEME_BYTES: u64 = 1000000
 
 /// All themes, as a JSON list of `{"id", "theme"}`. A file that isn't a JSON object is left out; the
 /// browser checks what is in it.
-pub fn list_themes() -> str needs { std.sys.Fs } {
-    let parts = themes_in("themes")
-    for one in themes_in(IMPORTED_DIR) {
+pub fn list_themes() -> str needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    let parts = themes_in("themes", "")
+    for one in themes_in(IMPORTED_DIR, "") {
         parts.push(one.clone())
+    }
+    for p in all_plugins()? {
+        if p.enabled {
+            for one in themes_in(std.path.join(p.dir, "themes"), "${p.id}.") {
+                parts.push(one.clone())
+            }
+        }
     }
     "[${std.text.join(parts, ",")}]"
 }
@@ -48,7 +55,7 @@ pub fn remove_theme(actor: Participant, id: str) needs { std.sys.Fs } fails { Ro
     std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => fail .NotFound { message: "that theme is gone already" } }
 }
 
-priv fn themes_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+priv fn themes_in(dir: str, before: str) -> Vec<str> needs { std.sys.Fs } {
     let parts: Vec<str> = []
     let files = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
     for file in files {
@@ -64,7 +71,7 @@ priv fn themes_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
         let raw = whole.raw() catch { std.json.Bad { .. } => continue }
         if kind is .Object {
             let body = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => continue }
-            parts.push("{\"id\":${std.json.encode(file.name[0..(file.name.len() - 5)].clone())},\"theme\":$body}")
+            parts.push("{\"id\":${std.json.encode("$before${file.name[0..(file.name.len() - 5)]}")},\"theme\":$body}")
         }
     }
     parts

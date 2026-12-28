@@ -31,6 +31,7 @@
     <h1 id="title"></h1>
     <span id="folder"></span>
     <span id="offline" hidden>Reconnecting…</span>
+    <span id="panel-toggles"></span>
     <button id="changes-toggle" class="quiet" aria-expanded="false" hidden>Changes</button>
     <button id="files-toggle" class="quiet" aria-expanded="false" hidden>Files</button>
     <button id="delete" class="quiet" hidden>Delete</button>
@@ -80,7 +81,7 @@
   <section id="gate" hidden><div class="home-in"><h2>Sign in this device</h2><p id="gate-say">On a device that is signed in, open <b>Settings</b>, choose <b>Add a device</b> and enter this code:</p><output id="gate-code" aria-live="polite">····-····</output><p>No other device? On the server, run <code id="gate-run">bloodroam approve</code>.</p><details><summary>I have a link</summary><form id="gate-form"><input id="gate-input" aria-label="Link" placeholder="Paste the link"><button>Open</button></form></details></div></section>
 </main>
 
-<aside id="files" aria-label="Changes and files" hidden>
+<aside id="files" aria-label="Changes, files and panels" hidden>
   <div class="grip" data-size="files" role="separator" aria-orientation="vertical" aria-label="Resize files" tabindex="0"></div>
   <div id="changes" hidden>
     <div class="files-head"><span id="branch"></span><button id="review" class="quiet">Review</button><button id="changes-close" class="quiet">Close</button></div>
@@ -92,6 +93,10 @@
       <textarea id="commit-message" rows="2" aria-label="Commit message" placeholder="What changed?"></textarea>
       <button id="commit-go" class="primary">Commit</button>
     </form>
+  </div>
+  <div id="plugin-panel" hidden>
+    <div class="files-head"><span id="plugin-title"></span><button id="plugin-wide" class="quiet">Wide</button><button id="plugin-close" class="quiet">Close</button></div>
+    <div id="plugin-frame"></div>
   </div>
   <div id="file-panel" hidden>
   <div class="files-head"><input id="file-filter" placeholder="Filter files" aria-label="Filter files" spellcheck="false"><button id="files-close" class="quiet">Close</button></div>

@@ -49,6 +49,18 @@ priv const ROUTE_PERSON_REMOVE: u32 = 46
 priv const ROUTE_THEME_SAVE: u32 = 47
 priv const ROUTE_THEME_REMOVE: u32 = 48
 priv const ROUTE_VSCODE_JS: u32 = 49
+priv const ROUTE_PLUGINS_ALL: u32 = 50
+priv const ROUTE_PANEL: u32 = 51
+priv const ROUTE_PLUGIN_FETCH: u32 = 52
+priv const ROUTE_PLUGIN_FETCHED: u32 = 53
+priv const ROUTE_PLUGIN_INSTALL: u32 = 54
+priv const ROUTE_PLUGIN_ENABLE: u32 = 55
+priv const ROUTE_PLUGIN_REMOVE: u32 = 56
+priv const ROUTE_DOCUMENTS: u32 = 57
+priv const ROUTE_DOCUMENT: u32 = 58
+priv const ROUTE_DOCUMENT_WRITE: u32 = 59
+priv const ROUTE_DOCUMENT_DELETE: u32 = 60
+priv const ROUTE_FILE_SAVE: u32 = 61
 
 priv fn query_param(req: http.Request, key: str) -> Option<str> {
     let raw = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => return .None }
@@ -120,11 +132,25 @@ priv fn publish_sync(workspace_id: str, kind: str) needs { http.SseHub } {
     let _ = http.SseHub.publish("ws:$workspace_id", http.SseFrame { event: "sync", data: "{\"kind\":\"$kind\"}" })
 }
 
+/// Tells browsers a document changed; `version` 0 means it is gone.
+@derive(std.Json)
+priv struct DocumentNews {
+    session_id: str
+    plugin: str
+    name: str
+    version: i64
+}
+
+priv fn publish_document(workspace_id: str, news: DocumentNews) needs { http.SseHub } {
+    let _ = http.SseHub.publish("ws:$workspace_id", http.SseFrame { event: "document", data: std.json.encode(news) })
+}
+
 priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.Outcome needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, http.SseHub, PiRpc } fails { RoamError } {
     let rid = req.route_id()
 
     if rid == ROUTE_INDEX {
-        return .Reply(web_asset("index.html", "text/html; charset=utf-8")?)
+        // Frames hold plugins. Without this they could still open an address, and send away what they know.
+        return .Reply(web_asset("index.html", "text/html; charset=utf-8")?.with_header("Content-Security-Policy", "frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'"))
     }
     if rid == ROUTE_STYLE {
         return .Reply(web_asset("style.css", "text/css; charset=utf-8")?)
@@ -147,7 +173,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     if rid == ROUTE_HEALTH {
         return .Reply(http.Response.json(200, HealthResponse {
             status: "ok"
-            version: "0.9.0"
+            version: "0.10.0"
             engine: "blood-0.0.25+pi-durable-1.12.0"
         }))
     }
@@ -301,7 +327,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         return .Reply(http.Response.json(200, search(actor, query_param(req, "q") ?? "")?))
     }
     if rid == ROUTE_THEMES {
-        return .Reply(http.Response.text(200, list_themes()).with_content_type("application/json"))
+        return .Reply(http.Response.text(200, list_themes()?).with_content_type("application/json"))
     }
     if rid == ROUTE_THEME_SAVE {
         save_theme(actor, req.param(0) ?? "", req.body_bytes())?
@@ -392,6 +418,59 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         publish_sync(actor.workspace_id, "plugin.installed")
         return .Reply(http.Response.json(201, plugin))
     }
+    if rid == ROUTE_PLUGINS_ALL {
+        return .Reply(http.Response.json(200, all_plugins()?))
+    }
+    if rid == ROUTE_PANEL {
+        return .Reply(http.Response.text(200, panel_page(req.param(0) ?? "")?))
+    }
+    if rid == ROUTE_PLUGIN_FETCH {
+        return .Reply(http.Response.json(202, fetch_plugin(actor, decode_json_body<FetchPluginBody>(req)?.source)?))
+    }
+    if rid == ROUTE_PLUGIN_FETCHED {
+        return .Reply(http.Response.text(200, fetched_plugin(actor, req.param(0) ?? "")?).with_content_type("application/json"))
+    }
+    if rid == ROUTE_PLUGIN_INSTALL || rid == ROUTE_PLUGIN_ENABLE || rid == ROUTE_PLUGIN_REMOVE {
+        let what = req.param(0) ?? ""
+        if rid == ROUTE_PLUGIN_INSTALL {
+            let _ = install_fetched(actor, what, decode_json_body<InstallFetchedBody>(req)?.allow_code)?
+        } else if rid == ROUTE_PLUGIN_ENABLE {
+            enable_plugin(actor, what, decode_json_body<EnablePluginBody>(req)?.on)?
+        } else {
+            remove_plugin(actor, what)?
+        }
+        PiRpc.refresh()
+        publish_sync(actor.workspace_id, "plugin.changed")
+        return .Reply(http.Response.json(200, "ok"))
+    }
+    if rid == ROUTE_DOCUMENTS {
+        return .Reply(http.Response.json(200, list_documents(actor, req.param(0) ?? "")?))
+    }
+    if rid == ROUTE_DOCUMENT {
+        return .Reply(http.Response.json(200, read_document(actor, req.param(0) ?? "", query_param(req, "plugin") ?? "", query_param(req, "name") ?? "")?))
+    }
+    if rid == ROUTE_DOCUMENT_WRITE {
+        let session_id = req.param(0) ?? ""
+        let body = decode_json_body<WriteDocumentBody>(req)?
+        require_write(actor)?
+        adopt_pi_session(actor, get_session(actor, session_id)?)?
+        let version = write_document(actor, session_id, body)?
+        publish_document(actor.workspace_id, DocumentNews { session_id, plugin: body.plugin, name: body.name.trim(), version })
+        return .Reply(http.Response.json(200, version))
+    }
+    if rid == ROUTE_DOCUMENT_DELETE {
+        let news = DocumentNews { session_id: req.param(0) ?? "", plugin: query_param(req, "plugin") ?? "", name: query_param(req, "name") ?? "", version: 0 }
+        delete_document(actor, news.session_id, news.plugin, news.name)?
+        publish_document(actor.workspace_id, news)
+        return .Reply(http.Response.no_content())
+    }
+    if rid == ROUTE_FILE_SAVE {
+        require_write(actor)?
+        let root = session_root(get_session(actor, req.param(0) ?? "")?)?
+        let body = decode_json_body<SaveFileBody>(req)?
+        save_project_file(root, body.path, body.text, body.replace)?
+        return .Reply(http.Response.json(201, "ok"))
+    }
     if rid == ROUTE_EVENTS_LIST {
         let events = list_events_since(actor.workspace_id, query_i64(req, "since"))?
         return .Reply(http.Response.json(200, events))
@@ -430,6 +509,18 @@ pub layer RoamExchange: http.Exchange needs { sql.Db, std.sys.Stdio, std.sys.Fs,
         b.add(.Post, "/api/themes/{id}", ROUTE_THEME_SAVE)?
         b.add(.Delete, "/api/themes/{id}", ROUTE_THEME_REMOVE)?
         b.add(.Get, "/vscode-theme.js", ROUTE_VSCODE_JS)?
+        b.add(.Get, "/api/plugins/all", ROUTE_PLUGINS_ALL)?
+        b.add(.Get, "/api/plugins/{id}/panel", ROUTE_PANEL)?
+        b.add(.Post, "/api/plugin-downloads", ROUTE_PLUGIN_FETCH)?
+        b.add(.Get, "/api/plugin-downloads/{token}", ROUTE_PLUGIN_FETCHED)?
+        b.add(.Post, "/api/plugin-downloads/{token}/install", ROUTE_PLUGIN_INSTALL)?
+        b.add(.Post, "/api/plugins/{id}/enabled", ROUTE_PLUGIN_ENABLE)?
+        b.add(.Delete, "/api/plugins/{id}", ROUTE_PLUGIN_REMOVE)?
+        b.add(.Get, "/api/sessions/{id}/documents", ROUTE_DOCUMENTS)?
+        b.add(.Get, "/api/sessions/{id}/document", ROUTE_DOCUMENT)?
+        b.add(.Post, "/api/sessions/{id}/document", ROUTE_DOCUMENT_WRITE)?
+        b.add(.Delete, "/api/sessions/{id}/document", ROUTE_DOCUMENT_DELETE)?
+        b.add(.Post, "/api/sessions/{id}/file", ROUTE_FILE_SAVE)?
         b.add(.Post, "/api/pair", ROUTE_PAIR)?
         b.add(.Post, "/api/pair/claim", ROUTE_PAIR_CLAIM)?
         b.add(.Get, "/api/access", ROUTE_ACCESS)?

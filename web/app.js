@@ -75,7 +75,9 @@ function useTheme(one) {
 
 // ---- Notifications, for when you look elsewhere ----
 
-const canNotify = () => "Notification" in window && isSecureContext;
+// Bloodroam's own app (app/) sets `bloodroamApp` and shows notifications itself.
+const native = window.bloodroamApp;
+const canNotify = () => "Notification" in window && (isSecureContext || Boolean(native));
 const wantsNotes = () => canNotify() && Notification.permission === "granted" && localStorage.getItem("bloodroam_notify") === "on";
 function tell(id, title, text) {
   if (!wantsNotes() || (!document.hidden && document.hasFocus() && view.kind === "chat" && view.id === id)) return;
@@ -129,6 +131,8 @@ function diffLines(lines, path, mark = 1) {
 
 let me = null;
 let sessions = [];
+const heldBack = new Set(); // plugins the person was told about
+let plugins = [];
 let apps = [];
 let view = { kind: "home" };
 const busy = new Set();
@@ -136,7 +140,7 @@ const store = new Map(); // session id -> what this browser knows about it
 
 function session(id) {
   if (!store.has(id)) {
-    store.set(id, { items: [], lastId: 0, results: new Map(), tools: new Map(), partial: null, syncing: null, draft: "", files: null, changes: null, picked: new Map(), question: null, asked: new Set(), permissions: new Map(), canRedo: false, notes: null, queue: [], reviewing: false, verdict: null, doing: "", since: 0, pi: null, status: "", run: null });
+    store.set(id, { items: [], lastId: 0, results: new Map(), tools: new Map(), partial: null, syncing: null, draft: "", files: null, changes: null, picked: new Map(), question: null, asked: new Set(), permissions: new Map(), canRedo: false, notes: null, queue: [], reviewing: false, verdict: null, news: new Set(), doing: "", since: 0, pi: null, status: "", run: null });
   }
   return store.get(id);
 }
@@ -176,7 +180,7 @@ async function loadSessions() {
   if (view.kind === "chat") draw(view.id); // helper cards show how their sessions went
 }
 async function loadApps() {
-  apps = await api("/api/plugins");
+  [apps, plugins] = await Promise.all([api("/api/plugins"), api("/api/plugins/all")]);
   drawSide();
   if (view.kind === "app") openApp();
 }
@@ -290,7 +294,7 @@ const heard = {
     const { kind } = JSON.parse(e.data);
     if (kind === "device.joined") { if (me.role === "owner") toast("A new device signed in. See Settings."); }
     else if (kind.startsWith("object.")) $("frame").contentWindow?.postMessage({ bloodroam: "change" }, "*");
-    else if (kind.startsWith("plugin.")) await loadApps();
+    else if (kind.startsWith("plugin.")) { await loadApps(); drawHeader(); if (panelPlugin() && !plugins.some((p) => p.enabled && p.id === panelPlugin())) showPanel(null); }
     else {
       await loadSessions();
       if (view.kind === "chat" && ["message.created", "queue.changed"].includes(kind) && !sending) await sync(view.id);
@@ -300,6 +304,14 @@ const heard = {
   pi: guard((e) => {
     const { session_id, event } = JSON.parse(e.data);
     return onPi(session_id, event);
+  }),
+  document: guard((e) => {
+    const { session_id, plugin, name, version } = JSON.parse(e.data);
+    for (const [frame, of] of frames) {
+      if (!frame.isConnected) frames.delete(frame);
+      else if (of.session === session_id && of.plugin.id === plugin) frame.contentWindow.postMessage({ bloodroam: "document", name, version }, "*");
+    }
+    if (view.kind === "chat" && view.id === session_id && panelPlugin() !== plugin && version) { session(session_id).news.add(plugin); drawHeader(); }
   }),
   signed_out: signOut,
 };
@@ -366,6 +378,9 @@ async function onPi(id, ev) {
     case "command_start": s.status = `Running ${ev.message.split(/\s/)[0]}…`; break;
     case "command_output":
       if (view.kind === "chat" && view.id === id) await sync(id);
+      return;
+    case "held_back":
+      for (const title of ev.titles) if (!heldBack.has(title)) { heldBack.add(title); toast(`${title} changed since you approved it, so its code doesn't run. Update it in Settings.`); }
       return;
     case "permission_request":
       s.permissions.set(ev.request.id, ev.request);
@@ -475,10 +490,11 @@ const TOOLS = {
   bash: ["Ran", (a) => a.command], grep: ["Searched", (a) => a.pattern], find: ["Found files", (a) => a.pattern], ls: ["Listed", (a) => a.path ?? "."],
   codemode: ["Ran script", (a) => a.code],
   scout: ["Scouted", (a) => a.task],
+  write_document: ["Drew", (a) => a.name], edit_document: ["Changed", (a) => a.name], read_document: ["Looked at", (a) => a.name], list_documents: ["Looked for boards", () => ""],
   start_helper: ["Started", (a) => a.name], review_helper: ["Reviewed", (a) => a.helper], bring_in_helper: ["Brought in", (a) => a.helper],
   message_helper: ["Messaged", (a) => a.helper], stop_helper: ["Stopped", (a) => a.helper], list_helpers: ["Checked on helpers", () => ""],
 };
-const NOW = { Read: "Reading", Wrote: "Writing", Edited: "Editing", Ran: "Running", Searched: "Searching", "Found files": "Finding files", Listed: "Listing", "Ran script": "Running script", Started: "Starting", Scouted: "Scouting", Reviewed: "Reviewing", "Brought in": "Bringing in", Messaged: "Messaging", Stopped: "Stopping", "Checked on helpers": "Checking on helpers" };
+const NOW = { Read: "Reading", Wrote: "Writing", Edited: "Editing", Ran: "Running", Searched: "Searching", "Found files": "Finding files", Listed: "Listing", "Ran script": "Running script", Started: "Starting", Scouted: "Scouting", Drew: "Drawing", Changed: "Changing", "Looked at": "Looking at", "Looked for boards": "Looking for boards", Reviewed: "Reviewing", "Brought in": "Bringing in", Messaged: "Messaging", Stopped: "Stopping", "Checked on helpers": "Checking on helpers" };
 
 // A finished step never changes, so long sessions don't rebuild it on every streamed word.
 let doneParts = new WeakMap();
@@ -877,6 +893,12 @@ function drawHeader() {
   if (s?.captain_id && meta(s.captain_id)) $("folder").replaceChildren("helper of ", el("a", { href: `#/s/${s.captain_id}`, textContent: titleOf(meta(s.captain_id)) }));
   $("files-toggle").hidden = !s || readOnly(view.id);
   const changed = s ? session(view.id).changes : null;
+  const panels = s ? plugins.filter((p) => p.enabled && p.panel) : [];
+  $("panel-toggles").replaceChildren(...panels.map((p) => {
+    const b = el("button", { className: `quiet${session(view.id).news.has(p.id) ? " news" : ""}`, textContent: p.title, title: p.description, onclick: guard(() => (panelPlugin() === p.id ? showPanel(null) : openPanel(p))) });
+    b.setAttribute("aria-expanded", panelPlugin() === p.id);
+    return b;
+  }));
   $("changes-toggle").hidden = $("files-toggle").hidden || !changed?.repo;
   $("changes-toggle").textContent = changed?.files.length ? `Changes ${changed.files.length}` : "Changes";
   $("delete").hidden = !s || !canWrite() || inPi(view.id);
@@ -1141,12 +1163,16 @@ $("stop").onclick = stop;
 
 // ---- Changes: the uncommitted work in a session's folder ----------------------------------------
 
-let panel = null; // "changes", "files" or null
+let panel = null; // "changes", "files", "plugin:<id>" or null
+const panelPlugin = () => (panel?.startsWith("plugin:") ? panel.slice(7) : undefined);
 function showPanel(which) {
   panel = which;
   $("files").hidden = !which;
   $("changes").hidden = which !== "changes";
   $("file-panel").hidden = which !== "files";
+  $("plugin-panel").hidden = !panelPlugin();
+  if (!panelPlugin()) { $("plugin-frame").replaceChildren(); document.body.classList.remove("wide"); }
+  for (const b of $("panel-toggles").children) b.setAttribute("aria-expanded", false);
   $("changes-toggle").setAttribute("aria-expanded", which === "changes");
   $("files-toggle").setAttribute("aria-expanded", which === "files");
 }
@@ -1466,12 +1492,14 @@ $("settings").onclick = guard(async () => {
       localStorage.setItem("bloodroam_notify", bell.checked ? "on" : "off");
     });
     const access = el("div");
-    if (me.role === "owner") drawAccess(access).catch((err) => toast(err.message));
+    const extras = el("div");
+    if (me.role === "owner") { drawAccess(access).catch((err) => toast(err.message)); drawPlugins(extras).catch((err) => toast(err.message)); }
     form.append(el("h3", { textContent: "Settings" }), el("p", { textContent: "Theme" }), grid,
       ...(canWrite() ? [el("button", { type: "button", textContent: "Import from VS Code", onclick: () => { $("dialog").close(""); importTheme(); } })] : []),
       el("label", { className: "tick" }, bell, "Notify me when Pi is done or needs me"),
       ...(canNotify() ? [] : [el("p", { textContent: "Notifications need a secure address: this computer's own, or https." })]),
-      access,
+      extras, access,
+      ...(native ? [el("button", { type: "button", textContent: "Change server", onclick: guard(() => native.home()) })] : []),
       row(el("button", { value: "ok", className: "primary", textContent: "Done" })));
   });
 });
@@ -1647,7 +1675,7 @@ $("share").onclick = guard(async () => {
 $("delete").onclick = guard(async () => {
   const { id } = view;
   const captain = meta(id).captain_id;
-  const yes = await dialog((form) => form.append(el("h3", { textContent: `Delete “${titleOf(meta(id))}”?` }), el("p", { textContent: helpersOf(id).length ? "Its helpers and their copies of the project are deleted too, including work that was not brought in. Files in your project stay as they are." : ownCopy(id) ? "Its copy of the project is deleted too, including work that was not brought in. Files in your project stay as they are." : "Its messages are removed for everyone. Files Pi changed stay as they are." }), row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Delete" }))));
+  const yes = await dialog((form) => form.append(el("h3", { textContent: `Delete “${titleOf(meta(id))}”?` }), el("p", { textContent: helpersOf(id).length ? "Its helpers and their copies of the project are deleted too, including work that was not brought in. Files in your project stay as they are." : ownCopy(id) ? "Its copy of the project is deleted too, including work that was not brought in. Files in your project stay as they are." : "Its messages and boards are removed for everyone. Files Pi changed stay as they are." }), row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Delete" }))));
   if (!yes) return;
   await api(`/api/sessions/${id}`, { method: "DELETE" });
   store.delete(id);
@@ -1656,39 +1684,172 @@ $("delete").onclick = guard(async () => {
 
 // ---- Apps -----------------------------------------------------------------------------------
 
-// Apps are written by an agent, so they run in an opaque-origin frame with no network. The only way
-// out is this bridge to the shared objects, which is why they never see the token.
-const BRIDGE = `<script>(()=>{let n=0;const wait=new Map(),subs=[];
-const call=(op,arg)=>new Promise((ok,no)=>{wait.set(++n,{ok,no});parent.postMessage({bloodroam:"call",n,op,arg},"*")});
+// Apps and panels are written by agents and strangers, so they run in frames of no origin with no network. The only
+// way out is this bridge, which is why they never see this device's key.
+const BRIDGE = `(()=>{let n=0;const wait=new Map(),subs=[],docs=[];
+const call=(op,...args)=>new Promise((ok,no)=>{wait.set(++n,{ok,no});parent.postMessage({bloodroam:"call",n,op,args},"*")});
 addEventListener("message",(e)=>{if(e.source!==parent)return;const m=e.data||{};
 if(m.bloodroam==="change")subs.forEach((f)=>f());
+else if(m.bloodroam==="document")docs.forEach((f)=>f({name:m.name,version:m.version}));
 else if(m.bloodroam==="reply"){const w=wait.get(m.n);wait.delete(m.n);if(w)m.error?w.no(new Error(m.error)):w.ok(m.value)}});
-window.bloodroam={list:(kind)=>call("list",kind),save:(o)=>call("save",o),remove:(id)=>call("remove",id),onChange:(f)=>{subs.push(f)}};})()<\/script>`;
+const off=(l,f)=>(l.push(f),()=>{const at=l.indexOf(f);if(at>=0)l.splice(at,1)});
+window.bloodroam={...FACTS,list:(kind)=>call("list",kind),save:(o)=>call("save",o),remove:(id)=>call("remove",id),onChange:(f)=>off(subs,f),
+docs:{list:()=>call("docs.list"),read:(name)=>call("docs.read",name),write:(name,text,more)=>call("docs.write",name,text,more),remove:(name)=>call("docs.remove",name),onChange:(f)=>off(docs,f)},
+files:{list:()=>call("files.list"),read:(path)=>call("files.read",path)},
+attach:(image,text)=>call("attach",image,text),saveToProject:(name,text)=>call("saveToProject",name,text)};})()`;
+/** A whole page around a plugin's HTML: sealed, in this theme's colours, with the bridge. */
+function sealed(html) {
+  const css = getComputedStyle(document.documentElement);
+  const vars = ["bg", "fg", "muted", "line", "panel", "accent", "on-accent"].map((v) => `--${v}:${css.getPropertyValue(`--${v}`)}`).join(";");
+  const scheme = document.documentElement.style.colorScheme;
+  const theme = scheme || (matchMedia("(prefers-color-scheme:dark)").matches ? "dark" : "light");
+  const facts = JSON.stringify({ theme, canWrite: canWrite() });
+  return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline';img-src data: blob:;font-src data:;media-src data: blob:;form-action 'none'"><style>:root{color-scheme:${scheme || "light dark"};${vars}}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}</style><script>${BRIDGE.replace("FACTS", () => facts)}<\/script>${html}`;
+}
+const frames = new Map(); // frame -> { plugin, session }: what it is, and so what it may ask for
 let appShown = "";
 function openApp() {
   const p = apps.find((a) => a.id === view.id);
-  const css = getComputedStyle(document.documentElement);
-  const vars = ["bg", "fg", "muted", "line", "panel", "accent"].map((v) => `--${v}:${css.getPropertyValue(`--${v}`)}`).join(";");
-  const html = p
-    ? `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline';img-src data: blob:;font-src data:;media-src data: blob:"><style>:root{color-scheme:${document.documentElement.style.colorScheme || "light dark"};${vars}}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}</style>${BRIDGE}${p.html_view}`
-    : "<p style='font:15px system-ui;padding:20px'>This app is no longer installed.</p>";
+  const html = p ? sealed(p.html_view) : "<p style='font:15px system-ui;padding:20px'>This app is no longer installed.</p>";
   if (html === appShown) return;
+  frames.set($("frame"), { plugin: plugins.find((x) => x.id === view.id) ?? { id: view.id, needs: [] } });
   $("frame").srcdoc = appShown = html;
 }
+async function openPanel(p) {
+  const id = view.id;
+  showPanel(`plugin:${p.id}`);
+  session(id).news.delete(p.id);
+  $("plugin-title").textContent = p.title;
+  drawHeader();
+  $("plugin-frame").replaceChildren(el("p", { className: "empty", textContent: "Opening…" }));
+  const html = await api(`/api/plugins/${encodeURIComponent(p.id)}/panel`, { text: true });
+  if (view.id !== id || panelPlugin() !== p.id) return;
+  // A new frame each time, so a late message can never count for another session.
+  const frame = el("iframe", { title: p.title });
+  frame.setAttribute("sandbox", "allow-scripts");
+  frames.set(frame, { plugin: p, session: id });
+  frame.srcdoc = sealed(html);
+  $("plugin-frame").replaceChildren(frame);
+}
+$("plugin-close").onclick = () => { showPanel(null); drawHeader(); };
+$("plugin-wide").onclick = () => { $("plugin-wide").textContent = document.body.classList.toggle("wide") ? "Narrow" : "Wide"; };
+
+const readObject = (o) => { let data = {}; try { data = JSON.parse(o.data_json); } catch {} return { id: o.id, kind: o.kind, title: o.title, data }; };
+/** What apps can ask for. */
+const CALLS = {
+  list: async (_, kind) => (await api(`/api/objects${kind ? `?kind=${encodeURIComponent(kind)}` : ""}`)).map(readObject),
+  save: async (_, o) => readObject(await api("/api/objects", { method: "POST", body: { id: String(o.id ?? ""), kind: String(o.kind), title: String(o.title ?? ""), data_json: JSON.stringify(o.data ?? {}) } })),
+  remove: async (_, id) => { await api(`/api/objects/${encodeURIComponent(id)}`, { method: "DELETE" }); return true; },
+};
+const docPath = (of, name) => `/api/sessions/${of.session}/document?${new URLSearchParams({ plugin: of.plugin.id, name: String(name) })}`;
+const mayRead = (of) => { if (!of.plugin.needs.includes("read-files")) throw new Error("This plugin may not read files."); };
+/** What panels can ask for too. Each only reaches its own documents, in the session it was opened in. */
+const PANEL_CALLS = {
+  "docs.list": async (of) => (await api(`/api/sessions/${of.session}/documents`)).filter((d) => d.plugin === of.plugin.id).map((d) => ({ name: d.name, version: d.version, by: d.updated_by })),
+  "docs.read": async (of, name) => { const d = await api(docPath(of, name)); return { name: d.name, text: d.text, version: d.version }; },
+  "docs.write": (of, name, text, { version = 0, picture = "" } = {}) => api(`/api/sessions/${of.session}/document`, { method: "POST", body: { plugin: of.plugin.id, name: String(name), text: String(text), version: Number(version), picture: String(picture) } }),
+  "docs.remove": async (of, name) => { await api(docPath(of, name), { method: "DELETE" }); return true; },
+  "files.list": (of) => { mayRead(of); return api(`/api/sessions/${of.session}/files`); },
+  "files.read": (of, path) => { mayRead(of); return api(`/api/sessions/${of.session}/file?path=${encodeURIComponent(path)}`, { text: true }); },
+  // These two act for the person, so the person sees what happens: a picture in the message box, a question with the path.
+  attach: async (of, image, text) => {
+    const [, type, data] = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(image) ?? [];
+    if (!data || view.id !== of.session) throw new Error("That isn't a picture.");
+    await addPictures([new File([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))], "picture", { type })]);
+    if (!input.value.trim()) { input.value = String(text ?? "").slice(0, 300); fit(); }
+    drawBar();
+    input.focus();
+    return true;
+  },
+  saveToProject: async (of, name, text) => {
+    if (!canWrite()) throw new Error("You can only watch.");
+    const where = folderName(meta(of.session).cwd);
+    const answer = await dialog((form) => form.append(el("h3", { textContent: `Save to ${where}` }), el("p", { textContent: `${of.plugin.title} wants to save a file in this project.` }), el("input", { name: "path", value: String(name).slice(0, 120), ariaLabel: "Path in the project", required: true }), row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Save" }))));
+    if (!answer) return false;
+    const path = answer.form.elements.path.value.trim();
+    const put = (replace) => api(`/api/sessions/${of.session}/file`, { method: "POST", body: { path, text: String(text), replace } });
+    try { await put(false); } catch (err) {
+      if (err.status !== 409) throw err;
+      if (!(await dialog((form) => form.append(el("h3", { textContent: `Replace ${path}?` }), el("p", { textContent: "There is a file with that name." }), row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Replace" })))))) return false;
+      await put(true);
+    }
+    toast(`Saved ${path}.`);
+    if (session(of.session).pi) loadChanges(of.session).catch(() => {});
+    return true;
+  },
+};
 addEventListener("message", async (e) => {
-  const frameWin = $("frame").contentWindow;
   const m = e.data ?? {};
-  if (e.source !== frameWin || m.bloodroam !== "call") return;
-  const reply = (r) => frameWin.postMessage({ bloodroam: "reply", n: m.n, ...r }, "*");
-  const read = (o) => { let data = {}; try { data = JSON.parse(o.data_json); } catch {} return { id: o.id, kind: o.kind, title: o.title, data }; };
-  try {
-    if (m.op === "list") reply({ value: (await api(`/api/objects${m.arg ? `?kind=${encodeURIComponent(m.arg)}` : ""}`)).map(read) });
-    else if (m.op === "save") reply({ value: read(await api("/api/objects", { method: "POST", body: { id: String(m.arg.id ?? ""), kind: String(m.arg.kind), title: String(m.arg.title ?? ""), data_json: JSON.stringify(m.arg.data ?? {}) } })) });
-    else if (m.op === "remove") { await api(`/api/objects/${encodeURIComponent(m.arg)}`, { method: "DELETE" }); reply({ value: true }); }
-    else reply({ error: "Unknown call" });
-  } catch (err) { reply({ error: err.message }); }
+  if (m.bloodroam !== "call") return;
+  const [frame, of] = [...frames].find(([f]) => f.isConnected && f.contentWindow === e.source) ?? [];
+  if (!frame) return;
+  const reply = (r) => e.source.postMessage({ bloodroam: "reply", n: m.n, ...r }, "*");
+  const own = (calls) => (Object.hasOwn(calls, m.op) ? calls[m.op] : undefined);
+  const fn = own(CALLS) ?? (of.session ? own(PANEL_CALLS) : undefined);
+  try { reply(fn ? { value: await fn(of, ...(Array.isArray(m.args) ? m.args : [])) } : { error: "Unknown call" }); } catch (err) { reply({ error: err.message }); }
 });
 matchMedia("(prefers-color-scheme:dark)").addEventListener("change", () => { if (view.kind === "app") openApp(); });
+
+// ---- Plugins: turning them on, adding and removing them ----
+
+const CAN = { "read-files": "Reads files in the session's folder" };
+/** What a plugin has and may do, in plain words. */
+function contents(p) {
+  const some = (l, one, many) => (l?.length ? [`${l.length} ${l.length === 1 ? one : many}: ${l.join(", ")}`] : []);
+  return [
+    ...(p.app ? ["An app in the sidebar"] : []), ...(p.panel ? ["A panel beside each session"] : []), ...(p.guide ? ["Instructions for Pi"] : []),
+    ...some(p.roles, "role for helpers", "roles for helpers"), ...some(p.themes, "theme", "themes"), ...p.needs.map((n) => CAN[n] ?? n),
+  ];
+}
+async function drawPlugins(box) {
+  plugins = await api("/api/plugins/all");
+  const remove = (p) => {
+    const b = el("button", { type: "button", className: "quiet", textContent: "Remove" });
+    b.onclick = guard(async () => {
+      if (b.textContent === "Remove") { b.textContent = "Sure?"; return; }
+      await api(`/api/plugins/${p.id}`, { method: "DELETE" });
+      await drawPlugins(box);
+    });
+    return b;
+  };
+  box.replaceChildren(el("p", { textContent: "Plugins" }), el("ul", { className: "access plugins" }, ...plugins.map((p) => {
+    const on = el("input", { type: "checkbox", checked: p.enabled, ariaLabel: `Use ${p.title}` });
+    on.onchange = guard(async () => { await api(`/api/plugins/${p.id}/enabled`, { method: "POST", body: { on: on.checked } }); });
+    return el("li", {}, on, el("div", {}, el("b", { textContent: p.title }), el("small", { textContent: [p.description.replace(/\.$/, ""), p.code && "contains code", p.source && `from ${p.source}`].filter(Boolean).join(" · ") })),
+      ...(p.source ? [el("button", { type: "button", className: "quiet", textContent: "Update", onclick: () => { $("dialog").close(""); addPlugin(p.source); } }), remove(p)] : []));
+  })), el("button", { type: "button", textContent: "Add a plugin", onclick: () => { $("dialog").close(""); addPlugin(); } }));
+}
+const addPlugin = guard(async (source) => {
+  if (!source) {
+    const answer = await dialog((form) => form.append(el("h3", { textContent: "Add a plugin" }), el("p", { textContent: "A git address, or a folder on the server's computer. You see what is in it before anything is installed." }),
+      el("input", { name: "source", placeholder: "https://github.com/someone/plugin", ariaLabel: "Where the plugin is", required: true }), row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Look" }))));
+    if (!answer) return;
+    source = answer.form.elements.source.value.trim();
+  }
+  const token = await api("/api/plugin-downloads", { method: "POST", body: { source } });
+  let found = { status: "working" };
+  for (let n = 0; found.status === "working"; n++) {
+    if (n > 160) throw new Error("The download takes too long. Try again later.");
+    await new Promise((r) => setTimeout(r, n < 10 ? 150 : 500));
+    found = await api(`/api/plugin-downloads/${token}`);
+  }
+  if (found.status === "failed") throw new Error(found.error);
+  const old = plugins.find((p) => p.id === found.id);
+  if (old && !old.source) throw new Error(`A plugin called ${found.id} already comes with Bloodroam.`);
+  if (old?.hash === found.hash) return toast(`${found.title} is up to date.`);
+  const answer = await dialog((form) => {
+    const agree = el("input", { type: "checkbox", name: "code" });
+    const go = el("button", { value: "ok", className: "primary", textContent: old ? "Update" : "Install", disabled: found.code });
+    agree.onchange = () => { go.disabled = !agree.checked; };
+    form.append(el("h3", { textContent: `${old ? "Update" : "Install"} ${found.title}?` }), el("p", { textContent: [found.description, found.version && `Version ${found.version}.`, found.commit && `Commit ${found.commit.slice(0, 10)}.`].filter(Boolean).join(" ") }),
+      el("ul", { className: "contains" }, ...contents(found).map((c) => el("li", { textContent: c })), ...(found.code ? [el("li", { className: "danger", textContent: "Contains code that runs with all of your rights on this computer: it can read, change and send anything you can." })] : [])),
+      ...(found.code ? [el("label", { className: "tick" }, agree, "I trust whoever made this")] : []),
+      row(cancel(), go));
+  });
+  if (!answer) return;
+  await api(`/api/plugin-downloads/${token}/install`, { method: "POST", body: { allow_code: found.code && answer.form.elements.code.checked } });
+  toast(`${found.title} is ${old ? "updated" : "installed"}.`);
+});
 
 // ---- Routing --------------------------------------------------------------------------------
 
@@ -1774,6 +1935,7 @@ for (const grip of document.querySelectorAll(".grip")) {
 
 /** What this device calls itself in the owner's list. */
 function deviceName() {
+  if (native) return native.device;
   const ua = navigator.userAgent;
   const app = /Edg\//.test(ua) ? "Edge" : /Firefox\//.test(ua) ? "Firefox" : /Chrome\//.test(ua) ? "Chrome" : /Safari\//.test(ua) ? "Safari" : "Browser";
   const on = /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Android/.test(ua) ? "Android" : /Mac OS/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows" : /Linux/.test(ua) ? "Linux" : "";
@@ -1828,7 +1990,7 @@ async function start() {
     if ([401, 404].includes(err.status)) await waitAtGate();
     return;
   }
-  [sessions, apps] = await Promise.all([api("/api/sessions"), api("/api/plugins")]);
+  [sessions, apps, plugins] = await Promise.all([api("/api/sessions"), api("/api/plugins"), api("/api/plugins/all")]);
   $("offline").dataset.first = "1"; // the stream's first "ready" loads the open session's Pi state
   await route();
   connect();

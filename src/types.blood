@@ -52,6 +52,7 @@ pub enum RoamError {
     Forbidden { message: str }
     NotFound { message: str }
     BadRequest { message: str }
+    Conflict { message: str }
     Storage { message: str }
 }
 
@@ -61,6 +62,7 @@ pub fn RoamError.format(e: RoamError) -> str {
         .Forbidden { message } => "forbidden: $message"
         .NotFound { message } => "not found: $message"
         .BadRequest { message } => "bad request: $message"
+        .Conflict { message } => "conflict: $message"
         .Storage { message } => "storage error: $message"
     }
 }
@@ -71,6 +73,7 @@ pub fn RoamError.http_status(e: RoamError) -> u16 {
         .Forbidden { .. } => 403
         .NotFound { .. } => 404
         .BadRequest { .. } => 400
+        .Conflict { .. } => 409
         .Storage { .. } => 500
     }
 }

@@ -48,7 +48,7 @@ long as that command runs.
 
 ## Sign in devices
 
-Open the address. The device shows a code, and the first time you approve it on the server:
+Open the address in a browser, or enter it in Bloodroam's app. The device shows a code, and the first time you approve it on the server:
 
 ```sh
 cd bloodroam && ./bloodroam approve ABCD-2345

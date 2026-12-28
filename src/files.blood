@@ -31,6 +31,41 @@ pub fn list_project_files(root: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
+@derive(std.Json)
+pub struct SaveFileBody {
+    pub path: str
+    pub text: str
+    /// Whether a file that is there may be replaced.
+    pub replace: bool = false
+}
+
+/// Saves a text file inside `root`, in a folder that exists already.
+pub fn save_project_file(root: str, path: str, text: str, replace: bool) needs { std.sys.Fs } fails { RoamError } {
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1].clone()
+    if name.is_empty() || name.starts_with(".") || path.contains("\n") {
+        fail .BadRequest { message: "that isn't a file name" }
+    }
+    let folder = std.sys.Fs.resolve(std.path.join(root, path[0..(path.len() - name.len())].clone())) catch {
+        std.sys.IoError { .. } => fail .NotFound { message: "that folder does not exist" }
+    }
+    if folder != root && !folder.starts_with("$root/") || "$folder/".contains("/.git/") {
+        fail .Forbidden { message: "that is outside this session's folder" }
+    }
+    let full = std.path.join(folder, name)
+    if std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false } {
+        // Follows a link only to refuse it, so nothing outside is written.
+        let real = std.sys.Fs.resolve(full) catch { std.sys.IoError { .. } => fail .Forbidden { message: "that is a link, not a file" } }
+        if real != full {
+            fail .Forbidden { message: "that is a link, not a file" }
+        }
+        if !replace {
+            fail .Conflict { message: "$path is there already" }
+        }
+    }
+    std.sys.write_text(full, text) catch { std.sys.IoError { .. } => fail .Storage { message: "could not write $path" } }
+}
+
 /// Reads a text file inside `root`, refusing paths and symbolic links that lead out of it.
 pub fn read_project_file(root: str, path: str) -> str needs { std.sys.Fs } fails { RoamError } {
     let full = std.sys.Fs.resolve(std.path.join(root, path)) catch {

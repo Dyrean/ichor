@@ -25,14 +25,14 @@ export function expandTemplate(text, prompts) {
  * `idle()`, `abort()`, `compact(instructions)`, `model()`, `thinking()`, `setModel(model)`, `setThinking(level)`,
  * `contextUsage()`, `setHidden(tools)`, `waitForIdle()`.
  */
-export async function createPiHost({ cwd, models, registry, builtinTools, workspaceContext, extension, host }) {
+export async function createPiHost({ cwd, models, registry, builtinTools, workspaceContext, extensions: extensionPaths = [], host }) {
   const agentDir = pi.getAgentDir();
   // A repository must not run its own extensions here unless the user trusted it in Pi.
   const projectTrusted = new pi.ProjectTrustStore(agentDir).get(cwd) === true;
   const settings = pi.SettingsManager.create(cwd, agentDir, { projectTrusted });
   const loader = new pi.DefaultResourceLoader({
     cwd, agentDir, settingsManager: settings, noThemes: true, packageCommandOutput: "ignore",
-    additionalExtensionPaths: extension ? [extension] : [],
+    additionalExtensionPaths: extensionPaths,
     extensionFactories: [{ name: "mcp", builtin: true, factory: pi.createMcpExtension() }],
   });
   await loader.reload();

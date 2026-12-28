@@ -1,0 +1,246 @@
+namespace bloodroam
+
+// A plugin is a folder with a `plugin.json` and any of:
+//   index.html   an app in the sidebar, in a sealed frame
+//   panel.html   a panel beside a session, in a sealed frame, with documents of its own
+//   guide.md     what Pi should know to work with it
+//   roles/       roles for scouts and helpers
+//   themes/      colour themes
+//   extension.ts a Pi extension: real code, with all of the owner's rights
+//
+// `plugins/` holds the ones that come with Bloodroam and the apps Pi writes. Their code never runs.
+// Installed ones are in `.bloodroam/plugins/`, exactly as the owner approved them: the engine
+// compares a hash before it runs any code.
+
+pub const INSTALLED_DIR: str = ".bloodroam/plugins"
+priv const FETCHED_DIR: str = ".bloodroam/plugins-new"
+
+@derive(std.Json, Eq, Show)
+pub struct Plugin {
+    pub id: str
+    pub title: str
+    pub description: str = ""
+    pub version: str = ""
+    pub needs: Vec<str> = []
+    pub app: bool = false
+    pub panel: bool = false
+    pub code: bool = false
+    pub enabled: bool = true
+    /// Where it was installed from; empty for one that lives in `plugins/`.
+    pub source: str = ""
+    pub commit: str = ""
+    pub hash: str = ""
+    pub dir: str = ""
+}
+
+@derive(std.Json)
+pub struct FetchPluginBody {
+    pub source: str
+}
+
+@derive(std.Json, Copy)
+pub struct InstallFetchedBody {
+    /// The owner saw that it contains code and agreed.
+    pub allow_code: bool = false
+}
+
+@derive(std.Json, Copy)
+pub struct EnablePluginBody {
+    pub on: bool
+}
+
+@derive(sql.Row)
+priv struct InstalledRow {
+    id: str
+    source: str
+    commit_id: str
+    hash: str
+}
+
+priv fn need_owner(actor: Participant) fails { RoamError } {
+    if !participant_role(actor).can_admin() {
+        fail .Forbidden { message: "only owners can manage plugins" }
+    }
+}
+
+priv fn is_plugin_id(id: str) -> bool {
+    let ok = !id.is_empty() && id.len() <= 41 && !id.starts_with("-")
+    for b in std.bytes.of_str(id) {
+        ok = ok && ((b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8)
+    }
+    ok
+}
+
+priv fn has_file(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(std.path.join(dir, name)) catch { std.sys.IoError { .. } => false }
+}
+
+/// The plugin in `dir`, or `None` when its manifest can't be read.
+priv fn plugin_in(dir: str, folder: str) -> Option<Plugin> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(std.path.join(dir, "plugin.json")) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let id = (cur.opt_str("id") catch { std.json.Bad { .. } => return .None }) ?? folder.clone()
+    let needs_list: Vec<str> = []
+    let wants = cur.opt_field("needs") catch { std.json.Bad { .. } => .None }
+    if wants is .Some(field) {
+        let text = field.raw() catch { std.json.Bad { .. } => return .None }
+        needs_list = std.json.decode_bytes<Vec<str>>(text) catch { std.json.Bad { .. } => return .None }
+    }
+    .Some(Plugin {
+        title: (cur.opt_str("title") catch { std.json.Bad { .. } => .None }) ?? id.clone()
+        description: (cur.opt_str("description") catch { std.json.Bad { .. } => .None }) ?? ""
+        version: (cur.opt_str("version") catch { std.json.Bad { .. } => .None }) ?? ""
+        id
+        needs: needs_list
+        app: has_file(dir, "index.html")
+        panel: has_file(dir, "panel.html")
+        code: has_file(dir, "extension.ts") || has_file(dir, "extension.mjs") || has_file(dir, "extension.js")
+        dir: dir.clone()
+    })
+}
+
+/// Every plugin, the ones in `plugins/` first. An installed one never replaces one of those.
+pub fn all_plugins() -> Vec<Plugin> needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    let off = sql.query_as<TextRow>("SELECT id AS value FROM plugins_off", []) catch { err => fail map_sql_err(err) }
+    let out: Vec<Plugin> = []
+    let entries = std.sys.Fs.list("plugins") catch { std.sys.IoError { .. } => [] }
+    for entry in entries {
+        if plugin_in(std.path.join("plugins", entry.name), entry.name) is .Some(found) {
+            let p = found
+            // Pi can write here without asking, so code here doesn't count.
+            p.code = false
+            out.push(p)
+        }
+    }
+    let installed = sql.query_as<InstalledRow>("SELECT id, source, commit_id, hash FROM plugins_installed ORDER BY id", []) catch { err => fail map_sql_err(err) }
+    for row in installed {
+        if plugin_in(std.path.join(INSTALLED_DIR, row.id), row.id) is .Some(found) {
+            let p = found
+            p.source = row.source.clone()
+            p.commit = row.commit_id.clone()
+            p.hash = row.hash.clone()
+            out.push(p)
+        }
+    }
+    for p in mut out {
+        for one in off {
+            if one.value == p.id {
+                p.enabled = false
+            }
+        }
+    }
+    out
+}
+
+/// What the engine needs of the plugins in use, as JSON with absolute folders.
+pub fn plugins_for_engine() -> str needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    let out: Vec<Plugin> = []
+    for p in all_plugins()? {
+        if p.enabled {
+            let one = p.clone()
+            one.dir = std.sys.Fs.resolve(p.dir) catch { std.sys.IoError { .. } => continue }
+            out.push(one)
+        }
+    }
+    std.json.encode(out)
+}
+
+/// The page of a plugin's panel.
+pub fn panel_page(id: str) -> str needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    for p in all_plugins()? {
+        if p.id == id && p.enabled && p.panel {
+            return std.sys.Fs.read_text(std.path.join(p.dir, "panel.html")) catch {
+                std.sys.IoError { .. } => fail .NotFound { message: "the panel could not be read" }
+                std.Malformed { .. } => fail .BadRequest { message: "the panel is not a text file" }
+            }
+        }
+    }
+    fail .NotFound { message: "that plugin is not in use" }
+}
+
+priv fn fetched_dir(token: str) -> str fails { RoamError } {
+    if token.len() != 32 || !std.enc.is_lower_hex(token) {
+        fail .BadRequest { message: "not a download" }
+    }
+    std.path.join(FETCHED_DIR, token)
+}
+
+/// Starts downloading a plugin, for the owner to look at. Returns a name to ask about it with.
+pub fn fetch_plugin(actor: Participant, source: str) -> str needs { std.sys.Fs, std.sys.Random, PiRpc } fails { RoamError } {
+    need_owner(actor)?
+    let from = source.trim()
+    if from.is_empty() || from.len() > 500 || from.starts_with("-") {
+        fail .BadRequest { message: "say where the plugin is: a git address or a folder" }
+    }
+    // Whatever was looked at before and not installed.
+    std.sys.Fs.remove_tree(FETCHED_DIR) catch { std.sys.IoError { .. } => fail .Storage { message: "could not clear $FETCHED_DIR" } }
+    let token = std.enc.hex_str(std.sys.Random.bytes(16) catch { _ => fail .Storage { message: "no system randomness available" } })
+    let dest = fetched_dir(token)?
+    std.sys.Fs.make_dir_all(dest) catch { std.sys.IoError { .. } => fail .Storage { message: "could not create $dest" } }
+    // In the background: downloading must not hold up everyone else.
+    PiRpc.run_script(["engine/plugins.mjs", "fetch", from, dest])?
+    token
+}
+
+/// What `fetch_plugin` found, as JSON. `status` is `working`, `ready` or `failed`.
+pub fn fetched_plugin(actor: Participant, token: str) -> str needs { std.sys.Fs } fails { RoamError } {
+    need_owner(actor)?
+    let path = std.path.join(fetched_dir(token)?, "state.json")
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => "{\"status\":\"working\"}"
+        std.Malformed { .. } => fail .Storage { message: "the download could not be read" }
+    }
+}
+
+/// Puts a downloaded plugin in use, in place of an older one with the same id.
+pub fn install_fetched(actor: Participant, token: str, allow_code: bool) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { RoamError } {
+    need_owner(actor)?
+    let state = fetched_plugin(actor, token)?
+    let cur = std.json.Cursor.new(std.bytes.of_str(state))
+    let id = json_str(cur, "id")
+    if json_str(cur, "status") != "ready" || !is_plugin_id(id) {
+        fail .BadRequest { message: "that plugin is not ready to install" }
+    }
+    if json_bool(cur, "code", false) && !allow_code {
+        fail .Forbidden { message: "this plugin contains code, which you have to allow" }
+    }
+    if has_file(std.path.join("plugins", id), "plugin.json") {
+        fail .BadRequest { message: "a plugin called $id already comes with Bloodroam" }
+    }
+    let from = std.path.join(fetched_dir(token)?, "files")
+    let to = std.path.join(INSTALLED_DIR, id)
+    std.sys.Fs.make_dir_all(INSTALLED_DIR) catch { std.sys.IoError { .. } => fail .Storage { message: "could not create $INSTALLED_DIR" } }
+    // The approved hash goes in first. If this stops halfway, code that doesn't match it won't run.
+    let _ = sql.exec(
+        "INSERT OR REPLACE INTO plugins_installed(id, source, commit_id, hash, installed_at) VALUES(?, ?, ?, ?, ?)",
+        [sql.text(id), sql.text(json_str(cur, "source")), sql.text(json_str(cur, "commit")), sql.text(json_str(cur, "hash")), sql.text(now_iso())],
+    ) catch { err => fail map_sql_err(err) }
+    std.sys.Fs.remove_tree(to) catch { std.sys.IoError { .. } => fail .Storage { message: "could not replace the old version" } }
+    std.sys.Fs.rename(from, to) catch { std.sys.IoError { .. } => fail .Storage { message: "could not move the plugin into place" } }
+    let _ = sql.exec("DELETE FROM plugins_off WHERE id = ?", [sql.text(id)]) catch { err => fail map_sql_err(err) }
+    std.sys.Fs.remove_tree(FETCHED_DIR) catch { std.sys.IoError { .. } => fail .Storage { message: "could not clear $FETCHED_DIR" } }
+    id
+}
+
+pub fn enable_plugin(actor: Participant, id: str, on: bool) needs { sql.Db } fails { RoamError } {
+    need_owner(actor)?
+    let statement = if on { "DELETE FROM plugins_off WHERE id = ?" } else { "INSERT OR IGNORE INTO plugins_off(id) VALUES(?)" }
+    let _ = sql.exec(statement, [sql.text(id)]) catch { err => fail map_sql_err(err) }
+}
+
+/// Removes an installed plugin. Documents its panel made stay with their sessions.
+pub fn remove_plugin(actor: Participant, id: str) needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    need_owner(actor)?
+    if !is_plugin_id(id) {
+        fail .BadRequest { message: "not a plugin" }
+    }
+    let gone = sql.exec("DELETE FROM plugins_installed WHERE id = ?", [sql.text(id)]) catch { err => fail map_sql_err(err) }
+    if gone == 0 {
+        fail .NotFound { message: "only plugins you installed can be removed; turn this one off instead" }
+    }
+    let _ = sql.exec("DELETE FROM plugins_off WHERE id = ?", [sql.text(id)]) catch { err => fail map_sql_err(err) }
+    std.sys.Fs.remove_tree(std.path.join(INSTALLED_DIR, id)) catch { std.sys.IoError { .. } => fail .Storage { message: "could not delete the plugin's folder" } }
+}

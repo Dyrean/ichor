@@ -1,0 +1,39 @@
+const $ = (id) => document.getElementById(id);
+const call = (name, args) => window.__TAURI_INTERNALS__.invoke(name, args);
+
+function say(text) {
+  $("trouble").textContent = text;
+  $("trouble").hidden = !text;
+}
+/** Runs something that may take a moment, and says what went wrong. */
+async function attempt(button, fn) {
+  say("");
+  for (const b of document.querySelectorAll("button")) b.disabled = true;
+  const label = button.textContent;
+  if (button.className !== "no") button.textContent = `${label}…`;
+  try { await fn(); } catch (err) { say(String(err)); }
+  button.textContent = label;
+  for (const b of document.querySelectorAll("button")) b.disabled = false;
+}
+async function refresh() {
+  const s = await call("state");
+  if (s.trouble) say(s.trouble);
+  $("known").hidden = !s.servers.length;
+  $("servers").replaceChildren(...s.servers.map((address) => {
+    const li = document.createElement("li");
+    const go = Object.assign(document.createElement("button"), { className: "go", textContent: address === s.here ? "This computer" : address.replace(/^https:\/\//, "") });
+    const local = address === s.here && s.folder;
+    go.onclick = () => attempt(go, () => (local ? call("start_here", { folder: s.folder }) : call("open_server", { address })));
+    const no = Object.assign(document.createElement("button"), { className: "no", textContent: "Remove", ariaLabel: `Remove ${address}` });
+    no.onclick = () => attempt(no, async () => { await call("forget_server", { address }); await refresh(); });
+    li.append(go, no);
+    return li;
+  }));
+  $("folder").value ||= s.folder;
+  $("keep").checked = s.keep_running;
+}
+window.refresh = refresh;
+$("connect").onsubmit = (e) => { e.preventDefault(); attempt(e.submitter ?? e.target.querySelector("button"), () => call("open_server", { address: $("address").value })); };
+$("here").onsubmit = (e) => { e.preventDefault(); attempt(e.submitter ?? e.target.querySelector("button"), () => call("start_here", { folder: $("folder").value })); };
+$("keep").onchange = () => call("keep_running", { on: $("keep").checked }).catch((err) => say(String(err)));
+refresh();

@@ -3,20 +3,10 @@
 import { join } from "node:path";
 import { bool, obj, opt, str } from "@earendil-works/pi-schema";
 import { defineExtension, defineTool, section } from "@earendil-works/pi-durable";
+import { api } from "./api.mjs";
 import { bringIn, copyDiff, createCopy, repoOf, tidy } from "./copies.mjs";
 
 const MAX_REVIEW = 60_000;
-
-async function api(path, body) {
-  const res = await fetch(`${process.env.BLOODROAM_URL}${path}`, {
-    method: body ? "POST" : "GET",
-    headers: { Authorization: `Bearer ${process.env.BLOODROAM_TOKEN}`, "Content-Type": "application/json" },
-    body: body && JSON.stringify(body),
-  });
-  const data = await res.json().catch(() => undefined);
-  if (!res.ok) throw new Error(data?.message ?? `Bloodroam answered ${res.status}`);
-  return data;
-}
 
 /** `choice()` gives the Captain's model and thinking level, which its helpers start with. */
 export function createCrew({ session, cwd, root, choice, roles }) {

@@ -20,9 +20,10 @@ export function parseRole(name, text) {
   return { name, description: fields.description ?? "", model: fields.model || undefined, thinking: fields.thinking || undefined, looksOnly: fields.looks_only === "true", prompt: body.trim() };
 }
 
-export function loadRoles(cwd, home = homedir()) {
+/** `more` are folders of plugins; they come after Bloodroam's own and before the person's. */
+export function loadRoles(cwd, home = homedir(), more = []) {
   const roles = new Map();
-  for (const dir of [fileURLToPath(new URL("./roles", import.meta.url)), join(home, ".config/bloodroam/roles"), join(cwd, ".bloodroam/roles")]) {
+  for (const dir of [fileURLToPath(new URL("./roles", import.meta.url)), ...more, join(home, ".config/bloodroam/roles"), join(cwd, ".bloodroam/roles")]) {
     let files = [];
     try { files = readdirSync(dir).filter((f) => f.endsWith(".md")).sort(); } catch {}
     for (const file of files) {

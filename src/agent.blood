@@ -39,6 +39,8 @@ pub struct AgentTurnRequest {
     pub session_id: str
     pub workspace_id: str
     pub actor_token: str
+    /// The plugins in use, as JSON for the engine.
+    pub plugins: str = "[]"
     pub prompt: str = ""
     /// Files of the pictures sent with it.
     pub images: Vec<str> = []
@@ -197,6 +199,10 @@ pub service PiRpc default PiRpc.Disabled {
     fn stop(session_id: str)
     /// Stops the session's agent and deletes what Pi Durable stored for it.
     fn forget(session_id: str)
+    /// Restarts agents before their next work, idle ones now, because what they load has changed.
+    fn refresh()
+    /// Runs a script of the engine in the background. It reports through files.
+    fn run_script(args: Vec<str>) fails { RoamError }
     /// Sessions whose agent is working right now.
     fn busy_sessions() -> Vec<str>
     /// Moves pending agent output into SQLite and on to browsers. Never blocks.
@@ -217,6 +223,8 @@ pub layer PiRpc.Disabled: PiRpc {
     }
     fn stop(_session_id: str) { () }
     fn forget(_session_id: str) { () }
+    fn refresh() { () }
+    fn run_script(_args: Vec<str>) fails { RoamError } { () }
     fn busy_sessions() -> Vec<str> { [] }
     fn poll_events() -> u64 { 0 }
 }
@@ -227,6 +235,8 @@ priv struct PiProc {
     workspace_id: str
     run_id: str = ""
     busy: bool = false
+    /// It loaded plugins that have changed since.
+    stale: bool = false
     last_error: str = ""
     line_buf: std.bytes.Bytes = std.bytes.Bytes.new()
     last_used: u64 = 0
@@ -291,6 +301,8 @@ priv fn spawn_agent(config: PiConfig, req: AgentTurnRequest) -> std.sys.IoChild 
         req.mode.clone()
         "--extension"
         config.extension_path.clone()
+        "--plugins"
+        req.plugins.clone()
         "--context"
         req.system_context.clone()
     ]
@@ -356,8 +368,11 @@ priv fn remove_proc(mut pool: PiPool, i: u64) needs { std.sys.Process } {
 priv fn ensure_proc(mut pool: PiPool, config: PiConfig, req: AgentTurnRequest) -> u64 needs { std.sys.Fs, std.sys.Process } fails { RoamError } {
     pool.seq += 1
     if find_proc(pool, req.session_id) is .Some(i) {
-        pool.procs[i].last_used = pool.seq
-        return i
+        if !pool.procs[i].stale || pool.procs[i].busy {
+            pool.procs[i].last_used = pool.seq
+            return i
+        }
+        remove_proc(mut pool, i)
     }
     if pool.procs.len() >= MAX_LIVE_PI {
         let victim: Option<u64> = .None
@@ -533,6 +548,33 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
                 remove_proc(mut pool, i)
             }
         }
+    }
+
+    fn refresh() {
+        mu.with { mut pool =>
+            for i in 0..pool.procs.len() {
+                pool.procs[i].stale = true
+            }
+            // From the end, since removing one moves the last into its place.
+            let i = pool.procs.len()
+            while i > 0 {
+                i -= 1
+                if !pool.procs[i].busy {
+                    remove_proc(mut pool, i)
+                }
+            }
+        }
+    }
+
+    fn run_script(args: Vec<str>) fails { RoamError } {
+        let cmd = std.sys.command("sh")
+        for a in ["-c", r#""$@" >/dev/null 2>&1 </dev/null &"#, "sh", config.node_bin.clone()] {
+            cmd.args.push(a.clone())
+        }
+        for a in args {
+            cmd.args.push(a.clone())
+        }
+        let _ = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail .Storage { message: "could not start node" } }
     }
 
     fn forget(session_id: str) {

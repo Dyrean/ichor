@@ -24,12 +24,14 @@ import * as git from "./git.mjs";
 import { liveEvents, settledEvent } from "./live.mjs";
 import { createPermissions, MODES } from "./permissions.mjs";
 import { createPiHost } from "./pi-host.mjs";
+import { createDocuments } from "./documents.mjs";
+import { loadPlugins } from "./plugins.mjs";
 import { loadRoles } from "./roles.mjs";
 import { createScouts } from "./scouts.mjs";
 import { createUndo } from "./undo.mjs";
 
 const { values: args } = parseArgs({
-  options: { session: { type: "string" }, dir: { type: "string" }, cwd: { type: "string" }, after: { type: "string", default: "0" }, model: { type: "string" }, context: { type: "string", default: "" }, legacy: { type: "string" }, extension: { type: "string" }, import: { type: "string", default: "" }, role: { type: "string", default: "" }, name: { type: "string", default: "" }, mode: { type: "string", default: "edit" } },
+  options: { session: { type: "string" }, dir: { type: "string" }, cwd: { type: "string" }, after: { type: "string", default: "0" }, model: { type: "string" }, context: { type: "string", default: "" }, legacy: { type: "string" }, extension: { type: "string" }, plugins: { type: "string", default: "[]" }, import: { type: "string", default: "" }, role: { type: "string", default: "" }, name: { type: "string", default: "" }, mode: { type: "string", default: "edit" } },
 });
 const emit = (record) => process.stdout.write(`${JSON.stringify(record)}\n`);
 
@@ -144,21 +146,25 @@ async function compact(instructions) {
 }
 // ---- Captain and helpers ----
 
-const roles = loadRoles(args.cwd);
+const plugins = loadPlugins(JSON.parse(args.plugins));
+if (plugins.refused.length) emit({ type: "held_back", titles: plugins.refused });
+const roles = loadRoles(args.cwd, undefined, plugins.roleDirs);
 const crew = createCrew({
   roles,
   session: args.session, cwd: args.cwd, root: join(dirname(args.dir), "worktrees"),
   choice: () => ({ model: agent.model ? `${agent.model.provider}/${agent.model.modelId}` : "", thinking: agent.thinkingLevel }),
 });
 if (args.role === "captain") registry.install(crew.extension);
+const documents = createDocuments({ session: args.session, helper: args.role === "helper", panels: plugins.panels, guides: plugins.guides });
 const scouting = createScouts({
-  cwd: args.cwd, harness: () => harness, context, roles, crew: [crew.extension], emit,
+  cwd: args.cwd, harness: () => harness, context, roles, crew: [crew.extension, documents], emit,
   lookTools: CodingTools.tools.filter((t) => t.name === "read" || t.name === "bash"),
   own: () => ({ model: agent.model, thinkingLevel: agent.thinkingLevel }),
   modelFor: (name) => { const m = available.find((x) => `${x.provider}/${x.id}` === name || x.id === name); return m && ref(m); },
   keep: (kind, data, requestId) => root.submit({ type: "write", entry: { kind, data }, requestId }, context),
 });
 registry.install(scouting.scouts);
+registry.install(documents);
 registry.install(scouting.reviewer);
 // Reports are the reviewer's to write.
 await root.configure({ extensions: { remove: [scouting.reviewer] } }, context);
@@ -178,7 +184,7 @@ const setModel = async (m) => {
 };
 const setThinking = async (level) => { await configure({ thinkingLevel: level }); remember({ thinking: level }); };
 const host = await createPiHost({
-  cwd: args.cwd, models, registry, builtinTools: builtins.flatMap((e) => e.tools), workspaceContext: args.role === "helper" ? HELPER : args.context, extension: args.extension,
+  cwd: args.cwd, models, registry, builtinTools: builtins.flatMap((e) => e.tools), workspaceContext: args.role === "helper" ? HELPER : args.context, extensions: [args.extension, ...plugins.extensions].filter(Boolean),
   host: {
     emit,
     ask: (request) => new Promise((resolve) => {
