@@ -451,12 +451,115 @@ test "a message to a busy session steers it instead of starting another run" {
 }
 
 test "RoamExchange routes compile with SSE and RPC endpoints" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test, sql.sqlite.Memory, http.SseHub.None, FakePiRpc([]), RoamExchange } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test, std.sys.SystemStdio, sql.sqlite.Memory, http.SseHub.None, FakePiRpc([]), RoamExchange } {
         init_schema()?
         let _ = bootstrap_default("owner-tok")?
         let b = http.RouterBuilder.new()
         http.Exchange.routes(mut b)?
         let router = b.compile()?
-        assert router.len() == 39
+        assert router.len() == 49
+    }
+}
+
+test "a device gets its own key once, after the owner approves its code" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, http.SseHub.None } {
+        init_schema()?
+        let owner = ensure_owner()?
+        let guest = create_invite(owner, "Alice", "editor")?
+        let asked = ask_to_pair("Firefox on Linux")?
+        assert asked.code.len() == 8
+        assert claim_pairing(asked.secret, "")?.key.is_empty()
+
+        assert (try approve_code(guest, asked.code)) is .Err(_)
+        assert (try approve_code(owner, "22222222")) is .Err(_)
+        assert claim_pairing(asked.secret, "")?.key.is_empty()
+
+        // Typed the way people type it.
+        let typed = "${asked.code[0..4]}-${asked.code[4..8]}"
+        assert approve_code(owner, " $typed ")? == "Firefox on Linux"
+        let key = claim_pairing(asked.secret, "")?.key
+        assert authenticate(key)?.role == "owner"
+        assert (try claim_pairing(asked.secret, "")) is .Err(_)
+        assert (try approve_code(owner, asked.code)) is .Err(_)
+
+        let access = list_access(owner, device_of(key)?)?
+        assert access.devices.len() == 1
+        assert access.devices[0].here == 1
+        assert access.people.len() == 1
+        assert (try list_access(guest, "")) is .Err(_)
+
+        remove_device(owner, access.devices[0].id)?
+        assert (try authenticate(key)) is .Err(_)
+    }
+}
+
+test "a link signs in one device, and only owners make them" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_schema()?
+        let owner = ensure_owner()?
+        let guest = create_invite(owner, "Alice", "editor")?
+        assert (try make_link(guest)) is .Err(_)
+        let secret = make_link(owner)?
+        // Strangers asking for codes don't push the link out.
+        for _ in 0..60 {
+            let _ = ask_to_pair("x")?
+        }
+        assert authenticate(claim_pairing(secret, "Phone")?.key)?.name == "Host"
+        assert (try claim_pairing(secret, "Phone")) is .Err(_)
+
+        let _ = sql.exec("UPDATE pairings SET expires_ns = 1", [])?
+        let late = ask_to_pair("Late")?
+        let _ = sql.exec("UPDATE pairings SET expires_ns = 1", [])?
+        assert (try approve_code(owner, late.code)) is .Err(_)
+        assert (try claim_pairing(late.secret, "")) is .Err(_)
+    }
+}
+
+test "the key every old installation shared stops working" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_schema()?
+        let _ = bootstrap_default(OLD_DEFAULT_KEY)?
+        let owner = ensure_owner()?
+        assert owner.token != OLD_DEFAULT_KEY
+        assert (try authenticate(OLD_DEFAULT_KEY)) is .Err(_)
+        assert ensure_owner()?.token == owner.token
+        assert list_access(owner, "")?.people.is_empty()
+    }
+}
+
+test "removing a person ends their access and what they left waiting" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc(["sess_welcome"]), http.SseHub.None } {
+        init_schema()?
+        let owner = ensure_owner()?
+        let guest = create_invite(owner, "Alice", "editor")?
+        queue_message(guest, "sess_welcome", "later", [])?
+        let alice = list_access(owner, "")?.people[0].clone()
+        assert (try remove_person(guest, alice.id)) is .Err(_)
+        remove_person(owner, alice.id)?
+        // The owner devices belong to stays, whoever asks.
+        let second = create_invite(owner, "Eve", "owner")?
+        assert list_access(second, "")?.people.is_empty()
+        assert (try remove_person(second, 1)) is .Err(_)
+        assert (try authenticate(guest.token)) is .Err(_)
+        assert list_queue(owner, "sess_welcome")?.is_empty()
+    }
+}
+
+test "imported themes are kept apart, and only under safe names" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_schema()?
+        let owner = ensure_owner()?
+        let viewer = create_invite(owner, "Bob", "viewer")?
+        let theme = std.bytes.of_str("{\"name\":\"Night\"}")
+        save_theme(owner, "vscode-night", theme)?
+        assert list_themes() == "[{\"id\":\"vscode-night\",\"theme\":{\"name\":\"Night\"}}]"
+        for bad in ["night", "vscode-../../x", "vscode-A", ""] {
+            assert (try save_theme(owner, bad, theme)) is .Err(_)
+        }
+        assert (try save_theme(owner, "vscode-x", std.bytes.of_str("[1]"))) is .Err(_)
+        assert (try save_theme(viewer, "vscode-x", theme)) is .Err(_)
+        assert (try remove_theme(viewer, "vscode-night")) is .Err(_)
+        remove_theme(owner, "vscode-night")?
+        assert list_themes() == "[]"
     }
 }

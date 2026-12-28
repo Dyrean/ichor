@@ -2,19 +2,77 @@ namespace bloodroam
 
 priv fn usage_text() -> str {
     """
-    bloodroam — Blood-native multiplayer Pi Roam server (Pi Durable + SSE + SQLite)
+    bloodroam — a shared browser workspace for Pi
 
     Usage:
-      bloodroam serve [--port 7777] [--db bloodroam.db] [--token blood-owner-dev]
-                      [--node-bin node] [--model PROVIDER/ID]
+      bloodroam serve [--port 7777] [--db bloodroam.db] [--node-bin node] [--model PROVIDER/ID]
+      bloodroam link [--url http://127.0.0.1:7777] [--db bloodroam.db]
+                                 print a link that signs one device in, once
+      bloodroam approve CODE [--db bloodroam.db]
+                                 let in the device that shows CODE
       bloodroam version
       bloodroam help
+
+    The server only listens on this computer. docs/server.md explains how to reach it from others.
+    For scripts, `serve --token KEY` also accepts KEY as an owner's key.
     """
 }
 
 priv fn write_out_line(text: str) -> u8 needs { std.sys.Stdio } {
     let _ = std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => return 1 }
     0
+}
+
+priv fn link_text(url: str, secret: str) -> str {
+    let base = if url.ends_with("/") { url } else { "$url/" }
+    "Open this on the device you want to sign in. It works once, for 10 minutes:\n\n  $base#join=$secret\n\n"
+}
+
+/// Readies who may sign in. Returns a link's secret when nobody has yet.
+priv fn prepare_access(token: Option<str>) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { RoamError } {
+    let owner = ensure_owner()?
+    // Connections of an earlier run are gone.
+    let _ = sql.exec("DELETE FROM streams", []) catch { err => fail map_sql_err(err) }
+    if token is .Some(key) {
+        let _ = bootstrap_default(key)?
+        return .None
+    }
+    if no_devices()? { .Some(make_link(owner)?) } else { .None }
+}
+
+priv struct LetIn {
+    db_path: str
+    cmd: str
+    code: str
+    url: str
+}
+
+/// `link` and `approve`: whoever can run them on the server's computer owns it already.
+priv fn let_in(ask: LetIn) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !(std.sys.Fs.exists(ask.db_path) catch { std.sys.IoError { .. } => false }) {
+        std.sys.Stdio.eprintln("there is no ${ask.db_path} here; run this in Bloodroam's folder, or say which with --db")
+        return 1
+    }
+    try {
+        provide { sql.sqlite.Open(ask.db_path, sql.sqlite.OpenOptions {}) } {
+            let said = try {
+                init_schema()?
+                let owner = ensure_owner()?
+                if ask.cmd == "link" { link_text(ask.url, make_link(owner)?) } else { "${approve_code(owner, ask.code)?} can sign in now.\n" }
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln(err.format())
+                    return 1
+                }
+            }
+            write_out_line(said)
+        }
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("failed to open sqlite db '${ask.db_path}': ${std.text.show(err)}")
+            1
+        }
+    }
 }
 
 pub fn main() -> u8 {
@@ -26,17 +84,21 @@ pub fn main() -> u8 {
                 return write_out_line(usage_text())
             }
             if cmd == "version" || cmd == "--version" || cmd == "-V" {
-                return write_out_line("bloodroam 0.8.0\n")
+                return write_out_line("bloodroam 0.9.0\n")
             }
         }
 
         let port: u16 = 7777
         let db_path = "bloodroam.db"
-        let owner_token = "blood-owner-dev"
+        let owner_token: Option<str> = .None
+        let url = ""
+        let code = ""
         let node_bin = "node"
         let model: Option<str> = .None
 
-        let i: u64 = if !args.is_empty() && args[0] == "serve" { 1 } else { 0 }
+        let named = !args.is_empty() && (args[0] == "serve" || args[0] == "link" || args[0] == "approve")
+        let cmd = if named { args[0].clone() } else { "serve" }
+        let i: u64 = if named { 1 } else { 0 }
         while i < args.len() {
             let a = args[i].clone()
             if a == "--port" && i + 1 < args.len() {
@@ -60,8 +122,18 @@ pub fn main() -> u8 {
                 db_path = args[i + 1].clone()
                 i += 2
             } else if a == "--token" && i + 1 < args.len() {
-                owner_token = args[i + 1].clone()
+                if args[i + 1] == OLD_DEFAULT_KEY {
+                    std.sys.Stdio.eprintln("everyone knows that --token; leave it out, or choose a long random one")
+                    return 1
+                }
+                owner_token = .Some(args[i + 1].clone())
                 i += 2
+            } else if a == "--url" && i + 1 < args.len() {
+                url = args[i + 1].clone()
+                i += 2
+            } else if cmd == "approve" && code.is_empty() && !a.starts_with("-") {
+                code = a
+                i += 1
             } else if a == "--node-bin" && i + 1 < args.len() {
                 node_bin = args[i + 1].clone()
                 i += 2
@@ -72,6 +144,13 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("unknown argument '$a' (try 'bloodroam help')")
                 return 1
             }
+        }
+
+        if url.is_empty() {
+            url = "http://127.0.0.1:$port"
+        }
+        if cmd != "serve" {
+            return let_in(LetIn { db_path, cmd, code, url })
         }
 
         // Pi runs in each session's own folder, so the paths it is given must not be relative.
@@ -113,7 +192,7 @@ pub fn main() -> u8 {
                         return 1
                     }
                 }
-                let owner = bootstrap_default(owner_token) catch {
+                let first_link = prepare_access(owner_token) catch {
                     err => {
                         std.sys.Stdio.eprintln(err.format())
                         return 1
@@ -125,8 +204,10 @@ pub fn main() -> u8 {
                         return 1
                     }
                 }
-                let banner = "bloodroam v0.8 listening on http://127.0.0.1:$port/?token=${owner.token}\nresumed runs: $resumed\n"
-                let _ = write_out_line(banner)
+                let _ = write_out_line("bloodroam v0.9 listening on http://127.0.0.1:$port\nresumed runs: $resumed\n")
+                if first_link is .Some(secret) {
+                    let _ = write_out_line(link_text(url, secret))
+                }
                 http.serve_exchange(port, http.ServeOptions { tick_ms: .Some(20), config: http.Config { max_body: 9000000 } }) catch {
                     std.sys.IoError { .. } => {
                         std.sys.Stdio.eprintln("HTTP server I/O error on port $port")

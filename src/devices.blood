@@ -1,0 +1,300 @@
+namespace bloodroam
+
+// How a browser or app gets its own key.
+//
+// A new device either shows a short code that the owner approves, or opens a link that was approved
+// when it was made. Both are one row in `pairings`, and both end in `claim_pairing`, which works
+// once. Only hashes of keys are stored, so the database file alone can't sign anyone in.
+
+/// How long a code or a link works.
+priv const PAIRING_NS: i64 = 600000000000
+
+/// Asking for a code needs no key, so what strangers can store is limited.
+priv const MAX_PAIRINGS: i64 = 50
+
+/// 32 letters and digits that are hard to mix up, so each random byte picks one evenly.
+priv const CODE_LETTERS: str = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+
+/// The owner's key in versions before 0.9. It is public, so it must never work again.
+pub const OLD_DEFAULT_KEY: str = "blood-owner-dev"
+
+@derive(std.Json)
+pub struct PairBody {
+    pub name: str = ""
+}
+
+@derive(std.Json)
+pub struct ClaimBody {
+    pub secret: str = ""
+    pub name: str = ""
+}
+
+@derive(std.Json)
+pub struct ApproveBody {
+    pub code: str = ""
+}
+
+@derive(std.Json)
+pub struct NewPairing {
+    pub secret: str
+    pub code: str
+}
+
+/// `key` is empty while the owner hasn't approved the device yet.
+@derive(std.Json)
+pub struct Claimed {
+    pub key: str = ""
+}
+
+@derive(std.Json, sql.Row)
+pub struct Device {
+    pub id: str
+    pub name: str
+    pub created_at: str
+    pub seen_at: str
+    /// 1 while it is connected.
+    pub online: i64
+    /// 1 for the device that asks.
+    pub here: i64
+}
+
+/// Someone with their own link.
+@derive(std.Json, sql.Row)
+pub struct Person {
+    pub id: i64
+    pub name: str
+    pub role: str
+    pub created_at: str
+}
+
+@derive(std.Json)
+pub struct Access {
+    pub devices: Vec<Device>
+    pub people: Vec<Person>
+}
+
+@derive(sql.Row)
+priv struct PairingRow {
+    name: str
+    owner_token: str
+}
+
+@derive(sql.Row)
+priv struct TextRow {
+    value: str
+}
+
+@derive(sql.Row, Copy)
+priv struct StreamRow {
+    slot: i64
+    gen: i64
+}
+
+priv fn key_hash(key: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(key)))
+}
+
+priv fn device_name(raw: str) -> str fails { RoamError } {
+    let name = raw.trim()
+    if name.len() > 120 {
+        fail .BadRequest { message: "that name is too long" }
+    }
+    if name.is_empty() { "A device" } else { name }
+}
+
+priv fn make_code() -> str needs { std.sys.Random } fails { RoamError } {
+    let raw = std.sys.Random.bytes(8) catch { _ => fail .Storage { message: "no system randomness available" } }
+    let code = ""
+    for b in raw {
+        let at = (b % 32u8).to_u64()
+        code = "$code${CODE_LETTERS[at..(at + 1)]}"
+    }
+    code
+}
+
+priv fn add_pairing(name: str, owner_token: str) -> NewPairing needs { sql.Db, std.sys.Clock, std.sys.Random } fails { RoamError } {
+    let made = NewPairing { secret: make_token()?, code: make_code()? }
+    let now = std.sys.Clock.wall().ns
+    let _ = sql.exec("DELETE FROM pairings WHERE expires_ns < ?", [sql.int(now)]) catch { err => fail map_sql_err(err) }
+    // Links the owner made are never pushed out by strangers asking for codes.
+    let _ = sql.exec(
+        "DELETE FROM pairings WHERE owner_token = '' AND rowid NOT IN (SELECT rowid FROM pairings WHERE owner_token = '' ORDER BY rowid DESC LIMIT ?)",
+        [sql.int(MAX_PAIRINGS - 1)],
+    ) catch { err => fail map_sql_err(err) }
+    let _ = sql.exec(
+        "INSERT INTO pairings(secret_hash, code, name, owner_token, expires_ns) VALUES(?, ?, ?, ?, ?)",
+        [sql.text(key_hash(made.secret)), sql.text(made.code), sql.text(name), sql.text(owner_token), sql.int(now + PAIRING_NS)],
+    ) catch { err => fail map_sql_err(err) }
+    made
+}
+
+/// A new device asks to be let in. It shows the code and keeps the secret.
+pub fn ask_to_pair(name: str) -> NewPairing needs { sql.Db, std.sys.Clock, std.sys.Random } fails { RoamError } {
+    add_pairing(device_name(name)?, "")?
+}
+
+/// The secret of a link that signs one device in as `actor`.
+pub fn make_link(actor: Participant) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { RoamError } {
+    if !participant_role(actor).can_admin() {
+        fail .Forbidden { message: "only owners can add devices" }
+    }
+    add_pairing("", actor.token)?.secret
+}
+
+/// Lets in the device that shows `code`. Returns its name.
+pub fn approve_code(actor: Participant, code: str) -> str needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    if !participant_role(actor).can_admin() {
+        fail .Forbidden { message: "only owners can add devices" }
+    }
+    let typed = code.replace("-", "").replace(" ", "").trim()
+    let now = std.sys.Clock.wall().ns
+    let found = sql.query_opt<PairingRow>(
+        "SELECT name, owner_token FROM pairings WHERE code = upper(?) AND owner_token = '' AND expires_ns >= ?",
+        [sql.text(typed), sql.int(now)],
+    ) catch { err => fail map_sql_err(err) }
+    let .Some(row) = found else {
+        fail .NotFound { message: "no device is waiting with that code; codes work for 10 minutes" }
+    }
+    let _ = sql.exec("UPDATE pairings SET owner_token = ? WHERE code = upper(?) AND owner_token = ''", [sql.text(actor.token), sql.text(typed)]) catch { err => fail map_sql_err(err) }
+    row.name
+}
+
+/// Exchanges an approved secret for the device's own key, once.
+pub fn claim_pairing(secret: str, name: str) -> Claimed needs { sql.Db, std.sys.Clock, std.sys.Random } fails { RoamError } {
+    let hash = key_hash(secret)
+    let found = sql.query_opt<PairingRow>(
+        "SELECT name, owner_token FROM pairings WHERE secret_hash = ? AND expires_ns >= ?",
+        [sql.text(hash), sql.int(std.sys.Clock.wall().ns)],
+    ) catch { err => fail map_sql_err(err) }
+    let .Some(row) = found else {
+        fail .NotFound { message: "this code or link was used or is too old; make a new one" }
+    }
+    if row.owner_token.is_empty() {
+        return Claimed {}
+    }
+    let called = if row.name.is_empty() { device_name(name)? } else { row.name.clone() }
+    let key = make_token()?
+    let id = std.enc.hex_str(std.sys.Random.bytes(8) catch { _ => fail .Storage { message: "no system randomness available" } })
+    // Whoever deletes the row owns the claim, so a secret can't be used twice.
+    let mine = sql.exec("DELETE FROM pairings WHERE secret_hash = ?", [sql.text(hash)]) catch { err => fail map_sql_err(err) }
+    if mine != 1 {
+        fail .NotFound { message: "this code or link was used already" }
+    }
+    let now = now_iso()
+    let _ = sql.exec(
+        "INSERT INTO devices(id, key_hash, owner_token, name, created_at, seen_at) VALUES(?, ?, ?, ?, ?, ?)",
+        [sql.text(id), sql.text(key_hash(key)), sql.text(row.owner_token), sql.text(called), sql.text(now), sql.text(now)],
+    ) catch { err => fail map_sql_err(err) }
+    Claimed { key }
+}
+
+/// The device a key belongs to, or empty for a person's own link.
+pub fn device_of(key: str) -> str needs { sql.Db } fails { RoamError } {
+    let found = sql.query_opt<TextRow>("SELECT id AS value FROM devices WHERE key_hash = ?", [sql.text(key_hash(key))]) catch { err => fail map_sql_err(err) }
+    match found {
+        .Some(row) => row.value
+        .None => ""
+    }
+}
+
+/// The owner that devices belong to. Removing it would sign out all of them, so nobody can.
+priv const FIRST_OWNER: str = "(SELECT rowid FROM participants WHERE role = 'owner' ORDER BY created_at, rowid LIMIT 1)"
+
+/// Everything that can sign in to the actor's workspace, except the actor's own link.
+pub fn list_access(actor: Participant, here: str) -> Access needs { sql.Db } fails { RoamError } {
+    if !participant_role(actor).can_admin() {
+        fail .Forbidden { message: "only owners can see who has access" }
+    }
+    let devices = sql.query_as<Device>(
+        """
+        SELECT d.id, d.name, d.created_at, d.seen_at, EXISTS (SELECT 1 FROM streams s WHERE s.device_id = d.id) AS online, d.id = ? AS here
+        FROM devices d JOIN participants p ON p.token = d.owner_token WHERE p.workspace_id = ? ORDER BY here DESC, d.seen_at DESC
+        """,
+        [sql.text(here), sql.text(actor.workspace_id)],
+    ) catch { err => fail map_sql_err(err) }
+    let people = sql.query_as<Person>(
+        "SELECT rowid AS id, name, role, created_at FROM participants WHERE workspace_id = ? AND token <> ? AND rowid <> $FIRST_OWNER ORDER BY created_at",
+        [sql.text(actor.workspace_id), sql.text(actor.token)],
+    ) catch { err => fail map_sql_err(err) }
+    Access { devices, people }
+}
+
+/// Signs a device out for good.
+pub fn remove_device(actor: Participant, id: str) needs { sql.Db, http.SseHub } fails { RoamError } {
+    if !participant_role(actor).can_admin() {
+        fail .Forbidden { message: "only owners can remove devices" }
+    }
+    let gone = sql.exec(
+        "DELETE FROM devices WHERE id = ? AND owner_token IN (SELECT token FROM participants WHERE workspace_id = ?)",
+        [sql.text(id), sql.text(actor.workspace_id)],
+    ) catch { err => fail map_sql_err(err) }
+    if gone == 0 {
+        fail .NotFound { message: "that device is gone already" }
+    }
+    cut_off(actor.workspace_id, "device_id = ?", id)?
+}
+
+/// Ends a person's access, along with their devices and the messages they left waiting.
+pub fn remove_person(actor: Participant, id: i64) needs { sql.Db, http.SseHub } fails { RoamError } {
+    if !participant_role(actor).can_admin() {
+        fail .Forbidden { message: "only owners can remove people" }
+    }
+    let found = sql.query_opt<TextRow>(
+        "SELECT token AS value FROM participants WHERE rowid = ? AND workspace_id = ? AND token <> ? AND rowid <> $FIRST_OWNER",
+        [sql.int(id), sql.text(actor.workspace_id), sql.text(actor.token)],
+    ) catch { err => fail map_sql_err(err) }
+    let .Some(person) = found else {
+        fail .NotFound { message: "that person is gone already" }
+    }
+    for statement in ["DELETE FROM participants WHERE token = ?", "DELETE FROM devices WHERE owner_token = ?", "DELETE FROM pairings WHERE owner_token = ?", "DELETE FROM queued WHERE token = ?"] {
+        let _ = sql.exec(statement, [sql.text(person.value)]) catch { err => fail map_sql_err(err) }
+    }
+    cut_off(actor.workspace_id, "person = ?", person.value)?
+}
+
+/// Stops the open event streams of someone who may no longer listen, and tells them.
+priv fn cut_off(workspace_id: str, whose: str, value: str) needs { sql.Db, http.SseHub } fails { RoamError } {
+    let open = sql.query_as<StreamRow>("SELECT slot, gen FROM streams WHERE $whose", [sql.text(value)]) catch { err => fail map_sql_err(err) }
+    for s in open {
+        let conn = http.ConnId { slot: s.slot.to_u32(), gen: s.gen.to_u32() }
+        http.SseHub.unsubscribe(conn, "ws:$workspace_id")
+        http.SseHub.unsubscribe(conn, "answers:$workspace_id")
+        let _ = http.SseHub.push_to(conn, http.SseFrame { event: "signed_out", data: "{}" })
+    }
+    let _ = sql.exec("DELETE FROM streams WHERE $whose", [sql.text(value)]) catch { err => fail map_sql_err(err) }
+}
+
+/// Remembers whose event stream a connection carries.
+pub fn stream_opened(conn: http.ConnId, person: str, device: str) needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    let _ = sql.exec(
+        "INSERT OR REPLACE INTO streams(slot, gen, person, device_id) VALUES(?, ?, ?, ?)",
+        [sql.int(conn.slot.to_i64()), sql.int(conn.gen.to_i64()), sql.text(person), sql.text(device)],
+    ) catch { err => fail map_sql_err(err) }
+    let _ = sql.exec("UPDATE devices SET seen_at = ? WHERE id = ?", [sql.text(now_iso()), sql.text(device)]) catch { err => fail map_sql_err(err) }
+}
+
+pub fn stream_closed(conn: http.ConnId) needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    let place = [sql.int(conn.slot.to_i64()), sql.int(conn.gen.to_i64())]
+    let _ = sql.exec(
+        "UPDATE devices SET seen_at = ? WHERE id = (SELECT device_id FROM streams WHERE slot = ? AND gen = ?)",
+        [sql.text(now_iso()), sql.int(conn.slot.to_i64()), sql.int(conn.gen.to_i64())],
+    ) catch { err => fail map_sql_err(err) }
+    let _ = sql.exec("DELETE FROM streams WHERE slot = ? AND gen = ?", place) catch { err => fail map_sql_err(err) }
+}
+
+/// The workspace's owner, made on first use. Their key is random and never shown: they sign devices
+/// in instead. The key every older installation shared is replaced.
+pub fn ensure_owner() -> Participant needs { sql.Db, std.sys.Clock, std.sys.Random } fails { RoamError } {
+    let fresh = make_token()?
+    for statement in ["UPDATE participants SET token = ? WHERE token = ?", "UPDATE queued SET token = ? WHERE token = ?"] {
+        let _ = sql.exec(statement, [sql.text(fresh), sql.text(OLD_DEFAULT_KEY)]) catch { err => fail map_sql_err(err) }
+    }
+    let found = sql.query_opt<TextRow>("SELECT token AS value FROM participants WHERE role = 'owner' ORDER BY created_at, rowid LIMIT 1", []) catch { err => fail map_sql_err(err) }
+    bootstrap_default(match found { .Some(row) => row.value, .None => fresh })?
+}
+
+/// Whether no device has signed in yet.
+pub fn no_devices() -> bool needs { sql.Db } fails { RoamError } {
+    let row = sql.query_one<CountRow>("SELECT COUNT(*) AS total FROM devices", []) catch { err => fail map_sql_err(err) }
+    row.total == 0
+}

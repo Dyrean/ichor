@@ -3,7 +3,7 @@
  *
  * Loaded automatically by `bloodroam` via `pi --extension extensions/bloodroam-control.ts`.
  * Gives the underlying Pi coding agent live self-extension tools over Bloodroam's
- * Chord object store, plugin registry, and multiplayer invite system.
+ * Chord object store and plugin registry. Pi can't make invites: their keys would end up in the chat.
  */
 
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
@@ -134,28 +134,6 @@ export default function (pi: ExtensionAPI) {
 			return {
 				content: [{ type: "text" as const, text: `Deleted Chord object ${params.id}` }],
 				details: { id: params.id },
-			};
-		},
-	});
-
-	pi.registerTool({
-		name: "bloodroam_invite_create",
-		label: "Create Bloodroam Invite",
-		description: "Create a multiplayer invite token for a new participant (requires owner role).",
-		parameters: Type.Object({
-			name: Type.String({ description: "Participant display name" }),
-			role: StringEnum(["owner", "editor", "viewer"] as const, {
-				description: "Role-based access level",
-			}),
-		}),
-		async execute(_id, params) {
-			const data = await roamApi("/api/invites", {
-				method: "POST",
-				body: JSON.stringify({ name: params.name, role: params.role }),
-			});
-			return {
-				content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }],
-				details: {},
 			};
 		},
 	});

@@ -39,6 +39,16 @@ priv const ROUTE_QUEUE_SEND: u32 = 36
 priv const ROUTE_QUEUE_DROP: u32 = 37
 priv const ROUTE_SEARCH: u32 = 38
 priv const ROUTE_THEMES: u32 = 39
+priv const ROUTE_PAIR: u32 = 40
+priv const ROUTE_PAIR_CLAIM: u32 = 41
+priv const ROUTE_ACCESS: u32 = 42
+priv const ROUTE_DEVICE_APPROVE: u32 = 43
+priv const ROUTE_DEVICE_LINK: u32 = 44
+priv const ROUTE_DEVICE_REMOVE: u32 = 45
+priv const ROUTE_PERSON_REMOVE: u32 = 46
+priv const ROUTE_THEME_SAVE: u32 = 47
+priv const ROUTE_THEME_REMOVE: u32 = 48
+priv const ROUTE_VSCODE_JS: u32 = 49
 
 priv fn query_param(req: http.Request, key: str) -> Option<str> {
     let raw = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => return .None }
@@ -56,15 +66,6 @@ priv fn query_i64(req: http.Request, key: str) -> i64 {
     std.num.parse_i64(query_param(req, key) ?? "0") catch {
         std.Malformed { .. } | std.Overflow { .. } => 0
     }
-}
-
-/// Only the event stream takes its token from the URL, because `EventSource` can't send headers.
-/// Everywhere else that would let any website post to this server with a known token.
-priv fn extract_token(req: http.Request) -> str {
-    if req.route_id() == ROUTE_SSE_STREAM {
-        return query_param(req, "token") ?? ""
-    }
-    req.bearer() ?? ""
 }
 
 priv fn error_response(err: RoamError) -> http.Response {
@@ -112,7 +113,7 @@ priv fn is_allowed_command(raw: str) -> bool {
 
 priv fn is_local_slash_command(body: str) -> bool {
     let trimmed = body.trim()
-    trimmed.starts_with("/kanban ") || trimmed.starts_with("/note ") || trimmed.starts_with("/invite ")
+    trimmed.starts_with("/kanban ") || trimmed.starts_with("/note ")
 }
 
 priv fn publish_sync(workspace_id: str, kind: str) needs { http.SseHub } {
@@ -137,20 +138,40 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     if rid == ROUTE_FACES_JS {
         return .Reply(web_asset("faces.js", "text/javascript; charset=utf-8")?)
     }
+    if rid == ROUTE_VSCODE_JS {
+        return .Reply(web_asset("vscode-theme.js", "text/javascript; charset=utf-8")?)
+    }
     if rid == ROUTE_MARKDOWN_JS {
         return .Reply(web_asset("markdown.js", "text/javascript; charset=utf-8")?)
     }
     if rid == ROUTE_HEALTH {
         return .Reply(http.Response.json(200, HealthResponse {
             status: "ok"
-            version: "0.8.0"
+            version: "0.9.0"
             engine: "blood-0.0.25+pi-durable-1.12.0"
         }))
     }
 
-    let actor = authenticate(extract_token(req))?
+    if rid == ROUTE_PAIR {
+        return .Reply(http.Response.json(201, ask_to_pair(decode_json_body<PairBody>(req)?.name)?))
+    }
+    if rid == ROUTE_PAIR_CLAIM {
+        let body = decode_json_body<ClaimBody>(req)?
+        let claimed = claim_pairing(body.secret, body.name)?
+        if !claimed.key.is_empty() {
+            publish_sync(authenticate(claimed.key)?.workspace_id, "device.joined")
+        }
+        return .Reply(http.Response.json(200, claimed))
+    }
+
+    // Keys come in a header only: an address ends up in logs and histories, and any website can
+    // make a browser open one.
+    let key = req.bearer() ?? ""
+    let actor = authenticate(key)?
 
     if rid == ROUTE_SSE_STREAM {
+        stream_opened(meta.conn_id, actor.token, device_of(key)?)?
+        let _ = http.SseHub.subscribe(meta.conn_id, "all")
         let _ = http.SseHub.subscribe(meta.conn_id, "ws:${actor.workspace_id}")
         // Answers to commands can hold file contents, so only people who can use Pi get them.
         if (Role.parse(actor.role) ?? .Viewer).can_write() {
@@ -163,7 +184,25 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         return .Sse { head: http.ResponseHead {} }
     }
     if rid == ROUTE_ME {
-        return .Reply(http.Response.json(200, actor))
+        // A device never learns its owner's key, or removing the device would not end its access.
+        return .Reply(http.Response.json(200, Participant { token: "", ..actor }))
+    }
+    if rid == ROUTE_ACCESS {
+        return .Reply(http.Response.json(200, list_access(actor, device_of(key)?)?))
+    }
+    if rid == ROUTE_DEVICE_APPROVE {
+        return .Reply(http.Response.json(200, approve_code(actor, decode_json_body<ApproveBody>(req)?.code)?))
+    }
+    if rid == ROUTE_DEVICE_LINK {
+        return .Reply(http.Response.json(201, make_link(actor)?))
+    }
+    if rid == ROUTE_DEVICE_REMOVE {
+        remove_device(actor, req.param(0) ?? "")?
+        return .Reply(http.Response.no_content())
+    }
+    if rid == ROUTE_PERSON_REMOVE {
+        remove_person(actor, std.num.parse_i64(req.param(0) ?? "") catch { std.Malformed { .. } | std.Overflow { .. } => fail .BadRequest { message: "not a person" } })?
+        return .Reply(http.Response.no_content())
     }
     if rid == ROUTE_INVITES_POST {
         let body = decode_json_body<CreateInviteBody>(req)?
@@ -264,6 +303,14 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     if rid == ROUTE_THEMES {
         return .Reply(http.Response.text(200, list_themes()).with_content_type("application/json"))
     }
+    if rid == ROUTE_THEME_SAVE {
+        save_theme(actor, req.param(0) ?? "", req.body_bytes())?
+        return .Reply(http.Response.json(201, "ok"))
+    }
+    if rid == ROUTE_THEME_REMOVE {
+        remove_theme(actor, req.param(0) ?? "")?
+        return .Reply(http.Response.no_content())
+    }
     if rid == ROUTE_MODE {
         let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
         set_mode(actor, session_id, decode_json_body<SetModeBody>(req)?.mode)?
@@ -363,7 +410,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
 }
 
 /// Bloodroam streaming HTTP + SSE Exchange layer.
-pub layer RoamExchange: http.Exchange needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, http.SseHub, PiRpc } {
+pub layer RoamExchange: http.Exchange needs { sql.Db, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, http.SseHub, PiRpc } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", ROUTE_INDEX)?
         b.add(.Get, "/style.css", ROUTE_STYLE)?
@@ -380,6 +427,16 @@ pub layer RoamExchange: http.Exchange needs { sql.Db, std.sys.Fs, std.sys.Clock,
         b.add(.Delete, "/api/queue/{id}", ROUTE_QUEUE_DROP)?
         b.add(.Get, "/api/search", ROUTE_SEARCH)?
         b.add(.Get, "/api/themes", ROUTE_THEMES)?
+        b.add(.Post, "/api/themes/{id}", ROUTE_THEME_SAVE)?
+        b.add(.Delete, "/api/themes/{id}", ROUTE_THEME_REMOVE)?
+        b.add(.Get, "/vscode-theme.js", ROUTE_VSCODE_JS)?
+        b.add(.Post, "/api/pair", ROUTE_PAIR)?
+        b.add(.Post, "/api/pair/claim", ROUTE_PAIR_CLAIM)?
+        b.add(.Get, "/api/access", ROUTE_ACCESS)?
+        b.add(.Post, "/api/devices/approve", ROUTE_DEVICE_APPROVE)?
+        b.add(.Post, "/api/devices/link", ROUTE_DEVICE_LINK)?
+        b.add(.Delete, "/api/devices/{id}", ROUTE_DEVICE_REMOVE)?
+        b.add(.Delete, "/api/people/{id}", ROUTE_PERSON_REMOVE)?
         b.add(.Get, "/api/sessions/{id}/helpers", ROUTE_HELPERS_LIST)?
         b.add(.Post, "/api/sessions/{id}/helpers", ROUTE_HELPERS_START)?
         b.add(.Post, "/api/helpers/{id}/messages", ROUTE_HELPER_MESSAGE)?
@@ -416,15 +473,22 @@ pub layer RoamExchange: http.Exchange needs { sql.Db, std.sys.Fs, std.sys.Clock,
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
         http.SseHub.unsubscribe_all(meta.conn_id)
+        if meta.route_id == ROUTE_SSE_STREAM {
+            stream_closed(meta.conn_id) catch { err => std.sys.Stdio.eprintln("could not note a closed stream: ${err.format()}") }
+        }
     }
 }
+
+/// How often listeners hear that the line still works. A laptop that slept or a phone that changed
+/// networks can't tell otherwise.
+priv const PING_MS: u64 = 20000
 
 /// How long reports of helpers wait for each other.
 priv const GATHER_NS: i64 = 4000000000
 
 /// Does what finished work makes due: passes helpers' reports on to their Captains and starts queued
 /// messages. Returns whether something still waits and needs another look soon.
-pub fn follow_up() -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, http.SseHub, PiRpc } {
+pub fn follow_up() -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, http.SseHub, PiRpc } {
     let delivery = deliver_reports(GATHER_NS) catch {
         err => {
             std.sys.Stdio.eprintln("could not deliver a helper's report: ${err.format()}")
@@ -450,6 +514,7 @@ pub fn follow_up() -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Ra
 priv struct TickState {
     due: bool = true
     last_ms: u64 = 0
+    ping_ms: u64 = 0
 }
 
 priv fn close_ticks(move mu: std.sync.Mutex<TickState>) {
@@ -472,6 +537,16 @@ pub layer RoamTicker: http.Ticker needs { sql.Db, std.sys.Clock, std.sys.Fs, std
                 t.last_ms = now_ms
             }
             now
+        }
+        let ping = mu.with { mut t =>
+            let now = now_ms < t.ping_ms || now_ms - t.ping_ms >= PING_MS
+            if now {
+                t.ping_ms = now_ms
+            }
+            now
+        }
+        if ping {
+            let _ = http.SseHub.publish("all", http.SseFrame { event: "ping", data: "{}" })
         }
         if look && follow_up() {
             mu.with { mut t => t.due = true }

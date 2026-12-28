@@ -1,5 +1,6 @@
 import { face } from "/faces.js";
 import { esc, markdown, useHighlighter } from "/markdown.js";
+import { themeId, themeInFile, themesInVsix } from "/vscode-theme.js";
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, props = {}, ...kids) => {
@@ -10,14 +11,14 @@ const el = (tag, props = {}, ...kids) => {
 
 // ---- Server ---------------------------------------------------------------------------------
 
-const url = new URL(location.href);
-let token = url.searchParams.get("token");
-if (token) {
-  localStorage.setItem("bloodroam_token", token);
-  url.searchParams.delete("token"); // keep the credential out of the address bar and history
-  history.replaceState(null, "", url);
-} else {
-  token = localStorage.getItem("bloodroam_token");
+// Sign-in links carry their key after the #, which browsers never send to a server or a log.
+const given = /[#?&](token|join)=([\w-]+)/.exec(location.href);
+if (given) history.replaceState(null, "", location.pathname + (location.hash.startsWith("#/") ? location.hash : ""));
+let token = given?.[1] === "token" ? given[2] : localStorage.getItem("bloodroam_token");
+if (token) localStorage.setItem("bloodroam_token", token);
+function signOut() {
+  localStorage.removeItem("bloodroam_token");
+  location.reload();
 }
 
 async function api(path, { method = "GET", body, text } = {}) {
@@ -53,8 +54,9 @@ const guard = (fn) => async (...args) => {
 
 const COLORS = { bg: "bg", panel: "panel", raised: "raise", text: "fg", muted: "muted", line: "line", accent: "accent", onAccent: "on-accent", added: "add", addedText: "add-fg", removed: "del", removedText: "del-fg" };
 const isColor = (c) => typeof c === "string" && /^(#[0-9a-f]{3,8}|(rgb|hsl|oklch|oklab)\([\d.,%/ a-z-]+\))$/i.test(c);
-/** Shows a theme, or the built-in one for null. Anything in it that isn't a colour is ignored. */
+/** Shows a theme, or the built-in one for null or a theme that lacks colours: half a theme can hide text. */
 function applyTheme(theme) {
+  if (!Object.keys(COLORS).every((name) => isColor(theme?.colors?.[name]))) theme = null;
   const root = document.documentElement;
   for (const [name, css] of Object.entries(COLORS)) {
     const value = theme?.colors?.[name];
@@ -62,10 +64,12 @@ function applyTheme(theme) {
   }
   root.style.colorScheme = ["light", "dark"].includes(theme?.scheme) ? theme.scheme : "";
 }
-try { applyTheme(JSON.parse(localStorage.getItem("bloodroam_theme"))?.theme); } catch {}
+const themeNow = () => { try { return JSON.parse(localStorage.getItem("bloodroam_theme")); } catch { return null; } };
+applyTheme(themeNow()?.theme);
 function useTheme(one) {
   if (one) localStorage.setItem("bloodroam_theme", JSON.stringify(one)); else localStorage.removeItem("bloodroam_theme");
   applyTheme(one?.theme);
+  if (shiki) recolor();
   if (view.kind === "app") openApp();
 }
 
@@ -88,9 +92,15 @@ const highlighted = new Map();
 function loadShiki() {
   shikiLoad ??= import("/vendor/highlighter.js").then((m) => {
     shiki = m;
-    rendered = new WeakMap(); doneParts = new WeakMap();
-    if (view.kind === "chat") { paint(); if (panel === "changes") drawChanges(); if (!$("file-view").hidden) openFile($("file-name").textContent).catch(() => {}); }
+    recolor();
   }).catch(() => {}); // plain text is fine without it
+}
+/** Draws all code again, in the colours of the theme in use. */
+function recolor() {
+  shiki.useCodeTheme(themeNow()?.theme);
+  highlighted.clear();
+  rendered = new WeakMap(); doneParts = new WeakMap();
+  if (view.kind === "chat") { paint(); if (panel === "changes") drawChanges(); if (!$("file-view").hidden) openFile($("file-name").textContent).catch(() => {}); }
 }
 /** The lines of `code` as HTML, coloured when `lang` (or the language of the file `path`) is known. */
 function codeLines(code, { lang, path }) {
@@ -186,7 +196,8 @@ function sync(id) {
   s.syncing = (async () => {
     do {
       s.again = false;
-      const rows = await api(`/api/sessions/${id}/messages?after=${s.lastId}`);
+      const [rows, queue] = await Promise.all([api(`/api/sessions/${id}/messages?after=${s.lastId}`), api(`/api/sessions/${id}/queue`)]);
+      s.queue = queue;
       for (const row of rows) {
         s.lastId = row.id;
         const item = { row };
@@ -202,7 +213,6 @@ function sync(id) {
         s.items.push(item);
       }
     } while (s.again);
-    s.queue = await api(`/api/sessions/${id}/queue`);
     if (view.id === id) drawQueue();
   })().finally(() => { s.syncing = null; draw(id); });
   return s.syncing;
@@ -260,9 +270,8 @@ const levelsOf = ({ models, model }) => models.find((m) => m.provider === model?
 
 // ---- Event stream ---------------------------------------------------------------------------
 
-function connect() {
-  const es = new EventSource(`/api/stream?token=${encodeURIComponent(token)}`);
-  es.addEventListener("ready", guard(async (e) => {
+const heard = {
+  ready: guard(async (e) => {
     $("offline").hidden = true;
     busy.clear();
     for (const id of JSON.parse(e.data).busy) busy.add(id);
@@ -276,22 +285,68 @@ function connect() {
       await Promise.all([sync(id), loadRun(id)]);
       await loadPi(id);
     }
-  }));
-  es.addEventListener("sync", guard(async (e) => {
+  }),
+  sync: guard(async (e) => {
     const { kind } = JSON.parse(e.data);
-    if (kind.startsWith("object.")) $("frame").contentWindow?.postMessage({ bloodroam: "change" }, "*");
+    if (kind === "device.joined") { if (me.role === "owner") toast("A new device signed in. See Settings."); }
+    else if (kind.startsWith("object.")) $("frame").contentWindow?.postMessage({ bloodroam: "change" }, "*");
     else if (kind.startsWith("plugin.")) await loadApps();
     else {
       await loadSessions();
       if (view.kind === "chat" && ["message.created", "queue.changed"].includes(kind) && !sending) await sync(view.id);
       if (view.kind === "chat" && !meta(view.id)) location.hash = "#/";
     }
-  }));
-  es.addEventListener("pi", guard((e) => {
+  }),
+  pi: guard((e) => {
     const { session_id, event } = JSON.parse(e.data);
     return onPi(session_id, event);
-  }));
-  es.onerror = () => { $("offline").hidden = false; };
+  }),
+  signed_out: signOut,
+};
+const QUIET_MS = 50000; // the server says something every 20 seconds
+
+/** Follows the event stream until it breaks. Not EventSource, which would need the key in the address. */
+async function listen() {
+  const stop = new AbortController();
+  let quiet;
+  const alive = () => { clearTimeout(quiet); quiet = setTimeout(() => stop.abort(), QUIET_MS); };
+  alive();
+  try {
+    const res = await fetch("/api/stream", { headers: { Authorization: `Bearer ${token}` }, signal: stop.signal });
+    if (res.status === 401) return signOut();
+    if (!res.ok) return;
+    let rest = "";
+    for await (const text of textIn(res.body)) {
+      alive();
+      const frames = (rest + text).split(/\r?\n\r?\n/);
+      rest = frames.pop();
+      for (const frame of frames) {
+        let event = "message";
+        const data = [];
+        for (const line of frame.split(/\r?\n/)) {
+          if (line.startsWith("event:")) event = line.slice(6).trim();
+          else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+        }
+        heard[event]?.({ data: data.join("\n") });
+      }
+    }
+  } finally { clearTimeout(quiet); }
+}
+// Safari can't loop over a stream directly.
+async function* textIn(stream) {
+  const reader = stream.pipeThrough(new TextDecoderStream()).getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return;
+    yield value;
+  }
+}
+async function connect() {
+  for (;;) {
+    await listen().catch(() => {});
+    $("offline").hidden = false;
+    await new Promise((again) => setTimeout(again, 1500));
+  }
 }
 
 const textOf = (result) => (result?.content ?? []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
@@ -1394,16 +1449,15 @@ $("settings").onclick = guard(async () => {
   const themes = [null, ...(await api("/api/themes"))];
   await dialog((form) => {
     const grid = el("div", { className: "swatches" });
-    const now = () => { try { return JSON.parse(localStorage.getItem("bloodroam_theme"))?.id ?? null; } catch { return null; } };
     const draw = () => grid.replaceChildren(...themes.map((t) => {
-      const c = t?.theme.colors ?? { bg: "light-dark(#fdfdfd,#141414)", accent: "light-dark(#a81c26,#e4505a)", text: "light-dark(#171717,#e9e9e9)", panel: "light-dark(#f4f4f4,#1d1d1d)" };
-      const b = el("button", { type: "button", onclick: () => { useTheme(t); draw(); } });
-      const strip = el("span");
-      if (!t || isColor(c.bg)) strip.style.background = c.bg;
-      for (const k of ["accent", "text", "panel"]) { const dot = el("i"); if (!t || isColor(c[k])) dot.style.background = c[k]; strip.append(dot); }
-      b.append(strip, el("b", { textContent: t ? String(t.theme.name ?? t.id) : "Blood" }));
-      b.setAttribute("aria-pressed", (t?.id ?? null) === now());
-      return b;
+      const b = swatch(t, () => { useTheme(t); draw(); });
+      if (!t?.id.startsWith("vscode-") || !canWrite()) return b;
+      return el("div", {}, b, el("button", { type: "button", className: "gone", textContent: "×", title: `Remove ${t.theme.name}`, ariaLabel: `Remove ${t.theme.name}`, onclick: guard(async () => {
+        await api(`/api/themes/${t.id}`, { method: "DELETE" });
+        themes.splice(themes.indexOf(t), 1);
+        if (themeNow()?.id === t.id) useTheme(null);
+        draw();
+      }) }));
     }));
     draw();
     const bell = el("input", { type: "checkbox", checked: wantsNotes(), disabled: !canNotify() });
@@ -1411,10 +1465,123 @@ $("settings").onclick = guard(async () => {
       if (bell.checked && (await Notification.requestPermission()) !== "granted") { bell.checked = false; throw new Error("Your browser blocks notifications from Bloodroam. Allow them in its site settings."); }
       localStorage.setItem("bloodroam_notify", bell.checked ? "on" : "off");
     });
+    const access = el("div");
+    if (me.role === "owner") drawAccess(access).catch((err) => toast(err.message));
     form.append(el("h3", { textContent: "Settings" }), el("p", { textContent: "Theme" }), grid,
+      ...(canWrite() ? [el("button", { type: "button", textContent: "Import from VS Code", onclick: () => { $("dialog").close(""); importTheme(); } })] : []),
       el("label", { className: "tick" }, bell, "Notify me when Pi is done or needs me"),
       ...(canNotify() ? [] : [el("p", { textContent: "Notifications need a secure address: this computer's own, or https." })]),
+      access,
       row(el("button", { value: "ok", className: "primary", textContent: "Done" })));
+  });
+});
+
+/** A theme's button: its main colours above its name. */
+function swatch(t, onclick) {
+  const c = t?.theme.colors ?? { bg: "light-dark(#fdfdfd,#141414)", accent: "light-dark(#a81c26,#e4505a)", text: "light-dark(#171717,#e9e9e9)", panel: "light-dark(#f4f4f4,#1d1d1d)" };
+  const b = el("button", { type: "button", onclick });
+  const strip = el("span");
+  if (!t || isColor(c.bg)) strip.style.background = c.bg;
+  for (const k of ["accent", "text", "panel"]) { const dot = el("i"); if (!t || isColor(c[k])) dot.style.background = c[k]; strip.append(dot); }
+  b.append(strip, el("b", { textContent: t ? String(t.theme.name ?? t.id) : "Blood" }));
+  b.setAttribute("aria-pressed", (t?.id ?? null) === (themeNow()?.id ?? null));
+  return b;
+}
+
+const OPEN_VSX = "https://open-vsx.org/api";
+const MAX_VSIX = 40_000_000;
+/** Finds VS Code themes by name or in a file, and adds the ones you pick. */
+function importTheme() {
+  dialog((form) => {
+    const query = el("input", { type: "search", placeholder: "Dracula, Catppuccin, One Dark…", ariaLabel: "Theme name" });
+    const out = el("div", { className: "found-themes" });
+    const say = (text) => out.replaceChildren(el("p", { textContent: text }));
+    /** Shows the themes of one extension or file; pressing one adds and uses it. */
+    const offer = (themes) => {
+      const grid = el("div", { className: "swatches" });
+      const draw = () => grid.replaceChildren(...themes.map((theme) => {
+        const one = { id: themeId(theme.name), theme };
+        return swatch(one, guard(async () => { await api(`/api/themes/${one.id}`, { method: "POST", body: theme }); useTheme(one); draw(); }));
+      }));
+      draw();
+      out.replaceChildren(el("p", { textContent: "Press one to add and use it." }), grid);
+    };
+    const attempt = (fn) => async (...args) => { try { await fn(...args); } catch (err) { say(err.message); } };
+    let asked = 0;
+    const search = attempt(async () => {
+      const words = query.value.trim();
+      const mine = ++asked;
+      if (words.length < 2) return out.replaceChildren();
+      const res = await fetch(`${OPEN_VSX}/-/search?category=Themes&size=12&query=${encodeURIComponent(words)}`).catch(() => null);
+      if (mine !== asked) return;
+      if (!res?.ok) throw new Error("Can't reach open-vsx.org right now. You can still choose a file.");
+      const { extensions } = await res.json();
+      if (mine !== asked) return;
+      if (!extensions.length) return say("No theme by that name.");
+      out.replaceChildren(...extensions.map((x) => {
+        const b = el("button", { type: "button", className: "choice" }, el("b", { textContent: x.displayName ?? x.name }), el("small", { textContent: `${x.namespace} · ${x.downloadCount.toLocaleString()} downloads` }));
+        b.onclick = attempt(async () => {
+          asked++;
+          say(`Getting ${x.displayName ?? x.name}…`);
+          const file = await fetch(x.files.download).catch(() => null);
+          if (!file?.ok) throw new Error("That theme can't be downloaded right now.");
+          if (Number(file.headers.get("content-length")) > MAX_VSIX) throw new Error("That extension is too large.");
+          offer(await themesInVsix(await file.arrayBuffer()));
+        });
+        return b;
+      }));
+    });
+    let typing = 0;
+    query.oninput = () => { clearTimeout(typing); typing = setTimeout(search, 350); };
+    query.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); clearTimeout(typing); search(); } };
+    const pick = el("input", { type: "file", accept: ".json,.jsonc,.vsix", hidden: true });
+    pick.onchange = attempt(async () => {
+      const [file] = pick.files;
+      if (!file) return;
+      asked++;
+      if (file.size > MAX_VSIX) throw new Error("That file is too large.");
+      offer(/\.vsix$/i.test(file.name) ? await themesInVsix(await file.arrayBuffer()) : [themeInFile(await file.text(), file.name)]);
+    });
+    form.append(el("h3", { textContent: "Import from VS Code" }), el("p", { textContent: "Search open-vsx.org, or choose a theme file (.json or .vsix)." }), query, pick, out,
+      row(el("button", { type: "button", textContent: "Choose a file", onclick: () => pick.click() }), el("button", { value: "ok", className: "primary", textContent: "Done" })));
+  });
+}
+
+/** Which devices and people can sign in, with a way to end that. */
+async function drawAccess(box) {
+  const { devices, people } = await api("/api/access");
+  // The first press asks, the second does it: a second dialog would close this one.
+  const remove = (path, sure) => {
+    const b = el("button", { type: "button", className: "quiet", textContent: "Remove" });
+    b.onclick = guard(async () => {
+      if (b.textContent === "Remove") { b.textContent = sure; return; }
+      await api(path, { method: "DELETE" });
+      await drawAccess(box);
+    });
+    return b;
+  };
+  const list = (rows) => el("ul", { className: "access" }, ...rows);
+  box.replaceChildren(
+    el("p", { textContent: "Your devices" }),
+    list(devices.map((d) => el("li", {}, el("span", { textContent: d.name, title: d.name }), el("small", { textContent: d.here ? "this one" : d.online ? "connected" : `used ${since(d.seen_at)}` }), remove(`/api/devices/${d.id}`, d.here ? "Sign out here?" : "Sure?")))),
+    el("button", { type: "button", textContent: "Add a device", onclick: () => { $("dialog").close(""); addDevice(); } }),
+    ...(people.length ? [el("p", { textContent: "People with a link" }), list(people.map((p) => el("li", {}, el("span", { textContent: p.name }), el("small", { textContent: { owner: "full access", editor: "can use Pi", viewer: "can watch" }[p.role] ?? p.role }), remove(`/api/people/${p.id}`, "Sure?"))))] : []),
+  );
+}
+const addDevice = guard(async () => {
+  const answer = await dialog((form) => form.append(el("h3", { textContent: "Add a device" }),
+    el("p", { textContent: "Open Bloodroam on the new device and enter the code it shows. It gets full access: it can run commands on this computer through Pi." }),
+    el("input", { id: "code", name: "code", autocomplete: "off", spellcheck: false, maxLength: 9, placeholder: "ABCD-2345", ariaLabel: "Code" }),
+    row(cancel(), el("button", { value: "link", textContent: "Make a link instead" }), el("button", { value: "ok", className: "primary", textContent: "Let it in" }))));
+  if (!answer) return;
+  if (answer.value === "ok") {
+    const name = await api("/api/devices/approve", { method: "POST", body: { code: answer.form.elements.code.value } });
+    return toast(`${name} can sign in now.`);
+  }
+  const href = `${location.origin}/#join=${await api("/api/devices/link", { method: "POST" })}`;
+  await dialog((form) => {
+    const copy = el("button", { type: "button", className: "primary", textContent: "Copy link", onclick: guard(async () => { await navigator.clipboard.writeText(href); copy.textContent = "Copied"; }) });
+    form.append(el("h3", { textContent: "Link for your device" }), el("p", { textContent: "It signs in one device with full access, once, in the next 10 minutes. Send it only to yourself." }), el("input", { readOnly: true, value: href, onfocus: (e) => e.target.select() }), row(el("button", { textContent: "Done", value: "ok" }), copy));
   });
 });
 
@@ -1471,10 +1638,10 @@ $("share").onclick = guard(async () => {
   if (!answer) return;
   const { name, role } = answer.form.elements;
   const invite = await api("/api/invites", { method: "POST", body: { name: name.value, role: role.value } });
-  const href = `${location.origin}/?token=${encodeURIComponent(invite.token)}`;
+  const href = `${location.origin}/#token=${encodeURIComponent(invite.token)}`;
   await dialog((form) => {
     const copy = el("button", { type: "button", className: "primary", textContent: "Copy link", onclick: guard(async () => { await navigator.clipboard.writeText(href); copy.textContent = "Copied"; }) });
-    form.append(el("h3", { textContent: `Link for ${invite.name}` }), el("p", { textContent: "Whoever has this link is signed in as them." }), el("input", { readOnly: true, value: href, onfocus: (e) => e.target.select() }), row(el("button", { textContent: "Done", value: "ok" }), copy));
+    form.append(el("h3", { textContent: `Link for ${invite.name}` }), el("p", { textContent: "Whoever has this link is signed in as them, until you remove them in Settings." }), el("input", { readOnly: true, value: href, onfocus: (e) => e.target.select() }), row(el("button", { textContent: "Done", value: "ok" }), copy));
   });
 });
 $("delete").onclick = guard(async () => {
@@ -1603,22 +1770,62 @@ for (const grip of document.querySelectorAll(".grip")) {
     if (step) { e.preventDefault(); resize(name, grip.parentElement.offsetWidth + step * grows); }
   };
 }
+// ---- Signing in ----
+
+/** What this device calls itself in the owner's list. */
+function deviceName() {
+  const ua = navigator.userAgent;
+  const app = /Edg\//.test(ua) ? "Edge" : /Firefox\//.test(ua) ? "Firefox" : /Chrome\//.test(ua) ? "Chrome" : /Safari\//.test(ua) ? "Safari" : "Browser";
+  const on = /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Android/.test(ua) ? "Android" : /Mac OS/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows" : /Linux/.test(ua) ? "Linux" : "";
+  return on ? `${app} on ${on}` : app;
+}
+const claim = (secret) => api("/api/pair/claim", { method: "POST", body: { secret, name: deviceName() } });
+function signIn(key) {
+  token = key;
+  localStorage.setItem("bloodroam_token", key);
+}
 $("gate-form").onsubmit = (e) => {
   e.preventDefault();
-  const raw = $("gate-input").value.trim();
-  const found = /[?&]token=([^&#]+)/.exec(raw);
-  localStorage.setItem("bloodroam_token", found ? decodeURIComponent(found[1]) : raw);
+  const found = /[#?&](token|join)=([\w-]+)/.exec($("gate-input").value);
+  if (!found) return toast("That isn't a Bloodroam link.");
+  location.hash = `${found[1]}=${found[2]}`;
   location.reload();
 };
+/** Shows a code until the owner lets this device in. */
+async function waitAtGate() {
+  $("gate").hidden = false;
+  $("side").hidden = $("menu").hidden = true;
+  document.querySelector("header").hidden = true;
+  for (;;) {
+    try {
+      const { secret, code } = await api("/api/pair", { method: "POST", body: { name: deviceName() } });
+      const shown = `${code.slice(0, 4)}-${code.slice(4)}`;
+      $("gate-code").textContent = shown;
+      $("gate-run").textContent = `bloodroam approve ${shown}`;
+      for (;;) {
+        await new Promise((again) => setTimeout(again, 2000));
+        const { key } = await claim(secret);
+        if (key) { signIn(key); return location.reload(); }
+      }
+    } catch (err) {
+      // An old code gets a new one; anything else is worth saying.
+      if (err.status !== 404) { toast(err.message); await new Promise((again) => setTimeout(again, 8000)); }
+    }
+  }
+}
 
 async function start() {
   try {
-    me = await api("/api/me");
+    try {
+      me = await api("/api/me");
+    } catch (err) {
+      if (err.status !== 401 || given?.[1] !== "join") throw err;
+      signIn((await claim(given[2])).key);
+      me = await api("/api/me");
+    }
   } catch (err) {
-    if (err.status !== 401) return toast(err.message);
-    $("gate").hidden = false;
-    $("side").hidden = $("menu").hidden = true;
-    document.querySelector("header").hidden = true;
+    if (err.status !== 401) toast(err.message);
+    if ([401, 404].includes(err.status)) await waitAtGate();
     return;
   }
   [sessions, apps] = await Promise.all([api("/api/sessions"), api("/api/plugins")]);

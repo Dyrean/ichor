@@ -12,7 +12,8 @@ mkdir -p target && blood build -o target/bloodroam
 ./target/bloodroam serve            # run it from this folder
 ```
 
-Open the link it prints. The link contains your sign-in token.
+The first time, open the link it prints: it signs in one browser, once. `./target/bloodroam link` prints
+another. To run it on a server and use it from anywhere, see [docs/server.md](docs/server.md).
 
 ## What it does
 
@@ -61,10 +62,13 @@ Open the link it prints. The link contains your sign-in token.
 - **Search.** Ctrl+K finds sessions by name and by what was said in them.
 - **Notifications.** Turn them on in *Settings* to hear when Pi is done or needs you. They work while
   Bloodroam is open in a tab, on this computer or over https.
-- **Themes.** Pick one in *Settings*. A theme is one file in `themes/`; copy one to make your own.
+- **Themes.** Pick one in *Settings*, or import any VS Code theme by name or file; code takes its colours
+  too. A theme is one file in `themes/`; copy one to make your own.
 - **Code** is highlighted in chats, diffs and files.
 - **Apps.** An app is a folder, `plugins/<id>/`, with `plugin.json` and `index.html`. Ask Pi to build
   one and it appears for everyone. `plugins/kanban` is an example.
+- **Devices.** Each browser has its own key. A new one shows a code that you enter under *Settings*, *Add a
+  device*. Removing a device or a person there signs them out at once.
 - **Sharing.** Owners create invite links that let someone watch or use Pi.
 
 ## Security
@@ -75,8 +79,10 @@ Open the link it prints. The link contains your sign-in token.
   files and new files over 2 MB stay as they are.
 - Anyone who can use Pi can run commands on this computer as you. Give those links only to people
   you trust that much. People who can only watch still see everything in the conversations.
-- The server listens on `127.0.0.1` only. To reach it from other devices, put a private tunnel such
-  as Tailscale in front of it, and start it with your own `--token` instead of the default.
+- The server listens on `127.0.0.1` only. [docs/server.md](docs/server.md) explains how to reach it
+  through a private network. Don't put it on the open internet.
+- Keys of devices are stored as hashes, and travel in a header, never in an address. The database also
+  holds invite links and conversations, so keep it private.
 - Apps run in a sandboxed frame without network access or your token. They can only read and write
   the workspace's shared objects.
 
@@ -100,15 +106,18 @@ copy. A ref under `refs/bloodroam/` in your repository remembers where each one 
 | `src/agent.blood` | The engine processes |
 | `engine/permissions.mjs`, `engine/undo.mjs` | What Pi must ask about, and taking back what it did |
 | `engine/` | The agent: Pi Durable, plus your Pi extensions, MCP servers and skills |
+| `src/devices.blood` | Codes, links and keys that sign devices in |
+| `tools/pack-server.sh`, `deploy/setup.sh` | Building the server package, and installing it there |
 | `src/store.blood` | SQLite: sessions, messages, runs, invites, shared objects, apps |
 | `src/queue.blood`, `src/search.blood`, `src/images.blood`, `src/themes.blood` | Waiting messages, search, attached images, themes |
 | `engine/scouts.mjs`, `engine/roles/` | Scouts, the reviewer and the built-in roles |
 | `src/crew.blood` | Captains, helpers and their reports |
 | `src/pi_sessions.blood` | Finding, reading and copying Pi's own sessions |
 | `src/files.blood` | Listing and reading project files |
+| `web/vscode-theme.js` | Turns VS Code themes into Bloodroam's |
 | `web/faces.js` | Draws the faces |
 | `web/` | The interface, plain HTML, CSS and JavaScript, read from disk on each load |
 | `tools/highlighter/` | Builds `web/vendor/highlighter.js` from [Shiki](https://shiki.style) |
-| `extensions/bloodroam-control.ts` | Tools Pi gets for apps, shared objects and invites |
+| `extensions/bloodroam-control.ts` | Tools Pi gets for apps and shared objects |
 
 Check changes with `blood test`, `blood check`, `blood lint` and `npm test --prefix engine`.

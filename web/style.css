@@ -301,9 +301,22 @@ kbd{font:12px system-ui,sans-serif;color:var(--muted);border:1px solid var(--lin
 #verdict{display:grid;grid-template-columns:34px 1fr;gap:4px 12px;align-items:start;margin:12px 14px 0;padding:11px 13px;border:1px solid var(--line);border-radius:10px;font-size:14px}
 #verdict .face{width:34px;height:34px;border-radius:8px}
 .swatches{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px;margin-bottom:16px}
-.swatches button{padding:0;overflow:hidden;text-align:left;border-radius:9px;font-size:13px}
+.swatches>div{position:relative;display:grid}
+.swatches .gone{position:absolute;top:6px;right:6px;width:22px;height:22px;padding:0;line-height:1;text-align:center;border-radius:50%}
+.found-themes{max-height:44vh;overflow-y:auto;margin:0 -4px;padding:4px}
+.found-themes .choice b{display:block;font-weight:500}
+.found-themes .choice small{color:var(--muted);font-size:13px}
+.swatches button:not(.gone){padding:0;overflow:hidden;text-align:left;border-radius:9px;font-size:13px}
 .swatches button[aria-pressed=true]{outline:2px solid var(--accent);outline-offset:1px}
 .swatches span{display:flex;gap:5px;padding:9px 10px}
 .swatches i{width:16px;height:16px;border-radius:4px}
-.swatches b{display:block;font-weight:500;padding:5px 10px 7px}
+.swatches b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;padding:5px 10px 7px}
 .line-note textarea{field-sizing:content;max-height:260px}
+#gate-code{display:block;font:600 clamp(30px,9vw,46px)/1.2 var(--mono);letter-spacing:.06em;margin:18px 0 22px;user-select:all}
+#gate code{font:14px var(--mono);background:var(--panel);border-radius:5px;padding:2px 6px}
+#gate summary{cursor:pointer;color:var(--muted);margin-bottom:10px}
+.access{list-style:none;margin:0 0 12px;padding:0;max-height:230px;overflow:auto}
+.access li{display:flex;align-items:center;gap:10px;padding:5px 0;border-bottom:1px solid var(--line)}
+.access span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.access small{color:var(--muted);font-size:13px;white-space:nowrap}
+dialog #code{font:600 24px var(--mono);letter-spacing:.08em;text-transform:uppercase;text-align:center}

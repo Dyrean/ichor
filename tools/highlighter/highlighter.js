@@ -65,12 +65,28 @@ export function languageOf(path) {
   return [BY_NAME[name], BY_ENDING[ending], ending].find((lang) => known.has(lang));
 }
 
+const BUILT_IN = { light: "github-light-default", dark: "github-dark-default" };
+let inUse = BUILT_IN;
+let made = 0;
+/** Colours code with the rules of a VS Code theme, or with the built-in themes for null. */
+export function useCodeTheme(theme) {
+  inUse = BUILT_IN;
+  // These colours end up in HTML, so nothing but colours gets through.
+  const rules = (Array.isArray(theme?.code) ? theme.code : []).filter((r) => /^#[0-9a-f]{3,8}$/i.test(r?.settings?.foreground));
+  if (!rules.length) return;
+  const name = `imported-${++made}`;
+  try {
+    shiki.loadThemeSync({ name, type: theme.scheme, colors: { "editor.foreground": theme.colors.text, "editor.background": theme.colors.bg }, settings: rules });
+    inUse = { light: name, dark: name };
+  } catch {} // the built-in colours are fine for a theme Shiki can't use
+}
+
 const escape = (s) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 /** Each line of `code` as HTML with both themes' colours, or undefined when the language isn't known. */
 export function highlightLines(code, lang) {
   const name = lang?.toLowerCase();
   if (!known.has(name)) return undefined;
-  const { tokens } = shiki.codeToTokens(code, { lang: name, themes: { light: "github-light-default", dark: "github-dark-default" }, defaultColor: false });
+  const { tokens } = shiki.codeToTokens(code, { lang: name, themes: inUse, defaultColor: false });
   return tokens.map((line) => line.map((t) => {
     const s = t.htmlStyle ?? {};
     const light = s["--shiki-light"];

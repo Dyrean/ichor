@@ -1,15 +1,61 @@
 namespace bloodroam
 
-/// The themes in `themes/`, as a JSON list of `{"id", "theme"}`. A file that isn't a JSON object is
-/// left out; the browser checks what is in it.
+/// Themes people imported. Ids there start with `vscode-`, so they never hide one of `themes/`.
+priv const IMPORTED_DIR: str = ".bloodroam/themes"
+priv const MAX_THEME_BYTES: u64 = 1000000
+
+/// All themes, as a JSON list of `{"id", "theme"}`. A file that isn't a JSON object is left out; the
+/// browser checks what is in it.
 pub fn list_themes() -> str needs { std.sys.Fs } {
+    let parts = themes_in("themes")
+    for one in themes_in(IMPORTED_DIR) {
+        parts.push(one.clone())
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn imported_path(id: str) -> str fails { RoamError } {
+    let ok = id.starts_with("vscode-") && id.len() <= 80
+    for b in std.bytes.of_str(id) {
+        ok = ok && ((b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8)
+    }
+    if !ok {
+        fail .BadRequest { message: "not a name for an imported theme" }
+    }
+    std.path.join(IMPORTED_DIR, "$id.json")
+}
+
+/// Keeps an imported theme for everyone who uses this server.
+pub fn save_theme(actor: Participant, id: str, bytes: [u8]) needs { std.sys.Fs } fails { RoamError } {
+    if !participant_role(actor).can_write() {
+        fail .Forbidden { message: "viewers can't add themes" }
+    }
+    let path = imported_path(id)?
+    let whole = std.json.Cursor.new(bytes)
+    let kind = whole.kind() catch { std.json.Bad { .. } => fail .BadRequest { message: "a theme must be JSON" } }
+    if bytes.len() > MAX_THEME_BYTES || !(kind is .Object) {
+        fail .BadRequest { message: "that isn't a theme" }
+    }
+    std.sys.Fs.make_dir_all(IMPORTED_DIR) catch { std.sys.IoError { .. } => fail .Storage { message: "could not create $IMPORTED_DIR" } }
+    std.sys.Fs.write(path, bytes.to_vec()) catch { std.sys.IoError { .. } => fail .Storage { message: "could not save the theme" } }
+}
+
+pub fn remove_theme(actor: Participant, id: str) needs { std.sys.Fs } fails { RoamError } {
+    if !participant_role(actor).can_write() {
+        fail .Forbidden { message: "viewers can't remove themes" }
+    }
+    let path = imported_path(id)?
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => fail .NotFound { message: "that theme is gone already" } }
+}
+
+priv fn themes_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
     let parts: Vec<str> = []
-    let files = std.sys.Fs.list("themes") catch { std.sys.IoError { .. } => [] }
+    let files = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
     for file in files {
         if !file.name.ends_with(".json") {
             continue
         }
-        let text = std.sys.Fs.read_text(std.path.join("themes", file.name)) catch {
+        let text = std.sys.Fs.read_text(std.path.join(dir, file.name)) catch {
             std.sys.IoError { .. } => continue
             std.Malformed { .. } => continue
         }
@@ -21,5 +67,5 @@ pub fn list_themes() -> str needs { std.sys.Fs } {
             parts.push("{\"id\":${std.json.encode(file.name[0..(file.name.len() - 5)].clone())},\"theme\":$body}")
         }
     }
-    "[${std.text.join(parts, ",")}]"
+    parts
 }

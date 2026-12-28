@@ -149,6 +149,28 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
         images TEXT NOT NULL,
         created_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS devices (
+        id TEXT PRIMARY KEY,
+        key_hash TEXT NOT NULL UNIQUE,
+        owner_token TEXT NOT NULL,
+        name TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        seen_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS pairings (
+        secret_hash TEXT PRIMARY KEY,
+        code TEXT NOT NULL,
+        name TEXT NOT NULL,
+        owner_token TEXT NOT NULL,
+        expires_ns INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS streams (
+        slot INTEGER NOT NULL,
+        gen INTEGER NOT NULL,
+        person TEXT NOT NULL,
+        device_id TEXT NOT NULL,
+        PRIMARY KEY (slot, gen)
+    );
     CREATE TABLE IF NOT EXISTS pi_text (
         path TEXT PRIMARY KEY,
         text TEXT NOT NULL
@@ -161,7 +183,7 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
 }
 
 /// Seeds the default workspace, owner token, starter session, and built-in plugins if empty.
-pub fn bootstrap_default(owner_token: str = "blood-owner-dev") -> Participant needs { sql.Db, std.sys.Clock } fails { RoamError } {
+pub fn bootstrap_default(owner_token: str) -> Participant needs { sql.Db, std.sys.Clock } fails { RoamError } {
     let existing = sql.query_opt<Participant>(
         "SELECT token, workspace_id, name, role, created_at FROM participants WHERE token = ?",
         [sql.text(owner_token)],
@@ -211,14 +233,17 @@ pub fn bootstrap_default(owner_token: str = "blood-owner-dev") -> Participant ne
     }
 }
 
-/// Resolves a participant from an invite/session token.
+/// Whose key this is: a person's own link, or one of an owner's devices.
 pub fn authenticate(token: str) -> Participant needs { sql.Db } fails { RoamError } {
     if token.trim().is_empty() {
         fail .Unauthorized { message: "missing token" }
     }
     let found = sql.query_opt<Participant>(
-        "SELECT token, workspace_id, name, role, created_at FROM participants WHERE token = ?",
-        [sql.text(token)],
+        """
+        SELECT token, workspace_id, name, role, created_at FROM participants
+        WHERE token = ? OR token = (SELECT owner_token FROM devices WHERE key_hash = ?)
+        """,
+        [sql.text(token), sql.text(key_hash(token))],
     ) catch { err => fail map_sql_err(err) }
     match found {
         .Some(p) => p
@@ -499,8 +524,8 @@ pub fn first_line_title(body: str) -> str {
     out
 }
 
-/// Posts a message to a session and handles built-in Bloodroam slash actions (`/kanban`, `/note`, `/invite`).
-pub fn post_message(actor: Participant, session_id: str, body: str) -> Vec<Message> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { RoamError } {
+/// Posts a message to a session and handles built-in Bloodroam slash actions (`/kanban`, `/note`).
+pub fn post_message(actor: Participant, session_id: str, body: str) -> Vec<Message> needs { sql.Db, std.sys.Clock } fails { RoamError } {
     if !participant_role(actor).can_write() {
         fail .Forbidden { message: "viewers cannot post messages" }
     }
@@ -537,22 +562,6 @@ pub fn post_message(actor: Participant, session_id: str, body: str) -> Vec<Messa
         if !title.is_empty() {
             let obj = upsert_object(actor, UpsertObjectBody { kind: "note", title: title.clone(), data_json: "{}" })?
             let reply = "Saved Chord note **${obj.title}** (`${obj.id}`)."
-            let _ = sql.exec(
-                "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, ?, ?, ?, ?)",
-                [sql.text(session_id), sql.text("Bloodroam"), sql.text("agent"), sql.text(reply), sql.text(now_iso())],
-            ) catch { err => fail map_sql_err(err) }
-        }
-    } else if clean.starts_with("/invite ") {
-        let rest = clean[8..clean.len()].trim()
-        let parts = rest.split(" ")
-        if !parts.is_empty() {
-            let who = parts[0].clone()
-            let role = if parts.len() >= 2 { parts[1].clone() } else { "editor" }
-            let invite_res = try create_invite(actor, who, role)
-            let reply = match invite_res {
-                .Ok(p) => "Created **${p.role}** invite for **${p.name}**: `/?token=${p.token}`"
-                .Err(e) => "Could not create invite: ${e.format()}"
-            }
             let _ = sql.exec(
                 "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, ?, ?, ?, ?)",
                 [sql.text(session_id), sql.text("Bloodroam"), sql.text("agent"), sql.text(reply), sql.text(now_iso())],
