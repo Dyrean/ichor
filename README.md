@@ -56,19 +56,35 @@ Ichor wraps **Pi Durable** inside a single static **Blood** server binary and a 
 
 ## Quick Start
 
-### One-Line Install (Linux)
+### One-Line Install
 
-Requires [Blood](https://blood-lang.org), Node.js 22+, `npm`, and `git` (plus `webkit2gtk-4.1` and `libnotify` for the native desktop app):
+Requires [Blood](https://blood-lang.org), Node.js 22+, `npm`, and `git`.
 
+**Linux & macOS:**
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Dyrean/ichor/main/install.sh | sh
 ```
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/Dyrean/ichor/main/install.ps1 | iex
+```
+
+> **Linux desktop app dependencies** (optional — without these, Ichor still installs the server, CLI, and browser UI):
+> - **Arch / CachyOS / Manjaro:** `sudo pacman -S --needed webkit2gtk-4.1 libnotify`
+> - **Debian / Ubuntu / Mint:** `sudo apt install libwebkit2gtk-4.1-dev libnotify-dev pkg-config`
+> - **Fedora / RHEL:** `sudo dnf install webkit2gtk4.1-devel libnotify-devel pkgconf-pkg-config`
+> - **openSUSE:** `sudo zypper install webkit2gtk3-devel libnotify-devel pkg-config`
+> - **Alpine:** `sudo apk add webkit2gtk-4.1-dev libnotify-dev pkgconf`
+> - **Void:** `sudo xbps-install webkit2gtk41-devel libnotify-devel pkg-config`
+>
+> On **macOS** and **Windows**, `ichor` launches the local server and opens Ichor in your default browser (native desktop wrapper is Linux-only for now).
 
 ### CLI
 
 | Command | Action |
 |---|---|
-| `ichor` / `ichor app` | Open the Ichor desktop app (falls back to browser) |
+| `ichor` / `ichor app` | Open the desktop app (Linux) or browser (macOS / Windows) |
 | `ichor web` | Start the local server if needed and open in your browser |
 | `ichor .` / `ichor <dir>` | Open a new session rooted in the current (or given) folder |
 | `ichor update` | Pull latest changes, rebuild server & app, restart |

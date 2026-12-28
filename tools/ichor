@@ -1,10 +1,17 @@
 #!/bin/sh
-# Ichor CLI — open desktop app, browser, current folder, update, or uninstall.
+# Ichor CLI (Linux & macOS) — open desktop app, browser, current folder, update, or uninstall.
 set -eu
 
-CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/dev.ichor.app"
-DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
-CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}"
+OS=$(uname -s 2>/dev/null || echo Linux)
+if [ "$OS" = "Darwin" ]; then
+  CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/Library/Application Support}/dev.ichor.app"
+  DATA_DIR="${XDG_DATA_HOME:-$HOME/Library/Application Support}"
+  CACHE_DIR="${XDG_CACHE_HOME:-$HOME/Library/Caches}"
+else
+  CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/dev.ichor.app"
+  DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
+  CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}"
+fi
 BIN_DIR="$HOME/.local/bin"
 MANAGED_HOME="$DATA_DIR/ichor"
 PORT="${ICHOR_PORT:-7777}"
@@ -37,7 +44,7 @@ find_node() {
     command -v node
     return
   fi
-  for n in "$HOME/.local/share/vite-plus/bin/node" /usr/local/bin/node /usr/bin/node; do
+  for n in "$HOME/.local/share/vite-plus/bin/node" /opt/homebrew/bin/node /usr/local/bin/node /usr/bin/node; do
     if [ -x "$n" ]; then
       printf '%s\n' "$n"
       return
@@ -58,7 +65,11 @@ ensure_server() {
   fi
   mkdir -p "$home_dir/.bloodroam"
   node_bin=$(find_node)
-  (cd "$home_dir" && setsid "$bin" serve --port "$PORT" --node-bin "$node_bin" >"$home_dir/.bloodroam/server.log" 2>&1 </dev/null &)
+  if command -v setsid >/dev/null 2>&1; then
+    (cd "$home_dir" && setsid "$bin" serve --port "$PORT" --node-bin "$node_bin" >"$home_dir/.bloodroam/server.log" 2>&1 </dev/null & echo $! >"$home_dir/.bloodroam/server.pid")
+  else
+    (cd "$home_dir" && nohup "$bin" serve --port "$PORT" --node-bin "$node_bin" >"$home_dir/.bloodroam/server.log" 2>&1 </dev/null & echo $! >"$home_dir/.bloodroam/server.pid")
+  fi
   i=0
   while [ "$i" -lt 80 ]; do
     if curl -sf "$URL/api/health" >/dev/null 2>&1; then
@@ -73,10 +84,10 @@ ensure_server() {
 
 open_url() {
   target="$1"
-  if command -v xdg-open >/dev/null 2>&1; then
-    nohup xdg-open "$target" >/dev/null 2>&1 &
-  elif command -v open >/dev/null 2>&1; then
+  if [ "$OS" = "Darwin" ] && command -v open >/dev/null 2>&1; then
     open "$target"
+  elif command -v xdg-open >/dev/null 2>&1; then
+    nohup xdg-open "$target" >/dev/null 2>&1 &
   else
     echo "Open in your browser: $target"
   fi
@@ -92,16 +103,31 @@ url_encode() {
 
 stop_server_in() {
   here="$1"
-  for proc in /proc/[0-9]*; do
-    exe=$(readlink "$proc/exe" 2>/dev/null) || continue
-    clean=${exe% (deleted)}
-    if [ "$clean" = "$here/target/ichor" ] || [ "$clean" = "$here/target/bloodroam" ]; then
-      pid=${proc#/proc/}
+  pidfile="$here/.bloodroam/server.pid"
+  if [ -f "$pidfile" ]; then
+    pid=$(cat "$pidfile" 2>/dev/null || true)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
       echo "Stopping Ichor server ($pid)..."
       kill "$pid" 2>/dev/null || true
-      while [ -d "$proc" ]; do sleep 0.2; done
+      i=0
+      while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 40 ]; do sleep 0.15; i=$((i + 1)); done
     fi
-  done
+    rm -f "$pidfile"
+  fi
+  if [ -d /proc ]; then
+    for proc in /proc/[0-9]*; do
+      exe=$(readlink "$proc/exe" 2>/dev/null) || continue
+      clean=${exe% (deleted)}
+      if [ "$clean" = "$here/target/ichor" ] || [ "$clean" = "$here/target/bloodroam" ]; then
+        pid=${proc#/proc/}
+        echo "Stopping Ichor server ($pid)..."
+        kill "$pid" 2>/dev/null || true
+        while [ -d "$proc" ]; do sleep 0.2; done
+      fi
+    done
+  elif command -v pkill >/dev/null 2>&1; then
+    pkill -f "$here/target/ichor serve" 2>/dev/null || true
+  fi
 }
 
 usage() {
@@ -109,7 +135,7 @@ usage() {
 ichor — local-first durable Pi coding harness
 
 Usage:
-  ichor [app]              Open the Ichor desktop app (falls back to browser)
+  ichor [app]              Open the Ichor desktop app (Linux) or browser (macOS)
   ichor web                Start Ichor if needed and open it in your browser
   ichor . | ichor <dir>    Open a new session rooted in <dir>
   ichor update             Pull latest changes, rebuild server & app, restart
@@ -139,7 +165,7 @@ case "$cmd" in
     exec "$home_dir/target/ichor" "$@"
     ;;
   app)
-    if [ -x "$BIN_DIR/ichor-app" ]; then
+    if [ "$OS" = "Linux" ] && [ -x "$BIN_DIR/ichor-app" ]; then
       nohup "$BIN_DIR/ichor-app" >/dev/null 2>&1 &
       exit 0
     fi
@@ -158,7 +184,8 @@ case "$cmd" in
     echo "Updating Ichor in $home_dir..."
     git pull --ff-only
     ./tools/update.sh
-    install -Dm755 tools/ichor "$BIN_DIR/ichor"
+    mkdir -p "$BIN_DIR"
+    install -m 755 tools/ichor "$BIN_DIR/ichor"
     echo "Ichor CLI updated at $BIN_DIR/ichor."
     ;;
   uninstall)
@@ -174,7 +201,7 @@ case "$cmd" in
     home_dir=""
     if home_dir=$(resolve_home 2>/dev/null); then
       stop_server_in "$home_dir"
-      if [ -x "$home_dir/app/uninstall.sh" ]; then
+      if [ "$OS" = "Linux" ] && [ -x "$home_dir/app/uninstall.sh" ]; then
         if [ "$all" -eq 1 ]; then
           "$home_dir/app/uninstall.sh" --purge
         else
