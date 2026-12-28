@@ -1032,9 +1032,9 @@ function drawHome() {
       });
     } }),
   ]);
-  const recent = sessions.filter((s) => !s.captain_id).slice(0, 6);
+  const recent = sessions.filter((s) => !s.captain_id && !s.archived).slice(0, 6);
   $("recent").replaceChildren(...(recent.length ? [el("h3", { textContent: "Continue" }), ...recent.map((s) => el("a", { href: `#/s/${s.id}` }, faceOf(s.id),
-    el("span", { textContent: titleOf(s) }), el("span", { className: "where-pill", textContent: folderName(s.cwd), title: s.cwd }), el("time", { dateTime: s.active_at, textContent: since(s.active_at) })))] : []));
+    el("span", { textContent: titleOf(s) }), el("span", { className: "where-pill", textContent: folderName(s.cwd), title: s.cwd }), el("time", { dateTime: s.active_at, textContent: shortAgo(s.active_at) })))] : []));
 }
 
 /** Interactive folder browser dialog for the owner. Resolves to the chosen path, or null. */
@@ -1142,6 +1142,7 @@ async function chooseFolder(start) {
 function drawHeader() {
   const s = view.kind === "chat" && meta(view.id);
   const app = view.kind === "app" && apps.find((p) => p.id === view.id);
+  document.body.classList.toggle("is-home", view.kind === "home");
   const title = s ? titleOf(s) : app ? app.title : view.kind === "home" ? "Home" : "";
   $("title").textContent = title;
   $("face").replaceChildren(...(s ? [faceOf(s.id)] : []));
