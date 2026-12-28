@@ -14,6 +14,8 @@ pub struct PiConfig {
     pub engine_path: str
     /// Where Pi Durable keeps each session's transcript and unfinished work.
     pub durable_dir: str
+    /// Where the engine keeps files as they were before each run, by session.
+    pub undo_dir: str
     /// Pi session files from before Pi Durable, read once to give old sessions their context.
     pub legacy_dir: str
     pub extension_path: str
@@ -54,6 +56,8 @@ pub struct AgentTurnRequest {
     pub role: str = ""
     /// What a helper is called.
     pub name: str = ""
+    /// What the agent may do without asking: `ask`, `edit` or `full`.
+    pub mode: str = "edit"
     /// The prompt goes into the run that is already going, so `run_id` only identifies the message.
     pub joins_run: bool = false
 }
@@ -101,6 +105,10 @@ pub struct PiEvent {
     /// Text and severity of `command_output`.
     pub message: str = ""
     pub level: str = ""
+    /// Of `undone` and `redone`: which undo, which message and when.
+    pub undo_id: i64 = 0
+    pub request_id: str = ""
+    pub at: str = ""
 }
 
 priv fn json_str(cur: std.json.Cursor, key: str) -> str {
@@ -143,6 +151,10 @@ pub fn parse_pi_event(line: str) -> PiEvent {
     } else if event.event_type == "agent_settled" {
         event.aborted = json_bool(cur, "aborted", false)
         event.error = json_str(cur, "error")
+    } else if event.event_type == "undone" || event.event_type == "redone" {
+        event.undo_id = (cur.opt_i64("undoId") catch { std.json.Bad { .. } => .None }) ?? 0
+        event.request_id = json_str(cur, "requestId")
+        event.at = json_str(cur, "at")
     } else if event.event_type == "command_output" {
         event.message = json_str(cur, "message")
         event.level = json_str(cur, "level")
@@ -272,6 +284,8 @@ priv fn spawn_agent(config: PiConfig, req: AgentTurnRequest) -> std.sys.IoChild 
         "--role"
         req.role.clone()
         "--name=${req.name}"
+        "--mode"
+        req.mode.clone()
         "--extension"
         config.extension_path.clone()
         "--context"
@@ -461,7 +475,7 @@ priv fn last_log_line(config: PiConfig, session_id: str) -> str needs { std.sys.
 }
 
 /// Runs the engine processes, driven by the HTTP reactor's `Ticker`.
-pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Fs, std.sys.Process, sql.Db, std.sys.Clock, http.SseHub } {
+pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, sql.Db, std.sys.Clock, http.SseHub } {
     let mu: std.sync.Mutex<PiPool> = std.sync.Mutex.new(PiPool {})
     defer close_pool(move mu)
 
@@ -523,6 +537,11 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Fs, std.sys.Proces
                 remove_proc(mut pool, i)
             }
         }
+        let kept = std.path.join(config.undo_dir, session_id)
+        std.sys.Fs.remove_tree(kept) catch {
+            // Only old copies of files; leaving them is wasted space, not a problem.
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("could not delete $kept")
+        }
         let suffixes: Vec<str> = [".sqlite", ".sqlite-wal", ".sqlite-shm", ".sqlite.lock", ".log"]
         for suffix in suffixes {
             let path = std.path.join(config.durable_dir, "$session_id$suffix")
@@ -568,6 +587,16 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Fs, std.sys.Proces
                 // Commit before showing: a browser never sees a step that a crash could lose.
                 if event.event_type == "message_end" && event.entry_id > 0 {
                     record_pi_message(p.session_id, event.entry_id, line) catch {
+                        err => publish_pi(p.workspace_id, p.session_id, std.json.encode(ServerNotice { message: err.format() }))
+                    }
+                }
+                if event.event_type == "undone" {
+                    hide_messages(p.session_id, event.request_id, event.undo_id, event.at) catch {
+                        err => publish_pi(p.workspace_id, p.session_id, std.json.encode(ServerNotice { message: err.format() }))
+                    }
+                }
+                if event.event_type == "redone" {
+                    show_messages(p.session_id, event.undo_id) catch {
                         err => publish_pi(p.workspace_id, p.session_id, std.json.encode(ServerNotice { message: err.format() }))
                     }
                 }

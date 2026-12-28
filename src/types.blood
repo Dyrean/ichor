@@ -114,6 +114,8 @@ pub struct Session {
     pub is_captain: i64
     /// How its latest run went: `running`, `completed`, `failed`, `aborted`, `interrupted`, or empty.
     pub run_status: str
+    /// What its agent may do without asking: `ask`, `edit` or `full`.
+    pub mode: str
 }
 
 /// A single durable message in a session. `author_kind` is `human`, `agent` (plain text), `error`, `output` (of a
@@ -127,6 +129,8 @@ pub struct Message {
     pub author_kind: str
     pub body: str
     pub created_at: str
+    /// The run a person's message started, which is what undoing it refers to. Empty for other messages.
+    pub run_id: str
 }
 
 /// A shared Chord-style typed JSON object (Kanban card, note, tracker item, etc.).
@@ -182,11 +186,17 @@ pub struct CreateSessionBody {
     pub title: str = ""
     pub cwd: str = ""
     pub captain: bool = false
+    pub mode: str = "edit"
 }
 
 @derive(Copy, std.Json, Eq, Show)
 pub struct SetCaptainBody {
     pub on: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SetModeBody {
+    pub mode: str
 }
 
 /// Sent by a Captain's `start_helper` tool.

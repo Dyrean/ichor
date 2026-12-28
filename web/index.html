@@ -55,6 +55,11 @@
           <select id="folder-pick" aria-label="Project folder" hidden></select>
           <select id="model" aria-label="Model" hidden></select>
           <select id="think" aria-label="Thinking level" hidden></select>
+          <select id="mode" aria-label="What Pi may do without asking" title="What Pi may do without asking" hidden>
+            <option value="ask">Ask first</option>
+            <option value="edit">Edit freely</option>
+            <option value="full">Full access</option>
+          </select>
           <button type="button" id="captain" class="quiet" aria-pressed="false" title="Let this session split work between up to 4 helpers" hidden>Captain</button>
           <button type="button" id="usage" class="quiet" title="Summarise older messages to free up context" hidden></button>
           <span class="grow"></span>
@@ -74,6 +79,7 @@
   <div id="changes" hidden>
     <div class="files-head"><span id="branch"></span><button id="changes-close" class="quiet">Close</button></div>
     <div id="change-list"></div>
+    <div id="notes" hidden><button type="button" id="notes-go"></button></div>
     <div id="bring" hidden><button type="button" id="bring-go" class="primary"></button></div>
     <form id="commit" hidden>
       <textarea id="commit-message" rows="2" aria-label="Commit message" placeholder="What changed?"></textarea>

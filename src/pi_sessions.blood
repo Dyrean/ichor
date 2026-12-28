@@ -208,6 +208,7 @@ pub fn pi_transcript(text: str, session_id: str, author: str) -> Vec<Message> {
             author_kind: "output"
             body: ""
             created_at: json_str(cur, "timestamp")
+            run_id: ""
         }
         if kind == "compaction" {
             row.body = "Pi summarised the messages above to free up context."

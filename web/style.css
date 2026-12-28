@@ -55,6 +55,30 @@ body.sizing{cursor:col-resize;user-select:none}
 .lines{counter-reset:n}
 .lines>span{display:block;counter-increment:n;min-height:1.55em}
 .lines>span::before{content:counter(n);display:inline-block;width:3.2em;margin-right:1.4em;text-align:right;color:var(--muted);opacity:.7;user-select:none}
+.you{position:relative}
+.you .undo{position:absolute;top:6px;right:6px;font-size:13px;opacity:0;background:var(--raise);padding:2px 9px}
+.you:hover .undo,.you .undo:focus-visible{opacity:1}
+@media (hover:none){.you .undo{opacity:1;position:static;margin-top:6px;display:block}}
+.permission{border:1px solid var(--accent);border-radius:10px;padding:13px 15px;margin:14px 0}
+.permission h3{display:flex;align-items:center;gap:10px;margin:0 0 8px;font-size:15px;font-weight:600}
+.permission h3 .face{width:26px;height:26px;border-radius:6px}
+.permission pre{margin:0 0 10px;background:var(--panel);border-radius:8px;padding:10px 12px;font:12.5px/1.5 var(--mono);max-height:300px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+.permission pre.diff{padding:8px 0;white-space:pre}
+.permission p{margin:0 0 10px;color:var(--muted);font-size:14px}
+.permission .acts{display:flex;flex-wrap:wrap;gap:8px}
+.permission input{flex:1 1 200px}
+dialog .files{max-height:220px;overflow:auto;margin:0 0 12px;padding:0;list-style:none;font:13px var(--mono)}
+dialog .files li{display:flex;justify-content:space-between;gap:12px;padding:3px 0}
+dialog .files i{font:13px system-ui,sans-serif;color:var(--accent);white-space:nowrap}
+dialog label.tick{display:flex;gap:9px;align-items:center;margin-bottom:10px}
+dialog label.tick input{width:auto;margin:0}
+.change pre .hl{cursor:pointer}
+.change pre .hl:hover{outline:1px solid var(--muted);outline-offset:-1px}
+.line-note{white-space:normal;font:14px/1.45 system-ui,sans-serif;background:var(--bg);border:1px solid var(--line);border-radius:8px;margin:6px 12px;padding:8px 10px;position:sticky;left:12px;width:min(340px,calc(100% - 24px))}
+.line-note textarea{width:100%;border:0;background:none;outline:0;resize:vertical;color:var(--fg);font:inherit}
+.line-note div{display:flex;justify-content:flex-end;gap:6px}
+.line-note button{font-size:13px}
+#notes{border-top:1px solid var(--line);padding:12px 14px;display:grid}
 #captain[aria-pressed=true]{color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent)}
 .link.helper{margin-left:20px;color:var(--muted)}
 .helper-card{margin:8px 0}
@@ -235,3 +259,12 @@ button.primary{background:var(--accent);color:var(--on-accent);border-color:tran
   .home-in h2{font-size:28px}
 }
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+.diff .line-note{width:min(340px,calc(100% - 24px));min-width:0;padding:8px 10px}
+.diff .line-note div{width:auto;min-width:0;padding:0}
+dialog input[type=checkbox]{accent-color:var(--accent)}
+@media (max-width:820px){
+  .bar{flex-wrap:wrap;row-gap:6px}
+  .bar select{flex:1 1 38%;max-width:none}
+  .bar .grow{flex:1 1 0}
+  #send{margin-left:auto}
+}

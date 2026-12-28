@@ -1,6 +1,6 @@
 // One Bloodroam session's agent, on Pi Durable. Speaks JSON lines: commands on stdin, records on stdout.
 //
-//   node main.mjs --session ID --dir DIR --cwd DIR --after ENTRY [--model PROVIDER/ID] [--context TEXT] [--legacy DIR] [--extension FILE] [--import FILE] [--role captain|helper --name NAME]
+//   node main.mjs --session ID --dir DIR --cwd DIR --after ENTRY [--model PROVIDER/ID] [--context TEXT] [--legacy DIR] [--extension FILE] [--import FILE] [--role captain|helper --name NAME] [--mode ask|edit|full]
 //
 // `--import` names a session file of Pi's terminal app to copy in before the first message; the file is only read.
 // Everything is committed to DIR/ID.sqlite before it is reported. `--after` is the newest transcript entry the server
@@ -22,10 +22,12 @@ import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { createCrew } from "./crew.mjs";
 import * as git from "./git.mjs";
 import { liveEvents, settledEvent } from "./live.mjs";
+import { createPermissions, MODES } from "./permissions.mjs";
 import { createPiHost } from "./pi-host.mjs";
+import { createUndo } from "./undo.mjs";
 
 const { values: args } = parseArgs({
-  options: { session: { type: "string" }, dir: { type: "string" }, cwd: { type: "string" }, after: { type: "string", default: "0" }, model: { type: "string" }, context: { type: "string", default: "" }, legacy: { type: "string" }, extension: { type: "string" }, import: { type: "string", default: "" }, role: { type: "string", default: "" }, name: { type: "string", default: "" } },
+  options: { session: { type: "string" }, dir: { type: "string" }, cwd: { type: "string" }, after: { type: "string", default: "0" }, model: { type: "string" }, context: { type: "string", default: "" }, legacy: { type: "string" }, extension: { type: "string" }, import: { type: "string", default: "" }, role: { type: "string", default: "" }, name: { type: "string", default: "" }, mode: { type: "string", default: "edit" } },
 });
 const emit = (record) => process.stdout.write(`${JSON.stringify(record)}\n`);
 
@@ -181,8 +183,88 @@ const host = await createPiHost({
 });
 piSettings = host.settings;
 
+// ---- Permissions ----
+
+const permissions = createPermissions({
+  cwd: args.cwd, mode: args.mode, readOnly: host.readOnly, emit,
+  remember: (rules) => root.submit({ type: "write", entry: { kind: "bloodroam.allowed", data: { rules } } }, context),
+  signal: (...a) => harness.signal(...a, context),
+});
+
+// ---- Undo: messages the model no longer sees, and files as they were around each run ----
+
+const undo = createUndo({ cwd: args.cwd, store: join(dirname(args.dir), "undo", args.session) });
+const left = new Set(); // entries taken back
+let lastUndo = null; // the newest undo or redo, while nothing was sent after it
+function trackUndo(entry) {
+  if (entry.kind === "bloodroam.undo") {
+    for (const e of entry.edits) left.add(e.target);
+    lastUndo = { type: "undone", undoId: entry.id, requestId: entry.data.requestId, at: entry.data.at, entry };
+  } else if (entry.kind === "bloodroam.redo") {
+    for (const e of entry.edits) left.delete(e.target);
+    lastUndo = { type: "redone", undoId: entry.data.undoId };
+  } else if (entry.kind === "pi.user") lastUndo = null;
+}
+const undoEvent = () => { const { entry, ...event } = lastUndo; return event; };
+const remembered = async () => undo.take().catch((err) => { console.error(`files not remembered: ${err.message}`); });
+const note = (kind, data) => root.submit({ type: "write", entry: { kind, data } }, context);
+
+const SAID = new Set(["pi.user", "pi.assistant", "pi.tool-result", "bloodroam.injected", "bloodroam.message"]);
+/** Everything from the message sent as `requestId` on: the entries to take back and the runs that made them. */
+async function since(requestId) {
+  if (live.run) throw new Error("Pi is still working. Stop it first.");
+  await settling;
+  const sent = await harness.commit((tx) => tx.submissionByRequest(root.id, requestId), context);
+  if (!sent?.entry) throw new Error("This message can't be undone.");
+  if (left.has(sent.entry)) throw new Error("This message was already undone.");
+  const runs = [];
+  const before = (await root.entries({ maxEntryId: sent.entry - 1 }, 5, undefined, context)).items.find((e) => e.kind === "bloodroam.before" || e.kind === "pi.user");
+  if (before?.kind === "bloodroam.before") runs.push({ before: before.data.tree });
+  const entries = [];
+  for await (const e of entriesAfter(sent.entry - 1)) {
+    if (e.kind === "pi.compaction" || e.kind === "pi.reset") throw new Error("The conversation was summarised after this message, so it can't be undone.");
+    if (e.kind === "bloodroam.before") runs.push({ before: e.data.tree });
+    if (e.kind === "bloodroam.after" && runs.length) runs.at(-1).after = e.data.tree;
+    if (SAID.has(e.kind) && !left.has(e.id)) entries.push(e);
+  }
+  return { entries, runs };
+}
+async function takeBack({ requestId, files }) {
+  const { entries, runs } = await since(requestId);
+  const plan = files && runs.length ? await undo.plan(runs) : undefined;
+  // Files first: if this is cut off, undoing again finishes the job.
+  if (plan) await undo.restore(plan.files);
+  const entry = await root.commit((tx) => tx.appendEntry(root.id, {
+    kind: "bloodroam.undo",
+    data: { requestId, at: new Date().toISOString(), ...(plan && { now: plan.now, paths: plan.files.map((f) => f.path) }) },
+    edits: entries.map((e) => ({ target: e.id, action: "omit" })),
+  }), context);
+  trackUndo(entry);
+  await findLastAnswer();
+  emit(undoEvent());
+}
+async function putBack() {
+  if (lastUndo?.type !== "undone") throw new Error("There is nothing to put back.");
+  if (live.run) throw new Error("Pi is still working. Stop it first.");
+  const { id: undoId, data, edits } = lastUndo.entry;
+  if (data.now) await undo.restore(data.paths.map((path) => ({ path, tree: data.now })));
+  const targets = new Set(edits.map((e) => e.target));
+  const again = [];
+  for await (const e of entriesAfter(edits[0].target - 1)) if (targets.has(e.id)) again.push({ target: e.id, action: "replace", messages: e.model ?? [] });
+  trackUndo(await root.commit((tx) => tx.appendEntry(root.id, { kind: "bloodroam.redo", data: { undoId }, edits: again }), context));
+  await findLastAnswer();
+  emit(undoEvent());
+}
+async function findLastAnswer() {
+  lastAnswer = undefined;
+  for (const e of (await root.entries({}, 100, undefined, context)).items) if (e.kind === "pi.assistant" && !left.has(e.id)) { lastAnswer = e.model[0]; return; }
+}
+let settling = Promise.resolve();
+
 for await (const entry of entriesAfter(0)) {
   host.replay(entry);
+  trackUndo(entry);
+  if (entry.kind === "bloodroam.allowed") permissions.allow(entry.data.rules);
   if (entry.id > reported) reportEntry(entry);
   else if (entry.kind === "pi.assistant") lastAnswer = entry.model[0];
   reported = Math.max(reported, entry.id);
@@ -209,7 +291,11 @@ if (isNew && args.legacy && existsSync(args.legacy)) {
     if (said) await root.submit({ type: "write", entry: { kind: "bloodroam.history", model: [{ role: "user", content: `Earlier in this conversation:\n\n${said.slice(-60_000)}`, timestamp: Date.now() }] } }, context);
   }
 }
+await findLastAnswer();
 await host.start(isNew ? "new" : "resume");
+// Last, so it judges what will really run, after extensions had their say.
+registry.install(permissions.extension());
+if (lastUndo) emit(undoEvent()); // the server may have stopped before it noted this
 
 // ---- Reporting: entries first, then live state, so a finished message never flickers ----
 
@@ -221,13 +307,16 @@ function toolDetail(callId) {
   return text.split("\n").find((l) => l.trim())?.trim().slice(0, 160) ?? "";
 }
 async function report(view) {
-  for await (const entry of entriesAfter(reported)) { reported = entry.id; host.replay(entry); reportEntry(entry); }
+  for await (const entry of entriesAfter(reported)) { reported = entry.id; host.replay(entry); reportEntry(entry); if (entry.kind === "pi.user") lastUndo = null; }
   const next = view.docs["pi.live"] ?? {};
   const before = live;
   live = next;
   for (const event of liveEvents(before, next)) emit(event.type === "tool_execution_start" ? { ...event, detail: toolDetail(event.toolCallId) } : event);
   if (next.run && !before.run) await host.emit({ type: "agent_start" });
   if (!next.run && before.run) {
+    permissions.clear();
+    settling = remembered().then((tree) => tree && note("bloodroam.after", { tree }));
+    await settling;
     const settled = settledEvent(next);
     await host.emit({ type: "agent_end", messages: lastAnswer ? [lastAnswer] : [] });
     await host.emit({ type: "agent_settled", aborted: settled.aborted });
@@ -266,7 +355,12 @@ async function prompt({ message, prefix = "", model: choice, thinking, requestId
   const busy = live.run !== undefined;
   const text = await host.prepare(message, busy);
   if (text === undefined) return { disposition: live.run ? "started" : "handled" };
-  if (!busy) await configure({ instructions: host.instructions() || null });
+  if (!busy) {
+    await configure({ instructions: host.instructions() || null });
+    await settling;
+    const tree = await remembered();
+    if (tree) await note("bloodroam.before", { tree });
+  }
   await root.submit({ type: "input", content: prefix + text, whenBusy: "steer", requestId }, context);
   return { disposition: busy ? "queued" : "started" };
 }
@@ -275,7 +369,20 @@ const commands = {
   prompt,
   abort: () => root.abort(context).then(() => undefined),
   compact: ({ customInstructions }) => compact(customInstructions),
-  get_state: () => ({ model: model(), thinkingLevel: agent.thinkingLevel, questions: [...questions.values()].map((q) => q.request) }),
+  get_state: () => ({ model: model(), thinkingLevel: agent.thinkingLevel, questions: [...questions.values()].map((q) => q.request), permissions: permissions.requests(), canRedo: lastUndo?.type === "undone" }),
+  answer_permission: (answer) => permissions.answer(answer),
+  set_mode({ mode }) {
+    if (!MODES.includes(mode)) throw new Error(`Unknown mode: ${mode}`);
+    permissions.setMode(mode);
+    registry.install(permissions.extension()); // wakes calls that wait, so the new mode decides about them
+  },
+  async undo_preview({ requestId }) {
+    const { runs } = await since(requestId);
+    const known = runs.length > 0 && (await undo.available());
+    return { known, files: known ? (await undo.plan(runs)).files.map(({ path, edited }) => ({ path, edited })) : [] };
+  },
+  undo: takeBack,
+  redo: putBack,
   set_captain({ on }) { on ? registry.install(crew.extension) : registry.uninstall(crew.extension); },
   crew_bring_in: async ({ helper }) => ({ files: (await crew.bring(helper)).files }),
   git_changes: () => git.changes(args.cwd),

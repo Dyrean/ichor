@@ -234,6 +234,56 @@ test "only a helper's own folder counts as its copy" {
     }
 }
 
+test "undone messages are hidden until they are put back" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
+        init_schema()?
+        let owner = bootstrap_default("owner-tok")?
+        let _ = post_message(owner, "sess_welcome", "first")?
+        let .Some(one) = start_durable_turn(owner, "sess_welcome", "first")? else {
+            assert false
+            return
+        }
+        link_run(one)?
+        let _ = post_message(owner, "sess_welcome", "second")?
+        let .Some(two) = start_durable_turn(owner, "sess_welcome", "second")? else {
+            assert false
+            return
+        }
+        link_run(two)?
+        let all = list_messages("sess_welcome")?
+        assert all.len() == 2
+        assert all[1].run_id == two.id
+
+        hide_messages("sess_welcome", two.id, 40, "9999-01-01T00:00:00Z")?
+        assert list_messages("sess_welcome")?.len() == 1
+        assert list_runs(owner.workspace_id)?.len() == 1
+        let _ = post_message(owner, "sess_welcome", "third")?
+        hide_messages("sess_welcome", two.id, 40, "2000-01-01T00:00:00Z")?
+        assert list_messages("sess_welcome")?.len() == 2
+        show_messages("sess_welcome", 40)?
+        assert list_messages("sess_welcome")?.len() == 3
+    }
+}
+
+test "a permission mode reaches helpers, and unknown ones are refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
+        init_schema()?
+        let owner = bootstrap_default("owner-tok")?
+        assert get_session(owner, "sess_welcome")?.mode == "edit"
+        set_captain(owner, "sess_welcome", true)?
+        set_mode(owner, "sess_welcome", "ask")?
+        start_helper(owner, "sess_welcome", StartHelperBody { id: "sess_welcome_h1", name: "A", task: "t", cwd: "." })?
+        assert get_session(owner, "sess_welcome_h1")?.mode == "ask"
+        set_mode(owner, "sess_welcome", "full")?
+        assert get_session(owner, "sess_welcome_h1")?.mode == "full"
+        let refused = match try set_mode(owner, "sess_welcome", "yolo") {
+            .Err(RoamError.BadRequest { .. }) => true
+            _ => false
+        }
+        assert refused
+    }
+}
+
 test "take_lines keeps a partial record for the next read" {
     let buf = std.bytes.Bytes.new()
     buf.push_bytes(std.bytes.of_str("{\"a\":1}\r\n\n{\"b\":2}\n{\"c\""))
@@ -328,6 +378,6 @@ test "RoamExchange routes compile with SSE and RPC endpoints" {
         let b = http.RouterBuilder.new()
         http.Exchange.routes(mut b)?
         let router = b.compile()?
-        assert router.len() == 31
+        assert router.len() == 32
     }
 }

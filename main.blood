@@ -26,7 +26,7 @@ pub fn main() -> u8 {
                 return write_out_line(usage_text())
             }
             if cmd == "version" || cmd == "--version" || cmd == "-V" {
-                return write_out_line("bloodroam 0.6.0\n")
+                return write_out_line("bloodroam 0.7.0\n")
             }
         }
 
@@ -90,6 +90,7 @@ pub fn main() -> u8 {
             node_bin
             engine_path: std.path.join(home, "engine/main.mjs")
             durable_dir: std.path.join(home, ".bloodroam/durable")
+            undo_dir: std.path.join(home, ".bloodroam/undo")
             legacy_dir: std.path.join(home, ".bloodroam/pi-sessions")
             extension_path: std.path.join(home, "extensions/bloodroam-control.ts")
             server_url: "http://127.0.0.1:$port"
@@ -126,7 +127,7 @@ pub fn main() -> u8 {
                 }
                 // Reports that were due when the server stopped.
                 send_reports()
-                let banner = "bloodroam v0.6 listening on http://127.0.0.1:$port/?token=${owner.token}\nresumed runs: $resumed\n"
+                let banner = "bloodroam v0.7 listening on http://127.0.0.1:$port/?token=${owner.token}\nresumed runs: $resumed\n"
                 let _ = write_out_line(banner)
                 http.serve_exchange(port, http.ServeOptions { tick_ms: .Some(20) }) catch {
                     std.sys.IoError { .. } => {

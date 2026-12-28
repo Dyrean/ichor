@@ -122,6 +122,19 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
     CREATE TABLE IF NOT EXISTS crew_reports (
         run_id TEXT PRIMARY KEY
     );
+    CREATE TABLE IF NOT EXISTS session_modes (
+        session_id TEXT PRIMARY KEY,
+        mode TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS run_messages (
+        message_id INTEGER PRIMARY KEY,
+        run_id TEXT NOT NULL UNIQUE
+    );
+    CREATE TABLE IF NOT EXISTS undone_messages (
+        message_id INTEGER PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        undo_id INTEGER NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS runs_by_session ON agent_runs(session_id, created_at);
     CREATE INDEX IF NOT EXISTS messages_by_session ON messages(session_id, id);
     """
@@ -266,11 +279,12 @@ pub fn list_sessions(actor: Participant) -> Vec<Session> needs { sql.Db } fails 
                COALESCE((SELECT m.created_at FROM messages m WHERE m.session_id = s.id ORDER BY m.id DESC LIMIT 1), s.created_at) AS active_at,
                '' AS source, 0 AS folder_gone, COALESCE(c.captain_id, '') AS captain_id,
                EXISTS (SELECT 1 FROM captains k WHERE k.session_id = s.id) AS is_captain,
-               COALESCE((SELECT r.status FROM agent_runs r WHERE r.session_id = s.id ORDER BY r.created_at DESC LIMIT 1), '') AS run_status
+               COALESCE((SELECT r.status FROM agent_runs r WHERE r.session_id = s.id ORDER BY r.created_at DESC LIMIT 1), '') AS run_status,
+               COALESCE((SELECT p.mode FROM session_modes p WHERE p.session_id = s.id), 'edit') AS mode
         FROM sessions s LEFT JOIN session_dirs d ON d.session_id = s.id LEFT JOIN crew c ON c.session_id = s.id
         WHERE s.workspace_id = ?
         UNION ALL
-        SELECT i.id, ?, i.title, 'Pi', i.created_at, i.cwd, i.active_at, 'pi', 0, '', 0, ''
+        SELECT i.id, ?, i.title, 'Pi', i.created_at, i.cwd, i.active_at, 'pi', 0, '', 0, '', 'edit'
         FROM pi_index i
         WHERE ? = 1 AND i.id <> '' AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = i.id)
         ORDER BY active_at DESC
@@ -327,6 +341,7 @@ pub fn create_session(actor: Participant, title: str, cwd: str = "") -> Session 
         captain_id: ""
         is_captain: 0
         run_status: ""
+        mode: "edit"
     }
 }
 
@@ -341,6 +356,9 @@ pub fn delete_session(actor: Participant, session_id: str) needs { sql.Db, std.s
     }
     PiRpc.forget(session_id)
     disband(actor, session_id)?
+    let _ = sql.exec("DELETE FROM run_messages WHERE message_id IN (SELECT id FROM messages WHERE session_id = ?)", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    let _ = sql.exec("DELETE FROM undone_messages WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    let _ = sql.exec("DELETE FROM session_modes WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     let _ = sql.exec("DELETE FROM messages WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     let _ = sql.exec("DELETE FROM agent_runs WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     let _ = sql.exec("DELETE FROM session_entries WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
@@ -389,6 +407,35 @@ priv fn insert_entry(session_id: str, entry_id: i64, record: str, now: str) need
     )?
 }
 
+/// Notes which message started a run: the session's newest one from a person.
+pub fn link_run(run: AgentRun) needs { sql.Db } fails { RoamError } {
+    let _ = sql.exec(
+        "INSERT OR IGNORE INTO run_messages(message_id, run_id) SELECT MAX(id), ? FROM messages WHERE session_id = ? AND author_kind = 'human' HAVING MAX(id) IS NOT NULL",
+        [sql.text(run.id), sql.text(run.session_id)],
+    ) catch { err => fail map_sql_err(err) }
+}
+
+/// Hides an undone message and everything after it. `at` is when it was undone, so hearing about it
+/// again after a restart can't hide anything newer.
+pub fn hide_messages(session_id: str, run_id: str, undo_id: i64, at: str) needs { sql.Db } fails { RoamError } {
+    let _ = sql.exec(
+        """
+        INSERT OR IGNORE INTO undone_messages(message_id, session_id, undo_id)
+        SELECT m.id, m.session_id, ? FROM messages m
+        WHERE m.session_id = ? AND m.created_at <= ? AND m.id >= (SELECT r.message_id FROM run_messages r WHERE r.run_id = ?)
+        """,
+        [sql.int(undo_id), sql.text(session_id), sql.text(at), sql.text(run_id)],
+    ) catch { err => fail map_sql_err(err) }
+}
+
+/// Shows again what an undo hid.
+pub fn show_messages(session_id: str, undo_id: i64) needs { sql.Db } fails { RoamError } {
+    let _ = sql.exec(
+        "DELETE FROM undone_messages WHERE session_id = ? AND undo_id = ?",
+        [sql.text(session_id), sql.int(undo_id)],
+    ) catch { err => fail map_sql_err(err) }
+}
+
 /// Stores what a slash command printed, as part of the conversation.
 pub fn record_command_output(session_id: str, text: str, level: str) needs { sql.Db, std.sys.Clock } fails { RoamError } {
     let kind = if level == "error" { "error" } else { "output" }
@@ -401,7 +448,12 @@ pub fn record_command_output(session_id: str, text: str, level: str) needs { sql
 /// Lists a session's messages after `after_id`, oldest first.
 pub fn list_messages(session_id: str, after_id: i64 = 0) -> Vec<Message> needs { sql.Db } fails { RoamError } {
     sql.query_as<Message>(
-        "SELECT id, session_id, author, author_kind, body, created_at FROM messages WHERE session_id = ? AND id > ? ORDER BY id ASC",
+        """
+        SELECT m.id, m.session_id, m.author, m.author_kind, m.body, m.created_at, COALESCE(r.run_id, '') AS run_id
+        FROM messages m LEFT JOIN run_messages r ON r.message_id = m.id
+        WHERE m.session_id = ? AND m.id > ? AND NOT EXISTS (SELECT 1 FROM undone_messages u WHERE u.message_id = m.id)
+        ORDER BY m.id ASC
+        """,
         [sql.text(session_id), sql.int(after_id)],
     ) catch { err => fail map_sql_err(err) }
 }
@@ -689,7 +741,7 @@ priv fn workspace_owner(workspace_id: str) -> Participant needs { sql.Db } fails
 /// Lists recent durable agent runs in a workspace.
 pub fn list_runs(workspace_id: str) -> Vec<AgentRun> needs { sql.Db } fails { RoamError } {
     sql.query_as<AgentRun>(
-        "SELECT id, session_id, workspace_id, actor_name, prompt, status, tools_json, error, created_at, finished_at FROM agent_runs WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 30",
+        "SELECT id, session_id, workspace_id, actor_name, prompt, status, tools_json, error, created_at, finished_at FROM agent_runs WHERE workspace_id = ? AND id NOT IN (SELECT r.run_id FROM run_messages r JOIN undone_messages u ON u.message_id = r.message_id) ORDER BY created_at DESC LIMIT 30",
         [sql.text(workspace_id)],
     ) catch { err => fail map_sql_err(err) }
 }
@@ -728,6 +780,7 @@ pub fn turn_request(actor: Participant, session_id: str) -> AgentTurnRequest nee
         import_path: pi_source(session)?
         role: crew_role(session)
         name: session.title.clone()
+        mode: session.mode.clone()
     }
 }
 

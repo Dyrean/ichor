@@ -34,9 +34,17 @@ Open the link it prints. The link contains your sign-in token.
 - **Faces.** Every session has its own pixel blood drop, so you can tell them apart. It sleeps when
   idle, looks around while it works, hops when it needs you and has crossed-out eyes when a run
   failed. *Working now* in the sidebar lists what is running and what waits for you.
+- **Permissions.** Each session is in one of three modes, and helpers follow their Captain's:
+  *Ask first* asks before every change and command that does more than look; *Edit freely* (the
+  default) lets Pi edit files in the session's folder and run everyday commands such as tests, and
+  asks about the rest; *Full access* never asks. A request waits for you as long as it takes, also
+  across a restart.
+- **Undo.** Take back a message and everything after it. Files Pi changed go back too, in a git
+  repository, and you are told which of them you edited since. Put it all back until you send
+  something new.
 - **Changes.** In a git repository you can read what changed next to the chat and commit it. Files
   Pi edited in that session are chosen for you; anything else in the folder is left alone unless you
-  tick it. Your git hooks run as usual.
+  tick it. Click a line to leave a note, and send all your notes to Pi together. Your git hooks run as usual.
 - **Captain.** Turn on *Captain* for a session and it can split work between up to 4 helpers. Each
   helper is a session of its own that you can open, steer or stop. Helpers work in their own copy of
   the project, made from everything in it right now, so they can't overwrite each other or you. The
@@ -50,6 +58,10 @@ Open the link it prints. The link contains your sign-in token.
 
 ## Security
 
+- Permission modes guard against accidents. They are not a sandbox: a test or build that Pi may run
+  can do anything you can. `engine/permissions.mjs` lists what counts as harmless.
+- Undo covers files in the repository, not what commands did elsewhere: commits, databases, ignored
+  files and new files over 2 MB stay as they are.
 - Anyone who can use Pi can run commands on this computer as you. Give those links only to people
   you trust that much. People who can only watch still see everything in the conversations.
 - The server listens on `127.0.0.1` only. To reach it from other devices, put a private tunnel such
@@ -75,6 +87,7 @@ copy. A ref under `refs/bloodroam/` in your repository remembers where each one 
 | `main.blood` | Command line and wiring |
 | `src/server.blood` | HTTP routes and the event stream |
 | `src/agent.blood` | The engine processes |
+| `engine/permissions.mjs`, `engine/undo.mjs` | What Pi must ask about, and taking back what it did |
 | `engine/` | The agent: Pi Durable, plus your Pi extensions, MCP servers and skills |
 | `src/store.blood` | SQLite: sessions, messages, runs, invites, shared objects, apps |
 | `src/crew.blood` | Captains, helpers and their reports |

@@ -96,7 +96,7 @@ const store = new Map(); // session id -> what this browser knows about it
 
 function session(id) {
   if (!store.has(id)) {
-    store.set(id, { items: [], lastId: 0, results: new Map(), tools: new Map(), partial: null, syncing: null, draft: "", files: null, changes: null, picked: new Map(), question: null, asked: new Set(), doing: "", since: 0, pi: null, status: "", run: null });
+    store.set(id, { items: [], lastId: 0, results: new Map(), tools: new Map(), partial: null, syncing: null, draft: "", files: null, changes: null, picked: new Map(), question: null, asked: new Set(), permissions: new Map(), canRedo: false, notes: null, doing: "", since: 0, pi: null, status: "", run: null });
   }
   return store.get(id);
 }
@@ -105,7 +105,7 @@ const meta = (id) => sessions.find((s) => s.id === id);
 /** How a session is doing, as its face shows it. */
 function mood(id) {
   const s = store.get(id);
-  if (s?.question) return "asking";
+  if (s?.question || s?.permissions.size) return "asking";
   if (busy.has(id)) return "working";
   if (["failed", "interrupted"].includes(meta(id)?.run_status)) return "failed";
   return view.kind === "chat" && view.id === id ? "awake" : "asleep";
@@ -117,6 +117,13 @@ const folderName = (cwd) => (cwd ? cwd.split("/").filter(Boolean).pop() ?? "/" :
 const helpersOf = (id) => sessions.filter((s) => s.captain_id === id);
 const workingHelpers = (id) => helpersOf(id).filter((h) => busy.has(h.id));
 const ownCopy = (id) => /\/\.bloodroam\/worktrees\/[^/]+/.test(meta(id)?.cwd ?? "");
+/** What a session wants from a person, in a few words, or "". */
+function needs(id) {
+  const s = store.get(id);
+  if (s?.question) return s.question.title ?? "a question";
+  const p = s?.permissions.values().next().value;
+  return p ? `may it ${{ bash: `run ${(p.args.command ?? "").replace(/^export GIT_EDITOR.*\n/, "").split("\n")[0]}`, edit: `edit ${p.args.path}`, write: `write ${p.args.path}` }[p.tool] ?? `use ${p.tool.replace(/^mcp__/, "").replace(/_+/g, " ")}`}?` : "";
+}
 const inPi = (id) => meta(id)?.source === "pi";
 const readOnly = (id) => !canWrite() || Boolean(meta(id)?.folder_gone);
 const expanded = new Set();
@@ -134,6 +141,13 @@ async function loadApps() {
   if (view.kind === "app") openApp();
 }
 
+/** Forgets the messages this browser has, for when some went away or came back. */
+function reread(id) {
+  const s = session(id);
+  Object.assign(s, { items: [], lastId: 0 });
+  s.results.clear();
+  if (view.id === id) shown = null;
+}
 // Every message is committed by the server before it announces it, so new rows are always fetched
 // rather than rebuilt from the stream. Overlapping calls share one follow-up fetch.
 function sync(id) {
@@ -197,8 +211,16 @@ async function loadPi(id) {
   s.pi = { model: state.model, level: state.thinkingLevel, ...s.choice, models: models.models, commands: commands.commands, context: stats.contextUsage, cost: stats.cost };
   s.pi.levels = levelsOf(s.pi);
   drawBar();
+  takeState(id, state);
   for (const q of state.questions) askUser(id, q).catch((err) => toast(err.message));
   await loadChanges(id);
+}
+function takeState(id, state) {
+  const s = session(id);
+  s.permissions = new Map(state.permissions.map((p) => [p.id, p]));
+  s.canRedo = state.canRedo;
+  drawSide();
+  draw(id);
 }
 const levelsOf = ({ models, model }) => models.find((m) => m.provider === model?.provider && m.id === model?.id)?.levels ?? [];
 
@@ -212,6 +234,8 @@ function connect() {
     for (const id of JSON.parse(e.data).busy) busy.add(id);
     for (const s of store.values()) { s.partial = null; s.tools.clear(); }
     if (busy.size) for (const r of await api("/api/runs")) if (r.status === "running") session(r.session_id).since = Date.parse(r.created_at);
+    // Requests made while this browser was away.
+    if (canWrite()) for (const id of busy) if (view.id !== id) pi(id, "get_state").then((state) => { takeState(id, state); for (const q of state.questions) askUser(id, q); }).catch(() => {});
     await Promise.all([loadSessions(), loadApps()]);
     if (view.kind === "chat") {
       const id = view.id;
@@ -254,12 +278,28 @@ async function onPi(id, ev) {
     case "command_output":
       if (view.kind === "chat" && view.id === id) await sync(id);
       return;
+    case "permission_request":
+      s.permissions.set(ev.request.id, ev.request);
+      drawSide(); drawHeader();
+      break;
+    case "permission_done":
+      s.permissions.delete(ev.id);
+      drawSide(); drawHeader();
+      break;
+    case "undone":
+    case "redone":
+      s.canRedo = ev.type === "undone";
+      s.run = null;
+      reread(id);
+      if (view.kind === "chat" && view.id === id) await Promise.all([sync(id), loadRun(id)]);
+      return;
     case "agent_changed":
       // Also covers a choice made in another browser, or sent along with a new session's first message.
       s.choice = { model: ev.model, level: ev.thinkingLevel };
       if (s.pi) { Object.assign(s.pi, s.choice); s.pi.levels = levelsOf(s.pi); drawBar(); }
       return;
     case "agent_start":
+      s.canRedo = false;
       if (!busy.has(id)) { s.since = Date.now(); s.doing = ""; }
       busy.add(id); s.status = ""; s.run = null;
       drawSide();
@@ -315,7 +355,7 @@ async function settled(id, exited) {
   const s = session(id);
   busy.delete(id);
   drawWorking();
-  s.partial = null; s.status = ""; s.files = null; s.question = null; s.doing = "";
+  s.partial = null; s.status = ""; s.files = null; s.question = null; s.doing = ""; s.permissions.clear();
   s.tools.clear();
   if (view.kind === "chat" && view.id === id) await Promise.all([sync(id), loadRun(id)]);
   await Promise.all([loadSessions(), loadApps()]);
@@ -448,13 +488,54 @@ function fold(list, live) {
   return out;
 }
 
+/** A tool call that waits for a person: what exactly, why it asks, and the answers. */
+function permissionPart(id, p, who) {
+  const a = p.args;
+  const what = { bash: "run this command", edit: `change ${a.path}`, write: `write ${a.path}` }[p.tool] ?? `use ${p.tool.replace(/^mcp__/, "").replace(/_+/g, " ")}`;
+  const edits = p.tool === "edit" ? (a.edits ?? [{ oldText: a.oldText ?? "", newText: a.newText ?? "" }]) : [];
+  const shown = p.tool === "bash" ? `<pre>${codeHtml(a.command.replace(/^export GIT_EDITOR=.*\n/, ""), { lang: "bash" })}</pre>`
+    : p.tool === "write" ? `<pre>${codeHtml(a.content ?? "", { path: a.path })}</pre>`
+    : p.tool === "edit" ? `<pre class="diff">${edits.map((e) => diffLines([...e.oldText.split("\n").map((l) => `-${l}`), ...e.newText.split("\n").map((l) => `+${l}`)], a.path)).join("")}</pre>`
+    : `<pre>${codeHtml(JSON.stringify(a, null, 2), { lang: "json" })}</pre>`;
+  const always = p.rules?.map((r) => r.replace(/^tool mcp__/, "").replace(/^tool /, "").replace(/__/g, " ")).join(" and ");
+  const acts = canWrite() ? `<div class="acts" data-permission="${p.id}" data-session="${id}"><button class="primary" data-answer="yes">Allow</button>${always ? `<button data-answer="always">Always allow ${esc(always)} here</button>` : ""}<button data-answer="no">Don't allow</button><input placeholder="Or say what to do instead" aria-label="What to do instead"></div>` : "";
+  return { key: `permission.${id}.${p.id}`, cls: "permission", html: `<h3>${face(id, "asking")}<span>${esc(who ?? "Pi")} wants to ${esc(what)}</span></h3>${shown}<p>It asks because this ${esc(p.why)}.</p>${acts}` };
+}
+async function answerPermission(box, answer) {
+  const input = box.querySelector("input");
+  for (const b of box.querySelectorAll("button")) b.disabled = true;
+  try {
+    await pi(box.dataset.session, "answer_permission", { id: Number(box.dataset.permission), allow: answer !== "no", always: answer === "always", message: answer === "no" ? input.value : "" });
+  } catch (err) { for (const b of box.querySelectorAll("button")) b.disabled = false; throw err; }
+}
+async function undoMessage(rowId) {
+  const id = view.id;
+  const { row: message } = session(id).items.find((i) => i.row.id === rowId);
+  if (!session(id).pi) await loadPi(id);
+  const { known, files } = await pi(id, "undo_preview", { requestId: message.run_id });
+  const answer = await dialog((form) => {
+    form.append(el("h3", { textContent: "Undo this message?" }), el("p", { textContent: "It and everything after it leave the conversation, and your text goes back into the message box. You can put it all back until you send something new." }));
+    if (files.length) {
+      const some = files.filter((f) => f.edited).length;
+      form.append(el("label", { className: "tick" }, el("input", { type: "checkbox", name: "files", checked: true }), `Also put back ${files.length} ${files.length === 1 ? "file" : "files"} Pi changed`),
+        el("ul", { className: "files" }, ...files.map((f) => el("li", {}, f.path, ...(f.edited ? [el("i", { textContent: "changed again since" })] : [])))));
+      if (some) form.append(el("p", { textContent: "Files marked “changed again since” lose those later changes too." }));
+    } else form.append(el("p", { textContent: known ? "Pi changed no files that still need putting back." : "Files stay as they are: this folder has no git repository, or the message is from before Bloodroam could undo files." }));
+    form.append(row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Undo" })));
+  });
+  if (!answer) return;
+  await pi(id, "undo", { requestId: message.run_id, files: answer.form.elements.files?.checked ?? false }, 60000);
+  if (view.id === id && !input.value.trim()) { input.value = message.body; fit(); drawBar(); input.focus(); }
+  await loadChanges(id);
+}
+
 const ENDED = { completed: "Done", aborted: "Stopped", failed: "Failed", interrupted: "Failed" };
 function helperCard(id, name) {
   const h = meta(id);
   if (!h) return `<a><span></span><b>${esc(name)}</b><small>This helper was deleted.</small></a>`;
   const s = store.get(id);
-  const now = s?.question ? "Needs you" : busy.has(id) ? s?.doing || "Thinking" : "";
-  return `<a href="#/s/${id}">${face(id, mood(id))}<b>${esc(titleOf(h))}</b><i class="${["failed", "interrupted"].includes(h.run_status) || s?.question ? "bad" : ""}">${now ? "Working" : ENDED[h.run_status] ?? ""}</i><small>${esc(now || (ownCopy(id) ? "In its own copy of the project" : "Only looking"))}</small></a>`;
+  const now = needs(id) ? `Needs you: ${needs(id)}` : busy.has(id) ? s?.doing || "Thinking" : "";
+  return `<a href="#/s/${id}">${face(id, mood(id))}<b>${esc(titleOf(h))}</b><i class="${["failed", "interrupted"].includes(h.run_status) || needs(id) ? "bad" : ""}">${needs(id) ? "Waiting" : now ? "Working" : ENDED[h.run_status] ?? ""}</i><small>${esc(now || (ownCopy(id) ? "In its own copy of the project" : "Only looking"))}</small></a>`;
 }
 function reportPart(key, row) {
   const r = JSON.parse(row.body);
@@ -511,7 +592,7 @@ function parts(id) {
     } else if (row.author_kind === "output") {
       out.push({ key, cls: "output", html: commandOutput(row.body) });
     } else if (row.author_kind === "human") {
-      out.push({ key, cls: "you", html: `${people.size > 1 || row.author === "Captain" ? `<div class="who">${esc(row.author)}</div>` : ""}${esc(row.body)}` });
+      out.push({ key, cls: "you", html: `${people.size > 1 || row.author === "Captain" ? `<div class="who">${esc(row.author)}</div>` : ""}${esc(row.body)}${row.run_id && !live && canWrite() ? `<button class="undo" data-undo="${row.id}">Undo</button>` : ""}` });
     } else if (row.author_kind === "report") {
       out.push(reportPart(key, row));
     } else if (row.author_kind === "error") out.push({ key, cls: "note err", html: esc(row.body) });
@@ -520,6 +601,9 @@ function parts(id) {
   if (s.partial) blocks(s.partial, `p${s.lastId}`, true);
   if (s.status) out.push({ key: "status", cls: "working", html: `${face(id, "working")}<span>${esc(s.status)}</span>` });
   else if (live && !s.tools.size && !s.partial?.some(Boolean)) out.push({ key: "working", cls: "working", html: `${face(id, "working")}<span>Working…</span>` });
+  for (const p of s.permissions.values()) out.push(permissionPart(id, p));
+  for (const h of helpersOf(id)) for (const p of store.get(h.id)?.permissions.values() ?? []) out.push(permissionPart(h.id, p, titleOf(h)));
+  if (s.canRedo && !live) out.push({ key: "redo", cls: "note", html: `<span>You undid your message and what followed.</span>${canWrite() ? "<button data-redo>Put it back</button>" : ""}` });
   const helping = live ? [] : workingHelpers(id);
   if (helping.length) out.push({ key: "helping", cls: "working", html: `${face(id, "awake")}<span>Waiting for ${esc(helping.map((h) => titleOf(h)).join(", "))}</span>` });
   if (!live && s.run && ["interrupted", "failed", "aborted"].includes(s.run.status)) {
@@ -585,6 +669,10 @@ $("scroll").onscroll = () => {
   stick = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
   $("jump").hidden = stick;
 };
+$("log").addEventListener("keydown", (e) => {
+  const box = e.key === "Enter" && e.target.closest?.("[data-permission]");
+  if (box && e.target.matches("input") && e.target.value.trim()) { e.preventDefault(); guard(answerPermission)(box, "no"); }
+});
 $("jump").onclick = () => { stick = true; $("jump").hidden = true; $("scroll").scrollTop = $("scroll").scrollHeight; };
 $("log").onclick = guard(async (e) => {
   const copy = e.target.closest("[data-copy]");
@@ -595,6 +683,11 @@ $("log").onclick = guard(async (e) => {
   }
   const run = e.target.closest("[data-run]");
   if (run) { run.disabled = true; stick = true; await api(`/api/sessions/${view.id}/messages`, { method: "POST", body: { body: run.dataset.run } }); await sync(view.id); }
+  const answer = e.target.closest("[data-answer]");
+  if (answer) await answerPermission(answer.closest("[data-permission]"), answer.dataset.answer);
+  const undo = e.target.closest("[data-undo]");
+  if (undo) await undoMessage(Number(undo.dataset.undo));
+  if (e.target.closest("[data-redo]")) { const id = view.id; if (!session(id).pi) await loadPi(id); await pi(id, "redo", {}, 60000); await loadChanges(id); }
   const retry = e.target.closest("[data-retry]");
   if (retry) { retry.disabled = true; await api(`/api/runs/${retry.dataset.retry}/retry`, { method: "POST" }); }
 });
@@ -608,12 +701,12 @@ function link(href, label, current, icon) {
 }
 /** Sessions with work going on, wherever they are in the list below. */
 function drawWorking() {
-  const ids = sessions.map((s) => s.id).filter((id) => busy.has(id) || store.get(id)?.question);
+  const ids = sessions.map((s) => s.id).filter((id) => busy.has(id) || needs(id));
   $("working").replaceChildren(...(ids.length ? [el("div", { className: "group", textContent: "Working now" })] : []), ...ids.map((id) => {
     const s = session(id);
     const minutes = s.since ? Math.floor((Date.now() - s.since) / 60000) : 0;
     return el("a", { className: "now", href: `#/s/${id}` }, faceOf(id), el("span", { textContent: titleOf(meta(id)) }), el("time", { textContent: minutes ? `${minutes}m` : "" }),
-      el("small", { className: s.question ? "need" : "", textContent: s.question ? `Needs you: ${s.question.title ?? "a question"}` : s.doing || "Thinking" }));
+      el("small", { className: needs(id) ? "need" : "", textContent: needs(id) ? `Needs you: ${needs(id)}` : s.doing || "Thinking" }));
   }));
 }
 setInterval(() => { if (busy.size) drawWorking(); }, 30000);
@@ -697,6 +790,8 @@ function drawBar() {
   const working = s && busy.has(view.id);
   $("stop").hidden = !working && !(s && workingHelpers(view.id).length);
   const m = s && meta(view.id);
+  $("mode").hidden = !canWrite() || Boolean(s && (!m || readOnly(view.id) || inPi(view.id)));
+  $("mode").value = s ? m?.mode ?? "edit" : newMode;
   $("captain").hidden = !canWrite() || Boolean(s && (!m || m.captain_id || readOnly(view.id) || inPi(view.id)));
   $("captain").setAttribute("aria-pressed", s ? m?.is_captain === 1 : newCaptain);
   $("send").textContent = working ? "Steer" : "Send";
@@ -718,6 +813,12 @@ function drawBar() {
   $("usage").hidden = pct == null;
 }
 let newCaptain = false;
+let newMode = localStorage.getItem("bloodroam_mode") ?? "edit";
+$("mode").onchange = guard(async (e) => {
+  const mode = e.target.value;
+  if (view.kind === "home") { newMode = mode; localStorage.setItem("bloodroam_mode", mode); return; }
+  try { await api(`/api/sessions/${view.id}/mode`, { method: "POST", body: { mode } }); } finally { await loadSessions(); drawBar(); }
+});
 $("captain").onclick = guard(async () => {
   if (view.kind === "home") { newCaptain = !newCaptain; return drawBar(); }
   const m = meta(view.id);
@@ -833,7 +934,7 @@ $("composer").onsubmit = guard(async (e) => {
       const other = $("folder-pick").value === OTHER;
       const cwd = other ? $("cwd").value.trim() : $("folder-pick").value;
       if (other && !cwd) { $("cwd").focus(); throw new Error("Enter the folder Pi should work in."); }
-      const made = await api("/api/sessions", { method: "POST", body: { cwd, captain: newCaptain } });
+      const made = await api("/api/sessions", { method: "POST", body: { cwd, captain: newCaptain, mode: newMode } });
       id = made.id;
       newCaptain = false;
       localStorage.setItem("bloodroam_folder", made.cwd);
@@ -848,10 +949,7 @@ $("composer").onsubmit = guard(async (e) => {
     // still on screen, since people may have moved on to another session meanwhile.
     if (view === from) input.value = "";
     if (copying) {
-      // The messages now come from the copy, with IDs of its own.
-      Object.assign(session(id), { items: [], lastId: 0 });
-      session(id).results.clear();
-      shown = null;
+      reread(id); // the messages now come from the copy, with IDs of its own
       await loadSessions();
     }
     session(id).draft = "";
@@ -938,6 +1036,7 @@ function drawChanges() {
   if (copy) $("branch").textContent = "Its own copy";
   $("bring").hidden = !copy || !files.length;
   $("commit").hidden = copy || !files.length;
+  drawNotes();
   if (!$("commit-message").value) $("commit-message").value = titleOf(meta(id));
   drawCommit();
 }
@@ -949,6 +1048,73 @@ function drawCommit() {
   $("commit-go").textContent = busy.has(view.id) ? "Pi is still working" : n ? `Commit ${n} ${n === 1 ? "file" : "files"}` : "Choose files to commit";
   $("commit-go").disabled = !n || busy.has(view.id);
 }
+// ---- Notes on lines, sent to Pi together ----
+
+const notesKey = (id) => `bloodroam_notes_${id}`;
+function notesOf(id) {
+  const s = session(id);
+  if (!s.notes) { try { s.notes = JSON.parse(localStorage.getItem(notesKey(id))) ?? []; } catch { s.notes = []; } }
+  return s.notes;
+}
+function keepNotes(id) {
+  const notes = notesOf(id);
+  if (notes.length) localStorage.setItem(notesKey(id), JSON.stringify(notes)); else localStorage.removeItem(notesKey(id));
+  drawNotes();
+}
+function drawNotes() {
+  const n = notesOf(view.id).length;
+  $("notes").hidden = !n;
+  $("notes-go").textContent = `Send ${n} ${n === 1 ? "note" : "notes"} to Pi`;
+}
+/** Lets every line of an open diff take a note. */
+function takeNotes(pre, path, text) {
+  const id = view.id;
+  let oldLine = 0;
+  let newLine = 0;
+  const lines = text.replace(/\n$/, "").split("\n");
+  const shown = lines.slice(Math.max(0, lines.findIndex((l) => l.startsWith("@@"))));
+  const rows = [...pre.children];
+  shown.forEach((l, i) => {
+    const at = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(l);
+    if (at) { oldLine = Number(at[1]); newLine = Number(at[2]); return; }
+    if (!rows[i] || l[0] === "\\") return;
+    const line = l[0] === "-" ? oldLine : newLine;
+    if (l[0] !== "+") oldLine++;
+    if (l[0] !== "-") newLine++;
+    const place = { path, line, removed: l[0] === "-", code: l.slice(1) };
+    const mine = () => notesOf(id).find((n) => n.path === path && n.line === line && n.removed === place.removed && n.code === place.code);
+    const show = (note) => {
+      const area = el("textarea", { rows: 2, value: note?.text ?? "", placeholder: `Note on line ${line}` });
+      area.setAttribute("aria-label", `Note on line ${line}`);
+      const box = el("div", { className: "line-note" }, area);
+      const drop = () => { const n = mine(); if (n) notesOf(id).splice(notesOf(id).indexOf(n), 1); box.remove(); keepNotes(id); };
+      area.oninput = () => {
+        const n = mine();
+        if (!area.value.trim()) { if (n) notesOf(id).splice(notesOf(id).indexOf(n), 1); } else if (n) n.text = area.value; else notesOf(id).push({ ...place, text: area.value });
+        keepNotes(id);
+      };
+      box.append(el("div", {}, el("button", { type: "button", className: "quiet", textContent: "Remove", onclick: drop })));
+      rows[i].after(box);
+      return area;
+    };
+    rows[i].title = "Add a note";
+    rows[i].onclick = () => { if (getSelection().toString() || rows[i].nextSibling?.className === "line-note") return; show(mine()).focus(); };
+    if (mine()) show(mine());
+  });
+}
+$("notes-go").onclick = guard(async () => {
+  const id = view.id;
+  const notes = notesOf(id).toSorted((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
+  const text = `Please go through my notes on your changes:\n\n${notes.map((n) => `${n.path}, line ${n.line}${n.removed ? " (removed)" : ""}:\n> ${n.code.trim() || "(empty line)"}\n${n.text.trim()}`).join("\n\n")}`;
+  $("notes-go").disabled = true;
+  try {
+    await api(`/api/sessions/${id}/messages`, { method: "POST", body: { body: text } });
+    session(id).notes = [];
+    keepNotes(id);
+    if (view.id === id) { stick = true; if (matchMedia("(max-width:820px)").matches) showPanel(null); else drawChanges(); await sync(id); }
+  } finally { $("notes-go").disabled = false; }
+});
+
 async function toggleDiff(node, f) {
   if (node.dataset.open) { delete node.dataset.open; while (node.children.length > 1) node.lastChild.remove(); return; }
   node.dataset.open = "1";
@@ -956,6 +1122,7 @@ async function toggleDiff(node, f) {
   if (!node.dataset.open || node.children.length > 1) return;
   node.append(el("pre", { className: "diff", innerHTML: diffHtml(diff, f.path) + (cut ? `<div class="h">The rest is too long to show.</div>` : "") }),
     el("button", { type: "button", className: "ask", textContent: "Ask Pi about this file", onclick: () => mention(f.path) }));
+  takeNotes(node.querySelector("pre"), f.path, diff);
 }
 function mention(path) {
   input.value = `${input.value}${input.value && !/\s$/.test(input.value) ? " " : ""}@${path} `;
@@ -1161,7 +1328,7 @@ const route = guard(async () => {
     if (!meta(view.id)) { location.hash = "#/"; return; }
     const here = view.id;
     // Pi may have continued or rewound it since; its file is the truth.
-    if (inPi(here)) { Object.assign(session(here), { items: [], lastId: 0 }); session(here).results.clear(); shown = null; }
+    if (inPi(here)) reread(here);
     paint();
     await Promise.all([sync(here), loadRun(here)]);
     if (matchMedia("(hover:hover)").matches) input.focus();

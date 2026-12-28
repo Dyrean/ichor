@@ -226,6 +226,8 @@ export async function createPiHost({ cwd, models, registry, builtinTools, worksp
   return {
     settings,
     commands,
+    /** Whether an extension's tool says it only looks. */
+    readOnly: (name) => runner.getToolDefinition(name)?.annotations?.readOnlyHint === true,
     emit: (event) => runner.emit(event),
     /** Rebuilds what extensions see of the conversation, from Durable's transcript. */
     replay(entry) {
