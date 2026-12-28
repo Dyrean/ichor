@@ -40,5 +40,4 @@ elif command -v pkill >/dev/null 2>&1; then
   pkill -f "$here/target/ichor serve" 2>/dev/null || true
 fi
 mv target/ichor-next target/ichor
-rm -f target/ichor
 echo "$(./target/ichor version) is ready. Close Ichor's window if it is open, and start it again."
