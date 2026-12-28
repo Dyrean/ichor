@@ -26,7 +26,9 @@ import { liveEvents, settledEvent } from "./live.mjs";
 import { createPermissions, MODES } from "./permissions.mjs";
 import { createPiHost } from "./pi-host.mjs";
 import { createDocuments } from "./documents.mjs";
+import { createPlanner } from "./plan.mjs";
 import { loadPlugins } from "./plugins.mjs";
+import { createProjectStore, runChecks } from "./project.mjs";
 import { loadRoles } from "./roles.mjs";
 import { createScouts } from "./scouts.mjs";
 import { createUndo } from "./undo.mjs";
@@ -166,19 +168,31 @@ const crew = createCrew({
 });
 if (args.role === "captain") registry.install(crew.extension);
 const documents = createDocuments({ session: args.session, helper: args.role === "helper", panels: plugins.panels, guides: plugins.guides });
+const project = createProjectStore({ rootDir: dirname(args.dir), cwd: args.cwd, emit });
+const planner = createPlanner({ emit, keep: (data) => note("bloodroam.plan", data) });
 const scouting = createScouts({
-  cwd: args.cwd, harness: () => harness, context, roles, crew: [crew.extension, documents], emit,
+  cwd: args.cwd, harness: () => harness, context, roles, crew: [crew.extension, documents, planner.extension], emit,
   lookTools: CodingTools.tools.filter((t) => t.name === "read" || t.name === "bash"),
   own: () => ({ model: agent.model, thinkingLevel: agent.thinkingLevel }),
   modelFor: (name) => { const m = available().find((x) => `${x.provider}/${x.id}` === name || x.id === name); return m && ref(m); },
+  roleModel: (name) => { const cfg = project.get(); return name.toLowerCase() === "reviewer" ? cfg.reviewModel : cfg.scoutModel; },
   keep: (kind, data, requestId) => root.submit({ type: "write", entry: { kind, data }, requestId }, context),
 });
 registry.install(scouting.scouts);
 registry.install(documents);
+registry.install(project.memoryExtension);
+if (args.role !== "helper") registry.install(planner.extension);
 registry.install(scouting.reviewer);
 // Reports are the reviewer's to write.
 await root.configure({ extensions: { remove: [scouting.reviewer] } }, context);
 let lastReview;
+let lastChecks = null;
+let checkAttempts = 0;
+const MAX_CHECK_RETRIES = 3;
+async function sessionCost() {
+  const usage = await harness.snapshot(UsageDoc, root.id, context);
+  return Object.values(usage?.models ?? {}).concat(Object.values(usage?.tools ?? {})).reduce((sum, u) => sum + (u.cost?.total ?? 0), 0);
+}
 const HELPER = `You are ${args.name}, a helper doing one part of a larger job for a Captain.
 - Do exactly the task you were given. If something outside it needs changing, say so in your report instead.
 - Your folder may be your own copy of the project: work only inside it, and don't commit, push or switch branches. Ignored files such as .env aren't in a copy.
@@ -306,6 +320,7 @@ let settling = Promise.resolve();
 for await (const entry of entriesAfter(0)) {
   host.replay(entry);
   trackUndo(entry);
+  planner.replay(entry);
   if (entry.kind === "bloodroam.guest") permissions.setGuest(entry.data.on);
   if (entry.kind === "bloodroam.allowed") permissions.allow(entry.data.rules);
   if (entry.kind === "bloodroam.review") lastReview = entry.data;
@@ -351,7 +366,7 @@ function toolDetail(callId) {
   return text.split("\n").find((l) => l.trim())?.trim().slice(0, 160) ?? "";
 }
 async function report(view) {
-  for await (const entry of entriesAfter(reported)) { reported = entry.id; host.replay(entry); reportEntry(entry); if (entry.kind === "pi.user") lastUndo = null; if (entry.kind === "bloodroam.review") lastReview = entry.data; }
+  for await (const entry of entriesAfter(reported)) { reported = entry.id; host.replay(entry); planner.replay(entry); reportEntry(entry); if (entry.kind === "pi.user") lastUndo = null; if (entry.kind === "bloodroam.review") lastReview = entry.data; }
   const next = view.docs["pi.live"] ?? {};
   const before = live;
   live = next;
@@ -362,6 +377,27 @@ async function report(view) {
     settling = remembered().then((tree) => tree && note("bloodroam.after", { tree }));
     await settling;
     const settled = settledEvent(next);
+    const cfg = project.get();
+    const awaitingPlanApproval = planner.state().plan?.status === "draft";
+    if (!settled.aborted && !settled.error && !awaitingPlanApproval && args.role !== "helper" && !permissions.guest() && cfg.checks.length) {
+      const checkRes = await runChecks(args.cwd, cfg.checks, (ev) => { lastChecks = ev; emit({ type: "checks_state", ...ev }); });
+      if (!checkRes.ok && checkAttempts < MAX_CHECK_RETRIES) {
+        const overBudget = cfg.budgetUsd > 0 && (await sessionCost()) >= cfg.budgetUsd;
+        if (!overBudget) {
+          checkAttempts += 1;
+          const failedText = checkRes.results
+            .filter((r) => !r.ok)
+            .map((r) => `Check "${r.name}" (\`${r.command}\`) failed with exit code ${r.code}:\n\`\`\`\n${r.output || "(no output)"}\n\`\`\``)
+            .join("\n\n");
+          await root.submit({
+            type: "input",
+            content: `Project checks failed (attempt ${checkAttempts}/${MAX_CHECK_RETRIES}). Fix the issues so all checks pass:\n\n${failedText}`,
+            whenBusy: "steer",
+          }, context);
+          return;
+        }
+      }
+    }
     await host.emit({ type: "agent_end", messages: lastAnswer ? [lastAnswer] : [] });
     await host.emit({ type: "agent_settled", aborted: settled.aborted });
     emit(settled);
@@ -389,6 +425,12 @@ async function prompt({ message, images = [], prefix = "", model: choice, thinki
   // What a guest adds to work that is going on makes all of it a guest's, but its model stays: whoever started it pays.
   await setGuest(guest || (live.run !== undefined && permissions.guest()));
   if (!live.run) {
+    const budget = project.get().budgetUsd;
+    if (budget > 0) {
+      const spent = await sessionCost();
+      if (spent >= budget) throw new Error(`Session spending limit ($${budget.toFixed(2)}) reached ($${spent.toFixed(2)} spent). Raise or clear the limit in Project settings to continue.`);
+    }
+    checkAttempts = 0;
     const before = model();
     const chosen = chooseModel({
       wanted: choice && available().find((m) => `${m.provider}/${m.id}` === choice), current: before, sender, ownOnly: guest,
@@ -424,7 +466,39 @@ const commands = {
   prompt,
   abort: () => root.abort(context).then(() => undefined),
   compact: ({ customInstructions }) => compact(customInstructions),
-  get_state: () => ({ model: model(), thinkingLevel: agent.thinkingLevel, questions: [...questions.values()].map((q) => q.request), permissions: permissions.requests(), canRedo: lastUndo?.type === "undone", review: lastReview, reviewing: scouting.reviewing() }),
+  get_state: () => ({ model: model(), thinkingLevel: agent.thinkingLevel, questions: [...questions.values()].map((q) => q.request), permissions: permissions.requests(), canRedo: lastUndo?.type === "undone", review: lastReview, reviewing: scouting.reviewing(), project: project.get(), plan: planner.state(), checks: lastChecks }),
+  get_project_settings: () => project.get(),
+  set_project_settings: ({ checks, memory, scoutModel, reviewModel, budgetUsd }) => project.save({
+    ...(checks !== undefined && { checks }),
+    ...(memory !== undefined && { memory }),
+    ...(scoutModel !== undefined && { scoutModel }),
+    ...(reviewModel !== undefined && { reviewModel }),
+    ...(budgetUsd !== undefined && { budgetUsd }),
+  }),
+  async run_checks() {
+    const cfg = project.get();
+    if (!cfg.checks.length) {
+      lastChecks = { status: "passed", results: [] };
+      emit({ type: "checks_state", ...lastChecks });
+      return lastChecks;
+    }
+    return runChecks(args.cwd, cfg.checks, (ev) => { lastChecks = ev; emit({ type: "checks_state", ...ev }); });
+  },
+  set_plan_mode: ({ on }) => planner.setMode(on),
+  update_plan: ({ plan }) => planner.setPlan(plan),
+  async approve_plan({ plan }) {
+    const next = await planner.approve(plan);
+    if (!live.run) {
+      checkAttempts = 0;
+      await configure({ instructions: host.instructions() || null });
+      await root.submit({
+        type: "input",
+        content: `Plan "${next.plan.title}" is approved. Carry out the steps in order and call update_plan_step as you start and finish each step.`,
+        whenBusy: "steer",
+      }, context);
+    }
+    return next;
+  },
   review: () => scouting.review(),
   answer_permission: (answer) => permissions.answer(answer),
   set_mode({ mode }) {
@@ -462,7 +536,7 @@ const commands = {
       const by = lenderOf({ provider: key.split("/")[0] });
       if (by !== undefined) lenders[lent.nameOf(by) ?? "Someone"] = (lenders[lent.nameOf(by) ?? "Someone"] ?? 0) + (u.cost?.total ?? 0);
     }
-    return { contextUsage: contextUsage(), cost, lenders };
+    return { contextUsage: contextUsage(), cost, lenders, budgetUsd: project.get().budgetUsd };
   },
 };
 

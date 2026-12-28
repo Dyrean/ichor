@@ -141,7 +141,7 @@ const store = new Map(); // session id -> what this browser knows about it
 
 function session(id) {
   if (!store.has(id)) {
-    store.set(id, { items: [], lastId: 0, results: new Map(), tools: new Map(), partial: null, syncing: null, draft: "", files: null, changes: null, picked: new Map(), question: null, asked: new Set(), permissions: new Map(), canRedo: false, notes: null, queue: [], reviewing: false, verdict: null, news: new Set(), doing: "", since: 0, pi: null, status: "", run: null });
+    store.set(id, { items: [], lastId: 0, results: new Map(), tools: new Map(), partial: null, syncing: null, draft: "", files: null, changes: null, picked: new Map(), question: null, asked: new Set(), permissions: new Map(), canRedo: false, notes: null, queue: [], reviewing: false, verdict: null, news: new Set(), doing: "", since: 0, pi: null, status: "", run: null, project: null, plan: { mode: false, plan: null }, checks: null });
   }
   return store.get(id);
 }
@@ -282,11 +282,16 @@ async function loadPi(id) {
     pi(id, "get_state"), pi(id, "get_available_models"), pi(id, "get_commands"), pi(id, "get_session_stats"),
   ]);
   const usable = models.models.filter(mayUse);
-  s.pi = { model: state.model, level: state.thinkingLevel, ...s.choice, models: usable, commands: commands.commands, context: stats.contextUsage, cost: stats.cost, lenders: stats.lenders };
+  s.pi = { model: state.model, level: state.thinkingLevel, ...s.choice, models: usable, commands: commands.commands, context: stats.contextUsage, cost: stats.cost, lenders: stats.lenders, budgetUsd: stats.budgetUsd ?? 0 };
+  if (state.project) s.project = state.project;
+  if (state.plan) s.plan = state.plan;
+  if (state.checks !== undefined) s.checks = state.checks;
   keepModels(s.pi, id);
   if (s.pi.model) localStorage.setItem("bloodroam_models", JSON.stringify({ models: usable, model: { provider: s.pi.model.provider, id: s.pi.model.id, name: s.pi.model.name }, level: s.pi.level }));
   s.pi.levels = levelsOf(s.pi);
   drawBar();
+  drawHeader();
+  if (view.kind === "chat" && view.id === id) { drawPlan(id); drawChecks(id); }
   for (const q of state.questions) askUser(id, q).catch((err) => toast(err.message));
   await loadChanges(id);
 }
@@ -295,9 +300,13 @@ function takeState(id, state) {
   s.permissions = new Map(state.permissions.map((p) => [p.id, p]));
   s.canRedo = state.canRedo;
   s.reviewing = state.reviewing;
+  if (state.project) s.project = state.project;
+  if (state.plan) s.plan = state.plan;
+  if (state.checks !== undefined) s.checks = state.checks;
   if (state.review) takeReview(id, state.review);
   drawSide();
   draw(id);
+  if (view.kind === "chat" && view.id === id) { drawPlan(id); drawChecks(id); }
 }
 const levelsOf = ({ models, model }) => models.find((m) => m.provider === model?.provider && m.id === model?.id)?.levels ?? [];
 
@@ -490,6 +499,19 @@ async function onPi(id, ev) {
       if (view.id === id && panel === "changes") drawChanges();
       if (!ev.error) tell(id, `Review of ${titleOf(meta(id))}`, ev.summary);
       return;
+    case "project_settings":
+      s.project = ev.settings;
+      if (s.pi) s.pi.budgetUsd = ev.settings?.budgetUsd ?? 0;
+      if (view.id === id) { drawHeader(); drawBar(); }
+      return;
+    case "plan_changed":
+      s.plan = { mode: Boolean(ev.mode), plan: ev.plan ?? null };
+      if (view.id === id) { drawBar(); drawPlan(id); }
+      return;
+    case "checks_state":
+      s.checks = ev;
+      if (view.id === id) drawChecks(id);
+      return;
     case "pi_exited":
       s.pi = null;
       if (busy.has(id)) await settled(id, true);
@@ -512,7 +534,7 @@ async function settled(id, exited) {
   if (panel === "files" && view.id === id) await loadFiles();
   if (!exited && s.pi) {
     const stats = await pi(id, "get_session_stats");
-    s.pi.context = stats.contextUsage; s.pi.cost = stats.cost;
+    s.pi.context = stats.contextUsage; s.pi.cost = stats.cost; s.pi.budgetUsd = stats.budgetUsd ?? 0;
     drawBar();
     await loadChanges(id);
   }
@@ -1058,8 +1080,180 @@ function drawHeader() {
   }));
   $("changes-toggle").hidden = $("files-toggle").hidden || !changed?.repo;
   $("changes-toggle").textContent = changed?.files.length ? `Changes ${changed.files.length}` : "Changes";
+  const proj = s ? session(view.id).project : null;
+  $("project-btn").hidden = !s || readOnly(view.id) || isGuest() || Boolean(s.captain_id);
+  $("project-btn").textContent = proj?.checks?.length ? `Project (${proj.checks.length})` : "Project";
+  $("project-btn").onclick = () => openProjectSettings(view.id);
   $("delete").hidden = !s || !canWrite() || inPi(view.id);
 }
+
+/** Renders the interactive Plan card above the composer when a plan is proposed or active. */
+function drawPlan(id) {
+  const host = $("plan-card");
+  if (view.kind !== "chat" || view.id !== id) { host.hidden = true; return; }
+  const plan = session(id).plan?.plan;
+  if (!plan) { host.hidden = true; host.replaceChildren(); return; }
+  host.hidden = false;
+  if (plan.status === "draft") {
+    let steps = plan.steps.map((s) => ({ ...s }));
+    const renderDraft = () => {
+      const list = el("div", { className: "plan-edit-list" }, ...steps.map((st, idx) => {
+        const inp = el("input", { value: st.title, ariaLabel: `Step ${idx + 1}`, oninput: () => { steps[idx].title = inp.value; } });
+        const rm = el("button", { type: "button", className: "quiet", textContent: "×", title: "Remove step", onclick: () => { steps.splice(idx, 1); renderDraft(); } });
+        return el("div", { className: "plan-edit-row" }, el("span", { className: "plan-num", textContent: `${idx + 1}.` }), inp, rm);
+      }));
+      const addBtn = el("button", { type: "button", className: "quiet", textContent: "+ Add step", onclick: () => { steps.push({ id: `s${Date.now()}`, title: "", status: "pending" }); renderDraft(); list.querySelector("input:last-of-type")?.focus(); } });
+      const dismissBtn = el("button", { type: "button", className: "quiet", textContent: "Dismiss", onclick: guard(() => pi(id, "update_plan", { plan: null })) });
+      const approveBtn = el("button", {
+        type: "button",
+        className: "primary",
+        textContent: "Approve & run",
+        onclick: guard(async () => {
+          const clean = steps.map((s, i) => ({ id: s.id || `s${i + 1}`, title: s.title.trim(), status: "pending" })).filter((s) => s.title);
+          if (!clean.length) return toast("Add at least one step.");
+          await pi(id, "approve_plan", { plan: { title: plan.title, status: "approved", steps: clean } });
+          busy.add(id);
+          drawWorking();
+        }),
+      });
+      host.replaceChildren(
+        el("div", { className: "plan-head" }, el("strong", { textContent: `Plan: ${plan.title}` }), el("span", { className: "plan-badge draft", textContent: "Waiting for approval" })),
+        list,
+        el("div", { className: "plan-acts" }, addBtn, el("span", { className: "grow" }), dismissBtn, approveBtn),
+      );
+    };
+    renderDraft();
+    return;
+  }
+  const doneCount = plan.steps.filter((s) => s.status === "done").length;
+  const rows = el("ul", { className: "plan-steps" }, ...plan.steps.map((s) => el("li", { className: `st-${s.status}` },
+    el("span", { className: "st-mark", textContent: s.status === "done" ? "✓" : s.status === "in_progress" ? "●" : "○" }),
+    el("span", { textContent: s.title }),
+  )));
+  const clearBtn = el("button", { type: "button", className: "quiet", textContent: "Clear", onclick: guard(() => pi(id, "update_plan", { plan: null })) });
+  host.replaceChildren(
+    el("div", { className: "plan-head" }, el("strong", { textContent: plan.title }), el("span", { className: `plan-badge ${plan.status}`, textContent: `${doneCount}/${plan.steps.length}` }), clearBtn),
+    rows,
+  );
+}
+
+/** Renders the Checks-before-done status bar above the composer. */
+function drawChecks(id) {
+  const host = $("checks-bar");
+  if (view.kind !== "chat" || view.id !== id) { host.hidden = true; return; }
+  const c = session(id).checks;
+  if (!c || (!c.results?.length && c.status !== "running")) { host.hidden = true; host.replaceChildren(); return; }
+  host.hidden = false;
+  const pills = (c.results ?? []).map((r) => {
+    const b = el("button", {
+      type: "button",
+      className: `chk-pill ${r.ok ? "ok" : "bad"}`,
+      textContent: `${r.ok ? "✓" : "✗"} ${r.name}`,
+      title: r.command,
+      onclick: () => {
+        if (!r.output) return toast(`${r.name}: ${r.ok ? "passed" : `exit ${r.code}`}`);
+        dialog((form) => form.append(
+          el("h3", { textContent: `${r.name} (${r.ok ? "passed" : `exit ${r.code}`})` }),
+          el("p", { textContent: r.command }),
+          el("pre", { className: "copy", textContent: r.output }),
+          row(el("button", { value: "ok", className: "primary", textContent: "Close" })),
+        ));
+      },
+    });
+    return b;
+  });
+  const runningNote = c.status === "running" ? el("span", { className: "chk-run", textContent: `Running ${c.current ?? "checks"}…` }) : null;
+  const rerun = c.status !== "running" && !isGuest() ? el("button", { type: "button", className: "quiet", textContent: "Re-run", onclick: guard(() => pi(id, "run_checks")) }) : null;
+  const closeBtn = c.status !== "running" ? el("button", { type: "button", className: "quiet", textContent: "×", ariaLabel: "Dismiss checks", onclick: () => { session(id).checks = null; drawChecks(id); } }) : null;
+  host.replaceChildren(...pills, ...(runningNote ? [runningNote] : []), el("span", { className: "grow" }), ...(rerun ? [rerun] : []), ...(closeBtn ? [closeBtn] : []));
+}
+
+/** Opens the Project Harness dialog: Checks before done, Project memory, Model routing & Budget. */
+const openProjectSettings = guard(async (id) => {
+  const s = session(id);
+  const cfg = await pi(id, "get_project_settings");
+  s.project = cfg;
+  let checks = (cfg.checks ?? []).map((c) => ({ ...c }));
+  const models = s.pi?.models ?? [];
+
+  const answer = await dialog((form) => {
+    form.className = "project-dialog";
+    const head = el("h3", { textContent: `Project · ${folderName(meta(id)?.cwd)}` });
+    const sub = el("p", { textContent: meta(id)?.cwd ?? "" });
+
+    // 1. Checks before done
+    const checksWrap = el("div", { className: "proj-checks" });
+    const renderChecks = () => {
+      checksWrap.replaceChildren(
+        ...checks.map((c, idx) => {
+          const nameIn = el("input", { value: c.name, placeholder: "Name (e.g. Tests)", oninput: () => { checks[idx].name = nameIn.value; } });
+          const cmdIn = el("input", { value: c.command, placeholder: "Command (e.g. npm test)", className: "mono", oninput: () => { checks[idx].command = cmdIn.value; } });
+          const rm = el("button", { type: "button", className: "quiet", textContent: "×", title: "Remove check", onclick: () => { checks.splice(idx, 1); renderChecks(); } });
+          return el("div", { className: "proj-check-row" }, nameIn, cmdIn, rm);
+        }),
+        ...(checks.length ? [] : [el("p", { className: "proj-empty", textContent: "No checks yet. Add a test or build command and Bloodroam will run it automatically before Pi says it's done." })]),
+      );
+    };
+    renderChecks();
+    const addCheck = el("button", { type: "button", textContent: "+ Add check", onclick: () => { checks.push({ name: "", command: "" }); renderChecks(); } });
+    const runNow = el("button", { type: "button", className: "quiet", textContent: "Run now", onclick: guard(async () => {
+      const clean = checks.filter((c) => c.command.trim()).map((c) => ({ name: c.name.trim() || c.command.trim(), command: c.command.trim() }));
+      await pi(id, "set_project_settings", { checks: clean });
+      $("dialog").close("");
+      await pi(id, "run_checks");
+    }) });
+
+    // 2. Project memory
+    const memArea = el("textarea", { rows: 5, value: cfg.memory ?? "", placeholder: "Short notes Pi should remember for this project (e.g. how tests run, environment quirks, conventions)…" });
+
+    // 3. Model routing & spending budget
+    const modelSelect = (current) => {
+      const sel = el("select");
+      sel.append(el("option", { value: "", textContent: "Same as session" }));
+      for (const m of models) {
+        const key = modelKey(m);
+        sel.append(el("option", { value: key, textContent: `${m.name ?? m.id} (${m.provider})`, selected: key === current }));
+      }
+      if (current && !models.some((m) => modelKey(m) === current)) sel.append(el("option", { value: current, textContent: current, selected: true }));
+      return sel;
+    };
+    const scoutSel = modelSelect(cfg.scoutModel ?? "");
+    const reviewSel = modelSelect(cfg.reviewModel ?? "");
+    const budgetIn = el("input", { type: "number", min: "0", step: "0.25", value: cfg.budgetUsd ? String(cfg.budgetUsd) : "", placeholder: "0 (no limit)" });
+
+    form.append(
+      head, sub,
+      el("h4", { textContent: "Checks before “done”" }),
+      checksWrap,
+      el("div", { className: "proj-inline" }, addCheck, runNow),
+      el("h4", { textContent: "Project memory" }),
+      memArea,
+      el("h4", { textContent: "Model routing & session budget" }),
+      el("div", { className: "proj-grid" },
+        el("label", {}, "Scout model", scoutSel),
+        el("label", {}, "Reviewer model", reviewSel),
+        el("label", {}, "Spending limit ($ / session)", budgetIn),
+      ),
+      row(cancel(), el("button", { value: "save", className: "primary", textContent: "Save" })),
+    );
+    form._getValues = () => ({
+      checks: checks.filter((c) => c.command.trim()).map((c) => ({ name: c.name.trim() || c.command.trim(), command: c.command.trim() })),
+      memory: memArea.value,
+      scoutModel: scoutSel.value,
+      reviewModel: reviewSel.value,
+      budgetUsd: Number(budgetIn.value) || 0,
+    });
+  });
+
+  if (answer?.value === "save") {
+    const saved = await pi(id, "set_project_settings", answer.form._getValues());
+    s.project = saved;
+    if (s.pi) s.pi.budgetUsd = saved.budgetUsd ?? 0;
+    drawHeader();
+    drawBar();
+    toast("Project settings saved.");
+  }
+});
 /** Shows a button of the message bar, and what its menu holds. Drawn again only when it changed. */
 function chip(id, { sign = "", text, more = "", title = "", loud = false }, menu) {
   const b = $(id);
@@ -1096,6 +1290,15 @@ function drawBar() {
     picker.heading("Who does the work"),
     ...Object.entries(TEAM).map(([value, [title, text]]) => picker.choice({ value, sign: picker.SIGNS[value], title, text, on: value === team, pick: () => setTeam(value === "team") })),
   ]);
+  const planOn = Boolean(s?.plan?.mode);
+  $("plan-toggle").hidden = !s || settled || isGuest() || Boolean(m?.captain_id);
+  if (!$("plan-toggle").hidden) {
+    const pHtml = `${picker.SIGNS.plan}<span>Plan</span>`;
+    if ($("plan-toggle").dataset.html !== pHtml) $("plan-toggle").innerHTML = $("plan-toggle").dataset.html = pHtml;
+    $("plan-toggle").classList.toggle("loud", planOn);
+    $("plan-toggle").title = planOn ? "Plan mode is ON: Pi proposes a step-by-step plan for approval before editing" : "Turn on Plan mode: Pi proposes a plan before changing files";
+    $("plan-toggle").onclick = guard(() => pi(view.id, "set_plan_mode", { on: !planOn }));
+  }
   $("send").classList.toggle("steer", Boolean(working));
   $("send").innerHTML = working ? "Steer" : '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13.5V3M3.5 7.5L8 3l4.5 4.5"/></svg>';
   $("send").setAttribute("aria-label", working ? "Steer Pi" : "Send");
@@ -1113,13 +1316,15 @@ function drawBar() {
   $("usage").hidden = pct == null;
   if (pct == null) return;
   const spent = p.cost ? `$${p.cost.toFixed(2)}` : "";
+  const budgetNote = p.budgetUsd > 0 ? ` (limit $${p.budgetUsd.toFixed(2)})` : "";
   const ring = picker.ring(pct);
   if ($("usage").dataset.html !== ring) $("usage").innerHTML = $("usage").dataset.html = ring;
-  $("usage").ariaLabel = $("usage").title = `${Math.round(pct)}% of Pi's memory used${spent && `, ${spent} so far`}`;
+  $("usage").ariaLabel = $("usage").title = `${Math.round(pct)}% of Pi's memory used${spent && `, ${spent} so far`}${budgetNote}`;
   $("usage").onclick = () => picker.open($("usage"), () => [
     picker.heading("Pi's memory"),
-    el("p", { textContent: `${Math.round(pct)}% used by this conversation.${spent && ` It cost ${spent} so far${Object.keys(p.lenders ?? {}).length ? `, of which ${Object.entries(p.lenders).map(([who, c]) => `${who}'s account paid $${c.toFixed(2)}`).join(" and ")}` : ""}.`} When it fills up, Pi sums up the older messages by itself.` }),
+    el("p", { textContent: `${Math.round(pct)}% used by this conversation.${spent ? ` It cost ${spent} so far${budgetNote}${Object.keys(p.lenders ?? {}).length ? `, of which ${Object.entries(p.lenders).map(([who, c]) => `${who}'s account paid $${c.toFixed(2)}`).join(" and ")}` : ""}.` : budgetNote ? ` Spending limit: $${p.budgetUsd.toFixed(2)}.` : ""} When it fills up, Pi sums up the older messages by itself.` }),
     !isGuest() && el("button", { type: "button", className: "pick plain", textContent: "Sum up older messages now", onclick: () => { picker.close(); makeRoom(); } }),
+    !isGuest() && view.kind === "chat" && el("button", { type: "button", className: "pick plain", textContent: "Project checks, memory & budget…", onclick: () => { picker.close(); openProjectSettings(view.id); } }),
   ]);
 }
 /** Explains how a person's own computer answers for them here. */
@@ -2134,6 +2339,8 @@ const route = guard(async () => {
   $(view.kind === "home" ? "home-slot" : "chat-slot").append($("composer"));
   input.value = view.kind === "chat" ? session(view.id).draft : "";
   drawQueue();
+  drawPlan(view.id);
+  drawChecks(view.id);
   $("jump").hidden = true;
   fit();
   if (view.kind === "chat") {

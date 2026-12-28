@@ -16,6 +16,7 @@ export const SIGNS = {
   full: line("M9 1.5L3.5 9H8l-1 5.5L12.5 7H8z"),
   solo: `<svg class="sign crew" viewBox="0 0 10 13" shape-rendering="crispEdges" aria-hidden="true"><path d="${SHAPE}"/></svg>`,
   team: `<svg class="sign crew" viewBox="0 0 24 13" shape-rendering="crispEdges" aria-hidden="true"><path d="${SHAPE}" transform="translate(7)"/><path opacity=".55" d="${SHAPE}" transform="translate(0 5) scale(.6)"/><path opacity=".55" d="${SHAPE}" transform="translate(18 5) scale(.6)"/></svg>`,
+  plan: line("M3 4h10M3 8h7M3 12h5M11.5 10.5l1.5 1.5 2.5-3"),
 };
 /** A ring filled to `percent`. */
 export const ring = (percent) => `<svg class="ring" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" pathLength="100"/><circle cx="10" cy="10" r="7.5" pathLength="100" stroke-dasharray="${Math.max(2, Math.min(100, percent))} 100" transform="rotate(-90 10 10)"/></svg>`;

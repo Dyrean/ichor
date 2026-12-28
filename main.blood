@@ -86,7 +86,7 @@ pub fn main() -> u8 {
                 return write_out_line(usage_text())
             }
             if cmd == "version" || cmd == "--version" || cmd == "-V" {
-                return write_out_line("bloodroam 0.14.0\n")
+                return write_out_line("bloodroam 0.15.0\n")
             }
         }
 
@@ -229,7 +229,7 @@ priv fn serve_with_page(port: u16, db_path: str, owner_token: Option<str>, url: 
                     return 1
                 }
             }
-            let _ = write_out_line("bloodroam v0.14 listening on http://127.0.0.1:$port\nresumed runs: $resumed\n")
+            let _ = write_out_line("bloodroam v0.15 listening on http://127.0.0.1:$port\nresumed runs: $resumed\n")
             if first_link is .Some(secret) {
                 let _ = write_out_line(link_text(url, secret))
             }

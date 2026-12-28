@@ -25,14 +25,18 @@ export function addUp(all) {
  * `harness()` is the open Harness, `lookTools` the tools these agents get, `modelFor(name)` turns "provider/id" into a
  * model reference, `own()` is the session's own model and thinking level, and `keep(kind, data, requestId)` writes a record to the session.
  */
-export function createScouts({ cwd, harness, context, roles, lookTools, modelFor, own, crew, emit, keep }) {
+export function createScouts({ cwd, harness, context, roles, lookTools, modelFor, roleModel, own, crew, emit, keep }) {
   const progress = new Map(); // conversation id -> shows a line under the call that started it
-  const agentOf = (role, tools) => ({
-    extensions: { remove: [scouts, ...crew] },
-    tools, modelTools: null, instructions: role.prompt, cwd, maxTurns: MAX_TURNS,
-    model: (role.model && lenderOf(own().model) === undefined && modelFor(role.model)) || own().model,
-    thinkingLevel: role.thinking ?? own().thinkingLevel,
-  });
+  const agentOf = (role, tools) => {
+    const override = roleModel?.(role.name);
+    const wanted = override || role.model;
+    return {
+      extensions: { remove: [scouts, ...crew] },
+      tools, modelTools: null, instructions: role.prompt, cwd, maxTurns: MAX_TURNS,
+      model: (wanted && lenderOf(own().model) === undefined && modelFor(wanted)) || own().model,
+      thinkingLevel: role.thinking ?? own().thinkingLevel,
+    };
+  };
   const pick = (name) => {
     const role = roles.get(name.toLowerCase());
     if (!role) throw new Error(`No role called ${name}. There are: ${[...roles.keys()].join(", ")}.`);
