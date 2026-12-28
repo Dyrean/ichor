@@ -168,7 +168,7 @@ fn look_at_job(mut app: App) needs { Gtk, std.sys.Env, std.sys.Fs, std.sys.Proce
     std.sys.Fs.remove(app.job) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("could not remove ${app.job}") }
     app.job = ""
     let _ = Gtk.stop_timer(app.timer)
-    let done = std.json.decode<Started>(text) catch { std.json.Bad { .. } => Started { error: "Bloodroam could not be started." } }
+    let done = std.json.decode<Started>(text) catch { std.json.Bad { .. } => Started { error: "Ichor could not be started." } }
     if done.pid != 0 {
         app.saved.pid = done.pid
     }
@@ -248,7 +248,7 @@ fn from_own_page(mut app: App, asked: Asked) needs { Gtk, std.sys.Env, std.sys.F
             save(app)
             answer(app, asked.id, true, "null")
         }
-        "start_here" => if app.job.is_empty() { begin_start(mut app, asked.id, asked.folder) } else { refuse(app, asked.id, "Bloodroam is starting already.") }
+        "start_here" => if app.job.is_empty() { begin_start(mut app, asked.id, asked.folder) } else { refuse(app, asked.id, "Ichor is starting already.") }
         "keep_running" => {
             app.saved.keep_running = asked.on
             save(app)
@@ -268,7 +268,7 @@ fn from_server(mut app: App, asked: Asked) needs { Gtk, std.sys.Env, std.sys.Fs,
             show_own(mut app)
         }
         "stranger" => {
-            app.trouble = "${app.open}: Something else answers there, not Bloodroam."
+            app.trouble = "${app.open}: Something else answers there, not Ichor."
             let gone = app.open.clone()
             app.saved.servers = app.saved.servers.filter { s => s != gone }
             app.saved.last = ""

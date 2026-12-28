@@ -129,7 +129,7 @@ export async function createPiHost({ cwd, models, registry, builtinTools, worksp
   // ---- Prompt ----
   let extra = {};
   const sections = [
-    section("preamble", () => "You are a coding assistant running inside Pi. Help people inspect files, run commands and change code. Prefer read, edit and write for files and bash for everything else. Be concise, and say plainly what you did and did not check. When a tool result says the tool was interrupted, Bloodroam restarted while it ran; nobody cancelled it. Check what it got done, run it again if that is safe, and carry on until the whole task is finished.", { tag: false }),
+    section("preamble", () => "You are a coding assistant running inside Pi. Help people inspect files, run commands and change code. Prefer read, edit and write for files and bash for everything else. Be concise, and say plainly what you did and did not check. When a tool result says the tool was interrupted, Ichor restarted while it ran; nobody cancelled it. Check what it got done, run it again if that is safe, and carry on until the whole task is finished.", { tag: false }),
     section("workspace", () => workspaceContext || undefined),
     section("environment", () => `Working folder: ${cwd}\nPlatform: ${process.platform}`),
     section("project_instructions", () => loader.getAgentsFiles().agentsFiles.map((f) => `# ${f.path}\n\n${f.content}`).join("\n\n") || undefined),
@@ -216,7 +216,7 @@ export async function createPiHost({ cwd, models, registry, builtinTools, worksp
     getSystemPrompt: () => "",
   });
   const cannot = async () => { show("That command switches sessions, which only works in Pi's terminal.", "warning"); return { cancelled: true }; };
-  runner.bindCommandContext({ waitForIdle: host.waitForIdle, newSession: cannot, fork: cannot, navigateTree: cannot, switchSession: cannot, reload: async () => show("Restart Bloodroam to reload extensions.") });
+  runner.bindCommandContext({ waitForIdle: host.waitForIdle, newSession: cannot, fork: cannot, navigateTree: cannot, switchSession: cannot, reload: async () => show("Restart Ichor to reload extensions.") });
   runner.setUIContext(ui, "rpc");
   runner.onError((e) => host.emit({ type: "server_error", message: `Extension ${e.extensionPath.split("/").slice(-2).join("/")}: ${e.error}` }));
   for (const e of errors) host.emit({ type: "server_error", message: `Extension failed to load: ${e.path}: ${e.error}` });

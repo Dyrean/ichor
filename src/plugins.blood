@@ -208,7 +208,7 @@ pub fn install_fetched(actor: Participant, token: str, allow_code: bool) -> str 
         fail .Forbidden { message: "this plugin contains code, which you have to allow" }
     }
     if has_file(std.path.join("plugins", id), "plugin.json") {
-        fail .BadRequest { message: "a plugin called $id already comes with Bloodroam" }
+        fail .BadRequest { message: "a plugin called $id already comes with Ichor" }
     }
     let from = std.path.join(fetched_dir(token)?, "files")
     let to = std.path.join(INSTALLED_DIR, id)

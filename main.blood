@@ -50,7 +50,7 @@ priv struct LetIn {
 /// `link` and `approve`: whoever can run them on the server's computer owns it already.
 priv fn let_in(ask: LetIn) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     if !(std.sys.Fs.exists(ask.db_path) catch { std.sys.IoError { .. } => false }) {
-        std.sys.Stdio.eprintln("there is no ${ask.db_path} here; run this in Bloodroam's folder, or say which with --db")
+        std.sys.Stdio.eprintln("there is no ${ask.db_path} here; run this in Ichor's folder, or say which with --db")
         return 1
     }
     try {

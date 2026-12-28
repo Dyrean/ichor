@@ -5,7 +5,6 @@ priv const ROUTE_ASSET: u32 = 23
 priv const ROUTE_VENDOR: u32 = 24
 priv const ROUTE_HEALTH: u32 = 2
 priv const ROUTE_ME: u32 = 3
-priv const ROUTE_INVITES_POST: u32 = 4
 priv const ROUTE_SESSIONS_LIST: u32 = 5
 priv const ROUTE_SESSIONS_CREATE: u32 = 6
 priv const ROUTE_MESSAGES_LIST: u32 = 7
@@ -41,7 +40,6 @@ priv const ROUTE_ACCESS: u32 = 42
 priv const ROUTE_DEVICE_APPROVE: u32 = 43
 priv const ROUTE_DEVICE_LINK: u32 = 44
 priv const ROUTE_DEVICE_REMOVE: u32 = 45
-priv const ROUTE_PERSON_REMOVE: u32 = 46
 priv const ROUTE_THEME_SAVE: u32 = 47
 priv const ROUTE_THEME_REMOVE: u32 = 48
 priv const ROUTE_PLUGINS_ALL: u32 = 50
@@ -227,16 +225,6 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     if rid == ROUTE_DEVICE_REMOVE {
         remove_device(actor, req.param(0) ?? "")?
         return .Reply(http.Response.no_content())
-    }
-    if rid == ROUTE_PERSON_REMOVE {
-        remove_person(actor, std.num.parse_i64(req.param(0) ?? "") catch { std.Malformed { .. } | std.Overflow { .. } => fail .BadRequest { message: "not a person" } })?
-        return .Reply(http.Response.no_content())
-    }
-    if rid == ROUTE_INVITES_POST {
-        let body = decode_json_body<CreateInviteBody>(req)?
-        let created = create_invite(actor, body.name, body.role)?
-        publish_sync(actor.workspace_id, "participant.joined")
-        return .Reply(http.Response.json(201, created))
     }
     if rid == ROUTE_SESSIONS_LIST {
         if (Role.parse(actor.role) ?? .Viewer).can_admin() {
@@ -540,7 +528,6 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Post, "/api/devices/approve", ROUTE_DEVICE_APPROVE)?
         b.add(.Post, "/api/devices/link", ROUTE_DEVICE_LINK)?
         b.add(.Delete, "/api/devices/{id}", ROUTE_DEVICE_REMOVE)?
-        b.add(.Delete, "/api/people/{id}", ROUTE_PERSON_REMOVE)?
         b.add(.Get, "/api/sessions/{id}/helpers", ROUTE_HELPERS_LIST)?
         b.add(.Post, "/api/sessions/{id}/helpers", ROUTE_HELPERS_START)?
         b.add(.Post, "/api/helpers/{id}/messages", ROUTE_HELPER_MESSAGE)?
@@ -548,7 +535,6 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Get, "/api/folders", ROUTE_FOLDERS)?
         b.add(.Get, "/api/stream", ROUTE_SSE_STREAM)?
         b.add(.Get, "/api/me", ROUTE_ME)?
-        b.add(.Post, "/api/invites", ROUTE_INVITES_POST)?
         b.add(.Get, "/api/sessions", ROUTE_SESSIONS_LIST)?
         b.add(.Post, "/api/sessions", ROUTE_SESSIONS_CREATE)?
         b.add(.Get, "/api/sessions/{id}/messages", ROUTE_MESSAGES_LIST)?

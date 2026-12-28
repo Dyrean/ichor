@@ -436,7 +436,7 @@ async function prompt({ message, images = [], prefix = "", model: choice, thinki
   }
   if (host.isCommand(message)) {
     // A command may have done half its work, so it is not run a second time.
-    if (resumed) return live.run ? { disposition: "started" } : { disposition: "finished", error: "Bloodroam restarted while this command was running." };
+    if (resumed) return live.run ? { disposition: "started" } : { disposition: "finished", error: "Ichor restarted while this command was running." };
     emit({ type: "command_start", message });
     await host.runCommand(message);
     return { disposition: live.run ? "started" : "handled" };

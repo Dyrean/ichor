@@ -31,7 +31,7 @@ async function api(path, { method = "GET", body, text } = {}) {
       body: body && JSON.stringify(body),
     });
   } catch {
-    throw new Error("Can't reach the Bloodroam server. Is it still running?");
+    throw new Error("Can't reach the Ichor server. Is it still running?");
   }
   const raw = await res.text();
   if (!res.ok) {
@@ -157,7 +157,7 @@ function mood(id) {
 }
 const faceOf = (id) => { const t = document.createElement("template"); t.innerHTML = face(id, mood(id)); return t.content.firstChild; };
 const titleOf = (s) => s.title || "New session";
-const folderName = (cwd) => (cwd ? cwd.split("/").filter(Boolean).pop() ?? "/" : "Bloodroam");
+const folderName = (cwd) => (cwd ? cwd.split("/").filter(Boolean).pop() ?? "/" : "Ichor");
 // A session that exists only in Pi's files: shown from there, and copied here by the first message.
 const helpersOf = (id) => sessions.filter((s) => s.captain_id === id);
 const workingHelpers = (id) => helpersOf(id).filter((h) => busy.has(h.id));
@@ -712,7 +712,7 @@ async function undoMessage(rowId) {
       form.append(el("label", { className: "tick" }, el("input", { type: "checkbox", name: "files", checked: true }), `Also put back ${files.length} ${files.length === 1 ? "file" : "files"} Pi changed`),
         el("ul", { className: "files" }, ...files.map((f) => el("li", {}, f.path, ...(f.edited ? [el("i", { textContent: "changed again since" })] : [])))));
       if (some) form.append(el("p", { textContent: "Files marked “changed again since” lose those later changes too." }));
-    } else form.append(el("p", { textContent: known ? "Pi changed no files that still need putting back." : "Files stay as they are: this folder has no git repository, or the message is from before Bloodroam could undo files." }));
+    } else form.append(el("p", { textContent: known ? "Pi changed no files that still need putting back." : "Files stay as they are: this folder has no git repository, or the message is from before Ichor could undo files." }));
     form.append(row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Undo" })));
   });
   if (!answer) return;
@@ -2540,7 +2540,7 @@ const addPlugin = guard(async (source) => {
   }
   if (found.status === "failed") throw new Error(found.error);
   const old = plugins.find((p) => p.id === found.id);
-  if (old && !old.source) throw new Error(`A plugin called ${found.id} already comes with Bloodroam.`);
+  if (old && !old.source) throw new Error(`A plugin called ${found.id} already comes with Ichor.`);
   if (old?.hash === found.hash) return toast(`${found.title} is up to date.`);
   const answer = await dialog((form) => {
     const agree = el("input", { type: "checkbox", name: "code" });
@@ -2656,7 +2656,7 @@ function signIn(key) {
 $("gate-form").onsubmit = (e) => {
   e.preventDefault();
   const found = /[#?&](token|join)=([\w-]+)/.exec($("gate-input").value);
-  if (!found) return toast("That isn't a Bloodroam link.");
+  if (!found) return toast("That isn't an Ichor link.");
   location.hash = `${found[1]}=${found[2]}`;
   location.reload();
 };
@@ -2670,7 +2670,7 @@ async function waitAtGate() {
       const { secret, code } = await api("/api/pair", { method: "POST", body: { name: deviceName() } });
       const shown = `${code.slice(0, 4)}-${code.slice(4)}`;
       $("gate-code").textContent = shown;
-      $("gate-run").textContent = `bloodroam approve ${shown}`;
+      $("gate-run").textContent = `ichor approve ${shown}`;
       for (;;) {
         await new Promise((again) => setTimeout(again, 2000));
         const { key } = await claim(secret);

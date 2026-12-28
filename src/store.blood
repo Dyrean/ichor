@@ -224,7 +224,7 @@ pub fn bootstrap_default(owner_token: str) -> Participant needs { sql.Db, std.sy
 
     let _ = sql.exec(
         "INSERT OR IGNORE INTO workspaces(id, name, created_at) VALUES(?, ?, ?)",
-        [sql.text(ws_id), sql.text("Bloodroam Home"), sql.text(now)],
+        [sql.text(ws_id), sql.text("Ichor Home"), sql.text(now)],
     ) catch { err => fail map_sql_err(err) }
 
     let _ = sql.exec(
@@ -244,7 +244,7 @@ pub fn bootstrap_default(owner_token: str) -> Participant needs { sql.Db, std.sy
             sql.text("obj_kanban_1")
             sql.text(ws_id)
             sql.text("kanban")
-            sql.text("Build your first custom Bloodroam plugin")
+            sql.text("Build your first custom Ichor plugin")
             sql.text("{\"column\":\"todo\"}")
             sql.text("Bloodroam")
             sql.text(now)
@@ -800,7 +800,7 @@ pub fn build_agent_context(actor: Participant) -> str needs { sql.Db, std.sys.Fs
         people.push("${p.name} (${p.role})")
     }
     let lines: Vec<str> = [
-        "You are running inside Bloodroam, a shared workspace people use from a browser."
+        "You are running inside Ichor, a durable workspace for Pi."
         "People: ${std.text.join(people, ", ")}. When several people take part, each message starts with [Name]."
         "Installed apps: ${std.text.join(plugin_names, ", ")}."
         "Apps are the simplest plugins. Plugins can also add a panel beside each session with its own documents, roles, themes and more: read $docs before you build one."

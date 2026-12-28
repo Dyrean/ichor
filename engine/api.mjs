@@ -9,6 +9,6 @@ export async function api(path, body, method = body ? "POST" : "GET") {
     body: body && JSON.stringify(body),
   });
   const data = await res.json().catch(() => undefined);
-  if (!res.ok) throw Object.assign(new Error(data?.message?.replace(/^[a-z ]+: /, "") ?? `Bloodroam answered ${res.status}`), { status: res.status });
+  if (!res.ok) throw Object.assign(new Error(data?.message?.replace(/^[a-z ]+: /, "") ?? `Ichor answered ${res.status}`), { status: res.status });
   return data;
 }

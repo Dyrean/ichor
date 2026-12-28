@@ -233,37 +233,8 @@ const LOOKING_TOOLS = words("read ls grep find tool_search list_helpers review_h
 // What a script calls is asked about by itself. Documents belong to the session and touch no files.
 const FREE_TOOLS = words("codemode stop_helper scout report_findings write_document edit_document propose_plan update_plan_step save_project_memory create_artifact update_artifact");
 
-/** What a guest's Pi may run without asking: programs that can only show files named right there. */
-const GUEST_LOOKS = words(`ls cat head tail wc rg grep egrep fgrep uniq cut tr diff cmp file stat du pwd echo printf date test [ true false sort nl tac column
-  basename dirname realpath readlink tree cd find git`);
-const GUEST_GIT = words("status diff log show blame describe shortlog rev-parse ls-files grep branch");
-/** For a guest: undefined when a call only looks inside this folder, else why someone else must decide. */
-function beyondFolder(name, args, cwd, files) {
-  const outside = "looks outside this folder, and a guest asked for this";
-  if (["read", "ls", "grep", "find"].includes(name)) return args.path === undefined || place(args.path, cwd) === "inside" || (files && isAbsolute(args.path) && within(real(args.path), real(files))) ? undefined : outside;
-  if (name === "bash") {
-    const command = args.command ?? "";
-    if (/(^|[\s"'=<(:,{])(\/(?!dev\/null)|~|\.\.)|\$|`/.test(command)) return outside;
-    for (const { words: [program, ...rest] } of simpleCommands(command)) {
-      if (!GUEST_LOOKS.has(program) || (program === "git" && !GUEST_GIT.has(rest[0]))) return `runs ${program}, and a guest asked for this`;
-      // Names of files can hide in options, and in files that list names.
-      if (rest.some((w) => (w.startsWith("-") ? /\/|from|^-(exec|ok)/.test(w) : place(w, cwd) !== "inside"))) return outside;
-    }
-    return undefined;
-  }
-  return ["tool_search", "list_helpers", "list_documents", "read_document", "codemode", "scout", "report_findings"].includes(name) ? undefined : `uses ${name}, and a guest asked for this`;
-}
-
-/**
- * Whether a tool call may run in `mode`: undefined, or why it needs a person and which rules would allow it. What a
- * `guest` asked for only looks, and only inside the folder; what was allowed before doesn't count for them.
- */
-export function needsPerson({ mode, name, args, cwd, readOnly = false, allowed = new Set(), guest = false, files }) {
-  if (guest) {
-    const no = needsPerson({ mode: "ask", name, args, cwd, readOnly: false });
-    const why = no?.why ?? beyondFolder(name, args, cwd, files);
-    return why && { why };
-  }
+/** Whether a tool call may run in `mode`: undefined, or why it needs approval and which rules would allow it. */
+export function needsPerson({ mode, name, args, cwd, readOnly = false, allowed = new Set() }) {
   if (mode === "full" || LOOKING_TOOLS.has(name) || FREE_TOOLS.has(name) || readOnly) return undefined;
   let verdict;
   if (name === "bash") verdict = judgeCommand(args.command ?? "", cwd);

@@ -49,13 +49,13 @@ export function contentHash(dir) {
 /** What is in a plugin folder. Throws in plain words when it isn't a plugin. */
 export function describe(dir) {
   const has = (file) => existsSync(join(dir, file));
-  if (!has("plugin.json")) throw new Error("There is no plugin.json in it, so it isn't a Bloodroam plugin.");
+  if (!has("plugin.json")) throw new Error("There is no plugin.json in it, so it isn't an Ichor plugin.");
   let manifest;
   try { manifest = JSON.parse(readFileSync(join(dir, "plugin.json"), "utf8")); } catch { throw new Error("Its plugin.json isn't valid JSON."); }
   const { id, title, description = "", version = "", needs = [] } = manifest;
   if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(id ?? "")) throw new Error("Its id must be small letters, digits and dashes.");
   if (typeof title !== "string" || !title.trim() || title.length > 60) throw new Error("It needs a title of at most 60 letters.");
-  if (!Array.isArray(needs) || needs.some((n) => !(n in NEEDS))) throw new Error(`It asks for something Bloodroam doesn't know: ${[needs].flat().filter((n) => !(n in NEEDS)).join(", ")}.`);
+  if (!Array.isArray(needs) || needs.some((n) => !(n in NEEDS))) throw new Error(`It asks for something Ichor doesn't know: ${[needs].flat().filter((n) => !(n in NEEDS)).join(", ")}.`);
   const names = (folder, ending) => { try { return readdirSync(join(dir, folder)).filter((f) => f.endsWith(ending)).map((f) => f.slice(0, -ending.length)).sort(); } catch { return []; } };
   return {
     id, title: title.trim(), description: String(description).slice(0, 300), version: String(version).slice(0, 30), needs,
