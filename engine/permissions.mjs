@@ -58,6 +58,11 @@ const GIT_WORKS = words("add commit fetch mv apply init");
 const EVERY_TIME = words("rm rmdir dd mkfs sudo doas su shred truncate chown kill pkill killall reboot shutdown poweroff eval source .");
 /** Scripts and targets that usually reach beyond the project. */
 const REACHES_OUT = /(^|[:_-])(deploy|publish|release|push|prod|production|migrate|reset|drop|destroy|wipe|nuke|seed)($|[:_-])/i;
+/** What makes a program that only looks run another one, write a file or change the system. */
+const NOT_LOOKING = {
+  rg: /^--(pre|hostname-bin)(=|$)/, man: /^(-\w*[PH]|--(pager|html))/, bat: /^--pager/, less: /^(\+|-\w*[oOk]|--(log-file|lesskey))/i, more: /^\+/,
+  sort: /^--compress-program/, ss: /^(-\w*K|--kill)/, date: /^(-\w*s|--set)/, hostname: /^([^-]|-\w*[Fb]|--(file|boot))/, find: /^-(delete|fprint0?|fprintf|fls)$/,
+};
 const RISKY_SETTINGS = /^(PATH|LD_|DYLD_|NODE_OPTIONS|PYTHONSTARTUP|BASH_ENV|ENV|GIT_SSH|GIT_CONFIG|GIT_EXEC_PATH|IFS)/;
 
 const real = (path) => { // of the part that exists, so a link can't lead out of the folder
@@ -95,8 +100,10 @@ function git(args) {
     else if (["--no-pager", "--version", "--literal-pathspecs", "--no-optional-locks"].includes(args[i])) { if (args[i] === "--version") return look; i++; } else return ask(`uses git ${args[i]}`, `git ${args[i]}`);
   }
   const [sub, ...rest] = args.slice(i);
+  // These name a program that git starts, also for a repository in this folder.
+  if (rest.some((a) => /^--(upload-pack|receive-pack|exec)(=|$)/.test(a))) return ask(`makes git ${sub} start another program`);
   const has = (...flags) => rest.some((a) => flags.includes(a));
-  if (sub === undefined || GIT_LOOKS.has(sub)) return has("--output", "-O", "--ext-diff") || rest.some((a) => a.startsWith("--output=")) ? work : look;
+  if (sub === undefined || GIT_LOOKS.has(sub)) return has("--output") || rest.some((a) => /^(--output=|-O|--open-files-in-pager)/.test(a)) ? ask("makes git write a file or open a program") : has("--ext-diff") ? work : look;
   const plain = rest.filter((a) => !a.startsWith("-"));
   if (sub === "branch") return has("-d", "-D", "--delete", "-f", "--force") ? ask("deletes or moves a branch") : has("-m", "-M", "-c", "-C") || plain.length ? work : look;
   if (sub === "tag") return has("-d", "--delete", "-f", "--force") ? ask("deletes or moves a tag") : plain.length && !has("-l", "--list") ? work : look;
@@ -119,7 +126,7 @@ function judge({ words: all, dynamic, writes, stdin, input }, where) {
   if (all[i] === "env" || all[i] === "command" || all[i] === "nohup" || all[i] === "timeout" || all[i] === "nice") {
     const wrapper = all[i++];
     if (wrapper === "command" && /^-[vV]$/.test(all[i] ?? "")) return look;
-    while (/^(-|\w+=)/.test(all[i] ?? "")) { if (wrapper === "env" && /^-[Su]/.test(all[i]) || RISKY_SETTINGS.test(all[i])) return ask(`changes the environment`); i++; }
+    while (/^(-|\w+=)/.test(all[i] ?? "")) { if (wrapper === "env" && /^(-[Su]|--(split-string|unset))/.test(all[i]) || RISKY_SETTINGS.test(all[i])) return ask(`changes the environment`); i++; }
     if (wrapper === "timeout") i++;
     return i >= all.length ? look : judge({ words: all.slice(i), dynamic: dynamic.slice(i), writes, stdin, input }, where);
   }
@@ -144,6 +151,11 @@ function judge({ words: all, dynamic, writes, stdin, input }, where) {
 
   const reach = WORKS.has(name) && files.find(([a]) => !a.includes("/") && REACHES_OUT.test(a));
   if (reach) raise(always(`runs "${reach[0]}"`, `${name} ${reach[0]}`));
+  if (NOT_LOOKING[name] && args.some((a) => NOT_LOOKING[name].test(a))) return always(`can do more than look with ${name}`, undefined);
+  if (["export", "declare", "typeset", "local", "readonly"].includes(name)) {
+    const setting = args.find((a) => RISKY_SETTINGS.test(a) && a.includes("="));
+    if (setting) return ask(`changes ${setting.split("=")[0]}`);
+  }
   if (name === "cd" || name === "pushd") {
     if (!args.length || dynamic[i + 1] || args[0] === "-") where.lost = true;
     else where.cwd = resolve(where.cwd, args[0].replace(/^~(?=\/|$)/, homedir()));
@@ -161,25 +173,33 @@ function judge({ words: all, dynamic, writes, stdin, input }, where) {
     raise(from < 0 ? look : judge({ words: [...args.slice(from), "input"], dynamic: [...dynamic.slice(i + 1 + from), true], writes: [], stdin: false }, { ...where }));
   } else if (name === "find" || name === "fd") {
     const run = args.findIndex((a) => ["-exec", "-execdir", "-ok", "-okdir", "-x", "-X", "--exec", "--exec-batch"].includes(a));
-    if (flags.some((f) => ["-delete", "-fprint", "-fprintf", "-fls"].includes(f))) raise(ask("deletes or writes what it finds"));
     if (run >= 0) raise(judge({ words: args.slice(run + 1).filter((a) => a !== "+" && a !== ";"), dynamic: args.slice(run + 1).map((a) => a.includes("{}")), writes: [], stdin: false }, { ...where }));
   } else if (name === "sed") {
     if (flags.some((f) => /^(-\w*i|--in-place)/.test(f))) for (const [f, d] of files.slice(flags.some((x) => /^-\w*[ef]$/.test(x)) ? 0 : 1)) target(f, d, "changes");
     if (args.some((a) => /(^|[;}\s/])\d*[we]\s+\S|\/[gp]*[ew]\b/.test(a) && !a.startsWith("-"))) raise(always("may run commands or write files from sed"));
   } else if (name === "awk" || name === "gawk") {
     if (args.some((a) => /system\s*\(|\||>/.test(a))) raise(always("may run commands or write files from awk"));
-  } else if (name === "sort") { if (flags.some((f) => /^(-o|--output)/.test(f))) raise(work); } else if (name === "tee" || name === "touch" || name === "mkdir") {
+  } else if (name === "sort" || name === "tree") {
+    const at = args.findIndex((a) => /^(-\w*o|--output)/.test(a));
+    if (at >= 0) target(args[at].replace(/^(-\w*?o|--output=?)/, "") || (args[at + 1] ?? ""), dynamic[i + 1 + at] || dynamic[i + 2 + at], "writes to");
+  } else if (name === "uniq" || name === "xxd") {
+    if (files.length > 1) target(...files.at(-1), "writes to");
+  } else if (name === "tee" || name === "touch" || name === "mkdir") {
     for (const [f, d] of files) target(f, d, "writes to");
   } else if (name === "cp" || name === "mv" || name === "ln") {
+    if (flags.some((f) => /^(-\w*t|--target-directory)/.test(f))) raise(ask(`${name}s into a folder named by an option`));
     const list = name === "mv" ? files : files.slice(-1);
     for (const [f, d] of list) target(f, d, name === "mv" ? "moves" : "writes to");
   } else if (name === "curl" || name === "wget") {
     const sends = flags.some((f) => /^(-\w*[XdFT]|--(request|data|form|upload|json|post|method|body))/.test(f));
     const saves = flags.some((f) => /^(-\w*[oOJK]|--(output|remote|config|cookie-jar))/.test(f)) || (name === "wget" && !flags.some((f) => /^-\w*O-?$/.test(f) && args.includes("-")));
+    if (args.some((a) => a.includes("$()"))) raise(ask("sends the output of another command to a website"));
     raise(sends ? always("can send data to a website", `${name} sending`) : saves ? always("saves a download", `${name} saving`) : work);
   } else if (PACKAGE_MANAGERS.has(name) && (name !== "bun" || !/\.[cm]?[jt]sx?$/.test(args[0] ?? ""))) {
     const sub = files[0]?.[0] ?? args[0] ?? "";
     raise(PACKAGE_LOOKS.has(sub) ? look : PACKAGE_WORKS.has(sub) || (name !== "npm" && sub.includes(":")) ? work : always(sub === "" || /^(i|ci|install|add)$/.test(sub) ? "installs packages, which can run their code" : `runs ${name} ${sub}`, `${name} ${sub}`.trim()));
+  } else if (/^python3?$/.test(name) && args[0] === "-m" && /^(pip|ensurepip|http\.server|webbrowser)$/.test(args[1] ?? "")) {
+    raise(always(args[1] === "http.server" ? "lets others on the network read this folder" : `runs python -m ${args[1]}`, `python -m ${args[1]}`));
   } else if (INTERPRETERS.has(name) && (flags.some((f) => /^(-\w*[cepr]|--eval|--print)$/.test(f)) || (stdin && !files.length) || args.includes("-") || !args.length)) {
     const at = args.findIndex((f) => /^(-\w*[cepr]|--eval|--print)$/.test(f));
     const code = at >= 0 ? (dynamic[i + 2 + at] ? undefined : args[at + 1]) : input;

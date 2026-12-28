@@ -5,7 +5,7 @@
 // `--import` names a session file of Pi's terminal app to copy in before the first message; the file is only read.
 // Everything is committed to DIR/ID.sqlite before it is reported. `--after` is the newest transcript entry the server
 // already saved, so entries committed while it was down are reported again and nothing is lost between the two.
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
@@ -67,7 +67,11 @@ const harness = await Harness.open(await openNodeSqliteStorage(file), {
 
 const prefsFile = join(args.dir, "preferences.json");
 const readPrefs = () => { try { return JSON.parse(readFileSync(prefsFile, "utf8")); } catch { return {}; } };
-const savePrefs = (change) => writeFileSync(prefsFile, JSON.stringify({ ...readPrefs(), ...change }));
+// Renamed into place, since other sessions read it at any time.
+const savePrefs = (change) => {
+  writeFileSync(`${prefsFile}.${process.pid}`, JSON.stringify({ ...readPrefs(), ...change }));
+  renameSync(`${prefsFile}.${process.pid}`, prefsFile);
+};
 const available = await models.getAvailable();
 const usable = (ref) => ref && available.find((m) => m.provider === ref.provider && (m.id === ref.modelId || m.id === ref.id));
 async function defaultModel() {
@@ -204,6 +208,8 @@ const host = await createPiHost({
   },
 });
 piSettings = host.settings;
+// Extensions have read it by now. Left there, a simple `env` would print this person's key into the conversation.
+delete process.env.BLOODROAM_TOKEN;
 
 // ---- Permissions ----
 

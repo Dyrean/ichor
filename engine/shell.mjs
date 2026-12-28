@@ -79,7 +79,9 @@ function tokens(text) {
       continue;
     }
     if (c === "$") {
-      if (text[i + 1] === "'" || text[i + 1] === '"') continue; // $'..' and $".." read like the plain quotes
+      // $'..' and $".." read like the plain quotes, but $'\x72' spells letters that can't be seen here.
+      if (text[i + 1] === "'" && /^\$'(?:[^'\\]|\\.)*?\\[xuUc0-7]/.test(text.slice(i))) throw new Error("hidden letters");
+      if (text[i + 1] === "'" || text[i + 1] === '"') continue;
       i = dollar(i);
       continue;
     }

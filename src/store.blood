@@ -68,13 +68,7 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
         created_by TEXT NOT NULL,
         created_at TEXT NOT NULL
     );
-    CREATE TABLE IF NOT EXISTS events (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT,
-        workspace_id TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        created_at TEXT NOT NULL
-    );
+    DROP TABLE IF EXISTS events;
     CREATE TABLE IF NOT EXISTS agent_runs (
         id TEXT PRIMARY KEY,
         session_id TEXT NOT NULL,
@@ -274,28 +268,6 @@ priv fn participant_role(p: Participant) -> Role {
     Role.parse(p.role) ?? .Viewer
 }
 
-/// Appends a monotonic sync event for live multiplayer fan-out.
-pub fn append_event(workspace_id: str, kind: str, payload_json: str) -> i64 needs { sql.Db, std.sys.Clock } fails { RoamError } {
-    let now = now_iso()
-    let _ = sql.exec(
-        "INSERT INTO events(workspace_id, kind, payload_json, created_at) VALUES(?, ?, ?, ?)",
-        [sql.text(workspace_id), sql.text(kind), sql.text(payload_json), sql.text(now)],
-    ) catch { err => fail map_sql_err(err) }
-    let row = sql.query_one<CountRow>(
-        "SELECT COALESCE(MAX(seq), 0) AS total FROM events WHERE workspace_id = ?",
-        [sql.text(workspace_id)],
-    ) catch { err => fail map_sql_err(err) }
-    row.total
-}
-
-/// Lists sync events strictly after `after_seq`.
-pub fn list_events_since(workspace_id: str, after_seq: i64) -> Vec<SyncEvent> needs { sql.Db } fails { RoamError } {
-    sql.query_as<SyncEvent>(
-        "SELECT seq, workspace_id, kind, payload_json, created_at FROM events WHERE workspace_id = ? AND seq > ? ORDER BY seq ASC LIMIT 100",
-        [sql.text(workspace_id), sql.int(after_seq)],
-    ) catch { err => fail map_sql_err(err) }
-}
-
 /// Creates a multiplayer invite token for the workspace (Owner only).
 pub fn create_invite(actor: Participant, name: str, role_str: str) -> Participant needs { sql.Db, std.sys.Clock, std.sys.Random } fails { RoamError } {
     if !participant_role(actor).can_admin() {
@@ -314,7 +286,6 @@ pub fn create_invite(actor: Participant, name: str, role_str: str) -> Participan
         "INSERT INTO participants(token, workspace_id, name, role, created_at) VALUES(?, ?, ?, ?, ?)",
         [sql.text(token), sql.text(actor.workspace_id), sql.text(clean_name), sql.text(role.as_str()), sql.text(now)],
     ) catch { err => fail map_sql_err(err) }
-    let _ = append_event(actor.workspace_id, "participant.joined", "{\"token_issued\":true}")?
     Participant {
         token
         workspace_id: actor.workspace_id.clone()
@@ -390,7 +361,6 @@ pub fn create_session(actor: Participant, title: str, cwd: str = "") -> Session 
             [sql.text(id), sql.text(dir)],
         ) catch { err => fail map_sql_err(err) }
     }
-    let _ = append_event(actor.workspace_id, "session.created", "{\"id\":\"$id\"}")?
     Session {
         id
         workspace_id: actor.workspace_id.clone()
@@ -432,7 +402,6 @@ pub fn delete_session(actor: Participant, session_id: str) needs { sql.Db, std.s
     let _ = sql.exec("DELETE FROM pi_imports WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     let _ = sql.exec("DELETE FROM session_dirs WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     let _ = sql.exec("DELETE FROM sessions WHERE id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
-    let _ = append_event(actor.workspace_id, "session.deleted", "{\"id\":\"$session_id\"}")?
 }
 
 /// The newest Pi Durable entry of a session that is saved here.
@@ -564,7 +533,6 @@ pub fn post_message(actor: Participant, session_id: str, body: str) -> Vec<Messa
         "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, ?, ?, ?, ?)",
         [sql.text(session_id), sql.text(actor.name), sql.text("human"), sql.text(clean), sql.text(now)],
     ) catch { err => fail map_sql_err(err) }
-    let _ = append_event(actor.workspace_id, "message.created", "{\"session_id\":\"$session_id\"}")?
 
     // Built-in agentic slash commands so the workspace is immediately interactive
     if clean.starts_with("/kanban ") {
@@ -630,7 +598,6 @@ pub fn upsert_object(actor: Participant, body: UpsertObjectBody) -> ChordObject 
             sql.text(now)
         ],
     ) catch { err => fail map_sql_err(err) }
-    let _ = append_event(actor.workspace_id, "object.updated", "{\"id\":\"$id\",\"kind\":\"$clean_kind\"}")?
     ChordObject {
         id
         workspace_id: actor.workspace_id.clone()
@@ -643,7 +610,7 @@ pub fn upsert_object(actor: Participant, body: UpsertObjectBody) -> ChordObject 
 }
 
 /// Deletes a Chord object by ID (Editor or Owner).
-pub fn delete_object(actor: Participant, id: str) needs { sql.Db, std.sys.Clock } fails { RoamError } {
+pub fn delete_object(actor: Participant, id: str) needs { sql.Db } fails { RoamError } {
     if !participant_role(actor).can_write() {
         fail .Forbidden { message: "viewers cannot delete objects" }
     }
@@ -651,7 +618,6 @@ pub fn delete_object(actor: Participant, id: str) needs { sql.Db, std.sys.Clock 
         "DELETE FROM chord_objects WHERE id = ? AND workspace_id = ?",
         [sql.text(id), sql.text(actor.workspace_id)],
     ) catch { err => fail map_sql_err(err) }
-    let _ = append_event(actor.workspace_id, "object.deleted", "{\"id\":\"$id\"}")?
 }
 
 /// The apps in use, with their pages: those of plugins first, then ones Pi's tool saved here.
@@ -714,7 +680,6 @@ pub fn install_plugin(actor: Participant, body: InstallPluginBody) -> PluginReco
             sql.text(now)
         ],
     ) catch { err => fail map_sql_err(err) }
-    let _ = append_event(actor.workspace_id, "plugin.installed", "{\"id\":\"$clean_id\"}")?
     PluginRecord {
         id: clean_id
         workspace_id: actor.workspace_id.clone()
@@ -823,7 +788,16 @@ pub fn turn_request(actor: Participant, session_id: str) -> AgentTurnRequest nee
 /// The absolute folder a session's agent works in.
 pub fn session_root(session: Session) -> str needs { std.sys.Fs } fails { RoamError } {
     let dir = if session.cwd.is_empty() { "." } else { session.cwd.clone() }
+    if dir != "." && !(std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => false }) {
+        fail .NotFound { message: "folder no longer exists: $dir" }
+    }
     std.sys.Fs.resolve(dir) catch { std.sys.IoError { .. } => fail .NotFound { message: "folder no longer exists: $dir" } }
+}
+
+/// Whether messages need their writer's name for Pi to tell people apart. One person can have several keys.
+priv fn several_people(workspace_id: str) -> bool needs { sql.Db } fails { RoamError } {
+    let row = sql.query_one<CountRow>("SELECT COUNT(DISTINCT name) AS total FROM participants WHERE workspace_id = ?", [sql.text(workspace_id)]) catch { err => fail map_sql_err(err) }
+    row.total > 1
 }
 
 /// Sends `prompt` to the session's Pi. An idle session gets a new durable run; a busy one is
@@ -836,7 +810,7 @@ pub fn start_durable_turn(actor: Participant, session_id: str, prompt: str, choi
     req.prompt = prompt.clone()
     req.choice = choice.clone()
     req.images = images.clone()
-    if list_participants(actor.workspace_id)?.len() > 1 {
+    if several_people(actor.workspace_id)? {
         req.prefix = "[${actor.name}]: "
     }
 
@@ -886,6 +860,14 @@ pub fn start_durable_turn(actor: Participant, session_id: str, prompt: str, choi
     .Some(run)
 }
 
+/// Says in a session's conversation what went wrong.
+pub fn show_error(session_id: str, text: str) needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    let _ = sql.exec(
+        "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, 'Bloodroam', 'error', ?, ?)",
+        [sql.text(session_id), sql.text(text), sql.text(now_iso())],
+    ) catch { err => fail map_sql_err(err) }
+}
+
 /// Records how a run ended.
 pub fn finalize_durable_run(spec: FinalizeRunSpec) needs { sql.Db, std.sys.Clock } fails { RoamError } {
     let finished = now_iso()
@@ -894,12 +876,8 @@ pub fn finalize_durable_run(spec: FinalizeRunSpec) needs { sql.Db, std.sys.Clock
         [sql.text(spec.status), sql.text(spec.error), sql.text(finished), sql.text(spec.run_id)],
     ) catch { err => fail map_sql_err(err) }
     if spec.show_error {
-        let _ = sql.exec(
-            "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, 'Bloodroam', 'error', ?, ?)",
-            [sql.text(spec.session_id), sql.text(spec.error), sql.text(finished)],
-        ) catch { err => fail map_sql_err(err) }
+        show_error(spec.session_id, spec.error)?
     }
-    let _ = append_event(spec.workspace_id, "run.${spec.status}", "{\"id\":\"${spec.run_id}\",\"session_id\":\"${spec.session_id}\"}")?
 }
 
 /// Runs the prompt of an interrupted, failed or aborted run again.

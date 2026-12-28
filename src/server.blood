@@ -13,7 +13,6 @@ priv const ROUTE_OBJECTS_UPSERT: u32 = 10
 priv const ROUTE_OBJECTS_DELETE: u32 = 11
 priv const ROUTE_PLUGINS_LIST: u32 = 12
 priv const ROUTE_PLUGINS_INSTALL: u32 = 13
-priv const ROUTE_EVENTS_LIST: u32 = 14
 priv const ROUTE_RUNS_LIST: u32 = 15
 priv const ROUTE_RUNS_RETRY: u32 = 16
 priv const ROUTE_SSE_STREAM: u32 = 17
@@ -471,10 +470,6 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         save_project_file(root, body.path, body.text, body.replace)?
         return .Reply(http.Response.json(201, "ok"))
     }
-    if rid == ROUTE_EVENTS_LIST {
-        let events = list_events_since(actor.workspace_id, query_i64(req, "since"))?
-        return .Reply(http.Response.json(200, events))
-    }
     if rid == ROUTE_RUNS_LIST {
         let runs = list_runs(actor.workspace_id)?
         return .Reply(http.Response.json(200, runs))
@@ -547,7 +542,6 @@ pub layer RoamExchange: http.Exchange needs { sql.Db, std.sys.Stdio, std.sys.Fs,
         b.add(.Delete, "/api/objects/{id}", ROUTE_OBJECTS_DELETE)?
         b.add(.Get, "/api/plugins", ROUTE_PLUGINS_LIST)?
         b.add(.Post, "/api/plugins", ROUTE_PLUGINS_INSTALL)?
-        b.add(.Get, "/api/events", ROUTE_EVENTS_LIST)?
         b.add(.Get, "/api/runs", ROUTE_RUNS_LIST)?
         b.add(.Post, "/api/runs/{id}/retry", ROUTE_RUNS_RETRY)?
         b.add(.Get, "/api/sessions/{id}/files", ROUTE_FILES_LIST)?

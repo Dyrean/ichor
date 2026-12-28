@@ -273,7 +273,16 @@ pub fn deliver_reports(gather_ns: i64 = 0) -> Delivery needs { sql.Db, std.sys.F
             continue
         }
         let owner = workspace_owner(runs[0].workspace_id)?
-        let req = turn_request(owner, captain_id)?
+        let asked = try turn_request(owner, captain_id)
+        // Such as when its folder is gone. The report is still shown there; nobody can be woken for it.
+        let reachable = asked is .Ok(_)
+        let req = match asked {
+            .Ok(r) => r
+            .Err(why) => {
+                show_error(captain_id, "A helper reported, but Pi can't go on here: ${why.format()}")?
+                AgentTurnRequest { session_id: captain_id.clone(), workspace_id: runs[0].workspace_id.clone(), actor_token: "", system_context: "", cwd: "", joins_run: true }
+            }
+        }
         let texts: Vec<str> = []
         let ids: Vec<str> = []
         let reports: Vec<str> = []
@@ -290,11 +299,13 @@ pub fn deliver_reports(gather_ns: i64 = 0) -> Delivery needs { sql.Db, std.sys.F
         }
         req.prompt = std.text.join(texts, "\n\n")
         req.run_id = "report_${std.text.join(ids, "+")}"
-        req.joins_run = busy.contains(captain_id)
-        let sent = try PiRpc.send_prompt(req)
-        if sent is .Err(_) {
-            out.waiting = true
-            continue
+        if reachable {
+            req.joins_run = busy.contains(captain_id)
+            let sent = try PiRpc.send_prompt(req)
+            if sent is .Err(_) {
+                out.waiting = true
+                continue
+            }
         }
         let now = now_iso()
         sql.tx { t =>

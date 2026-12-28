@@ -239,6 +239,8 @@ priv struct PiProc {
     stale: bool = false
     last_error: str = ""
     line_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// What its input pipe had no room for yet.
+    unsent: std.bytes.Bytes = std.bytes.Bytes.new()
     last_used: u64 = 0
 }
 
@@ -264,19 +266,29 @@ priv fn stderr_path(config: PiConfig, session_id: str) -> str {
     std.path.join(config.durable_dir, "$session_id.log")
 }
 
-priv fn spawn_agent(config: PiConfig, req: AgentTurnRequest) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process } fails { RoamError } {
+priv fn spawn_agent(config: PiConfig, req: AgentTurnRequest) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { RoamError } {
     std.sys.Fs.make_dir_all(config.durable_dir) catch {
         std.sys.IoError { .. } => fail .Storage { message: "failed to create ${config.durable_dir}" }
     }
 
     // The shell only sends stderr to a file, so a crash can be explained; it then becomes the engine.
-    let cmd = std.sys.command("env")
+    let cmd = std.sys.command("sh")
     cmd.cwd = req.cwd.clone()
+    // Not as arguments, which every user of this computer can list.
+    let env: Vec<str> = ["BLOODROAM_URL=${config.server_url}", "BLOODROAM_TOKEN=${req.actor_token}", "BLOODROAM_LOG=${stderr_path(config, req.session_id)}"]
+    for entry in std.sys.Env.vars_bytes() {
+        let name = try std.text.from_utf8_slice(entry.key.view_of())
+        let value = try std.text.from_utf8_slice(entry.value.view_of())
+        if name is .Ok(n) {
+            if value is .Ok(v) {
+                if !n.starts_with("BLOODROAM_") {
+                    env.push("$n=$v")
+                }
+            }
+        }
+    }
+    cmd.env = .Some(env)
     let argv: Vec<str> = [
-        "BLOODROAM_URL=${config.server_url}"
-        "BLOODROAM_TOKEN=${req.actor_token}"
-        "BLOODROAM_LOG=${stderr_path(config, req.session_id)}"
-        "sh"
         "-c"
         r#"exec "$@" 2>"$BLOODROAM_LOG""#
         "sh"
@@ -365,7 +377,7 @@ priv fn remove_proc(mut pool: PiPool, i: u64) needs { std.sys.Process } {
 }
 
 /// Index of the session's live process, starting one (and evicting an idle one) when needed.
-priv fn ensure_proc(mut pool: PiPool, config: PiConfig, req: AgentTurnRequest) -> u64 needs { std.sys.Fs, std.sys.Process } fails { RoamError } {
+priv fn ensure_proc(mut pool: PiPool, config: PiConfig, req: AgentTurnRequest) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { RoamError } {
     pool.seq += 1
     if find_proc(pool, req.session_id) is .Some(i) {
         if !pool.procs[i].stale || pool.procs[i].busy {
@@ -402,11 +414,31 @@ priv fn ensure_proc(mut pool: PiPool, config: PiConfig, req: AgentTurnRequest) -
     pool.procs.len() - 1
 }
 
+/// Writes as much of `unsent` as fits now and keeps the rest.
+priv fn send_unsent(mut c: std.sys.IoChild, mut unsent: std.bytes.Bytes) fails { std.sys.IoError } {
+    let view = unsent.view_of()
+    let sent: u64 = 0
+    while sent < view.len() {
+        let n = c.write_some(view[sent..view.len()])?
+        if n == 0 {
+            break
+        }
+        sent += n
+    }
+    if sent > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(view[sent..view.len()])
+        unsent = move rest
+    }
+}
+
 priv fn write_line(mut proc: PiProc, line_json: str) needs { std.sys.Process } fails { RoamError } {
     let taken = std.mem.replace(mut proc.child, .None)
     match move taken {
         .Some(c) => {
-            let res = try c.write_all(std.bytes.of_str("$line_json\n"))
+            // Never waits: an agent that is starting reads nothing for a second, and everyone shares this thread.
+            proc.unsent.push_str("$line_json\n")
+            let res = try send_unsent(mut c, mut proc.unsent)
             put_child(mut proc, .Some(move c))
             match res {
                 .Ok(_) => ()
@@ -449,7 +481,15 @@ priv fn poll_proc(mut proc: PiProc) -> PolledSession needs { std.sys.Process } {
         .Some(c) => {
             // Checked before the final drain, so output written just before exit is still read.
             exited = (c.try_wait() catch { std.sys.IoError { .. } => .None }).is_some()
-            for _i in 0..MAX_READS_PER_TICK {
+            if !proc.unsent.is_empty() {
+                send_unsent(mut c, mut proc.unsent) catch {
+                    // It is gone, and won't read the rest.
+                    std.sys.IoError { .. } => proc.unsent = std.bytes.Bytes.new()
+                }
+            }
+            // After it exited, this is the last chance to read what it said.
+            let reads = if exited { std.u64.MAX } else { MAX_READS_PER_TICK }
+            for _i in 0..reads {
                 let n = c.read_stdout_within(mut proc.line_buf, 0) catch { std.sys.IoError { .. } => 0 }
                 if n == 0 {
                     break
@@ -493,7 +533,7 @@ priv fn last_log_line(config: PiConfig, session_id: str) -> str needs { std.sys.
 }
 
 /// Runs the engine processes, driven by the HTTP reactor's `Ticker`.
-pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, sql.Db, std.sys.Clock, http.SseHub } {
+pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, sql.Db, std.sys.Clock, http.SseHub } {
     let mu: std.sync.Mutex<PiPool> = std.sync.Mutex.new(PiPool {})
     defer close_pool(move mu)
 

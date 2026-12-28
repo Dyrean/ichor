@@ -163,16 +163,6 @@ pub struct PluginRecord {
     pub created_at: str
 }
 
-/// Monotonic multiplayer sync event.
-@derive(std.Json, sql.Row, Eq, Show)
-pub struct SyncEvent {
-    pub seq: i64
-    pub workspace_id: str
-    pub kind: str
-    pub payload_json: str
-    pub created_at: str
-}
-
 /// Count helper for SQL scalar queries.
 @derive(Copy, sql.Row, Eq, Show)
 pub struct CountRow {

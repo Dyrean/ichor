@@ -83,7 +83,11 @@ pub fn start_queued() -> Vec<str> needs { sql.Db, std.sys.Fs, std.sys.Clock, PiR
     for row in rows {
         if row.run_status == "completed" && !PiRpc.busy_sessions().contains(row.session_id) {
             let actor = authenticate(row.token)?
-            let _ = send_queued(actor, row.id)?
+            // One that can't be sent must not hold up the others, nor be tried forever.
+            let sent = try send_queued(actor, row.id)
+            if sent is .Err(why) {
+                show_error(row.session_id, "Your waiting message could not be sent: ${why.format()}")?
+            }
             if !news.contains(actor.workspace_id) {
                 news.push(actor.workspace_id.clone())
             }
