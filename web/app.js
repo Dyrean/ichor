@@ -1041,7 +1041,7 @@ function drawModel(p) {
     const away = models.some((m) => m.lentBy !== undefined) && !me.lending;
     return [find, list, ...(now?.levels.length > 1 ? [picker.heading("Effort"), picker.effort(now.levels, now.level, setLevel)] : []),
       ...(away ? [el("p", { className: "warn", textContent: "Your computer isn't connected, so your own models can't answer now." })] : []),
-      ...(!me.lending ? [el("button", { type: "button", className: "pick plain", textContent: isGuest() ? "Connect your own models" : "Use models from another computer of yours", onclick: () => { picker.close(); howToLend(); } })] : [])];
+      ...(!me.lending && (isGuest() || !/^(127\.0\.0\.1|localhost)$/.test(location.hostname)) ? [el("button", { type: "button", className: "pick plain", textContent: isGuest() ? "Connect your own models" : "Use models from another computer of yours", onclick: () => { picker.close(); howToLend(); } })] : [])];
   });
 }
 let newTeam = false;

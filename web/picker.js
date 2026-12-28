@@ -77,7 +77,7 @@ export function choice({ value, sign = "", title, text, on, pick }) {
 }
 export const heading = (textContent) => node("h4", { textContent });
 
-const LEVELS = { off: "Off", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max" };
+const LEVELS = { off: "Off", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra", max: "Max" };
 export const levelName = (level) => LEVELS[level] ?? level;
 /** How full the drop is for a level, out of the ones a model has. */
 export const levelShare = (levels, level) => (levels.length < 2 ? 1 : 0.12 + (0.88 * Math.max(0, levels.indexOf(level))) / (levels.length - 1));
