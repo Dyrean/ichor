@@ -162,12 +162,12 @@ priv fn publish_document(workspace_id: str, news: DocumentNews) needs { http.Sse
     let _ = http.SseHub.publish("ws:$workspace_id", http.SseFrame { event: "document", data: std.json.encode(news) })
 }
 
-priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.Outcome needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, http.SseHub, PiRpc } fails { RoamError } {
+priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.Outcome needs { Page, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, http.SseHub, PiRpc } fails { RoamError } {
     let rid = req.route_id()
 
     if rid == ROUTE_INDEX {
         // Frames hold plugins. Without this they could still open an address, and send away what they know.
-        return .Reply(web_asset("index.html", "text/html; charset=utf-8")?.with_header("Content-Security-Policy", "frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'"))
+        return .Reply(page_file("index.html")?.with_header("Content-Security-Policy", "frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'"))
     }
     if rid == ROUTE_ASSET || rid == ROUTE_VENDOR {
         let name = req.param(0) ?? ""
@@ -176,7 +176,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     if rid == ROUTE_HEALTH {
         return .Reply(http.Response.json(200, HealthResponse {
             status: "ok"
-            version: "0.12.0"
+            version: "0.13.0"
             engine: "blood-0.0.25+pi-durable-1.12.0"
         }))
     }
@@ -522,7 +522,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
 }
 
 /// Bloodroam streaming HTTP + SSE Exchange layer.
-pub layer RoamExchange: http.Exchange needs { sql.Db, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, http.SseHub, PiRpc } {
+pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, http.SseHub, PiRpc } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", ROUTE_INDEX)?
         b.add(.Get, "/{name}", ROUTE_ASSET)?

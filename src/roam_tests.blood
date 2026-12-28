@@ -454,7 +454,7 @@ test "a message to a busy session steers it instead of starting another run" {
 }
 
 test "RoamExchange routes compile with SSE and RPC endpoints" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test, std.sys.SystemStdio, sql.sqlite.Memory, http.SseHub.None, FakePiRpc([]), RoamExchange } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test, std.sys.SystemStdio, sql.sqlite.Memory, http.SseHub.None, FakePiRpc([]), Page.Live, RoamExchange } {
         init_schema()?
         let _ = bootstrap_default("owner-tok")?
         let b = http.RouterBuilder.new()

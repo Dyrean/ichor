@@ -55,7 +55,7 @@ const available = () => [...hosted, ...lent.models()];
 const registry = createRegistry();
 const builtins = [
   CodingTools,
-  createCodemodeExtension({ sandbox: new CodemodeSandbox({ memoryLimitBytes: 256 * 1024 * 1024 }) }),
+  createCodemodeExtension({ inlineBudget: pi.SettingsManager.create(args.cwd).getSettings().codemode?.inlineBudget, sandbox: new CodemodeSandbox({ memoryLimitBytes: 256 * 1024 * 1024 }) }),
   createToolSearchExtension(),
 ];
 for (const extension of builtins) registry.install(extension);

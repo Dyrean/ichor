@@ -86,7 +86,7 @@ pub fn main() -> u8 {
                 return write_out_line(usage_text())
             }
             if cmd == "version" || cmd == "--version" || cmd == "-V" {
-                return write_out_line("bloodroam 0.12.0\n")
+                return write_out_line("bloodroam 0.13.0\n")
             }
         }
 
@@ -97,6 +97,7 @@ pub fn main() -> u8 {
         let code = ""
         let node_bin = "node"
         let model: Option<str> = .None
+        let live_page = false
 
         let named = !args.is_empty() && (args[0] == "serve" || args[0] == "link" || args[0] == "approve")
         let cmd = if named { args[0].clone() } else { "serve" }
@@ -142,6 +143,9 @@ pub fn main() -> u8 {
             } else if a == "--model" && i + 1 < args.len() {
                 model = .Some(args[i + 1].clone())
                 i += 2
+            } else if a == "--live-page" {
+                live_page = true
+                i += 1
             } else {
                 std.sys.Stdio.eprintln("unknown argument '$a' (try 'bloodroam help')")
                 return 1
@@ -179,58 +183,76 @@ pub fn main() -> u8 {
         }
 
         try {
-            provide {
-                sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}),
-                http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 8192 }),
-                http.WorkerLane.None,
-                http.PipeLane.None,
-                PiRpc.Live(pi_config),
-                RoamExchange,
-                RoamTicker,
-            } {
-                init_schema() catch {
-                    err => {
-                        std.sys.Stdio.eprintln(err.format())
-                        return 1
-                    }
-                }
-                let first_link = prepare_access(owner_token) catch {
-                    err => {
-                        std.sys.Stdio.eprintln(err.format())
-                        return 1
-                    }
-                }
-                let resumed = resume_runs() catch {
-                    err => {
-                        std.sys.Stdio.eprintln(err.format())
-                        return 1
-                    }
-                }
-                let _ = write_out_line("bloodroam v0.12 listening on http://127.0.0.1:$port\nresumed runs: $resumed\n")
-                if first_link is .Some(secret) {
-                    let _ = write_out_line(link_text(url, secret))
-                }
-                http.serve_exchange(port, http.ServeOptions { tick_ms: .Some(20), config: http.Config { max_body: 9000000 } }) catch {
-                    std.sys.IoError { .. } => {
-                        std.sys.Stdio.eprintln("HTTP server I/O error on port $port")
-                        return 1
-                    }
-                    conflict => {
-                        std.sys.Stdio.eprintln("HTTP route conflict: ${std.text.show(conflict)}")
-                        return 1
-                    }
+            if live_page {
+                provide { Page.Live } {
+                    return serve_with_page(port, db_path, owner_token, url, pi_config)
                 }
             }
-            0
+            provide { Page.Loaded } {
+                serve_with_page(port, db_path, owner_token, url, pi_config)
+            }
         } catch {
             std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("failed to initialize SSE hub I/O")
+                std.sys.Stdio.eprintln("cannot read web/ files; start bloodroam from its own folder")
                 1
             }
-            err => {
-                std.sys.Stdio.eprintln("failed to open sqlite db '$db_path': ${std.text.show(err)}")
-                1
+        }
+    }
+}
+
+priv fn serve_with_page(port: u16, db_path: str, owner_token: Option<str>, url: str, pi_config: PiConfig) -> u8 needs { Page, std.sys.Host } {
+    try {
+        provide {
+            sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}),
+            http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 8192 }),
+            http.WorkerLane.None,
+            http.PipeLane.None,
+            PiRpc.Live(pi_config),
+            RoamExchange,
+            RoamTicker,
+        } {
+            init_schema() catch {
+                err => {
+                    std.sys.Stdio.eprintln(err.format())
+                    return 1
+                }
             }
+            let first_link = prepare_access(owner_token) catch {
+                err => {
+                    std.sys.Stdio.eprintln(err.format())
+                    return 1
+                }
+            }
+            let resumed = resume_runs() catch {
+                err => {
+                    std.sys.Stdio.eprintln(err.format())
+                    return 1
+                }
+            }
+            let _ = write_out_line("bloodroam v0.13 listening on http://127.0.0.1:$port\nresumed runs: $resumed\n")
+            if first_link is .Some(secret) {
+                let _ = write_out_line(link_text(url, secret))
+            }
+            http.serve_exchange(port, http.ServeOptions { tick_ms: .Some(20), config: http.Config { max_body: 9000000 } }) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("HTTP server I/O error on port $port")
+                    return 1
+                }
+                conflict => {
+                    std.sys.Stdio.eprintln("HTTP route conflict: ${std.text.show(conflict)}")
+                    return 1
+                }
+            }
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("failed to initialize SSE hub I/O")
+            1
+        }
+        err => {
+            std.sys.Stdio.eprintln("failed to open sqlite db '$db_path': ${std.text.show(err)}")
+            1
         }
     }
 }

@@ -204,7 +204,7 @@ fn notify(mut app: App, asked: Asked) needs { Gtk } {
         let title = std.ffi.CStr.from_str(first(asked.title, 120)) catch { std.Malformed { .. } => c"Bloodroam" }
         let text = std.ffi.CStr.from_str(first(body, 400)) catch { std.Malformed { .. } => c"" }
         let tag = std.ffi.CStr.from_str(first(asked.tag, 200)) catch { std.Malformed { .. } => c"" }
-        let note = Gtk.note_new(title, text, c"bloodroam")
+        let note = Gtk.note_new(title, text, c"dev.bloodroam.app")
         Gtk.set_data(note, c"tag", Gtk.keep_text(tag))
         Gtk.note_action(note, c"default", c"Open", Gtk.callback(4), app.clicks, 0)
         let _ = Gtk.note_show(note, 0)
@@ -436,7 +436,7 @@ pub fn main() -> u8 {
         let _ = Gtk.connect(view, c"load-failed", Gtk.callback(3), failures, 0, 0)
         let window = Gtk.window_new(one)
         Gtk.set_title(window, c"Bloodroam")
-        Gtk.set_icon(window, c"bloodroam")
+        Gtk.set_icon(window, c"dev.bloodroam.app")
         Gtk.set_size(window, 1280, 840)
         Gtk.set_least(view, 360, 480)
         Gtk.add(window, view)
