@@ -6,8 +6,8 @@ namespace app
 // this app put into that page knows, so a server's page can't use what is meant for the list of servers, and the sealed
 // frames of plugins can't use anything.
 
-const ID: str = "dev.bloodroam.app"
-const OWN_PAGE: str = "bloodroam-app:///"
+const ID: str = "dev.ichor.app"
+const OWN_PAGE: str = "ichor-app:///"
 const MAX_NOTES: u64 = 20
 
 /// What the app remembers between starts. No keys: those stay with each server's page.
@@ -127,7 +127,7 @@ fn show_own(mut app: App) needs { Gtk } {
     app.open = ""
     provide { std.mem.Arena } {
         let html = std.ffi.CStr.from_str(app.page) catch { std.Malformed { .. } => c"" }
-        Gtk.load_page(app.view, html, c"bloodroam-app:///")
+        Gtk.load_page(app.view, html, c"ichor-app:///")
     }
 }
 
@@ -193,7 +193,7 @@ fn notify(mut app: App, asked: Asked) needs { Gtk } {
         let title = std.ffi.CStr.from_str(first(asked.title, 120)) catch { std.Malformed { .. } => c"Ichor" }
         let text = std.ffi.CStr.from_str(first(body, 400)) catch { std.Malformed { .. } => c"" }
         let tag = std.ffi.CStr.from_str(first(asked.tag, 200)) catch { std.Malformed { .. } => c"" }
-        let note = Gtk.note_new(title, text, c"dev.bloodroam.app")
+        let note = Gtk.note_new(title, text, c"dev.ichor.app")
         Gtk.set_data(note, c"tag", Gtk.keep_text(tag))
         Gtk.note_action(note, c"default", c"Open", Gtk.callback(4), app.clicks, 0)
         let _ = Gtk.note_show(note, 0)
@@ -310,7 +310,7 @@ fn read_ui(dir: str, name: str) -> str needs { std.sys.Fs } {
 /// The list of servers as one page, with its secret in it.
 fn read_page(key: str) -> str needs { std.sys.Fs, std.sys.Process } {
     let dir = folder_of(std.sys.Process.self_path() catch { std.sys.IoError { .. } => "./app" })
-    let ui = std.path.join(dir, "../share/bloodroam-app/ui")
+    let ui = std.path.join(dir, "../share/ichor-app/ui")
     if !is_there(ui) {
         ui = std.path.join(dir, "ui")
     }
@@ -322,8 +322,8 @@ fn read_page(key: str) -> str needs { std.sys.Fs, std.sys.Process } {
 }
 
 fn device() -> str needs { std.sys.Fs } {
-    let name = std.sys.Fs.read_text("/etc/hostname") catch { std.sys.IoError { .. } | std.Malformed { .. } => return "Bloodroam app" }
-    "Bloodroam app on ${name.trim()}"
+    let name = std.sys.Fs.read_text("/etc/hostname") catch { std.sys.IoError { .. } | std.Malformed { .. } => return "Ichor app" }
+    "Ichor app on ${name.trim()}"
 }
 
 /// Put into a server's page before anything of its own runs.
@@ -369,12 +369,12 @@ pub fn main() -> u8 {
             return start_here(args)
         }
         // WebKit keeps each server's page data under this name.
-        Gtk.set_name(c"dev.bloodroam.app")
+        Gtk.set_name(c"dev.ichor.app")
         if Gtk.init_check(0, 0) == 0 {
-            std.sys.Stdio.eprintln("Bloodroam's window needs a desktop to open on")
+            std.sys.Stdio.eprintln("Ichor's window needs a desktop to open on")
             return 1
         }
-        let one = Gtk.app_new(c"dev.bloodroam.app", 0)
+        let one = Gtk.app_new(c"dev.ichor.app", 0)
         if Gtk.app_register(one, 0, 0) == 0 {
             std.sys.Stdio.eprintln("the desktop's message bus can't be reached")
             return 1
@@ -405,7 +405,7 @@ pub fn main() -> u8 {
         let _ = Gtk.connect(view, c"load-failed", Gtk.callback(3), failures, 0, 0)
         let window = Gtk.window_new(one)
         Gtk.set_title(window, c"Ichor")
-        Gtk.set_icon(window, c"dev.bloodroam.app")
+        Gtk.set_icon(window, c"dev.ichor.app")
         Gtk.set_size(window, 1280, 840)
         Gtk.set_least(view, 360, 480)
         Gtk.add(window, view)

@@ -2,18 +2,18 @@ namespace bloodroam
 
 priv fn usage_text() -> str {
     """
-    bloodroam — a shared browser workspace for Pi
+    ichor — a durable Pi harness, here or over Tailscale
 
     Usage:
-      bloodroam serve [--port 7777] [--db bloodroam.db] [--node-bin node] [--model PROVIDER/ID]
-      bloodroam link [--url http://127.0.0.1:7777] [--db bloodroam.db]
+      ichor serve [--port 7777] [--db ichor.db] [--node-bin node] [--model PROVIDER/ID]
+      ichor link [--url http://127.0.0.1:7777] [--db ichor.db]
                                  print a link that signs one device in, once
-      bloodroam approve CODE [--db bloodroam.db]
+      ichor approve CODE [--db ichor.db]
                                  let in the device that shows CODE
-      bloodroam version
-      bloodroam help
+      ichor version
+      ichor help
 
-    The server only listens on this computer. docs/server.md explains how to reach it from others.
+    The server only listens on this computer. Use `tailscale serve 7777` to reach it from your other devices.
     For scripts, `serve --token KEY` also accepts KEY as an owner's key.
     """
 }
@@ -89,7 +89,7 @@ pub fn main() -> u8 {
         }
 
         let port: u16 = 7777
-        let db_path = "bloodroam.db"
+        let db_path = "ichor.db"
         let owner_token: Option<str> = .None
         let url = ""
         let code = ""
