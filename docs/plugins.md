@@ -12,7 +12,7 @@ of the session's folder.
 
 | File | What it adds | What it can do |
 |---|---|---|
-| `themes/*.json` | Colour themes, as in Bloodroam's own `themes/` | Colours only |
+| `themes/*.json` | Colour themes, as in Ichor's own `themes/` | Colours only |
 | `roles/*.md` | Roles for scouts and helpers, as in `engine/roles/` | Words Pi follows |
 | `guide.md` | What Pi should know to work with the plugin | Words Pi follows |
 | `index.html` | An app in the sidebar | A sealed frame |
@@ -21,7 +21,7 @@ of the session's folder.
 
 ## Where they live
 
-- `plugins/` in Bloodroam's folder: what comes with it, and what Pi builds. Code there never runs,
+- `plugins/` in Ichor's folder: what comes with it, and what Pi builds. Code there never runs,
   because Pi can write there.
 - *Add a plugin* takes a git address (`https://…`, with `#tag` for a version) or a folder. You see what is in
   it first, and code needs your explicit yes. That yes is for exactly those files: if one changes, the code

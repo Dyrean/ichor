@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds target/bloodroam-server.tar.gz: everything a 64-bit Intel or AMD Linux server needs besides
+# Builds target/ichor-server.tar.gz: everything a 64-bit Intel or AMD Linux server needs besides
 # Node.js. The program in it is static, so it doesn't depend on the server's own libraries.
 set -eu
 cd "$(dirname "$0")/.."
@@ -17,10 +17,10 @@ fi
 
 pack=$(mktemp -d "$PWD/target/pack.XXXXXX")
 trap 'rm -r "$pack"' EXIT
-mkdir "$pack/bloodroam"
-BLOOD_MUSL_SYSROOT=$libc blood build --target x86_64-unknown-linux-musl -o "$pack/bloodroam/bloodroam"
+mkdir "$pack/ichor"
+BLOOD_MUSL_SYSROOT=$libc blood build --target x86_64-unknown-linux-musl -o "$pack/ichor/ichor"
 # Only files git knows, so nothing private in these folders comes along.
-git ls-files web engine extensions plugins themes docs | grep -v '\.test\.mjs$' | tar -cf - -T - | tar -xf - -C "$pack/bloodroam"
-cp deploy/setup.sh "$pack/bloodroam/"
-tar -czf target/bloodroam-server.tar.gz -C "$pack" bloodroam
-echo "target/bloodroam-server.tar.gz"
+git ls-files web engine extensions plugins themes docs | grep -v '\.test\.mjs$' | tar -cf - -T - | tar -xf - -C "$pack/ichor"
+cp deploy/setup.sh "$pack/ichor/"
+tar -czf target/ichor-server.tar.gz -C "$pack" ichor
+echo "target/ichor-server.tar.gz"
