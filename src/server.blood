@@ -1,6 +1,8 @@
 namespace bloodroam
 
 priv const ROUTE_INDEX: u32 = 1
+priv const ROUTE_ASSET: u32 = 23
+priv const ROUTE_VENDOR: u32 = 24
 priv const ROUTE_HEALTH: u32 = 2
 priv const ROUTE_ME: u32 = 3
 priv const ROUTE_INVITES_POST: u32 = 4
@@ -21,11 +23,6 @@ priv const ROUTE_RPC_ABORT: u32 = 19
 priv const ROUTE_RPC_COMMAND: u32 = 20
 priv const ROUTE_FILES_LIST: u32 = 21
 priv const ROUTE_FILE_READ: u32 = 22
-priv const ROUTE_STYLE: u32 = 23
-priv const ROUTE_APP_JS: u32 = 24
-priv const ROUTE_MARKDOWN_JS: u32 = 25
-priv const ROUTE_FACES_JS: u32 = 26
-priv const ROUTE_HIGHLIGHTER_JS: u32 = 27
 priv const ROUTE_CAPTAIN: u32 = 28
 priv const ROUTE_HELPERS_LIST: u32 = 29
 priv const ROUTE_HELPERS_START: u32 = 30
@@ -47,7 +44,6 @@ priv const ROUTE_DEVICE_REMOVE: u32 = 45
 priv const ROUTE_PERSON_REMOVE: u32 = 46
 priv const ROUTE_THEME_SAVE: u32 = 47
 priv const ROUTE_THEME_REMOVE: u32 = 48
-priv const ROUTE_VSCODE_JS: u32 = 49
 priv const ROUTE_PLUGINS_ALL: u32 = 50
 priv const ROUTE_PANEL: u32 = 51
 priv const ROUTE_PLUGIN_FETCH: u32 = 52
@@ -151,23 +147,9 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         // Frames hold plugins. Without this they could still open an address, and send away what they know.
         return .Reply(web_asset("index.html", "text/html; charset=utf-8")?.with_header("Content-Security-Policy", "frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'"))
     }
-    if rid == ROUTE_STYLE {
-        return .Reply(web_asset("style.css", "text/css; charset=utf-8")?)
-    }
-    if rid == ROUTE_APP_JS {
-        return .Reply(web_asset("app.js", "text/javascript; charset=utf-8")?)
-    }
-    if rid == ROUTE_HIGHLIGHTER_JS {
-        return .Reply(web_asset("vendor/highlighter.js", "text/javascript; charset=utf-8")?)
-    }
-    if rid == ROUTE_FACES_JS {
-        return .Reply(web_asset("faces.js", "text/javascript; charset=utf-8")?)
-    }
-    if rid == ROUTE_VSCODE_JS {
-        return .Reply(web_asset("vscode-theme.js", "text/javascript; charset=utf-8")?)
-    }
-    if rid == ROUTE_MARKDOWN_JS {
-        return .Reply(web_asset("markdown.js", "text/javascript; charset=utf-8")?)
+    if rid == ROUTE_ASSET || rid == ROUTE_VENDOR {
+        let name = req.param(0) ?? ""
+        return .Reply(page_file(if rid == ROUTE_VENDOR { "vendor/$name" } else { name })?)
     }
     if rid == ROUTE_HEALTH {
         return .Reply(http.Response.json(200, HealthResponse {
@@ -487,11 +469,8 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
 pub layer RoamExchange: http.Exchange needs { sql.Db, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, http.SseHub, PiRpc } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", ROUTE_INDEX)?
-        b.add(.Get, "/style.css", ROUTE_STYLE)?
-        b.add(.Get, "/app.js", ROUTE_APP_JS)?
-        b.add(.Get, "/markdown.js", ROUTE_MARKDOWN_JS)?
-        b.add(.Get, "/faces.js", ROUTE_FACES_JS)?
-        b.add(.Get, "/vendor/highlighter.js", ROUTE_HIGHLIGHTER_JS)?
+        b.add(.Get, "/{name}", ROUTE_ASSET)?
+        b.add(.Get, "/vendor/{name}", ROUTE_VENDOR)?
         b.add(.Post, "/api/sessions/{id}/captain", ROUTE_CAPTAIN)?
         b.add(.Post, "/api/sessions/{id}/mode", ROUTE_MODE)?
         b.add(.Post, "/api/sessions/{id}/images", ROUTE_IMAGE_SAVE)?
@@ -503,7 +482,6 @@ pub layer RoamExchange: http.Exchange needs { sql.Db, std.sys.Stdio, std.sys.Fs,
         b.add(.Get, "/api/themes", ROUTE_THEMES)?
         b.add(.Post, "/api/themes/{id}", ROUTE_THEME_SAVE)?
         b.add(.Delete, "/api/themes/{id}", ROUTE_THEME_REMOVE)?
-        b.add(.Get, "/vscode-theme.js", ROUTE_VSCODE_JS)?
         b.add(.Get, "/api/plugins/all", ROUTE_PLUGINS_ALL)?
         b.add(.Get, "/api/plugins/{id}/panel", ROUTE_PANEL)?
         b.add(.Post, "/api/plugin-downloads", ROUTE_PLUGIN_FETCH)?

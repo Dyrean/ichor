@@ -1,5 +1,6 @@
 import { face } from "/faces.js";
 import { esc, markdown, useHighlighter } from "/markdown.js";
+import * as picker from "/picker.js";
 import { themeId, themeInFile, themesInVsix } from "/vscode-theme.js";
 
 const $ = (id) => document.getElementById(id);
@@ -257,7 +258,6 @@ async function loadPi(id) {
   s.pi = { model: state.model, level: state.thinkingLevel, ...s.choice, models: models.models, commands: commands.commands, context: stats.contextUsage, cost: stats.cost };
   s.pi.levels = levelsOf(s.pi);
   drawBar();
-  takeState(id, state);
   for (const q of state.questions) askUser(id, q).catch((err) => toast(err.message));
   await loadChanges(id);
 }
@@ -282,7 +282,7 @@ const heard = {
     for (const s of store.values()) { s.partial = null; s.tools.clear(); }
     if (busy.size) for (const r of await api("/api/runs")) if (r.status === "running") session(r.session_id).since = Date.parse(r.created_at);
     // Requests made while this browser was away.
-    if (canWrite()) for (const id of busy) if (view.id !== id) pi(id, "get_state").then((state) => { takeState(id, state); for (const q of state.questions) askUser(id, q); }).catch(() => {});
+    if (canWrite()) for (const id of busy) if (view.id !== id) pi(id, "get_state").then((state) => { for (const q of state.questions) askUser(id, q); }).catch(() => {});
     await Promise.all([loadSessions(), loadApps()]);
     if (view.kind === "chat") {
       const id = view.id;
@@ -371,6 +371,8 @@ async function onPi(id, ev) {
     case "response": {
       const w = waiting.get(ev.id);
       waiting.delete(ev.id);
+      // Taken in right here, in its place among the other events: a permission asked for a moment later must not be lost.
+      if (w && ev.success && ev.command === "get_state") takeState(id, ev.data);
       if (w) ev.success ? w.resolve(ev.data) : w.reject(new Error(ev.error || "Pi refused that command."));
       if (ev.command === "prompt" && (!ev.success || ["handled", "finished"].includes(ev.data?.disposition))) await settled(id);
       return;
@@ -709,7 +711,7 @@ function parts(id) {
     } else if (row.author_kind === "output") {
       out.push({ key, cls: "output", html: commandOutput(row.body) });
     } else if (row.author_kind === "human") {
-      out.push({ key, cls: "you", html: `${people.size > 1 || row.author === "Captain" ? `<div class="who">${esc(row.author)}</div>` : ""}${esc(row.body)}${row.images ? `<div class="pics">${row.images.split(",").map((n) => `<img data-image="${esc(n)}" alt="Attached image">`).join("")}</div>` : ""}${row.run_id && !live && canWrite() ? `<button class="undo" data-undo="${row.id}">Undo</button>` : ""}` });
+      out.push({ key, cls: "you", html: `${people.size > 1 || row.author === "Captain" ? `<div class="who">${esc(row.author === "Captain" ? "From the lead" : row.author)}</div>` : ""}${esc(row.body)}${row.images ? `<div class="pics">${row.images.split(",").map((n) => `<img data-image="${esc(n)}" alt="Attached image">`).join("")}</div>` : ""}${row.run_id && !live && canWrite() ? `<button class="undo" data-undo="${row.id}">Undo</button>` : ""}` });
     } else if (row.author_kind === "report") {
       out.push(reportPart(key, row));
     } else if (row.author_kind === "error") out.push({ key, cls: "note err", html: esc(row.body) });
@@ -851,6 +853,7 @@ function drawSide() {
 // ---- New session page ----
 
 const OTHER = "\u0000other";
+let newFolder = null;
 const ago = new Intl.RelativeTimeFormat(undefined, { numeric: "auto", style: "short" });
 function since(iso) {
   const minutes = (Date.parse(iso) - Date.now()) / 60000;
@@ -862,25 +865,23 @@ function since(iso) {
 function drawHome() {
   const folders = [...new Set(sessions.filter((s) => !s.folder_gone && !s.captain_id).map((s) => s.cwd))];
   const saved = localStorage.getItem("bloodroam_folder");
-  const pick = $("folder-pick");
-  const value = pick.value || (folders.includes(saved) ? saved : folders[0]) || "";
+  newFolder ??= (folders.includes(saved) ? saved : folders[0]) ?? "";
   const names = folders.map(folderName);
-  options(pick, [
-    ...folders.map((f, n) => [f, names.indexOf(names[n]) === names.lastIndexOf(names[n]) ? names[n] : f]),
-    ...(folders.length ? [] : [["", "Bloodroam's folder"]]),
-    [OTHER, "Other folder…"],
-  ], value);
-  pick.title = value === OTHER ? "" : value;
+  const nameOf = (f) => (f === OTHER ? "Other folder" : names.indexOf(folderName(f)) === names.lastIndexOf(folderName(f)) ? folderName(f) : f);
+  chip("folder-pick", { sign: picker.SIGNS.folder, text: nameOf(newFolder), title: newFolder === OTHER ? "" : newFolder }, () => [
+    picker.heading("Where Pi works"),
+    ...[...folders, ...(folders.length ? [] : [""]), OTHER].map((f) => picker.choice({ value: f, title: f === OTHER ? "Other folder…" : nameOf(f), text: f === OTHER ? "" : f, on: f === newFolder, pick: () => {
+      newFolder = f;
+      picker.close();
+      $("where").hidden = f !== OTHER;
+      drawHome();
+      (f === OTHER ? $("cwd") : input).focus();
+    } })),
+  ]);
   const recent = sessions.filter((s) => !s.captain_id).slice(0, 6);
   $("recent").replaceChildren(...(recent.length ? [el("h3", { textContent: "Continue" }), ...recent.map((s) => el("a", { href: `#/s/${s.id}` }, faceOf(s.id),
     el("span", { textContent: titleOf(s) }), el("span", { textContent: folderName(s.cwd), title: s.cwd }), el("time", { dateTime: s.active_at, textContent: since(s.active_at) })))] : []));
 }
-$("folder-pick").onchange = (e) => {
-  $("where").hidden = e.target.value !== OTHER;
-  e.target.title = e.target.value === OTHER ? "" : e.target.value;
-  (e.target.value === OTHER ? $("cwd") : input).focus();
-};
-
 function drawHeader() {
   const s = view.kind === "chat" && meta(view.id);
   const app = view.kind === "app" && apps.find((p) => p.id === view.id);
@@ -903,22 +904,45 @@ function drawHeader() {
   $("changes-toggle").textContent = changed?.files.length ? `Changes ${changed.files.length}` : "Changes";
   $("delete").hidden = !s || !canWrite() || inPi(view.id);
 }
-function options(select, list, value) {
-  const sig = JSON.stringify([list, value]);
-  if (select.dataset.sig === sig) return;
-  select.dataset.sig = sig;
-  select.replaceChildren(...list.map(([v, label]) => el("option", { value: v, textContent: label, selected: v === value })));
+/** Shows a button of the message bar, and what its menu holds. Drawn again only when it changed. */
+function chip(id, { sign = "", text, more = "", title = "", loud = false }, menu) {
+  const b = $(id);
+  const html = `${sign}<span>${esc(text)}</span>${more ? `<em>${esc(more)}</em>` : ""}`;
+  if (b.dataset.html !== html) b.innerHTML = b.dataset.html = html;
+  b.title = title;
+  b.classList.toggle("loud", loud);
+  b.onclick = () => picker.open(b, menu);
 }
+const MODE = {
+  ask: ["Ask first", "Pi looks around freely, and asks before it changes or runs anything."],
+  edit: ["Edit freely", "Pi edits this project and runs everyday commands. It asks before anything risky."],
+  full: ["Full access", "Pi never asks. Only where you can afford to lose things."],
+};
+const TEAM = {
+  solo: ["Solo", "Pi does all of the work itself."],
+  team: ["Team", "Pi leads. It can split big work between up to 4 helpers that work at the same time, each on its own copy of the project. It checks what they did and brings it in."],
+};
 function drawBar() {
   const s = view.kind === "chat" ? session(view.id) : null;
   const working = s && busy.has(view.id);
   $("stop").hidden = !working && !(s && workingHelpers(view.id).length);
   const m = s && meta(view.id);
-  $("mode").hidden = !canWrite() || Boolean(s && (!m || readOnly(view.id) || inPi(view.id)));
-  $("mode").value = s ? m?.mode ?? "edit" : newMode;
-  $("captain").hidden = !canWrite() || Boolean(s && (!m || m.captain_id || readOnly(view.id) || inPi(view.id)));
-  $("captain").setAttribute("aria-pressed", s ? m?.is_captain === 1 : newCaptain);
-  $("send").textContent = working ? "Steer" : "Send";
+  const settled = !canWrite() || Boolean(s && (!m || readOnly(view.id) || inPi(view.id)));
+  const mode = s ? m?.mode ?? "edit" : newMode;
+  $("mode").hidden = settled;
+  chip("mode", { sign: picker.SIGNS[mode], text: MODE[mode][0], title: MODE[mode][1], loud: mode === "full" }, () => [
+    picker.heading("What Pi may do"),
+    ...Object.entries(MODE).map(([value, [title, text]]) => picker.choice({ value, sign: picker.SIGNS[value], title, text, on: value === mode, pick: () => setMode(value) })),
+  ]);
+  const team = (s ? m?.is_captain === 1 : newTeam) ? "team" : "solo";
+  $("team").hidden = settled || Boolean(m?.captain_id);
+  chip("team", { sign: picker.SIGNS[team], text: TEAM[team][0], title: TEAM[team][1] }, () => [
+    picker.heading("Who does the work"),
+    ...Object.entries(TEAM).map(([value, [title, text]]) => picker.choice({ value, sign: picker.SIGNS[value], title, text, on: value === team, pick: () => setTeam(value === "team") })),
+  ]);
+  $("send").classList.toggle("steer", Boolean(working));
+  $("send").innerHTML = working ? "Steer" : '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13.5V3M3.5 7.5L8 3l4.5 4.5"/></svg>';
+  $("send").setAttribute("aria-label", working ? "Steer Pi" : "Send");
   $("send").disabled = $("later").disabled = !$("input").value.trim() && !pictures.length;
   $("later").hidden = !working;
   $("attach").hidden = !canWrite() || Boolean(s && readOnly(view.id));
@@ -926,29 +950,52 @@ function drawBar() {
   $("input").disabled = s ? readOnly(view.id) : !canWrite();
   const p = s ? s.pi : canWrite() ? fresh() : null;
   $("folder-pick").hidden = Boolean(s) || !canWrite();
-  $("model").hidden = $("think").hidden = $("usage").hidden = !p;
+  $("model").hidden = $("usage").hidden = !p;
   if (!p) return;
-  const names = p.models.map((m) => [`${m.provider}/${m.id}`, m.name ?? m.id]);
-  const current = p.model ? `${p.model.provider}/${p.model.id}` : "";
-  if (p.model && !names.some(([v]) => v === current)) names.unshift([current, p.model.name ?? p.model.id]);
-  options($("model"), names, current);
-  options($("think"), p.levels.map((l) => [l, l === "off" ? "No thinking" : `${l[0].toUpperCase()}${l.slice(1)} thinking`]), p.level);
-  $("think").hidden = p.levels.length < 2;
+  drawModel(p);
   const pct = p.context?.percent;
-  $("usage").textContent = [pct != null && `${Math.round(pct)}% context`, p.cost && `$${p.cost.toFixed(2)}`].filter(Boolean).join(" · ");
   $("usage").hidden = pct == null;
+  if (pct == null) return;
+  const spent = p.cost ? `$${p.cost.toFixed(2)}` : "";
+  const ring = picker.ring(pct);
+  if ($("usage").dataset.html !== ring) $("usage").innerHTML = $("usage").dataset.html = ring;
+  $("usage").ariaLabel = $("usage").title = `${Math.round(pct)}% of Pi's memory used${spent && `, ${spent} so far`}`;
+  $("usage").onclick = () => picker.open($("usage"), () => [
+    picker.heading("Pi's memory"),
+    el("p", { textContent: `${Math.round(pct)}% used by this conversation.${spent && ` It cost ${spent} so far.`} When it fills up, Pi sums up the older messages by itself.` }),
+    el("button", { type: "button", className: "pick plain", textContent: "Sum up older messages now", onclick: () => { picker.close(); makeRoom(); } }),
+  ]);
 }
-let newCaptain = false;
+const modelKey = (m) => (m ? `${m.provider}/${m.id}` : "");
+let modelQuery = "";
+function drawModel(p) {
+  const models = p.model && !p.models.some((m) => modelKey(m) === modelKey(p.model)) ? [p.model, ...p.models] : p.models;
+  const levels = p.levels.length > 1 ? p.levels : [];
+  chip("model", { sign: picker.drop(levels.length ? picker.levelShare(levels, p.level) : 1), text: p.model?.name ?? p.model?.id ?? "Choose a model", more: levels.length ? picker.levelName(p.level) : "", title: "Model, and how hard it thinks" }, () => {
+    const now = view.kind === "chat" ? session(view.id).pi : fresh();
+    const words = modelQuery.toLowerCase().split(/\s+/);
+    const shown = models.filter((m) => words.every((w) => `${m.name ?? ""} ${m.id} ${m.provider}`.toLowerCase().includes(w)));
+    const providers = [...new Set(shown.map((m) => m.provider))];
+    const list = el("div", { className: "models" }, ...providers.flatMap((name) => [
+      ...(providers.length > 1 ? [picker.heading(name)] : []),
+      ...shown.filter((m) => m.provider === name).map((m) => picker.choice({ value: modelKey(m), title: m.name ?? m.id, on: modelKey(m) === modelKey(now?.model), pick: () => setModel(m) })),
+    ]), ...(shown.length ? [] : [el("p", { textContent: "No model by that name." })]));
+    const find = models.length > 8 && el("input", { type: "search", placeholder: "Find a model", value: modelQuery, ariaLabel: "Find a model", oninput: (e) => { modelQuery = e.target.value; picker.refresh(); const f = $("pop").querySelector("input"); f.focus(); f.setSelectionRange(modelQuery.length, modelQuery.length); } });
+    return [find, list, ...(now?.levels.length > 1 ? [picker.heading("Effort"), picker.effort(now.levels, now.level, setLevel)] : [])];
+  });
+}
+let newTeam = false;
 let newMode = localStorage.getItem("bloodroam_mode") ?? "edit";
-$("mode").onchange = guard(async (e) => {
-  const mode = e.target.value;
-  if (view.kind === "home") { newMode = mode; localStorage.setItem("bloodroam_mode", mode); return; }
+if (!Object.hasOwn(MODE, newMode)) newMode = "edit";
+const setMode = guard(async (mode) => {
+  picker.close();
+  if (view.kind === "home") { newMode = mode; localStorage.setItem("bloodroam_mode", mode); return drawBar(); }
   try { await api(`/api/sessions/${view.id}/mode`, { method: "POST", body: { mode } }); } finally { await loadSessions(); drawBar(); }
 });
-$("captain").onclick = guard(async () => {
-  if (view.kind === "home") { newCaptain = !newCaptain; return drawBar(); }
-  const m = meta(view.id);
-  await api(`/api/sessions/${view.id}/captain`, { method: "POST", body: { on: m.is_captain !== 1 } });
+const setTeam = guard(async (on) => {
+  picker.close();
+  if (view.kind === "home") { newTeam = on; return drawBar(); }
+  await api(`/api/sessions/${view.id}/captain`, { method: "POST", body: { on } });
   await loadSessions();
   drawBar();
 });
@@ -961,23 +1008,33 @@ function fresh() {
   if (levels.length && !levels.includes(newChoice.level)) newChoice.level = levels.includes("medium") ? "medium" : levels.at(-1);
   return { ...newChoice, levels };
 }
-$("model").onchange = guard(async (e) => {
-  if (view.kind === "home") { newChoice.model = newChoice.models.find((m) => `${m.provider}/${m.id}` === e.target.value); return drawBar(); }
-  const id = view.id;
-  const pick = session(id).pi.models.find((m) => `${m.provider}/${m.id}` === e.target.value);
-  try { await pi(id, "set_model", { provider: pick.provider, modelId: pick.id }); } finally { $("model").dataset.sig = ""; drawBar(); }
+/** The effort last used with each model, so switching back and forth keeps it. */
+const usualLevels = () => { try { return JSON.parse(localStorage.getItem("bloodroam_levels")) ?? {}; } catch { return {}; } };
+const setModel = guard(async (m) => {
+  const usual = usualLevels()[modelKey(m)];
+  if (view.kind === "home") newChoice = { ...newChoice, model: m, level: m.levels?.includes(usual) ? usual : newChoice.level };
+  else {
+    const id = view.id;
+    await pi(id, "set_model", { provider: m.provider, modelId: m.id });
+    if (m.levels?.includes(usual)) await pi(id, "set_thinking_level", { level: usual });
+  }
+  drawBar();
+  picker.refresh();
 });
-$("think").onchange = guard(async (e) => {
-  if (view.kind === "home") { newChoice.level = e.target.value; return drawBar(); }
-  const p = session(view.id).pi;
-  const level = e.target.value;
-  try { await pi(view.id, "set_thinking_level", { level }); p.level = level; } finally { $("think").dataset.sig = ""; drawBar(); }
+const setLevel = guard(async (level) => {
+  const p = view.kind === "home" ? newChoice : session(view.id).pi;
+  if (view.kind === "chat") await pi(view.id, "set_thinking_level", { level });
+  p.level = level;
+  localStorage.setItem("bloodroam_levels", JSON.stringify({ ...usualLevels(), [modelKey(p.model)]: level }));
+  drawBar();
+  picker.refresh();
 });
-$("usage").onclick = guard(async () => {
+const makeRoom = guard(async () => {
   const id = view.id;
   if (busy.has(id)) return toast("Wait for Pi to finish first.");
+  toast("Summing up the older messages…");
   await pi(id, "compact", {}, 180000);
-  toast("Older messages summarised.");
+  toast("Done. Pi remembers the summary.");
   const stats = await pi(id, "get_session_stats");
   session(id).pi.context = stats.contextUsage;
   drawBar();
@@ -1125,17 +1182,16 @@ $("composer").onsubmit = guard(async (e) => {
     const copying = from.kind === "chat" && inPi(id);
     const body = { body: text, queue };
     if (from.kind === "home") {
-      const other = $("folder-pick").value === OTHER;
-      const cwd = other ? $("cwd").value.trim() : $("folder-pick").value;
+      const other = newFolder === OTHER;
+      const cwd = other ? $("cwd").value.trim() : newFolder;
       if (other && !cwd) { $("cwd").focus(); throw new Error("Enter the folder Pi should work in."); }
-      const made = await api("/api/sessions", { method: "POST", body: { cwd, captain: newCaptain, mode: newMode } });
+      const made = await api("/api/sessions", { method: "POST", body: { cwd, captain: newTeam, mode: newMode } });
       id = made.id;
-      newCaptain = false;
+      newTeam = false;
       localStorage.setItem("bloodroam_folder", made.cwd);
       const p = fresh();
       if (p) { body.model = `${p.model.provider}/${p.model.id}`; body.thinking = p.level ?? ""; }
-      $("folder-pick").replaceChildren();
-      $("folder-pick").dataset.sig = "";
+      newFolder = null;
       $("where").hidden = true;
     }
     if (sent.length) body.images = await Promise.all(sent.map((p) => upload(id, p.blob)));

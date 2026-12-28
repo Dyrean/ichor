@@ -56,22 +56,17 @@
         <div id="attached" hidden></div>
         <textarea id="input" rows="1" aria-label="Message Pi"></textarea>
         <div class="bar">
-          <select id="folder-pick" aria-label="Project folder" hidden></select>
-          <select id="model" aria-label="Model" hidden></select>
-          <select id="think" aria-label="Thinking level" hidden></select>
-          <select id="mode" aria-label="What Pi may do without asking" title="What Pi may do without asking" hidden>
-            <option value="ask">Ask first</option>
-            <option value="edit">Edit freely</option>
-            <option value="full">Full access</option>
-          </select>
-          <button type="button" id="captain" class="quiet" aria-pressed="false" title="Let this session split work between up to 4 helpers" hidden>Captain</button>
-          <button type="button" id="usage" class="quiet" title="Summarise older messages to free up context" hidden></button>
+          <button type="button" id="folder-pick" class="chip" aria-haspopup="menu" hidden></button>
+          <button type="button" id="model" class="chip" aria-haspopup="menu" hidden></button>
+          <button type="button" id="mode" class="chip" aria-haspopup="menu" hidden></button>
+          <button type="button" id="team" class="chip" aria-haspopup="menu" hidden></button>
           <span class="grow"></span>
+          <button type="button" id="usage" class="quiet" aria-haspopup="menu" hidden></button>
           <button type="button" id="attach" class="quiet" aria-label="Attach images" title="Attach images"><svg viewBox="0 0 16 16"><path d="M2 3h12v10H2zM2 11l4-4 3 3 2-2 3 3"/></svg></button>
           <input type="file" id="pick-images" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
           <button type="button" id="later" title="Send after the current work (Alt+Enter)" hidden>Queue</button>
           <button type="button" id="stop" hidden>Stop</button>
-          <button type="submit" id="send">Send</button>
+          <button type="submit" id="send" aria-label="Send"></button>
         </div>
       </form>
     </div>

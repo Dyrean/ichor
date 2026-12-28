@@ -35,7 +35,7 @@ another. To run it on a server and use it from anywhere, see [docs/server.md](do
 - **Faces.** Every session has its own pixel blood drop, so you can tell them apart. It sleeps when
   idle, looks around while it works, hops when it needs you and has crossed-out eyes when a run
   failed. *Working now* in the sidebar lists what is running and what waits for you.
-- **Permissions.** Each session is in one of three modes, and helpers follow their Captain's:
+- **Permissions.** Each session is in one of three modes, and helpers follow their lead's:
   *Ask first* asks before every change and command that does more than look; *Edit freely* (the
   default) lets Pi edit files in the session's folder and run everyday commands such as tests, and
   asks about the rest; *Full access* never asks. A request waits for you as long as it takes, also
@@ -46,10 +46,10 @@ another. To run it on a server and use it from anywhere, see [docs/server.md](do
 - **Changes.** In a git repository you can read what changed next to the chat and commit it. Files
   Pi edited in that session are chosen for you; anything else in the folder is left alone unless you
   tick it. Click a line to leave a note, and send all your notes to Pi together. Your git hooks run as usual.
-- **Captain.** Turn on *Captain* for a session and it can split work between up to 4 helpers. Each
+- **Team.** Switch a session from *Solo* to *Team* and Pi leads: it can split big work between up to 4 helpers. Each
   helper is a session of its own that you can open, steer or stop. Helpers work in their own copy of
   the project, made from everything in it right now, so they can't overwrite each other or you. The
-  Captain reads their changes and brings good work into your folder, uncommitted, for you to check.
+  lead reads their changes and brings good work into your folder, uncommitted, for you to check.
   Helpers use your model limits like any session does. This needs a git repository; in other folders
   helpers can only look.
 - **Scouts.** In any session Pi can send read-only scouts to look things up, so the main chat

@@ -8,3 +8,15 @@ pub fn web_asset(name: str, content_type: str) -> http.Response needs { std.sys.
     }
     http.Response.text(200, body).with_content_type(content_type).with_header("Cache-Control", "no-cache")
 }
+
+/// The page's scripts and styles, by name. Nothing else in `web/` can be asked for.
+priv const PAGE_FILES: [str; 7] = ["style.css", "app.js", "markdown.js", "faces.js", "picker.js", "vscode-theme.js", "vendor/highlighter.js"]
+
+pub fn page_file(name: str) -> http.Response needs { std.sys.Fs } fails { RoamError } {
+    for known in PAGE_FILES {
+        if known == name {
+            return web_asset(name, if name.ends_with(".css") { "text/css; charset=utf-8" } else { "text/javascript; charset=utf-8" })?
+        }
+    }
+    fail .NotFound { message: "there is no $name" }
+}
