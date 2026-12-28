@@ -62,6 +62,7 @@ priv const ROUTE_CALL: u32 = 64
 priv const ROUTE_CALL_ANSWER: u32 = 65
 priv const ROUTE_LEND_MINE: u32 = 66
 priv const ROUTE_ATTACH: u32 = 67
+priv const ROUTE_FOLDERS: u32 = 68
 
 priv fn query_param(req: http.Request, key: str) -> Option<str> {
     let raw = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => return .None }
@@ -176,7 +177,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     if rid == ROUTE_HEALTH {
         return .Reply(http.Response.json(200, HealthResponse {
             status: "ok"
-            version: "0.13.0"
+            version: "0.14.0"
             engine: "blood-0.0.25+pi-durable-1.12.0"
         }))
     }
@@ -237,6 +238,9 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     if rid == ROUTE_ME {
         // A device never learns its owner's key, or removing the device would not end its access.
         return .Reply(http.Response.json(200, Me { id: person_id(actor)?, name: actor.name.clone(), role: actor.role.clone(), workspace_id: actor.workspace_id.clone(), lending: lenders_here()?.contains(person_id(actor)?) }))
+    }
+    if rid == ROUTE_FOLDERS {
+        return .Reply(http.Response.json(200, list_folders(actor, query_param(req, "path") ?? "")?))
     }
     if rid == ROUTE_ACCESS {
         return .Reply(http.Response.json(200, list_access(actor, device_of(key)?)?))
@@ -567,6 +571,7 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Post, "/api/sessions/{id}/helpers", ROUTE_HELPERS_START)?
         b.add(.Post, "/api/helpers/{id}/messages", ROUTE_HELPER_MESSAGE)?
         b.add(.Get, "/api/health", ROUTE_HEALTH)?
+        b.add(.Get, "/api/folders", ROUTE_FOLDERS)?
         b.add(.Get, "/api/stream", ROUTE_SSE_STREAM)?
         b.add(.Get, "/api/me", ROUTE_ME)?
         b.add(.Post, "/api/invites", ROUTE_INVITES_POST)?

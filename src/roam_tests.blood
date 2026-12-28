@@ -460,7 +460,25 @@ test "RoamExchange routes compile with SSE and RPC endpoints" {
         let b = http.RouterBuilder.new()
         http.Exchange.routes(mut b)?
         let router = b.compile()?
-        assert router.len() == 62
+        assert router.len() == 63
+    }
+}
+
+test "only the owner can browse host folders" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test, sql.sqlite.Memory, http.SseHub.None } {
+        init_schema()?
+        let owner = ensure_owner()?
+        let guest = create_invite(owner, "Bob", "editor")?
+        std.sys.Fs.make_dir_all("/home/projects/alpha/.git")?
+        std.sys.Fs.make_dir_all("/home/projects/Beta")?
+        std.sys.Fs.make_dir_all("/home/projects/.hidden")?
+        assert (try list_folders(guest, "/home/projects")) is .Err(RoamError.Forbidden { .. })
+        let listed = list_folders(owner, "/home/projects")?
+        assert listed.path == "/home/projects"
+        assert listed.parent == "/home"
+        assert listed.entries.len() == 2
+        assert listed.entries[0].name == "alpha" && listed.entries[0].git
+        assert listed.entries[1].name == "Beta" && !listed.entries[1].git
     }
 }
 

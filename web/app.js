@@ -904,24 +904,139 @@ function since(iso) {
   return new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
 }
 function drawHome() {
-  const folders = [...new Set(sessions.filter((s) => !s.folder_gone && !s.captain_id).map((s) => s.cwd))];
+  const known = [...new Set(sessions.filter((s) => !s.folder_gone && !s.captain_id).map((s) => s.cwd))];
   const saved = localStorage.getItem("bloodroam_folder");
-  newFolder ??= (folders.includes(saved) ? saved : folders[0]) ?? "";
+  newFolder ??= (saved || known[0]) ?? "";
+  const folders = newFolder && !known.includes(newFolder) ? [newFolder, ...known] : known;
   const names = folders.map(folderName);
-  const nameOf = (f) => (f === OTHER ? "Other folder" : names.indexOf(folderName(f)) === names.lastIndexOf(folderName(f)) ? folderName(f) : f);
-  chip("folder-pick", { sign: picker.SIGNS.folder, text: nameOf(newFolder), title: newFolder === OTHER ? "" : newFolder }, () => [
+  const nameOf = (f) => (names.indexOf(folderName(f)) === names.lastIndexOf(folderName(f)) ? folderName(f) : f);
+  chip("folder-pick", { sign: picker.SIGNS.folder, text: nameOf(newFolder), title: newFolder }, () => [
     picker.heading("Where Pi works"),
-    ...[...folders, ...(folders.length ? [] : [""]), ...(isGuest() ? [] : [OTHER])].map((f) => picker.choice({ value: f, title: f === OTHER ? "Other folder…" : nameOf(f), text: f === OTHER ? "" : f, on: f === newFolder, pick: () => {
+    ...[...folders, ...(folders.length ? [] : [""])].map((f) => picker.choice({ value: f, title: nameOf(f), text: f, on: f === newFolder, pick: () => {
       newFolder = f;
+      localStorage.setItem("bloodroam_folder", f);
       picker.close();
-      $("where").hidden = f !== OTHER;
       drawHome();
-      (f === OTHER ? $("cwd") : input).focus();
+      input.focus();
     } })),
+    !isGuest() && picker.choice({ value: OTHER, sign: picker.SIGNS.folder, title: "Browse folders…", text: "Pick any folder on this computer", on: false, pick: () => {
+      picker.close();
+      chooseFolder(newFolder).then((picked) => {
+        if (picked) {
+          newFolder = picked;
+          localStorage.setItem("bloodroam_folder", picked);
+          drawHome();
+        }
+        input.focus();
+      });
+    } }),
   ]);
   const recent = sessions.filter((s) => !s.captain_id).slice(0, 6);
   $("recent").replaceChildren(...(recent.length ? [el("h3", { textContent: "Continue" }), ...recent.map((s) => el("a", { href: `#/s/${s.id}` }, faceOf(s.id),
-    el("span", { textContent: titleOf(s) }), el("span", { textContent: folderName(s.cwd), title: s.cwd }), el("time", { dateTime: s.active_at, textContent: since(s.active_at) })))] : []));
+    el("span", { textContent: titleOf(s) }), el("span", { className: "where-pill", textContent: folderName(s.cwd), title: s.cwd }), el("time", { dateTime: s.active_at, textContent: since(s.active_at) })))] : []));
+}
+
+/** Interactive folder browser dialog for the owner. Resolves to the chosen path, or null. */
+async function chooseFolder(start) {
+  let state = { path: start || "", parent: "", home: "", entries: [] };
+  let filter = "";
+  let chosen = null;
+
+  const answer = await dialog((form) => {
+    form.className = "folder-browser";
+    const title = el("h3", { textContent: "Choose a folder" });
+    const pathInput = el("input", { value: start || "", placeholder: "~/Projects", ariaLabel: "Folder path", spellcheck: false, autocomplete: "off" });
+    const homeBtn = el("button", { type: "button", className: "quiet", textContent: "~", title: "Home folder" });
+    const upBtn = el("button", { type: "button", className: "quiet", textContent: "↑", title: "Parent folder" });
+    const goBtn = el("button", { type: "button", textContent: "Go" });
+    const pathBar = el("div", { className: "fb-bar" }, homeBtn, upBtn, pathInput, goBtn);
+    const crumbs = el("div", { className: "fb-crumbs" });
+    const filterInput = el("input", { className: "fb-filter", placeholder: "Filter subfolders…", ariaLabel: "Filter subfolders", spellcheck: false, autocomplete: "off" });
+    const errBox = el("p", { className: "fb-err", hidden: true });
+    const list = el("div", { className: "fb-list", role: "listbox", ariaLabel: "Folders" });
+    const useBtn = el("button", { value: "ok", className: "primary", textContent: "Use this folder" });
+    const currentLabel = el("span", { className: "fb-current" });
+    const foot = el("div", { className: "fb-foot" }, currentLabel, cancel(), useBtn);
+
+    function renderList() {
+      const q = filter.trim().toLowerCase();
+      const shown = q ? state.entries.filter((e) => e.name.toLowerCase().includes(q)) : state.entries;
+      if (!shown.length) {
+        list.replaceChildren(el("div", { className: "fb-empty", textContent: q ? "No matching subfolders." : "No subfolders here — you can still use this folder." }));
+        return;
+      }
+      list.replaceChildren(...shown.map((e) => {
+        const b = el("button", {
+          type: "button",
+          className: "fb-item",
+          title: e.path,
+          onclick: () => load(e.path),
+          ondblclick: () => { chosen = e.path; $("dialog").close("ok"); },
+        });
+        b.innerHTML = picker.SIGNS.folder;
+        b.append(el("span", { className: "fb-name", textContent: e.name }));
+        if (e.git) b.append(el("em", { className: "fb-git", textContent: "git" }));
+        const pickOne = el("span", {
+          className: "fb-pick",
+          textContent: "Select",
+          onclick: (ev) => { ev.stopPropagation(); chosen = e.path; $("dialog").close("ok"); },
+        });
+        b.append(pickOne);
+        return b;
+      }));
+    }
+
+    function renderCrumbs() {
+      const p = state.path;
+      const h = state.home;
+      const rel = h && (p === h || p.startsWith(`${h}/`)) ? p.slice(h.length) : null;
+      const parts = (rel === null ? p : rel).split("/").filter(Boolean);
+      const nodes = [];
+      let acc = rel === null ? "" : h;
+      nodes.push(el("button", { type: "button", className: "fb-crumb", textContent: rel === null ? "/" : "~", onclick: () => load(rel === null ? "/" : h) }));
+      for (const part of parts) {
+        acc = acc === "/" ? `/${part}` : `${acc}/${part}`;
+        const target = acc;
+        nodes.push(el("span", { className: "fb-sep", textContent: "/" }));
+        nodes.push(el("button", { type: "button", className: "fb-crumb", textContent: part, onclick: () => load(target) }));
+      }
+      crumbs.replaceChildren(...nodes);
+    }
+
+    async function load(path) {
+      errBox.hidden = true;
+      list.classList.add("loading");
+      try {
+        const res = await api(`/api/folders${path ? `?path=${encodeURIComponent(path)}` : ""}`);
+        state = res;
+        chosen = res.path;
+        pathInput.value = res.path;
+        currentLabel.textContent = res.path;
+        currentLabel.title = res.path;
+        upBtn.disabled = !res.parent;
+        filter = "";
+        filterInput.value = "";
+        renderCrumbs();
+        renderList();
+      } catch (e) {
+        errBox.textContent = e.message || "Could not open that folder.";
+        errBox.hidden = false;
+      } finally {
+        list.classList.remove("loading");
+      }
+    }
+
+    homeBtn.onclick = () => load(state.home || "~");
+    upBtn.onclick = () => state.parent && load(state.parent);
+    goBtn.onclick = () => load(pathInput.value.trim());
+    pathInput.onkeydown = (e) => {
+      if (e.key === "Enter") { e.preventDefault(); load(pathInput.value.trim()); }
+    };
+    filterInput.oninput = () => { filter = filterInput.value; renderList(); };
+    form.append(title, pathBar, crumbs, filterInput, errBox, list, foot);
+    load(start || "");
+  });
+  return answer?.value === "ok" ? chosen : null;
 }
 function drawHeader() {
   const s = view.kind === "chat" && meta(view.id);
@@ -1275,9 +1390,7 @@ $("composer").onsubmit = guard(async (e) => {
     const copying = from.kind === "chat" && inPi(id);
     const body = { body: text, queue };
     if (from.kind === "home") {
-      const other = newFolder === OTHER;
-      const cwd = other ? $("cwd").value.trim() : newFolder;
-      if (other && !cwd) { $("cwd").focus(); throw new Error("Enter the folder Pi should work in."); }
+      const cwd = newFolder || "";
       const made = await api("/api/sessions", { method: "POST", body: { cwd, captain: newTeam, mode: newMode } });
       id = made.id;
       newTeam = false;
@@ -1285,7 +1398,6 @@ $("composer").onsubmit = guard(async (e) => {
       const p = fresh();
       if (p) { body.model = `${p.model.provider}/${p.model.id}`; body.thinking = p.level ?? ""; }
       newFolder = null;
-      $("where").hidden = true;
     }
     const chosen = from.kind === "chat" ? session(id).pi : null;
     if (chosen?.model) { body.model = modelKey(chosen.model); body.thinking = chosen.level ?? ""; }

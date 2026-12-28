@@ -85,3 +85,80 @@ pub fn read_project_file(root: str, path: str) -> str needs { std.sys.Fs } fails
         std.Malformed { .. } => fail .BadRequest { message: "not a text file: $path" }
     }
 }
+
+@derive(std.Json)
+pub struct FolderEntry {
+    pub name: str
+    pub path: str
+    pub git: bool
+}
+
+@derive(std.Json)
+pub struct FolderListing {
+    pub path: str
+    pub parent: str
+    pub home: str
+    pub entries: Vec<FolderEntry>
+}
+
+priv const MAX_FOLDERS: u64 = 250
+
+/// Lists subfolders of `asked` (defaulting to the host's `$HOME`) so the owner can pick a project folder.
+/// Refused for anyone other than the owner.
+pub fn list_folders(actor: Participant, asked: str) -> FolderListing needs { std.sys.Fs, std.sys.Env } fails { RoamError } {
+    if !(Role.parse(actor.role) ?? .Viewer).can_admin() {
+        fail .Forbidden { message: "only the owner can browse folders on this computer" }
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? (std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "/" })
+    let trimmed = asked.trim()
+    let target = if trimmed.is_empty() || trimmed == "~" {
+        home.clone()
+    } else if trimmed.starts_with("~/") {
+        std.path.join(home, trimmed[2..trimmed.len()].clone())
+    } else {
+        trimmed.clone()
+    }
+    let resolved = std.sys.Fs.resolve(target) catch {
+        std.sys.IoError { .. } => fail .NotFound { message: "folder not found: $target" }
+    }
+    let info = std.sys.Fs.stat(resolved) catch {
+        std.sys.IoError { .. } => fail .NotFound { message: "folder not found: $resolved" }
+    }
+    if info.kind != .Dir {
+        fail .BadRequest { message: "that is not a folder: $resolved" }
+    }
+    let raw_parent = std.path.parent(resolved) catch { std.NotFound { .. } => "" }
+    let parent = if raw_parent == resolved { "" } else { raw_parent.clone() }
+    let raw = std.sys.Fs.list(resolved) catch {
+        std.sys.IoError { .. } => fail .Forbidden { message: "cannot open folder: $resolved" }
+    }
+    let names: Vec<str> = []
+    for e in raw {
+        if e.kind == .Dir && !e.name.starts_with(".") {
+            names.push(e.name.clone())
+        }
+    }
+    // Simple case-insensitive insertion sort on folder names (at most a few hundred entries).
+    let i: u64 = 1
+    while i < names.len() {
+        let cur = names[i].clone()
+        let cur_low = cur.lower()
+        let j = i
+        while j > 0 && names[j - 1].lower() > cur_low {
+            names[j] = names[j - 1].clone()
+            j -= 1
+        }
+        names[j] = cur
+        i += 1
+    }
+    let entries: Vec<FolderEntry> = []
+    for name in names {
+        if entries.len() >= MAX_FOLDERS {
+            break
+        }
+        let full = std.path.join(resolved, name)
+        let is_git = std.sys.Fs.exists(std.path.join(full, ".git")) catch { std.sys.IoError { .. } => false }
+        entries.push(FolderEntry { name: name.clone(), path: full, git: is_git })
+    }
+    FolderListing { path: resolved, parent, home, entries }
+}

@@ -28,8 +28,12 @@ async function refresh() {
   $("known").hidden = !s.servers.length;
   $("servers").replaceChildren(...s.servers.map((address) => {
     const li = document.createElement("li");
-    const go = Object.assign(document.createElement("button"), { className: "go", textContent: address === s.here ? "This computer" : address.replace(/^https:\/\//, "") });
-    const local = address === s.here && s.folder;
+    const isLocal = address === s.here;
+    const go = Object.assign(document.createElement("button"), { className: "go" });
+    const dot = Object.assign(document.createElement("i"), { className: isLocal ? "dot local" : "dot" });
+    const label = Object.assign(document.createElement("span"), { textContent: isLocal ? "This computer" : address.replace(/^https:\/\//, "") });
+    go.append(dot, label);
+    const local = isLocal && s.folder;
     go.onclick = () => attempt(go, () => (local ? call("start_here", { folder: s.folder }) : call("open_server", { address })));
     const no = Object.assign(document.createElement("button"), { className: "no", textContent: "Remove", ariaLabel: `Remove ${address}` });
     no.onclick = () => attempt(no, async () => { await call("forget_server", { address }); await refresh(); });
@@ -38,7 +42,7 @@ async function refresh() {
     const on = Object.assign(document.createElement("input"), { type: "checkbox", checked: s.lending.includes(address) });
     on.onchange = () => call("set_lending", { address, on: on.checked }).catch((err) => say(String(err)));
     mine.append(on, "My models");
-    li.append(go, ...(address === s.here ? [] : [mine]), no);
+    li.append(go, ...(isLocal ? [] : [mine]), no);
     return li;
   }));
   $("folder").value ||= s.folder;

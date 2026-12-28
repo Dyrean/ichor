@@ -9,17 +9,25 @@
 </head>
 <body>
 <main>
-  <h1><svg viewBox="0 0 10 13" shape-rendering="crispEdges" aria-hidden="true"><path d="M4 0h2v2h1v2h1v1h1v2h1v3h-1v1h-1v1h-2v1h-2v-1h-2v-1h-1v-1h-1v-3h1v-2h1v-1h1v-2h1z"/></svg>Bloodroam</h1>
+  <header class="brand">
+    <h1><svg viewBox="0 0 10 13" shape-rendering="crispEdges" aria-hidden="true"><path d="M4 0h2v2h1v2h1v1h1v2h1v3h-1v1h-1v1h-2v1h-2v-1h-2v-1h-1v-1h-1v-3h1v-2h1v-1h1v-2h1z"/></svg>Bloodroam</h1>
+    <p class="sub">Work with Pi, here or on your server.</p>
+  </header>
   <p id="trouble" role="alert" hidden></p>
-  <section id="known" hidden><h2>Your servers</h2><ul id="servers"></ul></section>
-  <section>
+  <section id="known" class="card" hidden>
+    <h2>Your servers</h2>
+    <ul id="servers"></ul>
+  </section>
+  <section class="card">
     <h2>Connect to a server</h2>
+    <p class="hint">Enter a server address or paste a one-time sign-in link.</p>
     <form id="connect"><input id="address" aria-label="Address" placeholder="server.your-net.ts.net, or a sign-in link" autocomplete="off" spellcheck="false" required><button class="primary">Connect</button></form>
   </section>
-  <section>
+  <section class="card">
     <h2>Use this computer</h2>
+    <p class="hint">Start Bloodroam locally from its folder and sign in automatically.</p>
     <form id="here"><input id="folder" aria-label="Bloodroam's folder" placeholder="Bloodroam's folder, such as ~/Projects/bloodroam" autocomplete="off" spellcheck="false" required><button>Start</button></form>
-    <label><input type="checkbox" id="keep"> Keep it working when I close this window</label>
+    <label class="keep"><input type="checkbox" id="keep"> Keep it working when I close this window</label>
   </section>
 </main>
 <!--script-->
