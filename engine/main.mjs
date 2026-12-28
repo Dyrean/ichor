@@ -220,7 +220,7 @@ delete process.env.BLOODROAM_TOKEN;
 // ---- Permissions ----
 
 const permissions = createPermissions({
-  cwd: args.cwd, mode: args.mode, readOnly: host.readOnly, emit,
+  cwd: args.cwd, files: join(dirname(args.dir), "files", args.session), mode: args.mode, readOnly: host.readOnly, emit,
   remember: (rules) => root.submit({ type: "write", entry: { kind: "bloodroam.allowed", data: { rules } } }, context),
   signal: (...a) => harness.signal(...a, context),
   looksOnly: (conversation) => conversation !== root.id,

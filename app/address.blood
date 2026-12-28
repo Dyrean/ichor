@@ -1,0 +1,161 @@
+namespace app
+
+// Which addresses the app connects to. Strict on purpose: whatever this doesn't understand is refused, so it can never
+// read an address differently from WebKit.
+
+/// `origin` is the server, such as `https://box.ts.net`; `rest` the part from the # on, which can sign this app in.
+@derive(Eq, Show)
+pub struct Address {
+    pub origin: str
+    pub rest: str
+}
+
+priv fn lower(text: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(text) {
+        out.push(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    let same = std.text.from_utf8_slice(out) catch { std.Malformed { .. } => return text.clone() }
+    same.clone()
+}
+
+priv fn is_digits(text: str) -> bool {
+    let ok = !text.is_empty() && text.len() <= 5
+    for c in text.chars() {
+        ok = ok && c >= '0' && c <= '9'
+    }
+    ok
+}
+
+priv fn is_name(host: str) -> bool {
+    let ok = !host.is_empty() && !host.starts_with(".") && !host.starts_with("-") && !host.contains("..")
+    for c in host.chars() {
+        ok = ok && ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-')
+    }
+    ok
+}
+
+/// The four numbers of an IPv4 address.
+priv fn numbers(host: str) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for part in host.split(".") {
+        if !is_digits(part) || part.len() > 3 || (part.len() > 1 && part.starts_with("0")) {
+            return .None
+        }
+        out.push(std.num.parse_u64(part) catch { std.Malformed { .. } | std.Overflow { .. } => return .None })
+    }
+    if out.len() == 4 { .Some(out) } else { .None }
+}
+
+/// Nobody can listen in on this computer itself, or on Tailscale's own addresses.
+priv fn is_private_line(host: str) -> bool {
+    if host == "localhost" || host == "[::1]" {
+        return true
+    }
+    match numbers(host) {
+        .Some(n) => n[0] == 127 || (n[0] == 100 && n[1] >= 64 && n[1] < 128)
+        .None => false
+    }
+}
+
+/// The server part of an address, or `None` when it isn't a plain web address.
+pub fn origin_of(uri: str) -> Option<str> {
+    let secure = uri.starts_with("https://")
+    if !secure && !uri.starts_with("http://") {
+        return .None
+    }
+    let start: u64 = if secure { 8 } else { 7 }
+    let end = uri.len()
+    let bytes = std.bytes.of_str(uri)
+    for i in start..uri.len() {
+        if bytes[i] == 47u8 || bytes[i] == 35u8 || bytes[i] == 63u8 {
+            end = i
+            break
+        }
+    }
+    let host = lower(uri[start..end].clone())
+    let port = ""
+    if host.starts_with("[::1]") {
+        if host.len() > 5 {
+            if !host.starts_with("[::1]:") {
+                return .None
+            }
+            port = host[6..host.len()].clone()
+        }
+        host = "[::1]"
+    } else {
+        let parts = host.split(":")
+        if parts.len() > 2 {
+            return .None
+        }
+        if parts.len() == 2 {
+            port = parts[1].clone()
+            if port.is_empty() {
+                return .None
+            }
+        }
+        host = parts[0].clone()
+        if !is_name(host) {
+            return .None
+        }
+    }
+    if !port.is_empty() && !is_digits(port) {
+        return .None
+    }
+    let usual = if secure { "443" } else { "80" }
+    let tail = if port.is_empty() || port == usual { "" } else { ":$port" }
+    .Some("${if secure { "https" } else { "http" }}://$host$tail")
+}
+
+/// The address a person typed or pasted, or why it can't be used.
+pub fn parse_address(raw: str) -> Result<Address, str> {
+    let text = raw.trim().clone()
+    if !text.contains("://") {
+        let here = text.starts_with("127.") || text.starts_with("localhost") || text.starts_with("[::1]")
+        text = if here { "http://$text" } else { "https://$text" }
+    }
+    let .Some(origin) = origin_of(text) else {
+        return .Err("That isn't a web address.")
+    }
+    if origin.starts_with("http://") {
+        let host = origin[7..origin.len()].clone()
+        if !host.starts_with("[") {
+            host = host.split(":")[0].clone()
+        } else {
+            host = "[::1]"
+        }
+        if !is_private_line(host) {
+            return .Err("That address isn't encrypted, so others could read your sign-in key. Use https://, for example with Tailscale.")
+        }
+    }
+    let rest = ""
+    let bytes = std.bytes.of_str(text)
+    for i in 0..text.len() {
+        if bytes[i] == 35u8 {
+            rest = text[i..text.len()].clone()
+            break
+        }
+    }
+    for c in rest.chars() {
+        if c <= ' ' || c == '"' || c == '<' || c == '\\' {
+            return .Err("That isn't a sign-in link.")
+        }
+    }
+    .Ok(Address { origin, rest })
+}
+
+test "keeps sign-in links and adds https" {
+    assert parse_address("box.net.ts.net") == .Ok(Address { origin: "https://box.net.ts.net", rest: "" })
+    assert parse_address(" http://127.0.0.1:7777/#join=roam_1 ") == .Ok(Address { origin: "http://127.0.0.1:7777", rest: "#join=roam_1" })
+    assert parse_address("localhost:7777") == .Ok(Address { origin: "http://localhost:7777", rest: "" })
+    assert parse_address("https://A.b:443/x?y#z") == .Ok(Address { origin: "https://a.b", rest: "#z" })
+    assert parse_address("http://100.100.1.1:7777") is .Ok(_)
+    assert parse_address("http://[::1]:7777") is .Ok(_)
+}
+
+test "refuses open lines and odd addresses" {
+    for bad in ["http://example.com", "http://192.168.1.5:7777", "http://100.1.1.1", "file:///etc/passwd", "javascript://x/%0aalert(1)", "https://user@evil.com", "", "http://localhost.evil.com",
+        "http://127.0.0.1@evil.com", "http://0127.0.0.1", "https://a..b", "https://a b", "https://a:99999999", "http://[::1].evil.com", "https://ev\\il.com"] {
+        assert parse_address(bad) is .Err(_)
+    }
+}

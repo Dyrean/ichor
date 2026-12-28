@@ -460,7 +460,7 @@ test "RoamExchange routes compile with SSE and RPC endpoints" {
         let b = http.RouterBuilder.new()
         http.Exchange.routes(mut b)?
         let router = b.compile()?
-        assert router.len() == 61
+        assert router.len() == 62
     }
 }
 
@@ -703,5 +703,18 @@ test "a model call reaches only its lender, and goes away with them" {
         assert lender_left(conn)?
         assert (try read_call(ali, "c1")) is .Err(.NotFound { .. })
         assert lenders_here()?.is_empty()
+    }
+}
+
+test "attached files keep their names and stay apart from each other" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let data = std.bytes.of_str("hello")
+        let one = save_file("s1", "notes.txt", data)?
+        let two = save_file("s1", " notes.txt ", data)?
+        assert one != two && one.ends_with("/notes.txt") && two.ends_with("/notes.txt")
+        assert std.sys.Fs.read_text(one)? == "hello"
+        for bad in ["", "../x", "a/b", ".env", "a\nb"] {
+            assert (try save_file("s1", bad, data)) is .Err(.BadRequest { .. })
+        }
     }
 }

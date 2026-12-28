@@ -61,6 +61,7 @@ priv const ROUTE_LEND_MODELS: u32 = 63
 priv const ROUTE_CALL: u32 = 64
 priv const ROUTE_CALL_ANSWER: u32 = 65
 priv const ROUTE_LEND_MINE: u32 = 66
+priv const ROUTE_ATTACH: u32 = 67
 
 priv fn query_param(req: http.Request, key: str) -> Option<str> {
     let raw = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => return .None }
@@ -175,7 +176,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     if rid == ROUTE_HEALTH {
         return .Reply(http.Response.json(200, HealthResponse {
             status: "ok"
-            version: "0.11.0"
+            version: "0.12.0"
             engine: "blood-0.0.25+pi-durable-1.12.0"
         }))
     }
@@ -330,6 +331,12 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
         adopt_pi_session(actor, get_session(actor, session_id)?)?
         return .Reply(http.Response.json(201, save_image(session_id, req.body_bytes())?))
+    }
+    if rid == ROUTE_ATTACH {
+        require_write(actor)?
+        let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
+        adopt_pi_session(actor, get_session(actor, session_id)?)?
+        return .Reply(http.Response.json(201, save_file(session_id, query_param(req, "name") ?? "", req.body_bytes())?))
     }
     if rid == ROUTE_IMAGE {
         let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
@@ -523,6 +530,7 @@ pub layer RoamExchange: http.Exchange needs { sql.Db, std.sys.Stdio, std.sys.Fs,
         b.add(.Post, "/api/sessions/{id}/captain", ROUTE_CAPTAIN)?
         b.add(.Post, "/api/sessions/{id}/mode", ROUTE_MODE)?
         b.add(.Post, "/api/sessions/{id}/images", ROUTE_IMAGE_SAVE)?
+        b.add(.Post, "/api/sessions/{id}/attachments", ROUTE_ATTACH)?
         b.add(.Get, "/api/sessions/{id}/images/{name}", ROUTE_IMAGE)?
         b.add(.Get, "/api/sessions/{id}/queue", ROUTE_QUEUE)?
         b.add(.Post, "/api/queue/{id}/send", ROUTE_QUEUE_SEND)?

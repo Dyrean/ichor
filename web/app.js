@@ -752,7 +752,7 @@ function parts(id) {
     } else if (row.author_kind === "output") {
       out.push({ key, cls: "output", html: commandOutput(row.body) });
     } else if (row.author_kind === "human") {
-      out.push({ key, cls: "you", html: `${people.size > 1 || row.author === "Captain" ? `<div class="who">${row.author === "Captain" ? "From the lead" : `${esc(row.author)}${answeredBy(s.items, n)}`}</div>` : ""}${esc(row.body)}${row.images ? `<div class="pics">${row.images.split(",").map((n) => `<img data-image="${esc(n)}" alt="Attached image">`).join("")}</div>` : ""}${row.run_id && !live && canWrite() ? `<button class="undo" data-undo="${row.id}">Undo</button>` : ""}` });
+      out.push({ key, cls: "you", html: `${people.size > 1 || row.author === "Captain" ? `<div class="who">${row.author === "Captain" ? "From the lead" : `${esc(row.author)}${answeredBy(s.items, n)}`}</div>` : ""}${esc(splitFiles(row.body).text)}${splitFiles(row.body).files.length ? `<div class="pics">${splitFiles(row.body).files.map((f) => fileChip(f).outerHTML).join("")}</div>` : ""}${row.images ? `<div class="pics">${row.images.split(",").map((n) => `<img data-image="${esc(n)}" alt="Attached image">`).join("")}</div>` : ""}${row.run_id && !live && canWrite() ? `<button class="undo" data-undo="${row.id}">Undo</button>` : ""}` });
     } else if (row.author_kind === "report") {
       out.push(reportPart(key, row));
     } else if (row.author_kind === "error") out.push({ key, cls: "note err", html: esc(row.body) });
@@ -1181,12 +1181,21 @@ input.onkeydown = (e) => {
 
 // ---- Images -----------------------------------------------------------------------------------
 
-let pictures = []; // { blob, url }
-const MAX_PICTURES = 6;
+let pictures = []; // { blob, url } for a picture, { blob, name } for any other file
+const MAX_PICTURES = 10;
+const MAX_FILE = 8_000_000;
 const LONGEST = 1568; // pixels; models see no more than this
+const fileChip = (name) => { const c = el("span", { className: "file", title: name }, el("b", { textContent: name }), el("small", { textContent: (/\.([^.]{1,6})$/.exec(name)?.[1] ?? "file").toUpperCase() })); return c; };
+/** Files are told to Pi at the end of the message. */
+const FILES_MARK = "\n\nAttached files:\n";
+function splitFiles(body) {
+  const at = body.lastIndexOf(FILES_MARK);
+  const paths = at < 0 ? [] : body.slice(at + FILES_MARK.length).split("\n");
+  return paths.length && paths.every((p) => p.startsWith("- /")) ? { text: body.slice(0, at), files: paths.map((p) => p.split("/").pop()) } : { text: body, files: [] };
+}
 function drawPictures() {
   $("attached").hidden = !pictures.length;
-  $("attached").replaceChildren(...pictures.map((p) => el("div", {}, el("img", { src: p.url, alt: "" }), el("button", { type: "button", textContent: "×", ariaLabel: "Remove image", onclick: () => { URL.revokeObjectURL(p.url); pictures = pictures.filter((x) => x !== p); drawPictures(); } }))));
+  $("attached").replaceChildren(...pictures.map((p) => el("div", {}, p.url ? el("img", { src: p.url, alt: "" }) : fileChip(p.name), el("button", { type: "button", textContent: "×", ariaLabel: "Remove", onclick: () => { URL.revokeObjectURL(p.url); pictures = pictures.filter((x) => x !== p); drawPictures(); } }))));
   drawBar();
 }
 /** A picture no larger than models can use, so sending it is quick. */
@@ -1201,23 +1210,29 @@ async function smaller(file) {
 }
 const addPictures = guard(async (files) => {
   for (const file of files) {
-    if (pictures.length >= MAX_PICTURES) throw new Error(`${MAX_PICTURES} images at most.`);
-    const blob = await smaller(file);
-    pictures.push({ blob, url: URL.createObjectURL(blob) });
+    if (pictures.length >= MAX_PICTURES) throw new Error(`${MAX_PICTURES} files at most.`);
+    if (/^image\/(png|jpeg|webp|gif|bmp|avif)$/.test(file.type)) {
+      const blob = await smaller(file);
+      pictures.push({ blob, url: URL.createObjectURL(blob) });
+    } else {
+      if (file.size > MAX_FILE) throw new Error(`${file.name} is too large; 8 MB is the most.`);
+      if (!file.size) throw new Error(`${file.name} is empty, or a folder.`);
+      pictures.push({ blob: file, name: file.name });
+    }
     drawPictures();
   }
 });
-const imagesIn = (data) => [...(data?.files ?? [])].filter((f) => f.type.startsWith("image/"));
+const imagesIn = (data) => [...(data?.files ?? [])];
 $("attach").onclick = () => $("pick-images").click();
 $("pick-images").onchange = (e) => { addPictures([...e.target.files]); e.target.value = ""; };
 input.onpaste = (e) => { const files = imagesIn(e.clipboardData); if (files.length) { e.preventDefault(); addPictures(files); } };
 $("composer").ondragover = (e) => { if ([...e.dataTransfer.types].includes("Files")) { e.preventDefault(); $("composer").classList.add("drop"); } };
 $("composer").ondragleave = () => $("composer").classList.remove("drop");
 $("composer").ondrop = (e) => { e.preventDefault(); $("composer").classList.remove("drop"); addPictures(imagesIn(e.dataTransfer)); };
-async function upload(id, blob) {
-  const res = await fetch(`/api/sessions/${id}/images`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": blob.type }, body: blob });
+async function upload(id, { blob, name }) {
+  const res = await fetch(name ? `/api/sessions/${id}/attachments?name=${encodeURIComponent(name)}` : `/api/sessions/${id}/images`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": blob.type || "application/octet-stream" }, body: blob });
   const answer = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(answer.message?.replace(/^[a-z ]+: /, "") ?? "The image could not be sent.");
+  if (!res.ok) throw new Error(answer.message?.replace(/^[a-z ]+: /, "") ?? "The file could not be sent.");
   return answer;
 }
 const imageUrls = new Map();
@@ -1234,7 +1249,7 @@ async function showImage(img, id) {
 function drawQueue() {
   const list = view.kind === "chat" ? session(view.id).queue : [];
   $("queue").hidden = !list.length;
-  $("queue").replaceChildren(...list.map((q) => el("div", {}, el("i", { textContent: "Next:" }), el("span", { textContent: `${q.body}${q.images ? " (with images)" : ""}`, title: q.body }),
+  $("queue").replaceChildren(...list.map((q) => el("div", {}, el("i", { textContent: "Next:" }), el("span", { textContent: `${splitFiles(q.body).text}${q.images || splitFiles(q.body).files.length ? " (with files)" : ""}`, title: q.body }),
     ...(canWrite() ? [
       el("button", { className: "quiet", textContent: busy.has(q.session_id) ? "Steer now" : "Send now", onclick: guard(() => api(`/api/queue/${q.id}/send`, { method: "POST" })) }),
       el("button", { className: "quiet", textContent: "Edit", onclick: guard(async () => { await api(`/api/queue/${q.id}`, { method: "DELETE" }); if (!input.value.trim()) input.value = q.body; else input.value += `\n${q.body}`; fit(); drawBar(); input.focus(); }) }),
@@ -1274,7 +1289,12 @@ $("composer").onsubmit = guard(async (e) => {
     }
     const chosen = from.kind === "chat" ? session(id).pi : null;
     if (chosen?.model) { body.model = modelKey(chosen.model); body.thinking = chosen.level ?? ""; }
-    if (sent.length) body.images = await Promise.all(sent.map((p) => upload(id, p.blob)));
+    if (sent.length) {
+      const stored = await Promise.all(sent.map((p) => upload(id, p)));
+      body.images = stored.filter((_, n) => !sent[n].name);
+      const files = stored.filter((_, n) => sent[n].name);
+      if (files.length) body.body += FILES_MARK + files.map((p) => `- ${p}`).join("\n");
+    }
     await api(`/api/sessions/${id}/messages`, { method: "POST", body });
     pictures = pictures.filter((p) => !sent.includes(p));
     drawPictures();

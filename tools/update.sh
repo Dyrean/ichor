@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 here=$(pwd -P)
 [ -d engine/node_modules ] || npm ci --prefix engine --ignore-scripts
 mkdir -p target
+blood pkg fetch
 blood build -o target/bloodroam-next
 [ -x "$HOME/.local/bin/bloodroam-app" ] && ./app/install.sh >/dev/null
 # Only the server that runs from exactly this folder.

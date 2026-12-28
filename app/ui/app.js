@@ -1,5 +1,12 @@
 const $ = (id) => document.getElementById(id);
-const call = (name, args) => window.__TAURI_INTERNALS__.invoke(name, args);
+// The app puts `KEY` before this: only messages that carry it count.
+const waiting = new Map();
+let asked = 0;
+const call = (name, args) => new Promise((ok, no) => {
+  waiting.set(++asked, { ok, no });
+  window.webkit.messageHandlers.bloodroam.postMessage(JSON.stringify({ key: KEY, id: asked, name, ...args }));
+});
+window.bloodroamAnswer = (id, ok, value) => { const w = waiting.get(id); waiting.delete(id); if (w) ok ? w.ok(value) : w.no(value); };
 
 function say(text) {
   $("trouble").textContent = text;

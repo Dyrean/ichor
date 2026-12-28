@@ -238,9 +238,9 @@ const GUEST_LOOKS = words(`ls cat head tail wc rg grep egrep fgrep uniq cut tr d
   basename dirname realpath readlink tree cd find git`);
 const GUEST_GIT = words("status diff log show blame describe shortlog rev-parse ls-files grep branch");
 /** For a guest: undefined when a call only looks inside this folder, else why someone else must decide. */
-function beyondFolder(name, args, cwd) {
+function beyondFolder(name, args, cwd, files) {
   const outside = "looks outside this folder, and a guest asked for this";
-  if (["read", "ls", "grep", "find"].includes(name)) return args.path === undefined || place(args.path, cwd) === "inside" ? undefined : outside;
+  if (["read", "ls", "grep", "find"].includes(name)) return args.path === undefined || place(args.path, cwd) === "inside" || (files && isAbsolute(args.path) && within(real(args.path), real(files))) ? undefined : outside;
   if (name === "bash") {
     const command = args.command ?? "";
     if (/(^|[\s"'=<(:,{])(\/(?!dev\/null)|~|\.\.)|\$|`/.test(command)) return outside;
@@ -258,10 +258,10 @@ function beyondFolder(name, args, cwd) {
  * Whether a tool call may run in `mode`: undefined, or why it needs a person and which rules would allow it. What a
  * `guest` asked for only looks, and only inside the folder; what was allowed before doesn't count for them.
  */
-export function needsPerson({ mode, name, args, cwd, readOnly = false, allowed = new Set(), guest = false }) {
+export function needsPerson({ mode, name, args, cwd, readOnly = false, allowed = new Set(), guest = false, files }) {
   if (guest) {
     const no = needsPerson({ mode: "ask", name, args, cwd, readOnly: false });
-    const why = no?.why ?? beyondFolder(name, args, cwd);
+    const why = no?.why ?? beyondFolder(name, args, cwd, files);
     return why && { why };
   }
   if (mode === "full" || LOOKING_TOOLS.has(name) || FREE_TOOLS.has(name) || readOnly) return undefined;
@@ -287,7 +287,7 @@ const digest = (value) => createHash("sha256").update(JSON.stringify(value)).dig
  * The gate every tool call passes. A call that needs a person sleeps in Pi Durable until someone answers, also across a
  * restart. `emit` tells browsers about requests, `remember(rules)` keeps what was allowed for the whole session.
  */
-export function createPermissions({ cwd, mode, allowed = [], readOnly, emit, remember, signal, looksOnly = () => false, onLook = () => {} }) {
+export function createPermissions({ cwd, files, mode, allowed = [], readOnly, emit, remember, signal, looksOnly = () => false, onLook = () => {} }) {
   const waiting = new Map(); // task id -> request
   const rules = new Set(allowed);
   const state = { mode, guest: false };
@@ -299,12 +299,12 @@ export function createPermissions({ cwd, mode, allowed = [], readOnly, emit, rem
       beforeTool: async (call, api, context) => {
         // Scouts and the reviewer have nobody to ask, and nothing they could be allowed.
         if (looksOnly(api.conversationId)) {
-          const no = needsPerson({ mode: "ask", name: call.name, args: call.arguments, cwd, readOnly: readOnly(call.name), guest: state.guest });
+          const no = needsPerson({ mode: "ask", name: call.name, args: call.arguments, cwd, readOnly: readOnly(call.name), guest: state.guest, files });
           if (no) return { block: `You can only look, and this ${no.why}. Find another way or report without it.` };
           onLook(api.conversationId, call);
           return undefined;
         }
-        const need = needsPerson({ mode: state.mode, name: call.name, args: call.arguments, cwd, readOnly: readOnly(call.name), allowed: rules, guest: state.guest });
+        const need = needsPerson({ mode: state.mode, name: call.name, args: call.arguments, cwd, readOnly: readOnly(call.name), allowed: rules, guest: state.guest, files });
         if (!need) { settle(api.taskId); return undefined; }
         // An answer counts only for exactly what was shown.
         const key = digest([call.name, call.arguments]);

@@ -28,6 +28,10 @@ if (protocol === "http:" && !/^(localhost|127\.\d+\.\d+\.\d+|\[::1\]|100\.(6[4-9
   console.error("That address isn't encrypted, so others could read your key and your conversations. Use https."); process.exit(2);
 }
 
+// Started by the app, it ends with the app, also when that is killed.
+const parent = Number(process.env.BLOODROAM_PARENT);
+if (parent) setInterval(() => { try { process.kill(parent, 0); } catch { process.exit(0); } }, 3000).unref();
+
 const models = await pi.ModelRuntime.create({});
 const mine = await models.getAvailable();
 if (!mine.length) { console.error("Pi has no models here yet. Start `pi` and type /login."); process.exit(2); }

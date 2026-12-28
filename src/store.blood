@@ -418,6 +418,7 @@ pub fn delete_session(actor: Participant, session_id: str) needs { sql.Db, std.s
     let _ = sql.exec("DELETE FROM documents WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     let _ = sql.exec("DELETE FROM queued WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     std.sys.Fs.remove_tree(std.path.join(IMAGES_DIR, session_id)) catch { std.sys.IoError { .. } => fail .Storage { message: "could not delete this session's images" } }
+    std.sys.Fs.remove_tree(std.path.join(FILES_DIR, session_id)) catch { std.sys.IoError { .. } => fail .Storage { message: "could not delete this session's files" } }
     let _ = sql.exec("DELETE FROM run_messages WHERE message_id IN (SELECT id FROM messages WHERE session_id = ?)", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     let _ = sql.exec("DELETE FROM undone_messages WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     let _ = sql.exec("DELETE FROM session_modes WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }

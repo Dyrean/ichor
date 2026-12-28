@@ -59,7 +59,8 @@ After an update, run `./tools/update.sh`: it builds, ends the running server and
   `~/.config/bloodroam/roles/` or `<project>/.bloodroam/roles/` (see `engine/roles/` for examples).
 - **Reviewer.** *Review* in the changes panel has a second, read-only agent read your changes. What it
   finds is pinned to the exact lines; send the notes you agree with to Pi.
-- **Images.** Paste, drop or attach up to 6 images to a message.
+- **Attachments.** Paste, drop or attach pictures and other files, up to 10 at a time and 8 MB each. Files stay
+  out of your project; Pi is told where they are.
 - **Queue.** While Pi works, *Queue* (Alt+Enter) keeps a message for after the current work.
 - **Search.** Ctrl+K finds sessions by name and by what was said in them.
 - **Notifications.** Turn them on in *Settings* to hear when Pi is done or needs you. They work while
@@ -139,7 +140,7 @@ copy. A ref under `refs/bloodroam/` in your repository remembers where each one 
 | `web/picker.js` | The menus of the message bar |
 | `web/faces.js` | Draws the faces |
 | `web/` | The interface, plain HTML, CSS and JavaScript, read from disk on each load |
-| `app/` | The desktop app: a small Rust program around the system's web view ([Tauri](https://tauri.app)) |
+| `app/` | The desktop app, also in Blood: a window around the system's web view (WebKitGTK) |
 | `tools/excalidraw/` | Builds `plugins/excalidraw/panel.html` |
 | `tools/fake-model.mjs` | A pretend model, for testing without an account |
 | `tools/highlighter/` | Builds `web/vendor/highlighter.js` from [Shiki](https://shiki.style) |

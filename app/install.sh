@@ -1,15 +1,19 @@
 #!/bin/sh
-# Builds Bloodroam's app and adds it to your programs on Linux. Needs Rust and WebKitGTK 4.1:
-#   Arch: sudo pacman -S --needed rust webkit2gtk-4.1
-#   Debian, Ubuntu: sudo apt install cargo libwebkit2gtk-4.1-dev
+# Builds Bloodroam's app and adds it to your programs on Linux. Needs Blood and WebKitGTK 4.1:
+#   Arch: sudo pacman -S --needed webkit2gtk-4.1 libnotify
+#   Debian, Ubuntu: sudo apt install libwebkit2gtk-4.1-dev libnotify-dev
 set -eu
 cd "$(dirname "$0")"
-export CARGO_TARGET_DIR="$PWD/../target/app"
-cargo build --release
+mkdir -p ../target
+blood pkg fetch
+blood build -o ../target/bloodroam-app
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 bin=$HOME/.local/bin
-install -Dm755 "$CARGO_TARGET_DIR/release/bloodroam-app" "$bin/bloodroam-app"
-install -Dm644 icons/icon.png "$data/icons/hicolor/512x512/apps/bloodroam.png"
+# The app looks for its page next to its own folder: ../share/bloodroam-app/ui.
+share=$HOME/.local/share/bloodroam-app/ui
+install -Dm755 ../target/bloodroam-app "$bin/bloodroam-app"
+for file in index.html style.css app.js; do install -Dm644 "ui/$file" "$share/$file"; done
+install -Dm644 icon.png "$data/icons/hicolor/512x512/apps/bloodroam.png"
 mkdir -p "$data/applications"
 cat > "$data/applications/bloodroam.desktop" <<ENTRY
 [Desktop Entry]
@@ -20,9 +24,10 @@ Exec="$bin/bloodroam-app"
 Icon=bloodroam
 Terminal=false
 Categories=Development;
-StartupWMClass=bloodroam-app
+StartupWMClass=dev.bloodroam.app
 ENTRY
 echo "Bloodroam is in your programs now. To remove it, delete:"
 echo "  $bin/bloodroam-app"
+echo "  $HOME/.local/share/bloodroam-app"
 echo "  $data/applications/bloodroam.desktop"
 echo "  $data/icons/hicolor/512x512/apps/bloodroam.png"

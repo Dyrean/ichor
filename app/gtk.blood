@@ -1,0 +1,126 @@
+namespace app
+
+// The few functions of GTK, WebKit and libnotify this app uses. What they call back only puts something
+// in a queue; `main.blood` takes it out again and decides.
+
+/// A pointer from one of those libraries. Never NULL: where one may come, the type is `Option<Obj>`.
+@repr(transparent)
+@derive(Copy)
+pub struct Obj { priv raw: u64 }
+
+pub extern service Gtk {
+    fn set_name(name: std.ffi.CStr) = "g_set_prgname"
+    fn init_check(argc: u64, argv: u64) -> i32 = "gtk_init_check"
+    fn app_new(id: std.ffi.CStr, flags: i32) -> Obj = "gtk_application_new"
+    fn app_register(app: Obj, cancel: u64, error: u64) -> i32 = "g_application_register"
+    fn app_is_remote(app: Obj) -> i32 = "g_application_get_is_remote"
+    fn app_activate(app: Obj) = "g_application_activate"
+    fn iterate(ctx: u64, block: i32) -> i32 = "g_main_context_iteration"
+    fn every(ms: u32, f: Obj, data: u64) -> u32 = "g_timeout_add"
+
+    fn window_new(app: Obj) -> Obj = "gtk_application_window_new"
+    fn set_title(w: Obj, title: std.ffi.CStr) = "gtk_window_set_title"
+    fn set_icon(w: Obj, name: std.ffi.CStr) = "gtk_window_set_icon_name"
+    fn set_size(w: Obj, width: i32, height: i32) = "gtk_window_set_default_size"
+    fn set_least(w: Obj, width: i32, height: i32) = "gtk_widget_set_size_request"
+    fn add(w: Obj, child: Obj) = "gtk_container_add"
+    fn show_all(w: Obj) = "gtk_widget_show_all"
+    fn present(w: Obj) = "gtk_window_present"
+
+    fn connect(from: Obj, name: std.ffi.CStr, f: Obj, queue: Obj, destroy: u64, flags: i32) -> u64 = "g_signal_connect_data"
+    fn callback(n: i32) -> Obj = "bloodroam_callback"
+    fn queue_new() -> Obj = "g_async_queue_new"
+    fn push(q: Obj, data: Obj) = "g_async_queue_push"
+    fn pop(q: Obj) -> Option<Obj> = "g_async_queue_try_pop"
+    fn hold(o: Obj) -> Obj = "g_object_ref"
+    fn release(o: Obj) = "g_object_unref"
+    fn set_data(o: Obj, key: std.ffi.CStr, value: Obj) = "g_object_set_data"
+    /// One copy of a text for as long as the app runs.
+    fn keep_text(s: std.ffi.CStr) -> Obj = "g_intern_string"
+    fn get_text(o: Obj, key: std.ffi.CStr) -> Option<Obj> = "g_object_get_data"
+    fn copy_text(s: Obj) -> Obj = "g_strdup"
+    fn free_text(s: Obj) = "g_free"
+    /// The same pointer, as text to read. (What it really does, dropping spaces in front, changes nothing here.)
+    fn as_text(s: Obj) -> std.ffi.CStr = "g_strchug"
+    fn stop_timer(id: u32) -> i32 = "g_source_remove"
+    fn is_error(e: Obj, domain: u32, code: i32) -> i32 = "g_error_matches"
+    fn network_error() -> u32 = "webkit_network_error_quark"
+    fn policy_error() -> u32 = "webkit_policy_error_quark"
+
+    fn content_new() -> Obj = "webkit_user_content_manager_new"
+    fn content_register(m: Obj, name: std.ffi.CStr) -> i32 = "webkit_user_content_manager_register_script_message_handler"
+    fn content_add(m: Obj, script: Obj) = "webkit_user_content_manager_add_script"
+    fn script_new(source: std.ffi.CStr, frames: i32, when: i32, allow: u64, block: u64) -> Obj = "webkit_user_script_new"
+    fn view_new(m: Obj) -> Obj = "webkit_web_view_new_with_user_content_manager"
+    fn view_settings(v: Obj) -> Obj = "webkit_web_view_get_settings"
+    fn allow_clipboard(s: Obj, on: i32) = "webkit_settings_set_javascript_can_access_clipboard"
+    fn load(v: Obj, uri: std.ffi.CStr) = "webkit_web_view_load_uri"
+    fn load_page(v: Obj, html: std.ffi.CStr, base: std.ffi.CStr) = "webkit_web_view_load_html"
+    fn run(v: Obj, script: std.ffi.CStr, len: i64, world: u64, source: u64, cancel: u64, done: u64, data: u64) = "webkit_web_view_evaluate_javascript"
+    fn message_value(m: Obj) -> Obj = "webkit_javascript_result_get_js_value"
+    fn value_text(v: Obj) -> Obj = "jsc_value_to_string"
+    fn action_of(d: Obj) -> Obj = "webkit_navigation_policy_decision_get_navigation_action"
+    fn request_of(a: Obj) -> Obj = "webkit_navigation_action_get_request"
+    fn uri_of(r: Obj) -> Obj = "webkit_uri_request_get_uri"
+    fn allow(d: Obj) = "webkit_policy_decision_use"
+    fn refuse(d: Obj) = "webkit_policy_decision_ignore"
+
+    fn notify_init(name: std.ffi.CStr) -> i32 = "notify_init"
+    fn note_new(title: std.ffi.CStr, body: std.ffi.CStr, icon: std.ffi.CStr) -> Obj = "notify_notification_new"
+    fn note_action(n: Obj, id: std.ffi.CStr, label: std.ffi.CStr, f: Obj, queue: Obj, free: u64) = "notify_notification_add_action"
+    fn note_show(n: Obj, error: u64) -> i32 = "notify_notification_show"
+}
+
+/// `window.destroy` and `app.activate`: that it happened is all there is to say.
+@c_fn("bloodroam_on_event")
+fn on_event(from: Obj, q: Obj) {
+    provide { Gtk } { Gtk.push(q, from) }
+}
+
+@c_fn("bloodroam_on_message")
+fn on_message(_manager: Obj, message: Obj, q: Obj) {
+    provide { Gtk } { Gtk.push(q, Gtk.value_text(Gtk.message_value(message))) }
+}
+
+/// A page wants to go somewhere (0) or open a window (1). Both are decided later; loading what was asked for (2) is
+/// WebKit's own business.
+@c_fn("bloodroam_on_policy")
+fn on_policy(_view: Obj, decision: Obj, kind: i32, q: Obj) -> i32 {
+    if kind > 1 {
+        return 0
+    }
+    provide { Gtk } {
+        if kind == 1 {
+            Gtk.set_data(decision, c"new-window", decision)
+        }
+        Gtk.push(q, Gtk.hold(decision))
+    }
+    1
+}
+
+/// A page could not be loaded. WebKit's own error page would leave nothing to press. Loads that were given up for another
+/// one (302), or refused by this app (102), are no failures.
+@c_fn("bloodroam_on_failed")
+fn on_failed(_view: Obj, _event: i32, uri: Obj, error: Obj, q: Obj) -> i32 {
+    provide { Gtk } {
+        if Gtk.is_error(error, Gtk.network_error(), 302) == 0 && Gtk.is_error(error, Gtk.policy_error(), 102) == 0 {
+            Gtk.push(q, Gtk.copy_text(uri))
+        }
+    }
+    1
+}
+
+@c_fn("bloodroam_on_click")
+fn on_click(note: Obj, _action: Obj, q: Obj) {
+    provide { Gtk } {
+        if Gtk.get_text(note, c"tag") is .Some(tag) {
+            Gtk.push(q, Gtk.copy_text(tag))
+        }
+    }
+}
+
+/// Wakes the loop, so it looks at work that runs beside it.
+@c_fn("bloodroam_on_tick")
+fn on_tick(_data: Option<Obj>) -> i32 {
+    1
+}

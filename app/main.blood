@@ -1,0 +1,489 @@
+namespace app
+
+// Bloodroam in a window of its own: a list of servers, and the one that is open.
+//
+// The app's own page and a server's page can both send messages here. Each message carries a secret that only the script
+// this app put into that page knows, so a server's page can't use what is meant for the list of servers, and the sealed
+// frames of plugins can't use anything.
+
+const ID: str = "dev.bloodroam.app"
+const OWN_PAGE: str = "bloodroam-app:///"
+const MAX_NOTES: u64 = 20
+
+/// What the app remembers between starts. No keys: those stay with each server's page.
+@derive(std.Json, Eq, Show)
+struct Saved {
+    servers: Vec<str> = []
+    /// The one to open at start.
+    last: str = ""
+    /// Where Bloodroam is on this computer.
+    folder: str = ""
+    keep_running: bool = true
+    pid: u64 = 0
+    /// Servers that may use this computer's models for this person's messages.
+    lending: Vec<str> = []
+}
+
+/// What the list of servers shows.
+@derive(std.Json)
+struct Shown {
+    servers: Vec<str>
+    folder: str
+    keep_running: bool
+    lending: Vec<str>
+    trouble: str
+    here: str
+}
+
+/// Something a page asks for. Which fields count depends on `name`.
+@derive(std.Json, Eq, Show)
+struct Asked {
+    key: str = ""
+    id: i64 = 0
+    name: str = ""
+    address: str = ""
+    folder: str = ""
+    on: bool = false
+    title: str = ""
+    body: str = ""
+    tag: str = ""
+    secret: str = ""
+}
+
+struct App {
+    saved: Saved
+    view: Obj
+    window: Obj
+    /// The server whose page is open, or empty for the app's own page.
+    open: str = ""
+    /// Said once on the app's own page, such as why the last server could not be opened.
+    trouble: str = ""
+    page: str
+    own_key: str
+    server_key: str
+    /// A start of Bloodroam that is going on: the file its result comes in, and which request waits for it.
+    job: str = ""
+    job_for: i64 = 0
+    timer: u32 = 0
+    lender: u64 = 0
+    clicks: Obj
+    notes: Vec<Obj> = []
+}
+
+fn settings_path() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "/", ".config")
+    std.path.join(std.path.join(base, ID), "servers.json")
+}
+
+fn load_saved() -> Saved needs { std.sys.Env, std.sys.Fs } {
+    let text = std.sys.Fs.read_text(settings_path()) catch { std.sys.IoError { .. } | std.Malformed { .. } => return Saved {} }
+    std.json.decode<Saved>(text) catch { std.json.Bad { .. } => Saved {} }
+}
+
+fn save(app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let path = settings_path()
+    try {
+        std.sys.Fs.make_dir_all(folder_of(path))?
+        std.sys.write_text("$path.new", std.json.encode_pretty(app.saved))?
+        std.sys.Fs.rename("$path.new", path)?
+    } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("the list of servers could not be saved") }
+}
+
+/// Without randomness from the system there is no secret, and so no page.
+fn secret() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.enc.hex_str(std.sys.Random.bytes(24)?)
+}
+
+fn text_of(o: Obj) -> str needs { Gtk } {
+    std.ffi.CStr.to_str(Gtk.as_text(o)) catch { std.Malformed { .. } => "" }
+}
+
+/// Takes a text out of a queue.
+fn next_text(q: Obj) -> Option<str> needs { Gtk } {
+    match Gtk.pop(q) {
+        .Some(o) => {
+            let text = text_of(o)
+            Gtk.free_text(o)
+            .Some(text)
+        }
+        .None => .None
+    }
+}
+
+/// Calls `f` with `text` as C has it. A text with a zero in it is cut there.
+fn run_script(view: Obj, script: str) needs { Gtk } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(script.replace("\0", "")) catch { std.Malformed { .. } => c"" }
+        Gtk.run(view, c, -1, 0, 0, 0, 0, 0)
+    }
+}
+
+fn answer(app: App, id: i64, ok: bool, value: str) needs { Gtk } {
+    run_script(app.view, "window.bloodroamAnswer?.($id,$ok,$value)")
+}
+
+fn refuse(app: App, id: i64, why: str) needs { Gtk } {
+    answer(app, id, false, std.json.encode(why))
+}
+
+fn end_lending(mut app: App) needs { std.sys.Fs, std.sys.Process } {
+    stop_lending(app.lender)
+    app.lender = 0
+}
+
+/// Goes to the list of servers.
+fn show_own(mut app: App) needs { Gtk, std.sys.Fs, std.sys.Process } {
+    end_lending(mut app)
+    app.open = ""
+    provide { std.mem.Arena } {
+        let html = std.ffi.CStr.from_str(app.page) catch { std.Malformed { .. } => c"" }
+        Gtk.load_page(app.view, html, c"bloodroam-app:///")
+    }
+}
+
+fn show_server(mut app: App, to: Address) needs { Gtk, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    end_lending(mut app)
+    app.open = to.origin.clone()
+    let servers: Vec<str> = [to.origin.clone()]
+    for s in app.saved.servers {
+        if s != to.origin {
+            servers.push(s.clone())
+        }
+    }
+    app.saved.servers = servers
+    app.saved.last = to.origin.clone()
+    save(app)
+    provide { std.mem.Arena } {
+        let uri = std.ffi.CStr.from_str("${to.origin}/${to.rest}") catch { std.Malformed { .. } => c"about:blank" }
+        Gtk.load(app.view, uri)
+    }
+}
+
+/// Starts Bloodroam beside the window: it can take a while, and a window must never stand still.
+fn begin_start(mut app: App, id: i64, folder: str) needs { Gtk, std.sys.Env, std.sys.Process } {
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let place = if folder.starts_with("~/") { std.path.join(home, folder[2..folder.len()].clone()) } else { folder.trim().clone() }
+    app.saved.folder = place.clone()
+    app.job = "${settings_path()}.start"
+    app.job_for = id
+    let own = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "bloodroam-app" }
+    let _ = launch([own, "--start-here", place, "${app.saved.pid}", app.job.clone()], "", "/dev/null", [])
+    app.timer = Gtk.every(100, Gtk.callback(5), 0)
+}
+
+fn look_at_job(mut app: App) needs { Gtk, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if app.job.is_empty() || !is_there(app.job) {
+        return
+    }
+    let text = std.sys.Fs.read_text(app.job) catch { std.sys.IoError { .. } | std.Malformed { .. } => "{}" }
+    std.sys.Fs.remove(app.job) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("could not remove ${app.job}") }
+    app.job = ""
+    let _ = Gtk.stop_timer(app.timer)
+    let done = std.json.decode<Started>(text) catch { std.json.Bad { .. } => Started { error: "Bloodroam could not be started." } }
+    if done.pid != 0 {
+        app.saved.pid = done.pid
+    }
+    save(app)
+    if done.error.is_empty() {
+        if parse_address(done.link) is .Ok(to) {
+            show_server(mut app, to)
+            return
+        }
+    }
+    if app.job_for == 0 {
+        app.trouble = "This computer: ${done.error}"
+        run_script(app.view, "window.refresh?.()")
+    } else {
+        refuse(app, app.job_for, done.error)
+    }
+}
+
+fn notify(mut app: App, asked: Asked) needs { Gtk } {
+    let body = asked.body.replace("&", "&amp;").replace("<", "&lt;")
+    provide { std.mem.Arena } {
+        let title = std.ffi.CStr.from_str(first(asked.title, 120)) catch { std.Malformed { .. } => c"Bloodroam" }
+        let text = std.ffi.CStr.from_str(first(body, 400)) catch { std.Malformed { .. } => c"" }
+        let tag = std.ffi.CStr.from_str(first(asked.tag, 200)) catch { std.Malformed { .. } => c"" }
+        let note = Gtk.note_new(title, text, c"bloodroam")
+        Gtk.set_data(note, c"tag", Gtk.keep_text(tag))
+        Gtk.note_action(note, c"default", c"Open", Gtk.callback(4), app.clicks, 0)
+        let _ = Gtk.note_show(note, 0)
+        // Kept, because one that is gone can't be pressed.
+        app.notes.push(note)
+    }
+    if app.notes.len() > MAX_NOTES {
+        Gtk.release(app.notes[0])
+        app.notes = app.notes[1..app.notes.len()].to_vec()
+    }
+}
+
+/// At most `most` characters of a text.
+fn first(text: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == most {
+            break
+        }
+        out.push_char(c)
+        n += 1
+    }
+    out
+}
+
+fn is_key(text: str) -> bool {
+    let ok = !text.is_empty() && text.len() < 200
+    for c in text.chars() {
+        ok = ok && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')
+    }
+    ok
+}
+
+/// What the app's own page may ask for.
+fn from_own_page(mut app: App, asked: Asked) needs { Gtk, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    match asked.name {
+        "state" => {
+            let shown = Shown { servers: app.saved.servers.clone(), folder: app.saved.folder.clone(), keep_running: app.saved.keep_running, lending: app.saved.lending.clone(), trouble: app.trouble.clone(), here: HERE }
+            app.trouble = ""
+            answer(app, asked.id, true, std.json.encode(shown))
+        }
+        "open_server" => match parse_address(asked.address) {
+            .Ok(to) => show_server(mut app, to)
+            .Err(why) => refuse(app, asked.id, why)
+        }
+        "forget_server" => {
+            app.saved.servers = app.saved.servers.filter { s => s != asked.address }
+            app.saved.lending = app.saved.lending.filter { s => s != asked.address }
+            if app.saved.last == asked.address {
+                app.saved.last = ""
+            }
+            save(app)
+            answer(app, asked.id, true, "null")
+        }
+        "start_here" => if app.job.is_empty() { begin_start(mut app, asked.id, asked.folder) } else { refuse(app, asked.id, "Bloodroam is starting already.") }
+        "keep_running" => {
+            app.saved.keep_running = asked.on
+            save(app)
+            answer(app, asked.id, true, "null")
+        }
+        "set_lending" => {
+            app.saved.lending = app.saved.lending.filter { s => s != asked.address }
+            if asked.on {
+                app.saved.lending.push(asked.address.clone())
+            }
+            save(app)
+            answer(app, asked.id, true, "null")
+        }
+        _ => refuse(app, asked.id, "The app can't do that.")
+    }
+}
+
+/// What a server's page may ask for. Nothing else, whatever that page does.
+fn from_server(mut app: App, asked: Asked) needs { Gtk, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    match asked.name {
+        "notify" => notify(mut app, asked)
+        "home" => {
+            app.saved.last = ""
+            save(app)
+            show_own(mut app)
+        }
+        "stranger" => {
+            app.trouble = "${app.open}: Something else answers there, not Bloodroam."
+            let gone = app.open.clone()
+            app.saved.servers = app.saved.servers.filter { s => s != gone }
+            app.saved.last = ""
+            save(app)
+            show_own(mut app)
+        }
+        "lend" => {
+            let wanted = app.saved.lending.contains(app.open) && is_key(asked.secret)
+            if wanted && !is_lending(app.lender) {
+                app.lender = start_lending(app.saved.folder, "${app.open}/#token=${asked.secret}")
+                if app.lender == 0 {
+                    refuse(app, asked.id, "To use your own models, first say where Bloodroam is on this computer, under “Use this computer”.")
+                    return
+                }
+            }
+            answer(app, asked.id, true, if wanted { "true" } else { "false" })
+        }
+        _ => refuse(app, asked.id, "The app can't do that here.")
+    }
+}
+
+/// Only this app's page and the open server show here. Everything else is for the browser.
+fn decide(app: App, decision: Obj) needs { Gtk, std.sys.Env, std.sys.Process } {
+    let uri = text_of_uri(decision)
+    let own = uri.starts_with("about:") || uri.starts_with("blob:") || (uri.starts_with(OWN_PAGE) && app.open.is_empty())
+    let server = !app.open.is_empty() && (origin_of(uri) ?? "") == app.open
+    let new_window = Gtk.get_text(decision, c"new-window") is .Some(_)
+    if (own || server) && !new_window {
+        Gtk.allow(decision)
+    } else {
+        Gtk.refuse(decision)
+        if uri.starts_with("https://") || uri.starts_with("http://") || uri.starts_with("mailto:") {
+            let _ = launch(["xdg-open", uri], "", "/dev/null", [])
+        }
+    }
+    Gtk.release(decision)
+}
+
+fn text_of_uri(decision: Obj) -> str needs { Gtk } {
+    let copy = Gtk.copy_text(Gtk.uri_of(Gtk.request_of(Gtk.action_of(decision))))
+    let uri = text_of(copy)
+    Gtk.free_text(copy)
+    uri
+}
+
+fn read_ui(dir: str, name: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(std.path.join(dir, name)) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+}
+
+/// The list of servers as one page, with its secret in it.
+fn read_page(key: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let dir = folder_of(std.sys.Process.self_path() catch { std.sys.IoError { .. } => "./app" })
+    let ui = std.path.join(dir, "../share/bloodroam-app/ui")
+    if !is_there(ui) {
+        ui = std.path.join(dir, "ui")
+    }
+    let html = read_ui(ui, "index.html")
+    if html.is_empty() {
+        return "<p>The app's page is missing. Install the app again.</p>"
+    }
+    html.replace("<!--style-->", "<style>${read_ui(ui, "style.css")}</style>").replace("<!--script-->", "<script type=\"module\">const KEY=\"$key\";\n${read_ui(ui, "app.js")}</script>")
+}
+
+fn device() -> str needs { std.sys.Fs } {
+    let name = std.sys.Fs.read_text("/etc/hostname") catch { std.sys.IoError { .. } | std.Malformed { .. } => return "Bloodroam app" }
+    "Bloodroam app on ${name.trim()}"
+}
+
+/// Put into a server's page before anything of its own runs.
+fn server_script(key: str, device: str) -> str {
+    """
+    (() => {
+      if (!/^https?:$/.test(location.protocol)) return;
+      const port = window.webkit.messageHandlers.bloodroam;
+      const post = port.postMessage.bind(port), text = JSON.stringify;
+      const waiting = new Map(), shown = new Map();
+      let n = 0;
+      const tell = (name, args) => post(text({ key: "$key", name, ...args }));
+      const ask = (name, args) => new Promise((ok, no) => { waiting.set(++n, { ok, no }); tell(name, { id: n, ...args }); });
+      Object.defineProperty(window, "bloodroamAnswer", { value: (id, ok, value) => { const w = waiting.get(id); waiting.delete(id); if (w) ok ? w.ok(value) : w.no(value); } });
+      window.Notification = class {
+        static permission = "granted";
+        static requestPermission() { return Promise.resolve("granted"); }
+        constructor(title, { body = "", tag = String(Math.random()) } = {}) { this.onclick = null; shown.set(tag, this); tell("notify", { title: String(title), body: String(body), tag }); }
+        close() {}
+      };
+      window.bloodroamApp = { device: ${std.json.encode(device)}, home: async () => tell("home"), lend: (secret) => ask("lend", { secret }), clicked: (tag) => shown.get(tag)?.onclick?.() };
+      fetch("/api/health").then((r) => r.json()).then((h) => { if (!String(h.engine).includes("pi-durable")) throw 0; }).catch(() => { if (navigator.onLine) tell("stranger"); });
+    })();
+    """
+}
+
+/// The work of `begin_start`, in a process of its own.
+fn start_here(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let ours = std.num.parse_u64(args[2]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    let done = start_server(args[1], ours)
+    try {
+        std.sys.Fs.make_dir_all(folder_of(args[3]))?
+        std.sys.write_text("${args[3]}.new", std.json.encode(done))?
+        std.sys.Fs.rename("${args[3]}.new", args[3])?
+        0
+    } catch { std.sys.IoError { .. } => 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, OnlyHere, Gtk } {
+        let args = std.os.args()
+        if args.len() == 4 && args[0] == "--start-here" {
+            return start_here(args)
+        }
+        // WebKit keeps each server's page data under this name.
+        Gtk.set_name(c"dev.bloodroam.app")
+        if Gtk.init_check(0, 0) == 0 {
+            std.sys.Stdio.eprintln("Bloodroam's window needs a desktop to open on")
+            return 1
+        }
+        let one = Gtk.app_new(c"dev.bloodroam.app", 0)
+        if Gtk.app_register(one, 0, 0) == 0 {
+            std.sys.Stdio.eprintln("the desktop's message bus can't be reached")
+            return 1
+        }
+        if Gtk.app_is_remote(one) != 0 {
+            // It is open already: that window comes to the front instead.
+            Gtk.app_activate(one)
+            let _ = Gtk.iterate(0, 0)
+            return 0
+        }
+        let _ = Gtk.notify_init(c"Bloodroam")
+
+        let (closed, called, messages, policies, failures, clicks) = (Gtk.queue_new(), Gtk.queue_new(), Gtk.queue_new(), Gtk.queue_new(), Gtk.queue_new(), Gtk.queue_new())
+        let _ = Gtk.connect(one, c"activate", Gtk.callback(0), called, 0, 0)
+        let own_key = secret() catch { std.os.Errno { .. } => return 1 }
+        let server_key = secret() catch { std.os.Errno { .. } => return 1 }
+        let content = Gtk.content_new()
+        let _ = Gtk.connect(content, c"script-message-received::bloodroam", Gtk.callback(1), messages, 0, 0)
+        let _ = Gtk.content_register(content, c"bloodroam")
+        provide { std.mem.Arena } {
+            let script = std.ffi.CStr.from_str(server_script(server_key, device())) catch { std.Malformed { .. } => c"" }
+            // Only in the page itself, never in the frames of plugins; and before the page's own scripts.
+            Gtk.content_add(content, Gtk.script_new(script, 1, 0, 0, 0))
+        }
+        let view = Gtk.view_new(content)
+        Gtk.allow_clipboard(Gtk.view_settings(view), 1)
+        let _ = Gtk.connect(view, c"decide-policy", Gtk.callback(2), policies, 0, 0)
+        let _ = Gtk.connect(view, c"load-failed", Gtk.callback(3), failures, 0, 0)
+        let window = Gtk.window_new(one)
+        Gtk.set_title(window, c"Bloodroam")
+        Gtk.set_icon(window, c"bloodroam")
+        Gtk.set_size(window, 1280, 840)
+        Gtk.set_least(view, 360, 480)
+        Gtk.add(window, view)
+        let _ = Gtk.connect(window, c"destroy", Gtk.callback(0), closed, 0, 0)
+
+        let app = App { saved: load_saved(), view, window, page: read_page(own_key), own_key, server_key, clicks }
+        show_own(mut app)
+        Gtk.show_all(window)
+        if app.saved.last == HERE && !app.saved.folder.is_empty() {
+            let folder = app.saved.folder.clone()
+            begin_start(mut app, 0, folder)
+        } else if parse_address(app.saved.last) is .Ok(to) {
+            show_server(mut app, to)
+        }
+
+        while Gtk.pop(closed) is .None {
+            let _ = Gtk.iterate(0, 1)
+            while Gtk.pop(called) is .Some(_) {
+                Gtk.present(window)
+            }
+            while Gtk.pop(policies) is .Some(decision) {
+                decide(app, decision)
+            }
+            while next_text(failures) is .Some(uri) {
+                if !app.open.is_empty() && (origin_of(uri) ?? "") == app.open {
+                    app.trouble = "${app.open}: Nothing answers there. Is the server running, and are you on its network?"
+                    show_own(mut app)
+                }
+            }
+            while next_text(messages) is .Some(text) {
+                let asked = std.json.decode<Asked>(text) catch { std.json.Bad { .. } => continue }
+                if asked.key == app.own_key {
+                    from_own_page(mut app, asked)
+                } else if asked.key == app.server_key && !app.open.is_empty() {
+                    from_server(mut app, asked)
+                }
+            }
+            while next_text(clicks) is .Some(tag) {
+                Gtk.present(window)
+                run_script(app.view, "window.bloodroamApp?.clicked(${std.json.encode(tag)})")
+            }
+            look_at_job(mut app)
+        }
+        end_lending(mut app)
+        if !app.saved.keep_running {
+            stop_server(app.saved.pid, app.saved.folder)
+        }
+        0
+    }
+}

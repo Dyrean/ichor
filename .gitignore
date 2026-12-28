@@ -5,5 +5,3 @@ target/
 *.db-shm
 .bloodroam/
 node_modules/
-app/gen/
-app/permissions/

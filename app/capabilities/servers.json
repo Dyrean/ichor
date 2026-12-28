@@ -1,7 +1,0 @@
-{
-  "identifier": "servers",
-  "description": "What the app's own page, the list of servers, may do. A server's page gets less: see allow_server.",
-  "windows": ["main"],
-  "local": true,
-  "permissions": ["core:default", "allow-state", "allow-open-server", "allow-forget-server", "allow-start-here", "allow-keep-running", "allow-set-lending"]
-}
