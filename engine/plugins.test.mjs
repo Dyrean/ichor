@@ -7,7 +7,7 @@ import { applyEdits } from "./documents.mjs";
 import { contentHash, describe, filesIn, loadPlugins } from "./plugins.mjs";
 
 function plugin(manifest, files = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "bloodroam-plugin-"));
+  const dir = mkdtempSync(join(tmpdir(), "ichor-plugin-"));
   writeFileSync(join(dir, "plugin.json"), typeof manifest === "string" ? manifest : JSON.stringify(manifest));
   for (const [name, text] of Object.entries(files)) { mkdirSync(join(dir, name, ".."), { recursive: true }); writeFileSync(join(dir, name), text); }
   return dir;
@@ -32,7 +32,7 @@ test("code loads only while it is exactly what was approved", () => {
   const one = { id: "a", title: "A", dir, code: true, hash: contentHash(dir) };
   assert.equal(loadPlugins([one]).extensions.length, 1);
   assert.equal(loadPlugins([{ ...one, code: false }]).extensions.length, 0);
-  const copy = mkdtempSync(join(tmpdir(), "bloodroam-plugin-"));
+  const copy = mkdtempSync(join(tmpdir(), "ichor-plugin-"));
   cpSync(dir, copy, { recursive: true });
   writeFileSync(join(copy, "helper.mjs"), "added later");
   const changed = loadPlugins([{ ...one, dir: copy }]);

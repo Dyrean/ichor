@@ -1,11 +1,11 @@
 .blood/
 target/
-/bloodroam
+/ichor
 /ichor
 *.db
 *.db-wal
 *.db-shm
-.bloodroam/
+.ichor/
 node_modules/
 docs/*.mp4
 docs/*.bloodshot-tmp.mp4

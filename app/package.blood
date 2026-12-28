@@ -1,5 +1,5 @@
 Package {
-    name: "bloodroam-app"
+    name: "ichor-app"
     version: "0.18.0"
     entry: "app.main"
     deps: [
@@ -11,7 +11,7 @@ Package {
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
     ffi: Ffi {
-        symbols: ["gtk_*", "gdk_*", "g_*", "webkit_*", "jsc_*", "notify_*", "bloodroam_*"]
+        symbols: ["gtk_*", "gdk_*", "g_*", "webkit_*", "jsc_*", "notify_*", "ichor_*"]
         linux: Link { c_sources: ["callbacks.c"], libs: ["webkit2gtk-4.1", "javascriptcoregtk-4.1", "gtk-3", "gdk-3", "gio-2.0", "gobject-2.0", "glib-2.0", "notify"] }
     }
 }

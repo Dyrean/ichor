@@ -178,13 +178,13 @@ export async function createPiHost({ cwd, models, registry, builtinTools, worksp
     sendMessage: (message, options) => {
       const text = textOf(message.content);
       if (options?.triggerTurn || options?.deliverAs) host.submit(text, whenBusy(options));
-      else host.write({ kind: "bloodroam.message", model: [{ role: "user", content: text, timestamp: Date.now() }] });
+      else host.write({ kind: "ichor.message", model: [{ role: "user", content: text, timestamp: Date.now() }] });
       if (message.display) show(text);
     },
     sendUserMessage: (content, options) => host.submit(textOf(content), whenBusy(options)),
     appendEntry: (customType, data) => {
       sessions.appendCustomEntry(customType, data);
-      host.write({ kind: "bloodroam.extension-state", data: { customType, data: json(data) ?? null } });
+      host.write({ kind: "ichor.extension-state", data: { customType, data: json(data) ?? null } });
     },
     appendUsage: nothing,
     setSessionName: nothing,
@@ -231,7 +231,7 @@ export async function createPiHost({ cwd, models, registry, builtinTools, worksp
     emit: (event) => runner.emit(event),
     /** Rebuilds what extensions see of the conversation, from Durable's transcript. */
     replay(entry) {
-      if (entry.kind === "bloodroam.extension-state") sessions.appendCustomEntry(entry.data.customType, entry.data.data);
+      if (entry.kind === "ichor.extension-state") sessions.appendCustomEntry(entry.data.customType, entry.data.data);
       else for (const m of entry.model ?? []) if (["user", "assistant", "toolResult"].includes(m.role)) sessions.appendMessage(m);
     },
     async start(reason) {
@@ -261,7 +261,7 @@ export async function createPiHost({ cwd, models, registry, builtinTools, worksp
         const before = await runner.emitBeforeAgentStart({ messageType: "user", prompt }, { cwd, skills, selectedTools: [...active], sections: {}, contextFiles: loader.getAgentsFiles().agentsFiles });
         const o = before.systemPromptOptions;
         extra = { ...o.sections, ...(o.appendSystemPrompt && { append: o.appendSystemPrompt }), ...(o.forceSystemPrompt && { override: o.forceSystemPrompt }) };
-        for (const m of before.messages) await host.write({ kind: "bloodroam.message", model: [{ role: "user", content: textOf(m.content), timestamp: Date.now() }] });
+        for (const m of before.messages) await host.write({ kind: "ichor.message", model: [{ role: "user", content: textOf(m.content), timestamp: Date.now() }] });
       }
       return prompt;
     },

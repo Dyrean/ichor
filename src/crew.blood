@@ -1,4 +1,4 @@
-namespace bloodroam
+namespace ichor
 
 // A Captain is a session whose agent may start helpers. A helper is an ordinary session that belongs
 // to a Captain. When a helper's run ends, its report is sent to the Captain as a message, which wakes
@@ -355,9 +355,9 @@ pub fn stop_session(session_id: str) needs { sql.Db, PiRpc } fails { RoamError }
     PiRpc.abort(session_id)?
 }
 
-/// Whether `path` is the folder Bloodroam made for this helper. Only such a folder is ever deleted.
+/// Whether `path` is the folder Ichor made for this helper. Only such a folder is ever deleted.
 priv fn is_copy_of(path: str, session_id: str) -> bool {
-    path.starts_with("/") && path.ends_with("/.bloodroam/worktrees/$session_id") && !path.contains("/../")
+    path.starts_with("/") && path.ends_with("/.ichor/worktrees/$session_id") && !path.contains("/../")
 }
 
 /// Deletes what makes a session part of a crew: its helpers when it leads any, and its own copy of the

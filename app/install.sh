@@ -27,11 +27,11 @@ Terminal=false
 Categories=Development;
 StartupWMClass=dev.ichor.app
 ENTRY
-# Remove legacy Bloodroam app files so launchers don't show duplicates.
-rm -f "$bin/bloodroam-app" \
-  "$data/applications/dev.bloodroam.app.desktop" "$data/applications/bloodroam.desktop" \
-  "$data/icons/hicolor/512x512/apps/dev.bloodroam.app.png" "$data/icons/hicolor/512x512/apps/bloodroam.png"
-rm -rf "$HOME/.local/share/bloodroam-app"
+# Remove legacy Ichor app files so launchers don't show duplicates.
+rm -f "$bin/ichor-app" \
+  "$data/applications/dev.ichor.app.desktop" "$data/applications/ichor.desktop" \
+  "$data/icons/hicolor/512x512/apps/dev.ichor.app.png" "$data/icons/hicolor/512x512/apps/ichor.png"
+rm -rf "$HOME/.local/share/ichor-app"
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$data/icons/hicolor" >/dev/null 2>&1 || true
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$data/applications" >/dev/null 2>&1 || true
 command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 --noincremental >/dev/null 2>&1 || true

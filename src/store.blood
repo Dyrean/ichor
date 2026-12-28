@@ -1,4 +1,4 @@
-namespace bloodroam
+namespace ichor
 
 priv fn now_iso() -> str needs { std.sys.Clock } {
     std.time.format_rfc3339(std.sys.Clock.wall())
@@ -19,7 +19,7 @@ priv fn map_sql_err(err: sql.Error) -> RoamError {
     .Storage { message: std.text.show(err) }
 }
 
-/// Initializes the local SQLite schema for Bloodroam.
+/// Initializes the local SQLite schema for Ichor.
 pub fn init_schema() needs { sql.Db } fails { RoamError } {
     let ddl = """
     CREATE TABLE IF NOT EXISTS workspaces (
@@ -89,7 +89,7 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
         session_id TEXT PRIMARY KEY,
         last_entry INTEGER NOT NULL
     );
-    DELETE FROM messages WHERE author = 'Bloodroam' AND author_kind = 'agent' AND body LIKE 'Welcome to Bloodroam%';
+    DELETE FROM messages WHERE author = 'Ichor' AND author_kind = 'agent' AND body LIKE 'Welcome to Ichor%';
     CREATE TABLE IF NOT EXISTS pi_index (
         path TEXT PRIMARY KEY,
         size INTEGER NOT NULL,
@@ -246,7 +246,7 @@ pub fn bootstrap_default(owner_token: str) -> Participant needs { sql.Db, std.sy
             sql.text("kanban")
             sql.text("Build your first custom Ichor plugin")
             sql.text("{\"column\":\"todo\"}")
-            sql.text("Bloodroam")
+            sql.text("Ichor")
             sql.text(now)
         ],
     ) catch { err => fail map_sql_err(err) }
@@ -476,7 +476,7 @@ pub fn fork_session(actor: Participant, source_id: str, up_to: i64) -> Session n
         }
     }
     if !seed_lines.is_empty() {
-        let durable_dir = ".bloodroam/durable"
+        let durable_dir = ".ichor/durable"
         let _ = std.sys.Fs.make_dir_all(durable_dir) catch { std.sys.IoError { .. } => {} }
         let _ = std.sys.write_text("$durable_dir/${forked.id}.seed.json", std.json.encode(seed_lines)) catch { std.sys.IoError { .. } => {} }
     }
@@ -555,7 +555,7 @@ pub fn show_messages(session_id: str, undo_id: i64) needs { sql.Db } fails { Roa
 pub fn record_command_output(session_id: str, text: str, level: str) needs { sql.Db, std.sys.Clock } fails { RoamError } {
     let kind = if level == "error" { "error" } else { "output" }
     let _ = sql.exec(
-        "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, 'Bloodroam', ?, ?, ?)",
+        "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, 'Ichor', ?, ?, ?)",
         [sql.text(session_id), sql.text(kind), sql.text(text), sql.text(now_iso())],
     ) catch { err => fail map_sql_err(err) }
 }
@@ -592,7 +592,7 @@ pub fn first_line_title(body: str) -> str {
     out
 }
 
-/// Posts a message to a session and handles built-in Bloodroam slash actions (`/kanban`, `/note`).
+/// Posts a message to a session and handles built-in Ichor slash actions (`/kanban`, `/note`).
 pub fn post_message(actor: Participant, session_id: str, body: str) -> Vec<Message> needs { sql.Db, std.sys.Clock } fails { RoamError } {
     if !participant_role(actor).can_write() {
         fail .Forbidden { message: "viewers cannot post messages" }
@@ -621,7 +621,7 @@ pub fn post_message(actor: Participant, session_id: str, body: str) -> Vec<Messa
             let reply = "Added Kanban card **${obj.title}** (`${obj.id}`)."
             let _ = sql.exec(
                 "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, ?, ?, ?, ?)",
-                [sql.text(session_id), sql.text("Bloodroam"), sql.text("agent"), sql.text(reply), sql.text(now_iso())],
+                [sql.text(session_id), sql.text("Ichor"), sql.text("agent"), sql.text(reply), sql.text(now_iso())],
             ) catch { err => fail map_sql_err(err) }
         }
     } else if clean.starts_with("/note ") {
@@ -631,7 +631,7 @@ pub fn post_message(actor: Participant, session_id: str, body: str) -> Vec<Messa
             let reply = "Saved Chord note **${obj.title}** (`${obj.id}`)."
             let _ = sql.exec(
                 "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, ?, ?, ?, ?)",
-                [sql.text(session_id), sql.text("Bloodroam"), sql.text("agent"), sql.text(reply), sql.text(now_iso())],
+                [sql.text(session_id), sql.text("Ichor"), sql.text("agent"), sql.text(reply), sql.text(now_iso())],
             ) catch { err => fail map_sql_err(err) }
         }
     }
@@ -841,7 +841,7 @@ pub fn build_agent_context(actor: Participant) -> str needs { sql.Db, std.sys.Fs
         "Installed apps: ${std.text.join(plugin_names, ", ")}."
         "Apps are the simplest plugins. Plugins can also add a panel beside each session with its own documents, roles, themes and more: read $docs before you build one."
         "An app is a folder $plugins_dir/<id>/ with plugin.json ({\"id\",\"title\",\"description\"}) and index.html, a full page or a fragment with its own <style> and <script>. Write those files to create or change an app; it reloads for everyone when your turn ends."
-        "Apps run in a sandboxed iframe without network, cookies or localStorage. They keep shared data through these async globals: bloodroam.list(kind) returns [{id, kind, title, data}], bloodroam.save({id?, kind, title, data}) creates or updates, bloodroam.remove(id), and bloodroam.onChange(fn) runs fn when anyone changes data. Colours follow the theme through the CSS variables --bg, --fg, --muted, --line, --panel and --accent."
+        "Apps run in a sandboxed iframe without network, cookies or localStorage. They keep shared data through these async globals: ichor.list(kind) returns [{id, kind, title, data}], ichor.save({id?, kind, title, data}) creates or updates, ichor.remove(id), and ichor.onChange(fn) runs fn when anyone changes data. Colours follow the theme through the CSS variables --bg, --fg, --muted, --line, --panel and --accent."
     ]
     std.text.join(lines, "\n")
 }
@@ -956,7 +956,7 @@ priv fn start_turn(actor: Participant, mut req: AgentTurnRequest) -> Option<Agen
 /// Says in a session's conversation what went wrong.
 pub fn show_error(session_id: str, text: str) needs { sql.Db, std.sys.Clock } fails { RoamError } {
     let _ = sql.exec(
-        "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, 'Bloodroam', 'error', ?, ?)",
+        "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, 'Ichor', 'error', ?, ?)",
         [sql.text(session_id), sql.text(text), sql.text(now_iso())],
     ) catch { err => fail map_sql_err(err) }
 }

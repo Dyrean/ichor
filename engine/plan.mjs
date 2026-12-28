@@ -38,7 +38,7 @@ export function createPlanner({ emit, keep }) {
   const broadcast = () => emit({ type: "plan_changed", mode, plan });
 
   const replay = (entry) => {
-    if (entry.kind !== "bloodroam.plan") return;
+    if (entry.kind !== "ichor.plan") return;
     if (typeof entry.data?.mode === "boolean") mode = entry.data.mode;
     if ("plan" in (entry.data ?? {})) plan = normalizePlan(entry.data.plan);
   };

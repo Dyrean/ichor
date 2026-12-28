@@ -1,4 +1,4 @@
-namespace bloodroam
+namespace ichor
 
 // Documents of plugin panels, such as boards. Each belongs to one session and one plugin, and goes
 // when the session does. A writer says which version it read, so two writers never undo each other.

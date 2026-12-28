@@ -1,4 +1,4 @@
-// A pretend model for testing Bloodroam without an account: it plays scripts instead of thinking.
+// A pretend model for testing Ichor without an account: it plays scripts instead of thinking.
 //
 //   node tools/fake-model.mjs PORT [RULES.mjs]
 //

@@ -1,4 +1,4 @@
-// One Bloodroam session's agent, on Pi Durable. Speaks JSON lines: commands on stdin, records on stdout.
+// One Ichor session's agent, on Pi Durable. Speaks JSON lines: commands on stdin, records on stdout.
 //
 //   node main.mjs --session ID --dir DIR --cwd DIR --after ENTRY [--model PROVIDER/ID] [--context TEXT] [--legacy DIR] [--extension FILE] [--import FILE] [--role captain|helper --name NAME] [--mode ask|edit|full]
 //
@@ -68,7 +68,7 @@ const harness = await Harness.open(await openNodeSqliteStorage(file), {
   onReport: (r) => console.error(`${r.kind}: ${r.error?.stack ?? r.error}`),
 }, context);
 
-// ---- Model choice: this session's, else the last one picked in Bloodroam, else Pi's own default ----
+// ---- Model choice: this session's, else the last one picked in Ichor, else Pi's own default ----
 
 const prefsFile = join(args.dir, "preferences.json");
 const readPrefs = () => { try { return JSON.parse(readFileSync(prefsFile, "utf8")); } catch { return {}; } };
@@ -132,7 +132,7 @@ function reportEntry(entry) {
   const message = entry.model?.[0];
   if (message?.role === "assistant") lastAnswer = message;
   if (entry.kind === "pi.compaction") lastAnswer = undefined;
-  const shown = entry.kind === "pi.assistant" || entry.kind === "pi.tool-result" || entry.kind === "bloodroam.injected";
+  const shown = entry.kind === "pi.assistant" || entry.kind === "pi.tool-result" || entry.kind === "ichor.injected";
   if (shown) emit({ type: "message_end", entryId: entry.id, message });
 }
 const contextUsage = () => {
@@ -164,9 +164,9 @@ const crew = createCrew({
 });
 if (args.role === "captain") registry.install(crew.extension);
 const documents = createDocuments({ session: args.session, helper: args.role === "helper", panels: plugins.panels, guides: plugins.guides });
-const artifacts = createArtifacts({ emit, keep: (data) => note("bloodroam.artifact", data) });
+const artifacts = createArtifacts({ emit, keep: (data) => note("ichor.artifact", data) });
 const project = createProjectStore({ rootDir: dirname(args.dir), cwd: args.cwd, emit });
-const planner = createPlanner({ emit, keep: (data) => note("bloodroam.plan", data) });
+const planner = createPlanner({ emit, keep: (data) => note("ichor.plan", data) });
 const scouting = createScouts({
   cwd: args.cwd, harness: () => harness, context, roles, crew: [crew.extension, documents, artifacts.extension, planner.extension], emit,
   lookTools: CodingTools.tools.filter((t) => t.name === "read" || t.name === "bash"),
@@ -216,7 +216,7 @@ const host = await createPiHost({
       questions.set(id, { request: { id, ...request }, resolve });
       emit({ type: "extension_ui_request", id, ...request });
     }),
-    submit: (text, whenBusy) => root.submit({ type: "input", content: text, whenBusy, entry: { kind: "bloodroam.injected" } }, context).catch(failed),
+    submit: (text, whenBusy) => root.submit({ type: "input", content: text, whenBusy, entry: { kind: "ichor.injected" } }, context).catch(failed),
     write: (entry) => root.submit({ type: "write", entry }, context).catch(failed),
     idle: () => !live.run,
     waitForIdle: () => root.waitForIdle(context),
@@ -229,13 +229,13 @@ const host = await createPiHost({
 });
 piSettings = host.settings;
 // Extensions have read it by now. Left there, a simple `env` would print this person's key into the conversation.
-delete process.env.BLOODROAM_TOKEN;
+delete process.env.ICHOR_TOKEN;
 
 // ---- Permissions ----
 
 const permissions = createPermissions({
   cwd: args.cwd, files: join(dirname(args.dir), "files", args.session), mode: args.mode, readOnly: host.readOnly, emit,
-  remember: (rules) => root.submit({ type: "write", entry: { kind: "bloodroam.allowed", data: { rules } } }, context),
+  remember: (rules) => root.submit({ type: "write", entry: { kind: "ichor.allowed", data: { rules } } }, context),
   signal: (...a) => harness.signal(...a, context),
   looksOnly: (conversation) => conversation !== root.id,
   onLook: (conversation, call) => scouting.progress(conversation, call.name === "bash" ? call.arguments.command.replace(/^export GIT_EDITOR=.*\n/, "").split("\n")[0] : `${call.name} ${call.arguments.path ?? ""}`),
@@ -247,10 +247,10 @@ const undo = createUndo({ cwd: args.cwd, store: join(dirname(args.dir), "undo", 
 const left = new Set(); // entries taken back
 let lastUndo = null; // the newest undo or redo, while nothing was sent after it
 function trackUndo(entry) {
-  if (entry.kind === "bloodroam.undo") {
+  if (entry.kind === "ichor.undo") {
     for (const e of entry.edits) left.add(e.target);
     lastUndo = { type: "undone", undoId: entry.id, requestId: entry.data.requestId, at: entry.data.at, entry };
-  } else if (entry.kind === "bloodroam.redo") {
+  } else if (entry.kind === "ichor.redo") {
     for (const e of entry.edits) left.delete(e.target);
     lastUndo = { type: "redone", undoId: entry.data.undoId };
   } else if (entry.kind === "pi.user") lastUndo = null;
@@ -259,7 +259,7 @@ const undoEvent = () => { const { entry, ...event } = lastUndo; return event; };
 const remembered = async () => undo.take().catch((err) => { console.error(`files not remembered: ${err.message}`); });
 const note = (kind, data) => root.submit({ type: "write", entry: { kind, data } }, context);
 
-const SAID = new Set(["pi.user", "pi.assistant", "pi.tool-result", "bloodroam.injected", "bloodroam.message"]);
+const SAID = new Set(["pi.user", "pi.assistant", "pi.tool-result", "ichor.injected", "ichor.message"]);
 /** Everything from the message sent as `requestId` on: the entries to take back and the runs that made them. */
 async function since(requestId) {
   if (live.run) throw new Error("Pi is still working. Stop it first.");
@@ -268,13 +268,13 @@ async function since(requestId) {
   if (!sent?.entry) throw new Error("This message can't be undone.");
   if (left.has(sent.entry)) throw new Error("This message was already undone.");
   const runs = [];
-  const before = (await root.entries({ maxEntryId: sent.entry - 1 }, 5, undefined, context)).items.find((e) => e.kind === "bloodroam.before" || e.kind === "pi.user");
-  if (before?.kind === "bloodroam.before") runs.push({ before: before.data.tree });
+  const before = (await root.entries({ maxEntryId: sent.entry - 1 }, 5, undefined, context)).items.find((e) => e.kind === "ichor.before" || e.kind === "pi.user");
+  if (before?.kind === "ichor.before") runs.push({ before: before.data.tree });
   const entries = [];
   for await (const e of entriesAfter(sent.entry - 1)) {
     if (e.kind === "pi.compaction" || e.kind === "pi.reset") throw new Error("The conversation was summarised after this message, so it can't be undone.");
-    if (e.kind === "bloodroam.before") runs.push({ before: e.data.tree });
-    if (e.kind === "bloodroam.after" && runs.length) runs.at(-1).after = e.data.tree;
+    if (e.kind === "ichor.before") runs.push({ before: e.data.tree });
+    if (e.kind === "ichor.after" && runs.length) runs.at(-1).after = e.data.tree;
     if (SAID.has(e.kind) && !left.has(e.id)) entries.push(e);
   }
   return { entries, runs };
@@ -285,7 +285,7 @@ async function takeBack({ requestId, files }) {
   // Files first: if this is cut off, undoing again finishes the job.
   if (plan) await undo.restore(plan.files);
   const entry = await root.commit((tx) => tx.appendEntry(root.id, {
-    kind: "bloodroam.undo",
+    kind: "ichor.undo",
     data: { requestId, at: new Date().toISOString(), ...(plan && { now: plan.now, paths: plan.files.map((f) => f.path) }) },
     edits: entries.map((e) => ({ target: e.id, action: "omit" })),
   }), context);
@@ -301,7 +301,7 @@ async function putBack() {
   const targets = new Set(edits.map((e) => e.target));
   const again = [];
   for await (const e of entriesAfter(edits[0].target - 1)) if (targets.has(e.id)) again.push({ target: e.id, action: "replace", messages: e.model ?? [] });
-  trackUndo(await root.commit((tx) => tx.appendEntry(root.id, { kind: "bloodroam.redo", data: { undoId }, edits: again }), context));
+  trackUndo(await root.commit((tx) => tx.appendEntry(root.id, { kind: "ichor.redo", data: { undoId }, edits: again }), context));
   await findLastAnswer();
   emit(undoEvent());
 }
@@ -316,8 +316,8 @@ for await (const entry of entriesAfter(0)) {
   trackUndo(entry);
   planner.replay(entry);
   artifacts.replay(entry);
-  if (entry.kind === "bloodroam.allowed") permissions.allow(entry.data.rules);
-  if (entry.kind === "bloodroam.review") lastReview = entry.data;
+  if (entry.kind === "ichor.allowed") permissions.allow(entry.data.rules);
+  if (entry.kind === "ichor.review") lastReview = entry.data;
   if (entry.id > reported) reportEntry(entry);
   else if (entry.kind === "pi.assistant") lastAnswer = entry.model[0];
   reported = Math.max(reported, entry.id);
@@ -329,7 +329,7 @@ async function importPiSession() {
   const { messages } = readPiSession(args.import);
   // One commit: the whole conversation is there, or none of it.
   await root.commit(async (tx) => {
-    for (const message of messages) await tx.appendEntry(root.id, { kind: "bloodroam.imported", model: [message] });
+    for (const message of messages) await tx.appendEntry(root.id, { kind: "ichor.imported", model: [message] });
   }, context);
   imported = true;
 }
@@ -357,7 +357,7 @@ if (isNew && existsSync(seedFile)) {
     if (said) {
       await root.submit({
         type: "write",
-        entry: { kind: "bloodroam.forked", model: [{ role: "user", content: `Forked conversation history up to this point:\n\n${said}`, timestamp: Date.now() }] },
+        entry: { kind: "ichor.forked", model: [{ role: "user", content: `Forked conversation history up to this point:\n\n${said}`, timestamp: Date.now() }] },
       }, context);
     }
   } catch (err) {
@@ -374,7 +374,7 @@ if (isNew && args.legacy && existsSync(args.legacy)) {
       .filter((m) => m.role === "user" || m.role === "assistant")
       .map((m) => [m.role, typeof m.content === "string" ? m.content : m.content.filter((c) => c.type === "text").map((c) => c.text).join("\n")])
       .filter(([, text]) => text.trim()).map(([role, text]) => `${role}: ${text}`).join("\n\n");
-    if (said) await root.submit({ type: "write", entry: { kind: "bloodroam.history", model: [{ role: "user", content: `Earlier in this conversation:\n\n${said.slice(-60_000)}`, timestamp: Date.now() }] } }, context);
+    if (said) await root.submit({ type: "write", entry: { kind: "ichor.history", model: [{ role: "user", content: `Earlier in this conversation:\n\n${said.slice(-60_000)}`, timestamp: Date.now() }] } }, context);
   }
 }
 await findLastAnswer();
@@ -393,7 +393,7 @@ function toolDetail(callId) {
   return text.split("\n").find((l) => l.trim())?.trim().slice(0, 160) ?? "";
 }
 async function report(view) {
-  for await (const entry of entriesAfter(reported)) { reported = entry.id; host.replay(entry); planner.replay(entry); artifacts.replay(entry); reportEntry(entry); if (entry.kind === "pi.user") lastUndo = null; if (entry.kind === "bloodroam.review") lastReview = entry.data; }
+  for await (const entry of entriesAfter(reported)) { reported = entry.id; host.replay(entry); planner.replay(entry); artifacts.replay(entry); reportEntry(entry); if (entry.kind === "pi.user") lastUndo = null; if (entry.kind === "ichor.review") lastReview = entry.data; }
   const next = view.docs["pi.live"] ?? {};
   const before = live;
   live = next;
@@ -404,7 +404,7 @@ async function report(view) {
   if (next.run && !before.run) await host.emit({ type: "agent_start" });
   if (!next.run && before.run) {
     permissions.clear();
-    settling = remembered().then((tree) => tree && note("bloodroam.after", { tree }));
+    settling = remembered().then((tree) => tree && note("ichor.after", { tree }));
     await settling;
     const settled = settledEvent(next);
     const cfg = project.get();
@@ -490,7 +490,7 @@ async function prompt({ message, images = [], prefix = "", model: choice, thinki
     await configure({ instructions: host.instructions() || null });
     await settling;
     const tree = await remembered();
-    if (tree) await note("bloodroam.before", { tree });
+    if (tree) await note("ichor.before", { tree });
   }
   const content = images.length
     ? [{ type: "text", text: prefix + text }, ...images.map((path) => ({ type: "image", data: readFileSync(path).toString("base64"), mimeType: `image/${path.split(".").pop().replace("jpg", "jpeg")}` }))]

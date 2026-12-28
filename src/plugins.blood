@@ -1,4 +1,4 @@
-namespace bloodroam
+namespace ichor
 
 // A plugin is a folder with a `plugin.json` and any of:
 //   index.html   an app in the sidebar, in a sealed frame
@@ -8,12 +8,12 @@ namespace bloodroam
 //   themes/      colour themes
 //   extension.ts a Pi extension: real code, with all of the owner's rights
 //
-// `plugins/` holds the ones that come with Bloodroam and the apps Pi writes. Their code never runs.
-// Installed ones are in `.bloodroam/plugins/`, exactly as the owner approved them: the engine
+// `plugins/` holds the ones that come with Ichor and the apps Pi writes. Their code never runs.
+// Installed ones are in `.ichor/plugins/`, exactly as the owner approved them: the engine
 // compares a hash before it runs any code.
 
-pub const INSTALLED_DIR: str = ".bloodroam/plugins"
-priv const FETCHED_DIR: str = ".bloodroam/plugins-new"
+pub const INSTALLED_DIR: str = ".ichor/plugins"
+priv const FETCHED_DIR: str = ".ichor/plugins-new"
 
 @derive(std.Json, Eq, Show)
 pub struct Plugin {

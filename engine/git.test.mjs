@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { changes, commit, diff } from "./git.mjs";
 
 function repo(t) {
-  const dir = mkdtempSync(join(tmpdir(), "bloodroam-git-"));
+  const dir = mkdtempSync(join(tmpdir(), "ichor-git-"));
   t.after(() => rmSync(dir, { recursive: true }));
   const git = (...args) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
   git("init", "-q", "-b", "main");
@@ -18,7 +18,7 @@ function repo(t) {
 }
 
 test("a folder without git", async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "bloodroam-plain-"));
+  const dir = mkdtempSync(join(tmpdir(), "ichor-plain-"));
   t.after(() => rmSync(dir, { recursive: true }));
   assert.deepEqual(await changes(dir), { repo: false, files: [] });
 });

@@ -7,7 +7,7 @@ import { judgeCommand, needsPerson } from "./permissions.mjs";
 import { simpleCommands } from "./shell.mjs";
 
 // Outside the temporary folder, which counts as inside.
-const base = mkdtempSync(join(homedir(), ".bloodroam-test-"));
+const base = mkdtempSync(join(homedir(), ".ichor-test-"));
 const cwd = join(base, "shop");
 mkdirSync(join(cwd, "src"), { recursive: true });
 symlinkSync(base, join(cwd, "out"));
@@ -94,5 +94,5 @@ test("a guest only looks, only here, and what others allowed doesn't count", () 
   for (const ok of ["ls", "cat src/a.js | grep -n foo", "git status", "rg foo src 2>/dev/null"]) assert.equal(why("bash", { command: ok }), undefined, ok);
   for (const no of ["cat ~/.pi/agent/auth.json", "cat /etc/passwd", "cat ../x", "cat out/x", "cat < /etc/passwd", "cat $HOME/.ssh/id_rsa", "env", "npm test", "echo hi > a", "rm a", "cat `echo x`", "grep -r key ~", "printf '\\57etc' | xargs cat", "awk 1 a", "jq env a", "git config --list", "grep -f/etc/passwd x", "sort --files0-from=a", "find . -exec cat a \\;"]) assert.ok(why("bash", { command: no }), no);
   assert.equal(why("read", { path: "src/a.js" }), undefined);
-  for (const [name, args] of [["read", { path: "/etc/passwd" }], ["read", { path: "out/secret" }], ["edit", { path: "src/a.js" }], ["mcp__x__y", {}], ["bloodroam_plugin_install", {}]]) assert.ok(why(name, args), name);
+  for (const [name, args] of [["read", { path: "/etc/passwd" }], ["read", { path: "out/secret" }], ["edit", { path: "src/a.js" }], ["mcp__x__y", {}], ["ichor_plugin_install", {}]]) assert.ok(why(name, args), name);
 });

@@ -1,4 +1,4 @@
-// Per-project harness settings stored in Bloodroam's own `.bloodroam/projects.json` (never in the user's repo):
+// Per-project harness settings stored in Ichor's own `.ichor/projects.json` (never in the user's repo):
 // - checks: shell commands run automatically when Pi finishes a turn
 // - memory: short project notes Pi reads on every turn and can update
 // - scoutModel / reviewModel: optional "provider/id" overrides for scouts and the reviewer
@@ -50,7 +50,7 @@ function sanitize(raw = {}) {
   return { checks, memory, shortcuts, scoutModel, reviewModel, budgetUsd };
 }
 
-/** Reads and writes per-project settings for `cwd` inside `rootDir` (typically `.bloodroam`). */
+/** Reads and writes per-project settings for `cwd` inside `rootDir` (typically `.ichor`). */
 export function createProjectStore({ rootDir, cwd, emit }) {
   const file = join(rootDir, "projects.json");
   const readAll = () => {

@@ -1,4 +1,4 @@
-// Turns VS Code colour themes into Bloodroam themes. Only colours are read: nothing in an extension
+// Turns VS Code colour themes into Ichor themes. Only colours are read: nothing in an extension
 // ever runs.
 
 /** JSON as VS Code writes it, with comments and commas at the end. */

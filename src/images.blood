@@ -1,8 +1,8 @@
-namespace bloodroam
+namespace ichor
 
 // Pictures people attach to messages. They are files, named by the server, in a folder per session.
 
-pub const IMAGES_DIR: str = ".bloodroam/images"
+pub const IMAGES_DIR: str = ".ichor/images"
 priv const MAX_IMAGE_BYTES: u64 = 8000000
 
 /// The kind of picture, from its first bytes rather than from what the sender says.
@@ -92,7 +92,7 @@ pub fn image_paths(session_id: str, names: Vec<str>) -> Vec<str> needs { std.sys
 }
 
 /// Other files people attach. They stay out of the project; Pi gets told where they are.
-pub const FILES_DIR: str = ".bloodroam/files"
+pub const FILES_DIR: str = ".ichor/files"
 
 /// Keeps an attached file under its own name, and returns where it is.
 pub fn save_file(session_id: str, name: str, bytes: [u8]) -> str needs { std.sys.Fs, std.sys.Random } fails { RoamError } {

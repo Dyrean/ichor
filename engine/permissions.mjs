@@ -229,7 +229,7 @@ export function judgeCommand(command, cwd, root = cwd) {
   return verdicts.some((v) => v.level === "work") ? work : look;
 }
 
-const LOOKING_TOOLS = words("read ls grep find tool_search list_helpers review_helper list_mcp_resources list_mcp_resource_templates read_mcp_resource bloodroam_plugin_list bloodroam_object_list list_documents read_document");
+const LOOKING_TOOLS = words("read ls grep find tool_search list_helpers review_helper list_mcp_resources list_mcp_resource_templates read_mcp_resource ichor_plugin_list ichor_object_list list_documents read_document");
 // What a script calls is asked about by itself. Documents belong to the session and touch no files.
 const FREE_TOOLS = words("codemode stop_helper scout report_findings write_document edit_document propose_plan update_plan_step save_project_memory create_artifact update_artifact");
 
@@ -251,7 +251,7 @@ export function needsPerson({ mode, name, args, cwd, readOnly = false, allowed =
   return { why, rules: rules.includes(undefined) ? undefined : rules };
 }
 
-const Answer = defineSignal({ name: "bloodroam.permission", version: 1, schema: obj({ allow: bool(), message: opt(str()) }) });
+const Answer = defineSignal({ name: "ichor.permission", version: 1, schema: obj({ allow: bool(), message: opt(str()) }) });
 const digest = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 32);
 
 /**

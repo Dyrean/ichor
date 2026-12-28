@@ -1,4 +1,4 @@
-// The Captain's tools. A helper is a Bloodroam session of its own, so it survives crashes by itself; the server wakes
+// The Captain's tools. A helper is a Ichor session of its own, so it survives crashes by itself; the server wakes
 // the Captain with a message when one finishes, so nothing here waits.
 import { join } from "node:path";
 import { bool, obj, opt, str } from "@earendil-works/pi-schema";

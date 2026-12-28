@@ -1,7 +1,7 @@
-namespace bloodroam
+namespace ichor
 
 /// Themes people imported. Ids there start with `vscode-`, so they never hide one of `themes/`.
-priv const IMPORTED_DIR: str = ".bloodroam/themes"
+priv const IMPORTED_DIR: str = ".ichor/themes"
 priv const MAX_THEME_BYTES: u64 = 1000000
 
 /// All themes, as a JSON list of `{"id", "theme"}`. A file that isn't a JSON object is left out; the

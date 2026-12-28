@@ -63,6 +63,6 @@ Lost every device? `./ichor approve` always works, for whoever can log in to the
 ## Look after it
 
 - **Update:** pack and copy again, then repeat the two commands under *Install*. Sessions stay.
-- **Back up:** stop it, then copy `ichor.db` and the `.bloodroam` folder.
+- **Back up:** stop it, then copy `ichor.db` and the `.ichor` folder.
 - **See what it says:** `journalctl --user -u ichor`.
 - **Stop or start:** `systemctl --user stop ichor`, or `start`.

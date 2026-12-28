@@ -6,8 +6,8 @@ import { dirname, join } from "node:path";
 import { git } from "./git.mjs";
 
 // Commits made here are bookkeeping that never reaches a branch, so they don't carry the person's name.
-const AS_BLOODROAM = { GIT_AUTHOR_NAME: "Bloodroam", GIT_AUTHOR_EMAIL: "bloodroam@localhost", GIT_COMMITTER_NAME: "Bloodroam", GIT_COMMITTER_EMAIL: "bloodroam@localhost" };
-const refOf = (id) => `refs/bloodroam/${id}`;
+const AS_ICHOR = { GIT_AUTHOR_NAME: "Ichor", GIT_AUTHOR_EMAIL: "ichor@localhost", GIT_COMMITTER_NAME: "Ichor", GIT_COMMITTER_EMAIL: "ichor@localhost" };
+const refOf = (id) => `refs/ichor/${id}`;
 const exists = (path) => lstat(path).then(() => true, () => false);
 const line = async (...args) => (await git(...args)).trim();
 
@@ -34,7 +34,7 @@ async function madeLinks(top) {
 
 /** Everything in a worktree that git doesn't ignore, as a tree, without touching its index. */
 async function snapshot(top, leaveOut = []) {
-  const dir = await mkdtemp(join(tmpdir(), "bloodroam-index-"));
+  const dir = await mkdtemp(join(tmpdir(), "ichor-index-"));
   const env = { GIT_INDEX_FILE: join(dir, "index") };
   try {
     // Starting from the real index lets git skip files that haven't changed.
@@ -54,7 +54,7 @@ export async function createCopy({ cwd, dir, id }) {
   }
   const head = await line(top, ["rev-parse", "--verify", "-q", "HEAD"], { ok: [0, 1] });
   const tree = await snapshot(top);
-  const start = await line(top, ["commit-tree", tree, ...(head ? ["-p", head] : []), "-m", "Bloodroam: where a helper started"], { env: AS_BLOODROAM });
+  const start = await line(top, ["commit-tree", tree, ...(head ? ["-p", head] : []), "-m", "Ichor: where a helper started"], { env: AS_ICHOR });
   await git(top, ["update-ref", refOf(id), start]);
   await mkdir(dirname(dir), { recursive: true });
   await git(top, ["worktree", "prune"]);
@@ -107,7 +107,7 @@ export async function bringIn({ cwd, dir, id }) {
       throw new Error(`Nothing was brought in, because these files changed in the project meanwhile: ${where.join(", ") || err.message}`);
     }
   }
-  const next = await line(copy, ["commit-tree", tree, "-p", base, "-m", "Bloodroam: brought in"], { env: AS_BLOODROAM });
+  const next = await line(copy, ["commit-tree", tree, "-p", base, "-m", "Ichor: brought in"], { env: AS_ICHOR });
   await git(copy, ["update-ref", refOf(id), next]);
   // So the helper's own list of changes starts over too, unless it has made commits of its own.
   if ((await line(copy, ["rev-parse", "HEAD"])) === base) await git(copy, ["reset", "-q", "--mixed", next]);
@@ -118,9 +118,9 @@ export async function bringIn({ cwd, dir, id }) {
 export async function tidy({ cwd, root, session }) {
   const repo = await repoOf(cwd);
   if (!repo) return;
-  const refs = (await git(repo.top, ["for-each-ref", "--format=%(refname)", "refs/bloodroam/"])).split("\n").filter(Boolean);
+  const refs = (await git(repo.top, ["for-each-ref", "--format=%(refname)", "refs/ichor/"])).split("\n").filter(Boolean);
   for (const ref of refs) {
-    const id = ref.slice("refs/bloodroam/".length);
+    const id = ref.slice("refs/ichor/".length);
     if (id.startsWith(`${session}_h`) && !(await exists(join(root, id)))) await git(repo.top, ["update-ref", "-d", ref]);
   }
 }

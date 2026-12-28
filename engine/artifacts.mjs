@@ -18,7 +18,7 @@ export function normalizeArtifact(raw) {
 
 /**
  * Manages live artifacts for one session.
- * `keep(artifact)` writes a `bloodroam.artifact` entry to the durable session log.
+ * `keep(artifact)` writes a `ichor.artifact` entry to the durable session log.
  */
 export function createArtifacts({ emit, keep }) {
   const map = new Map();
@@ -26,7 +26,7 @@ export function createArtifacts({ emit, keep }) {
   const list = () => [...map.values()];
 
   const replay = (entry) => {
-    if (entry.kind !== "bloodroam.artifact") return;
+    if (entry.kind !== "ichor.artifact") return;
     if (entry.data?.deleted && entry.data.id) {
       map.delete(entry.data.id);
       return;

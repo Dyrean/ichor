@@ -4,9 +4,9 @@ const waiting = new Map();
 let asked = 0;
 const call = (name, args) => new Promise((ok, no) => {
   waiting.set(++asked, { ok, no });
-  window.webkit.messageHandlers.bloodroam.postMessage(JSON.stringify({ key: KEY, id: asked, name, ...args }));
+  window.webkit.messageHandlers.ichor.postMessage(JSON.stringify({ key: KEY, id: asked, name, ...args }));
 });
-window.bloodroamAnswer = (id, ok, value) => { const w = waiting.get(id); waiting.delete(id); if (w) ok ? w.ok(value) : w.no(value); };
+window.ichorAnswer = (id, ok, value) => { const w = waiting.get(id); waiting.delete(id); if (w) ok ? w.ok(value) : w.no(value); };
 
 function say(text) {
   $("trouble").textContent = text;

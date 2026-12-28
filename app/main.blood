@@ -1,6 +1,6 @@
 namespace app
 
-// Bloodroam in a window of its own: a list of servers, and the one that is open.
+// Ichor in a window of its own: a list of servers, and the one that is open.
 //
 // The app's own page and a server's page can both send messages here. Each message carries a secret that only the script
 // this app put into that page knows, so a server's page can't use what is meant for the list of servers, and the sealed
@@ -16,7 +16,7 @@ struct Saved {
     servers: Vec<str> = []
     /// The one to open at start.
     last: str = ""
-    /// Where Bloodroam is on this computer.
+    /// Where Ichor is on this computer.
     folder: str = ""
     keep_running: bool = true
     pid: u64 = 0
@@ -58,7 +58,7 @@ struct App {
     page: str
     own_key: str
     server_key: str
-    /// A start of Bloodroam that is going on: the file its result comes in, and which request waits for it.
+    /// A start of Ichor that is going on: the file its result comes in, and which request waits for it.
     job: str = ""
     job_for: i64 = 0
     timer: u32 = 0
@@ -115,7 +115,7 @@ fn run_script(view: Obj, script: str) needs { Gtk } {
 }
 
 fn answer(app: App, id: i64, ok: bool, value: str) needs { Gtk } {
-    run_script(app.view, "window.bloodroamAnswer?.($id,$ok,$value)")
+    run_script(app.view, "window.ichorAnswer?.($id,$ok,$value)")
 }
 
 fn refuse(app: App, id: i64, why: str) needs { Gtk } {
@@ -148,14 +148,14 @@ fn show_server(mut app: App, to: Address) needs { Gtk, std.sys.Env, std.sys.Fs, 
     }
 }
 
-/// Starts Bloodroam beside the window: it can take a while, and a window must never stand still.
+/// Starts Ichor beside the window: it can take a while, and a window must never stand still.
 fn begin_start(mut app: App, id: i64, folder: str) needs { Gtk, std.sys.Env, std.sys.Process } {
     let home = std.sys.Env.var("HOME") ?? "/"
     let place = if folder.starts_with("~/") { std.path.join(home, folder[2..folder.len()].clone()) } else { folder.trim().clone() }
     app.saved.folder = place.clone()
     app.job = "${settings_path()}.start"
     app.job_for = id
-    let own = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "bloodroam-app" }
+    let own = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "ichor-app" }
     let _ = launch([own, "--start-here", place, "${app.saved.pid}", app.job.clone()], "", "/dev/null", [])
     app.timer = Gtk.every(100, Gtk.callback(5), 0)
 }
@@ -331,20 +331,20 @@ fn server_script(key: str, device: str) -> str {
     """
     (() => {
       if (!/^https?:$/.test(location.protocol)) return;
-      const port = window.webkit.messageHandlers.bloodroam;
+      const port = window.webkit.messageHandlers.ichor;
       const post = port.postMessage.bind(port), text = JSON.stringify;
       const waiting = new Map(), shown = new Map();
       let n = 0;
       const tell = (name, args) => post(text({ key: "$key", name, ...args }));
       const ask = (name, args) => new Promise((ok, no) => { waiting.set(++n, { ok, no }); tell(name, { id: n, ...args }); });
-      Object.defineProperty(window, "bloodroamAnswer", { value: (id, ok, value) => { const w = waiting.get(id); waiting.delete(id); if (w) ok ? w.ok(value) : w.no(value); } });
+      Object.defineProperty(window, "ichorAnswer", { value: (id, ok, value) => { const w = waiting.get(id); waiting.delete(id); if (w) ok ? w.ok(value) : w.no(value); } });
       window.Notification = class {
         static permission = "granted";
         static requestPermission() { return Promise.resolve("granted"); }
         constructor(title, { body = "", tag = String(Math.random()) } = {}) { this.onclick = null; shown.set(tag, this); tell("notify", { title: String(title), body: String(body), tag }); }
         close() {}
       };
-      window.bloodroamApp = { device: ${std.json.encode(device)}, home: async () => tell("home"), clicked: (tag) => shown.get(tag)?.onclick?.() };
+      window.ichorApp = { device: ${std.json.encode(device)}, home: async () => tell("home"), clicked: (tag) => shown.get(tag)?.onclick?.() };
       fetch("/api/health").then((r) => r.json()).then((h) => { if (!String(h.engine).includes("pi-durable")) throw 0; }).catch(() => { if (navigator.onLine) tell("stranger"); });
     })();
     """
@@ -392,8 +392,8 @@ pub fn main() -> u8 {
         let own_key = secret() catch { std.os.Errno { .. } => return 1 }
         let server_key = secret() catch { std.os.Errno { .. } => return 1 }
         let content = Gtk.content_new()
-        let _ = Gtk.connect(content, c"script-message-received::bloodroam", Gtk.callback(1), messages, 0, 0)
-        let _ = Gtk.content_register(content, c"bloodroam")
+        let _ = Gtk.connect(content, c"script-message-received::ichor", Gtk.callback(1), messages, 0, 0)
+        let _ = Gtk.content_register(content, c"ichor")
         provide { std.mem.Arena } {
             let script = std.ffi.CStr.from_str(server_script(server_key, device())) catch { std.Malformed { .. } => c"" }
             // Only in the page itself, never in the frames of plugins; and before the page's own scripts.
@@ -445,7 +445,7 @@ pub fn main() -> u8 {
             }
             while next_text(clicks) is .Some(tag) {
                 Gtk.present(window)
-                run_script(app.view, "window.bloodroamApp?.clicked(${std.json.encode(tag)})")
+                run_script(app.view, "window.ichorApp?.clicked(${std.json.encode(tag)})")
             }
             look_at_job(mut app)
         }

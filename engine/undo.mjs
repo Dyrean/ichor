@@ -1,5 +1,5 @@
 // Remembers how a project's files looked before and after each run, so a run's changes can be taken back. The copies live
-// in Bloodroam's own folder, not in the project's git repository, and nothing in the repository changes.
+// in Ichor's own folder, not in the project's git repository, and nothing in the repository changes.
 import { copyFile, lstat, mkdir, mkdtemp, rm, rmdir, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -27,7 +27,7 @@ export function createUndo({ cwd, store }) {
   }
   async function withIndex(run) {
     const { top, env } = await repo();
-    const dir = await mkdtemp(join(tmpdir(), "bloodroam-undo-"));
+    const dir = await mkdtemp(join(tmpdir(), "ichor-undo-"));
     try { return await run(top, { ...env, GIT_INDEX_FILE: join(dir, "index") }); } finally { await rm(dir, { recursive: true, force: true }); }
   }
 

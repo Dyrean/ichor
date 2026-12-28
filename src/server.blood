@@ -1,4 +1,4 @@
-namespace bloodroam
+namespace ichor
 
 priv const ROUTE_INDEX: u32 = 1
 priv const ROUTE_ASSET: u32 = 23
@@ -500,7 +500,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     .Reply(http.Response.error_json(404, "not_found", "route not found"))
 }
 
-/// Bloodroam streaming HTTP + SSE Exchange layer.
+/// Ichor streaming HTTP + SSE Exchange layer.
 pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, http.SseHub, PiRpc } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", ROUTE_INDEX)?

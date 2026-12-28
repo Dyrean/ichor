@@ -6,7 +6,7 @@ import { CaptureUpdateAction, Excalidraw, exportToBlob, MainMenu, restoreElement
 import { expand, merge, parseBoard, toText } from "./board.mjs";
 
 window.EXCALIDRAW_ASSET_PATH = "https://localhost/"; // every font is in this page already
-const { docs } = bloodroam;
+const { docs } = ichor;
 const SAVE_AFTER = 600;
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 const alive = (elements) => elements.filter((e) => !e.isDeleted);
@@ -79,7 +79,7 @@ function Boards() {
   const [trouble, setTrouble] = useState("");
   const [api, setApi] = useState(null);
   const link = useRef(null);
-  const canWrite = bloodroam.canWrite;
+  const canWrite = ichor.canWrite;
 
   const refresh = useCallback(async (want) => {
     const found = (await docs.list()).map((d) => d.name);
@@ -121,14 +121,14 @@ function Boards() {
         <i />
         {trouble && <span className="no" title={trouble}>{trouble.slice(0, 60)}</span>}
         {name && canWrite && <>
-          <button title="Put a picture of this board in your next message" onClick={act(async () => { await link.current.queue(() => link.current.save()); const picture = await pictureOf(alive(link.current.scene())); if (!picture) throw new Error("The board is empty."); await bloodroam.attach(`data:image/png;base64,${picture}`, `Look at the board "${name}". `); })}>Ask Pi</button>
-          <button title="Save as a file in the project" onClick={act(() => bloodroam.saveToProject(`${name.replace(/[^\p{L}\p{N} _-]/gu, "")}.excalidraw`, JSON.stringify({ type: "excalidraw", version: 2, source: "bloodroam", elements: alive(link.current.scene()), appState: { viewBackgroundColor: "#ffffff" }, files: {} }, null, 2)))}>Save to project</button>
+          <button title="Put a picture of this board in your next message" onClick={act(async () => { await link.current.queue(() => link.current.save()); const picture = await pictureOf(alive(link.current.scene())); if (!picture) throw new Error("The board is empty."); await ichor.attach(`data:image/png;base64,${picture}`, `Look at the board "${name}". `); })}>Ask Pi</button>
+          <button title="Save as a file in the project" onClick={act(() => ichor.saveToProject(`${name.replace(/[^\p{L}\p{N} _-]/gu, "")}.excalidraw`, JSON.stringify({ type: "excalidraw", version: 2, source: "ichor", elements: alive(link.current.scene()), appState: { viewBackgroundColor: "#ffffff" }, files: {} }, null, 2)))}>Save to project</button>
           <button onClick={act(async () => { if (!sure) return setSure(true); setSure(false); link.current.closed = true; await docs.remove(name); await refresh(); })}>{sure ? "Sure?" : "Delete"}</button>
         </>}
       </div>
       {name ? (
         <div className="canvas">
-          <Excalidraw key={name} excalidrawAPI={setApi} theme={bloodroam.theme} viewModeEnabled={!canWrite} onChange={() => link.current?.version && canWrite && link.current.changed()}
+          <Excalidraw key={name} excalidrawAPI={setApi} theme={ichor.theme} viewModeEnabled={!canWrite} onChange={() => link.current?.version && canWrite && link.current.changed()}
             UIOptions={{ tools: { image: false }, canvasActions: { loadScene: false, saveToActiveFile: false, export: false, saveAsImage: false, toggleTheme: false } }}>
             <MainMenu><MainMenu.DefaultItems.ClearCanvas /><MainMenu.DefaultItems.ChangeCanvasBackground /><MainMenu.DefaultItems.Help /></MainMenu>
           </Excalidraw>

@@ -1,4 +1,4 @@
-namespace bloodroam
+namespace ichor
 
 /// Role-based access control level for multiplayer participants.
 @derive(Copy, Eq, Show)
@@ -96,7 +96,7 @@ pub fn RoamError.http_status(e: RoamError) -> u16 {
     }
 }
 
-/// A shared workspace in Bloodroam.
+/// A shared workspace in Ichor.
 @derive(std.Json, sql.Row, Eq, Show)
 pub struct Workspace {
     pub id: str

@@ -1,4 +1,4 @@
-namespace bloodroam
+namespace ichor
 
 // Messages that wait until a session's current work is done. They start one at a time, and only after
 // work that went well: after a stop or a failure they wait for a person.

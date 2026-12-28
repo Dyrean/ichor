@@ -1,7 +1,7 @@
 // Read once: `main.mjs` then takes the key out of the environment, which every command Pi runs would see.
-const { BLOODROAM_URL: url, BLOODROAM_TOKEN: key } = process.env;
+const { ICHOR_URL: url, ICHOR_TOKEN: key } = process.env;
 
-/** Asks the Bloodroam server that started this engine. */
+/** Asks the Ichor server that started this engine. */
 export async function api(path, body, method = body ? "POST" : "GET") {
   const res = await fetch(`${url}${path}`, {
     method,

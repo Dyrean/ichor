@@ -1,4 +1,4 @@
-namespace bloodroam
+namespace ichor
 
 priv const MAX_LISTED_FILES: u64 = 3000
 priv const MAX_FILE_BYTES: u64 = 512000

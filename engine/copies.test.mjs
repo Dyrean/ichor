@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { bringIn, copyDiff, createCopy, tidy } from "./copies.mjs";
 
 function project(t, { commit = true } = {}) {
-  const base = mkdtempSync(join(tmpdir(), "bloodroam-copies-"));
+  const base = mkdtempSync(join(tmpdir(), "ichor-copies-"));
   t.after(() => rmSync(base, { recursive: true }));
   const cwd = join(base, "shop");
   mkdirSync(cwd);
@@ -115,5 +115,5 @@ test("copies that were deleted are forgotten, others are kept", async (t) => {
   rmSync(join(root, "s_h1"), { recursive: true });
   rmSync(join(root, "z_h1"), { recursive: true });
   await tidy({ cwd, root, session: "s" });
-  assert.deepEqual(git("for-each-ref", "--format=%(refname)", "refs/bloodroam/").split("\n"), ["refs/bloodroam/s_h2", "refs/bloodroam/z_h1"]);
+  assert.deepEqual(git("for-each-ref", "--format=%(refname)", "refs/ichor/").split("\n"), ["refs/ichor/s_h2", "refs/ichor/z_h1"]);
 });

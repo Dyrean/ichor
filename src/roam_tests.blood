@@ -1,4 +1,4 @@
-namespace bloodroam
+namespace ichor
 
 priv layer FakePiRpc(busy: Vec<str>): PiRpc {
     fn ensure_started(_req: AgentTurnRequest) fails { RoamError } { () }
@@ -180,13 +180,13 @@ test "a Captain's helper reports once, and is deleted with it" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
         init_schema()?
         let owner = bootstrap_default("owner-tok")?
-        std.sys.Fs.make_dir_all("/home/.bloodroam/worktrees/sess_welcome_h1/src")?
+        std.sys.Fs.make_dir_all("/home/.ichor/worktrees/sess_welcome_h1/src")?
         let body = StartHelperBody {
             id: "sess_welcome_h1"
             name: "Fixer"
             task: "Fix the login"
-            cwd: "/home/.bloodroam/worktrees/sess_welcome_h1"
-            copy: "/home/.bloodroam/worktrees/sess_welcome_h1"
+            cwd: "/home/.ichor/worktrees/sess_welcome_h1"
+            copy: "/home/.ichor/worktrees/sess_welcome_h1"
         }
         let refused = match try start_helper(owner, "sess_welcome", body) {
             .Err(RoamError.Forbidden { .. }) => true
@@ -216,8 +216,8 @@ test "a Captain's helper reports once, and is deleted with it" {
 
         delete_session(owner, "sess_welcome")?
         assert list_sessions(owner)?.is_empty()
-        assert !std.sys.Fs.exists("/home/.bloodroam/worktrees/sess_welcome_h1")?
-        assert std.sys.Fs.exists("/home/.bloodroam/worktrees")?
+        assert !std.sys.Fs.exists("/home/.ichor/worktrees/sess_welcome_h1")?
+        assert std.sys.Fs.exists("/home/.ichor/worktrees")?
     }
 }
 
@@ -226,7 +226,7 @@ test "only a helper's own folder counts as its copy" {
         init_schema()?
         let owner = bootstrap_default("owner-tok")?
         set_captain(owner, "sess_welcome", true)?
-        let bad: Vec<str> = ["/home/me", "/x/.bloodroam/worktrees/other", "/x/../.bloodroam/worktrees/sess_welcome_h1", ".bloodroam/worktrees/sess_welcome_h1"]
+        let bad: Vec<str> = ["/home/me", "/x/.ichor/worktrees/other", "/x/../.ichor/worktrees/sess_welcome_h1", ".ichor/worktrees/sess_welcome_h1"]
         for copy in bad {
             let refused = match try start_helper(owner, "sess_welcome", StartHelperBody { id: "sess_welcome_h1", name: "A", task: "t", cwd: "/", copy: copy.clone() }) {
                 .Err(RoamError.BadRequest { .. }) => true
@@ -633,7 +633,7 @@ test "plugins with code need the owner's word, and code in plugins/ never counts
 
         assert (try fetch_plugin(editor, "https://example.com/x")) is .Err(.Forbidden { .. })
         let token = fetch_plugin(owner, "https://example.com/x")?
-        let dir = ".bloodroam/plugins-new/$token"
+        let dir = ".ichor/plugins-new/$token"
         assert (try install_fetched(owner, token, true)) is .Err(_)
         std.sys.Fs.make_dir_all("$dir/files")?
         std.sys.write_text("$dir/files/plugin.json", "{\"id\":\"extra\",\"title\":\"Extra\",\"needs\":[\"read-files\"]}")?

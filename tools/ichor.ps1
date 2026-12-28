@@ -42,7 +42,7 @@ function Ensure-Server($HomeDir) {
         Write-Error "Ichor server binary missing at $Bin. Run: ichor update"
         exit 1
     }
-    $StateDir = Join-Path $HomeDir ".bloodroam"
+    $StateDir = Join-Path $HomeDir ".ichor"
     New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
     $NodeBin = (Get-Command node -ErrorAction SilentlyContinue).Source
     if (-not $NodeBin) { $NodeBin = "node" }
@@ -58,7 +58,7 @@ function Ensure-Server($HomeDir) {
 }
 
 function Stop-ServerIn($HomeDir) {
-    $PidFile = Join-Path $HomeDir ".bloodroam\server.pid"
+    $PidFile = Join-Path $HomeDir ".ichor\server.pid"
     if (Test-Path $PidFile) {
         $PidVal = (Get-Content $PidFile -Raw).Trim()
         if ($PidVal) {

@@ -63,12 +63,12 @@ ensure_server() {
     echo "Ichor server binary missing at $bin. Run: ichor update" >&2
     exit 1
   fi
-  mkdir -p "$home_dir/.bloodroam"
+  mkdir -p "$home_dir/.ichor"
   node_bin=$(find_node)
   if command -v setsid >/dev/null 2>&1; then
-    (cd "$home_dir" && setsid "$bin" serve --port "$PORT" --node-bin "$node_bin" >"$home_dir/.bloodroam/server.log" 2>&1 </dev/null & echo $! >"$home_dir/.bloodroam/server.pid")
+    (cd "$home_dir" && setsid "$bin" serve --port "$PORT" --node-bin "$node_bin" >"$home_dir/.ichor/server.log" 2>&1 </dev/null & echo $! >"$home_dir/.ichor/server.pid")
   else
-    (cd "$home_dir" && nohup "$bin" serve --port "$PORT" --node-bin "$node_bin" >"$home_dir/.bloodroam/server.log" 2>&1 </dev/null & echo $! >"$home_dir/.bloodroam/server.pid")
+    (cd "$home_dir" && nohup "$bin" serve --port "$PORT" --node-bin "$node_bin" >"$home_dir/.ichor/server.log" 2>&1 </dev/null & echo $! >"$home_dir/.ichor/server.pid")
   fi
   i=0
   while [ "$i" -lt 80 ]; do
@@ -78,7 +78,7 @@ ensure_server() {
     sleep 0.15
     i=$((i + 1))
   done
-  echo "Ichor server took too long to start. Check $home_dir/.bloodroam/server.log" >&2
+  echo "Ichor server took too long to start. Check $home_dir/.ichor/server.log" >&2
   exit 1
 }
 
@@ -103,7 +103,7 @@ url_encode() {
 
 stop_server_in() {
   here="$1"
-  pidfile="$here/.bloodroam/server.pid"
+  pidfile="$here/.ichor/server.pid"
   if [ -f "$pidfile" ]; then
     pid=$(cat "$pidfile" 2>/dev/null || true)
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
@@ -118,7 +118,7 @@ stop_server_in() {
     for proc in /proc/[0-9]*; do
       exe=$(readlink "$proc/exe" 2>/dev/null) || continue
       clean=${exe% (deleted)}
-      if [ "$clean" = "$here/target/ichor" ] || [ "$clean" = "$here/target/bloodroam" ]; then
+      if [ "$clean" = "$here/target/ichor" ] || [ "$clean" = "$here/target/ichor" ]; then
         pid=${proc#/proc/}
         echo "Stopping Ichor server ($pid)..."
         kill "$pid" 2>/dev/null || true
@@ -209,13 +209,13 @@ case "$cmd" in
         fi
       fi
     fi
-    rm -f "$BIN_DIR/ichor" "$BIN_DIR/ichor-app" "$BIN_DIR/bloodroam-app"
-    rm -rf "$DATA_DIR/ichor-app" "$DATA_DIR/bloodroam-app"
-    rm -f "$DATA_DIR/applications/dev.ichor.app.desktop" "$DATA_DIR/applications/dev.bloodroam.app.desktop" "$DATA_DIR/applications/bloodroam.desktop"
-    rm -f "$DATA_DIR/icons/hicolor/512x512/apps/dev.ichor.app.png" "$DATA_DIR/icons/hicolor/512x512/apps/dev.bloodroam.app.png" "$DATA_DIR/icons/hicolor/512x512/apps/bloodroam.png"
+    rm -f "$BIN_DIR/ichor" "$BIN_DIR/ichor-app" "$BIN_DIR/ichor-app"
+    rm -rf "$DATA_DIR/ichor-app" "$DATA_DIR/ichor-app"
+    rm -f "$DATA_DIR/applications/dev.ichor.app.desktop" "$DATA_DIR/applications/dev.ichor.app.desktop" "$DATA_DIR/applications/ichor.desktop"
+    rm -f "$DATA_DIR/icons/hicolor/512x512/apps/dev.ichor.app.png" "$DATA_DIR/icons/hicolor/512x512/apps/dev.ichor.app.png" "$DATA_DIR/icons/hicolor/512x512/apps/ichor.png"
     if [ "$all" -eq 1 ]; then
       rm -rf "$CONFIG_DIR" "$DATA_DIR/dev.ichor.app" "$CACHE_DIR/dev.ichor.app" \
-        "$HOME/.config/dev.bloodroam.app" "$DATA_DIR/dev.bloodroam.app" "$CACHE_DIR/dev.bloodroam.app"
+        "$HOME/.config/dev.ichor.app" "$DATA_DIR/dev.ichor.app" "$CACHE_DIR/dev.ichor.app"
       if [ -n "$home_dir" ] && [ "$home_dir" = "$MANAGED_HOME" ]; then
         rm -rf "$MANAGED_HOME"
       fi

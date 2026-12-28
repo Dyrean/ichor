@@ -12,10 +12,10 @@ test("reads a role, with or without its settings", () => {
 });
 
 test("a project's roles win over a person's, and those over the built-in ones", (t) => {
-  const home = mkdtempSync(join(tmpdir(), "bloodroam-roles-"));
+  const home = mkdtempSync(join(tmpdir(), "ichor-roles-"));
   t.after(() => rmSync(home, { recursive: true }));
   const cwd = join(home, "project");
-  for (const [dir, files] of [[join(home, ".config/bloodroam/roles"), { reviewer: "mine", docs: "mine" }], [join(cwd, ".bloodroam/roles"), { docs: "project" }]]) {
+  for (const [dir, files] of [[join(home, ".config/ichor/roles"), { reviewer: "mine", docs: "mine" }], [join(cwd, ".ichor/roles"), { docs: "project" }]]) {
     mkdirSync(dir, { recursive: true });
     for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, `${name}.md`), text);
   }

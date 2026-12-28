@@ -1,7 +1,7 @@
-namespace bloodroam
+namespace ichor
 
 // The owner's own Pi sessions, read from the files Pi's terminal app writes. Those files are never
-// changed. A session becomes a Bloodroam one, as a copy, when someone first sends it a message.
+// changed. A session becomes a Ichor one, as a copy, when someone first sends it a message.
 
 /// Where Pi keeps its session files.
 pub fn pi_sessions_dir() -> str needs { std.sys.Env } {
@@ -153,7 +153,7 @@ pub fn refresh_pi_index(dir: str) needs { sql.Db, std.sys.Fs } fails { RoamError
 }
 
 /// The Pi file a session comes from: one still only in Pi, or one that was continued here.
-/// Empty when the session started in Bloodroam.
+/// Empty when the session started in Ichor.
 pub fn pi_source(session: Session) -> str needs { sql.Db } fails { RoamError } {
     let query = if session.source == "pi" {
         "SELECT path FROM pi_index WHERE id = ? ORDER BY active_at DESC LIMIT 1"
@@ -173,7 +173,7 @@ priv struct PiLine {
     line: view str
 }
 
-/// The messages of a Pi session file as Bloodroam stores them, along the branch Pi would continue.
+/// The messages of a Pi session file as Ichor stores them, along the branch Pi would continue.
 /// Their IDs count from 1.
 pub fn pi_transcript(text: str, session_id: str, author: str) -> Vec<Message> {
     let lines: Vec<PiLine> = []
@@ -262,7 +262,7 @@ priv fn read_pi_transcript(actor: Participant, session: Session) -> Vec<Message>
     pi_transcript(text, session.id, actor.name)
 }
 
-/// Copies a Pi session into Bloodroam so it can be continued here. The engine copies the model's
+/// Copies a Pi session into Ichor so it can be continued here. The engine copies the model's
 /// side of it into Pi Durable from the same file. Does nothing for a session that is already here.
 pub fn adopt_pi_session(actor: Participant, session: Session) needs { sql.Db, std.sys.Fs } fails { RoamError } {
     if session.source != "pi" {

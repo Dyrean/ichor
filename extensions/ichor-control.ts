@@ -1,8 +1,8 @@
 /**
- * Bloodroam Control Extension for Pi
+ * Ichor Control Extension for Pi
  *
- * Loaded automatically by `bloodroam` via `pi --extension extensions/bloodroam-control.ts`.
- * Gives the underlying Pi coding agent live self-extension tools over Bloodroam's
+ * Loaded automatically by `ichor` via `pi --extension extensions/ichor-control.ts`.
+ * Gives the underlying Pi coding agent live self-extension tools over Ichor's
  * Chord object store and plugin registry. Pi can't make invites: their keys would end up in the chat.
  */
 
@@ -10,8 +10,8 @@ import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import { StringEnum } from "@mariozechner/pi-ai";
 
-const BASE_URL = process.env.BLOODROAM_URL ?? "http://127.0.0.1:7777";
-const TOKEN = process.env.BLOODROAM_TOKEN ?? "";
+const BASE_URL = process.env.ICHOR_URL ?? "http://127.0.0.1:7777";
+const TOKEN = process.env.ICHOR_TOKEN ?? "";
 
 async function roamApi(path: string, init: RequestInit = {}): Promise<unknown> {
 	const headers: Record<string, string> = {
@@ -26,7 +26,7 @@ async function roamApi(path: string, init: RequestInit = {}): Promise<unknown> {
 		data = text ? JSON.parse(text) : null;
 	} catch {}
 	if (!res.ok) {
-		throw new Error(`Bloodroam API ${res.status}: ${typeof data === "string" ? data : JSON.stringify(data)}`);
+		throw new Error(`Ichor API ${res.status}: ${typeof data === "string" ? data : JSON.stringify(data)}`);
 	}
 	return data;
 }
@@ -35,9 +35,9 @@ export default function (pi: ExtensionAPI) {
 	if (!TOKEN) return;
 
 	pi.registerTool({
-		name: "bloodroam_plugin_list",
-		label: "List Bloodroam Plugins",
-		description: "List all installed live plugins in the current Bloodroam workspace.",
+		name: "ichor_plugin_list",
+		label: "List Ichor Plugins",
+		description: "List all installed live plugins in the current Ichor workspace.",
 		parameters: Type.Object({}),
 		async execute() {
 			const data = await roamApi("/api/plugins");
@@ -49,11 +49,11 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerTool({
-		name: "bloodroam_plugin_install",
-		label: "Install Bloodroam Plugin",
+		name: "ichor_plugin_install",
+		label: "Install Ichor Plugin",
 		description: [
-			"Create or update a live workspace plugin in Bloodroam (appears immediately for all connected users).",
-			"The html_view runs in a sandboxed iframe without network. It keeps shared data through the async globals bloodroam.list(kind), bloodroam.save({id?, kind, title, data}), bloodroam.remove(id) and bloodroam.onChange(fn).",
+			"Create or update a live workspace plugin in Ichor (appears immediately for all connected users).",
+			"The html_view runs in a sandboxed iframe without network. It keeps shared data through the async globals ichor.list(kind), ichor.save({id?, kind, title, data}), ichor.remove(id) and ichor.onChange(fn).",
 		].join("\n"),
 		parameters: Type.Object({
 			id: Type.String({ description: "Short slug ID, e.g. 'plants' or 'sprint-board'" }),
@@ -79,9 +79,9 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerTool({
-		name: "bloodroam_object_list",
+		name: "ichor_object_list",
 		label: "List Chord Objects",
-		description: "List shared Chord objects in the current Bloodroam workspace, optionally filtered by kind.",
+		description: "List shared Chord objects in the current Ichor workspace, optionally filtered by kind.",
 		parameters: Type.Object({
 			kind: Type.Optional(Type.String({ description: "Optional kind filter, e.g. 'kanban', 'note', 'plant'" })),
 		}),
@@ -96,9 +96,9 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerTool({
-		name: "bloodroam_object_upsert",
+		name: "ichor_object_upsert",
 		label: "Upsert Chord Object",
-		description: "Create or update a shared Chord JSON object in the Bloodroam workspace.",
+		description: "Create or update a shared Chord JSON object in the Ichor workspace.",
 		parameters: Type.Object({
 			id: Type.Optional(Type.String({ description: "Existing object ID to update, or omit to create a new one" })),
 			kind: Type.String({ description: "Object kind, e.g. 'kanban', 'note', 'plant'" }),
@@ -123,7 +123,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerTool({
-		name: "bloodroam_object_delete",
+		name: "ichor_object_delete",
 		label: "Delete Chord Object",
 		description: "Delete a shared Chord object by ID.",
 		parameters: Type.Object({

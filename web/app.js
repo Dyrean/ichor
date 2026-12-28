@@ -15,10 +15,10 @@ const el = (tag, props = {}, ...kids) => {
 // Sign-in links carry their key after the #, which browsers never send to a server or a log.
 const given = /[#?&](token|join)=([\w-]+)/.exec(location.href);
 if (given) history.replaceState(null, "", location.pathname + (location.hash.startsWith("#/") ? location.hash : ""));
-let token = given?.[1] === "token" ? given[2] : localStorage.getItem("bloodroam_token");
-if (token) localStorage.setItem("bloodroam_token", token);
+let token = given?.[1] === "token" ? given[2] : localStorage.getItem("ichor_token");
+if (token) localStorage.setItem("ichor_token", token);
 function signOut() {
-  localStorage.removeItem("bloodroam_token");
+  localStorage.removeItem("ichor_token");
   location.reload();
 }
 
@@ -65,10 +65,10 @@ function applyTheme(theme) {
   }
   root.style.colorScheme = ["light", "dark"].includes(theme?.scheme) ? theme.scheme : "";
 }
-const themeNow = () => { try { return JSON.parse(localStorage.getItem("bloodroam_theme")); } catch { return null; } };
+const themeNow = () => { try { return JSON.parse(localStorage.getItem("ichor_theme")); } catch { return null; } };
 applyTheme(themeNow()?.theme);
 function useTheme(one) {
-  if (one) localStorage.setItem("bloodroam_theme", JSON.stringify(one)); else localStorage.removeItem("bloodroam_theme");
+  if (one) localStorage.setItem("ichor_theme", JSON.stringify(one)); else localStorage.removeItem("ichor_theme");
   applyTheme(one?.theme);
   if (shiki) recolor();
   if (view.kind === "app") openApp();
@@ -76,13 +76,13 @@ function useTheme(one) {
 
 // ---- Notifications, for when you look elsewhere ----
 
-// Bloodroam's own app (app/) sets `bloodroamApp` and shows notifications itself.
-const native = window.bloodroamApp;
+// Ichor's own app (app/) sets `ichorApp` and shows notifications itself.
+const native = window.ichorApp;
 const canNotify = () => "Notification" in window && (isSecureContext || Boolean(native));
-const wantsNotes = () => canNotify() && Notification.permission === "granted" && localStorage.getItem("bloodroam_notify") === "on";
+const wantsNotes = () => canNotify() && Notification.permission === "granted" && localStorage.getItem("ichor_notify") === "on";
 function tell(id, title, text) {
   if (!wantsNotes() || (!document.hidden && document.hasFocus() && view.kind === "chat" && view.id === id)) return;
-  const n = new Notification(title, { body: text, tag: `bloodroam-${id}`, icon: "data:image/svg+xml," + encodeURIComponent(face(id, "asking").replace("<svg ", '<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" ')) });
+  const n = new Notification(title, { body: text, tag: `ichor-${id}`, icon: "data:image/svg+xml," + encodeURIComponent(face(id, "asking").replace("<svg ", '<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" ')) });
   n.onclick = () => { focus(); location.hash = `#/s/${id}`; n.close(); };
 }
 
@@ -161,7 +161,7 @@ const folderName = (cwd) => (cwd ? cwd.split("/").filter(Boolean).pop() ?? "/" :
 // A session that exists only in Pi's files: shown from there, and copied here by the first message.
 const helpersOf = (id) => sessions.filter((s) => s.captain_id === id);
 const workingHelpers = (id) => helpersOf(id).filter((h) => busy.has(h.id));
-const ownCopy = (id) => /\/\.bloodroam\/worktrees\/[^/]+/.test(meta(id)?.cwd ?? "");
+const ownCopy = (id) => /\/\.ichor\/worktrees\/[^/]+/.test(meta(id)?.cwd ?? "");
 /** What a session wants from a person, in a few words, or "". */
 function needs(id) {
   const s = store.get(id);
@@ -258,7 +258,7 @@ async function loadModels(id) {
   drawBar();
   picker.refresh();
 }
-const mineKey = (id) => `bloodroam_mine_${id}`;
+const mineKey = (id) => `ichor_mine_${id}`;
 /** Makes sure the model shown is one this person may use: what they chose here, else one that is theirs to spend. */
 function keepModels(p, id = view.id) {
   let mine;
@@ -267,7 +267,7 @@ function keepModels(p, id = view.id) {
   const now = find(p.model);
   p.foreign = Boolean(p.model) && !now; // someone else's answered last
   if (now) return;
-  const own = find(mine?.model) ?? (() => { try { return find(JSON.parse(localStorage.getItem("bloodroam_models")).model); } catch { return undefined; } })() ?? p.models[0];
+  const own = find(mine?.model) ?? (() => { try { return find(JSON.parse(localStorage.getItem("ichor_models")).model); } catch { return undefined; } })() ?? p.models[0];
   p.model = own;
   p.level = own && (own.levels.includes(mine?.level) ? mine.level : own.levels.includes("medium") ? "medium" : own.levels.at(-1));
 }
@@ -284,7 +284,7 @@ async function loadPi(id) {
   if (state.checks !== undefined) s.checks = state.checks;
   if (Array.isArray(state.artifacts)) { s.artifacts = state.artifacts; s.activeArtifact ??= s.artifacts.at(-1)?.id ?? null; }
   keepModels(s.pi, id);
-  if (s.pi.model) localStorage.setItem("bloodroam_models", JSON.stringify({ models: usable, model: { provider: s.pi.model.provider, id: s.pi.model.id, name: s.pi.model.name }, level: s.pi.level }));
+  if (s.pi.model) localStorage.setItem("ichor_models", JSON.stringify({ models: usable, model: { provider: s.pi.model.provider, id: s.pi.model.id, name: s.pi.model.name }, level: s.pi.level }));
   s.pi.levels = levelsOf(s.pi);
   drawBar();
   drawHeader();
@@ -330,7 +330,7 @@ const heard = {
     const { kind } = JSON.parse(e.data);
     if (kind === "device.joined") { if (me.role === "owner") toast("A new device signed in. See Settings."); }
     else if (kind === "models.changed") { me = await api("/api/me"); if (view.kind === "chat" && session(view.id).pi) await loadModels(view.id); drawBar(); picker.refresh(); }
-    else if (kind.startsWith("object.")) $("frame").contentWindow?.postMessage({ bloodroam: "change" }, "*");
+    else if (kind.startsWith("object.")) $("frame").contentWindow?.postMessage({ ichor: "change" }, "*");
     else if (kind.startsWith("plugin.")) { await loadApps(); drawHeader(); if (panelPlugin() && !plugins.some((p) => p.enabled && p.id === panelPlugin())) showPanel(null); }
     else {
       await loadSessions();
@@ -346,7 +346,7 @@ const heard = {
     const { session_id, plugin, name, version } = JSON.parse(e.data);
     for (const [frame, of] of frames) {
       if (!frame.isConnected) frames.delete(frame);
-      else if (of.session === session_id && of.plugin.id === plugin) frame.contentWindow.postMessage({ bloodroam: "document", name, version }, "*");
+      else if (of.session === session_id && of.plugin.id === plugin) frame.contentWindow.postMessage({ ichor: "document", name, version }, "*");
     }
     if (view.kind === "chat" && view.id === session_id && panelPlugin() !== plugin && version) { session(session_id).news.add(plugin); drawHeader(); }
   }),
@@ -971,7 +971,7 @@ function drawSide() {
       const picked = await chooseFolder(newFolder || "");
       if (picked) {
         newFolder = picked;
-        localStorage.setItem("bloodroam_folder", picked);
+        localStorage.setItem("ichor_folder", picked);
         location.hash = "#/";
         drawHome();
         input.focus();
@@ -1015,7 +1015,7 @@ function since(iso) {
 }
 function drawHome() {
   const known = [...new Set(sessions.filter((s) => !s.folder_gone && !s.captain_id).map((s) => s.cwd))];
-  const saved = localStorage.getItem("bloodroam_folder");
+  const saved = localStorage.getItem("ichor_folder");
   newFolder ??= (saved || known[0]) ?? "";
   const folders = newFolder && !known.includes(newFolder) ? [newFolder, ...known] : known;
   const names = folders.map(folderName);
@@ -1024,7 +1024,7 @@ function drawHome() {
     picker.heading("Where Pi works"),
     ...[...folders, ...(folders.length ? [] : [""])].map((f) => picker.choice({ value: f, title: nameOf(f), text: f, on: f === newFolder, pick: () => {
       newFolder = f;
-      localStorage.setItem("bloodroam_folder", f);
+      localStorage.setItem("ichor_folder", f);
       picker.close();
       drawHome();
       input.focus();
@@ -1034,7 +1034,7 @@ function drawHome() {
       chooseFolder(newFolder).then((picked) => {
         if (picked) {
           newFolder = picked;
-          localStorage.setItem("bloodroam_folder", picked);
+          localStorage.setItem("ichor_folder", picked);
           drawHome();
         }
         input.focus();
@@ -1519,11 +1519,11 @@ function drawModel(p) {
 }
 let newTeam = false;
 let newPlan = false;
-let newMode = localStorage.getItem("bloodroam_mode") ?? "edit";
+let newMode = localStorage.getItem("ichor_mode") ?? "edit";
 if (!Object.hasOwn(MODE, newMode)) newMode = "edit";
 const setMode = guard(async (mode) => {
   picker.close();
-  if (view.kind === "home") { newMode = mode; localStorage.setItem("bloodroam_mode", mode); return drawBar(); }
+  if (view.kind === "home") { newMode = mode; localStorage.setItem("ichor_mode", mode); return drawBar(); }
   try { await api(`/api/sessions/${view.id}/mode`, { method: "POST", body: { mode } }); } finally { await loadSessions(); drawBar(); }
 });
 const setTeam = guard(async (on) => {
@@ -1536,14 +1536,14 @@ const setTeam = guard(async (on) => {
 /** What a new session will use: the models last seen, starting from the ones last used. */
 let newChoice = null;
 function fresh() {
-  if (!newChoice) { try { newChoice = JSON.parse(localStorage.getItem("bloodroam_models")); } catch {} }
+  if (!newChoice) { try { newChoice = JSON.parse(localStorage.getItem("ichor_models")); } catch {} }
   if (!newChoice?.models?.length || !newChoice.model) return null;
   const levels = levelsOf(newChoice);
   if (levels.length && !levels.includes(newChoice.level)) newChoice.level = levels.includes("medium") ? "medium" : levels.at(-1);
   return { ...newChoice, levels };
 }
 /** The effort last used with each model, so switching back and forth keeps it. */
-const usualLevels = () => { try { return JSON.parse(localStorage.getItem("bloodroam_levels")) ?? {}; } catch { return {}; } };
+const usualLevels = () => { try { return JSON.parse(localStorage.getItem("ichor_levels")) ?? {}; } catch { return {}; } };
 const setModel = guard(async (m) => {
   const usual = usualLevels()[modelKey(m)];
   if (view.kind === "home") newChoice = { ...newChoice, model: m, level: m.levels?.includes(usual) ? usual : newChoice.level };
@@ -1560,7 +1560,7 @@ const setLevel = guard(async (level) => {
   const p = view.kind === "home" ? newChoice : session(view.id).pi;
   if (view.kind === "chat") await pi(view.id, "set_thinking_level", { level });
   p.level = level;
-  localStorage.setItem("bloodroam_levels", JSON.stringify({ ...usualLevels(), [modelKey(p.model)]: level }));
+  localStorage.setItem("ichor_levels", JSON.stringify({ ...usualLevels(), [modelKey(p.model)]: level }));
   drawBar();
   picker.refresh();
 });
@@ -1743,7 +1743,7 @@ $("composer").onsubmit = guard(async (e) => {
         newPlan = false;
         await pi(id, "set_plan_mode", { on: true }).catch(() => {});
       }
-      localStorage.setItem("bloodroam_folder", made.cwd);
+      localStorage.setItem("ichor_folder", made.cwd);
       const p = fresh();
       if (p) { body.model = `${p.model.provider}/${p.model.id}`; body.thinking = p.level ?? ""; }
       newFolder = null;
@@ -1989,7 +1989,7 @@ $("commit-gen").onclick = guard(async () => {
 });
 // ---- Notes on lines, sent to Pi together ----
 
-const notesKey = (id) => `bloodroam_notes_${id}`;
+const notesKey = (id) => `ichor_notes_${id}`;
 function notesOf(id) {
   const s = session(id);
   if (!s.notes) { try { s.notes = JSON.parse(localStorage.getItem(notesKey(id))) ?? []; } catch { s.notes = []; } }
@@ -2004,7 +2004,7 @@ function keepNotes(id) {
 function takeReview(id, r) {
   const s = session(id);
   s.verdict = r;
-  const key = `bloodroam_review_${id}`;
+  const key = `ichor_review_${id}`;
   if (localStorage.getItem(key) === String(r.id)) return;
   localStorage.setItem(key, r.id);
   const notes = notesOf(id).filter((n) => !n.by);
@@ -2236,7 +2236,7 @@ $("settings").onclick = guard(async () => {
     const bell = el("input", { type: "checkbox", checked: wantsNotes(), disabled: !canNotify() });
     bell.onchange = guard(async () => {
       if (bell.checked && (await Notification.requestPermission()) !== "granted") { bell.checked = false; throw new Error("Your browser blocks notifications from Ichor. Allow them in site settings."); }
-      localStorage.setItem("bloodroam_notify", bell.checked ? "on" : "off");
+      localStorage.setItem("ichor_notify", bell.checked ? "on" : "off");
     });
     const paneAppearance = el("div", { className: "dlg-pane" },
       el("div", { className: "dlg-sec-head" },
@@ -2443,13 +2443,13 @@ $("delete").onclick = guard(async () => {
 // Apps and panels are written by agents and strangers, so they run in frames of no origin with no network. The only
 // way out is this bridge, which is why they never see this device's key.
 const BRIDGE = `(()=>{let n=0;const wait=new Map(),subs=[],docs=[];
-const call=(op,...args)=>new Promise((ok,no)=>{wait.set(++n,{ok,no});parent.postMessage({bloodroam:"call",n,op,args},"*")});
+const call=(op,...args)=>new Promise((ok,no)=>{wait.set(++n,{ok,no});parent.postMessage({ichor:"call",n,op,args},"*")});
 addEventListener("message",(e)=>{if(e.source!==parent)return;const m=e.data||{};
-if(m.bloodroam==="change")subs.forEach((f)=>f());
-else if(m.bloodroam==="document")docs.forEach((f)=>f({name:m.name,version:m.version}));
-else if(m.bloodroam==="reply"){const w=wait.get(m.n);wait.delete(m.n);if(w)m.error?w.no(new Error(m.error)):w.ok(m.value)}});
+if(m.ichor==="change")subs.forEach((f)=>f());
+else if(m.ichor==="document")docs.forEach((f)=>f({name:m.name,version:m.version}));
+else if(m.ichor==="reply"){const w=wait.get(m.n);wait.delete(m.n);if(w)m.error?w.no(new Error(m.error)):w.ok(m.value)}});
 const off=(l,f)=>(l.push(f),()=>{const at=l.indexOf(f);if(at>=0)l.splice(at,1)});
-window.ichor=window.bloodroam={...FACTS,list:(kind)=>call("list",kind),save:(o)=>call("save",o),remove:(id)=>call("remove",id),onChange:(f)=>off(subs,f),
+window.ichor={...FACTS,list:(kind)=>call("list",kind),save:(o)=>call("save",o),remove:(id)=>call("remove",id),onChange:(f)=>off(subs,f),
 docs:{list:()=>call("docs.list"),read:(name)=>call("docs.read",name),write:(name,text,more)=>call("docs.write",name,text,more),remove:(name)=>call("docs.remove",name),onChange:(f)=>off(docs,f)},
 files:{list:()=>call("files.list"),read:(path)=>call("files.read",path)},
 attach:(image,text)=>call("attach",image,text),saveToProject:(name,text)=>call("saveToProject",name,text)};})()`;
@@ -2536,10 +2536,10 @@ const PANEL_CALLS = {
 };
 addEventListener("message", async (e) => {
   const m = e.data ?? {};
-  if (m.bloodroam !== "call") return;
+  if (m.ichor !== "call") return;
   const [frame, of] = [...frames].find(([f]) => f.isConnected && f.contentWindow === e.source) ?? [];
   if (!frame) return;
-  const reply = (r) => e.source.postMessage({ bloodroam: "reply", n: m.n, ...r }, "*");
+  const reply = (r) => e.source.postMessage({ ichor: "reply", n: m.n, ...r }, "*");
   const own = (calls) => (Object.hasOwn(calls, m.op) ? calls[m.op] : undefined);
   const fn = own(CALLS) ?? (of.session ? own(PANEL_CALLS) : undefined);
   try { reply(fn ? { value: await fn(of, ...(Array.isArray(m.args) ? m.args : [])) } : { error: "Unknown call" }); } catch (err) { reply({ error: err.message }); }
@@ -2618,7 +2618,7 @@ const route = guard(async () => {
     const cwd = new URLSearchParams(queryPart).get("cwd");
     if (cwd) {
       newFolder = cwd;
-      localStorage.setItem("bloodroam_folder", cwd);
+      localStorage.setItem("ichor_folder", cwd);
     }
     history.replaceState(null, "", "#/");
   }
@@ -2674,12 +2674,12 @@ function resize(name, width) {
   const w = Math.round(Math.min(max, Math.max(min, width)));
   document.documentElement.style.setProperty(`--${name}`, `${w}px`);
   document.querySelector(`[data-size=${name}]`).setAttribute("aria-valuenow", w);
-  localStorage.setItem(`bloodroam_${name}`, w);
+  localStorage.setItem(`ichor_${name}`, w);
 }
 for (const grip of document.querySelectorAll(".grip")) {
   const name = grip.dataset.size;
   const { start, grows } = SIZES[name];
-  const saved = Number(localStorage.getItem(`bloodroam_${name}`));
+  const saved = Number(localStorage.getItem(`ichor_${name}`));
   if (saved) document.documentElement.style.setProperty(`--${name}`, `${saved}px`);
   let from = null;
   const done = () => { from = null; grip.classList.remove("on"); document.body.classList.remove("sizing"); };
@@ -2712,7 +2712,7 @@ function deviceName() {
 const claim = (secret) => api("/api/pair/claim", { method: "POST", body: { secret, name: deviceName() } });
 function signIn(key) {
   token = key;
-  localStorage.setItem("bloodroam_token", key);
+  localStorage.setItem("ichor_token", key);
 }
 $("gate-form").onsubmit = (e) => {
   e.preventDefault();

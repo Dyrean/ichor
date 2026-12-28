@@ -95,7 +95,7 @@ export function createScouts({ cwd, harness, context, roles, lookTools, modelFor
     replay: "safe",
     execute: async (args, api) => {
       const data = { id: api.taskId, summary: args.summary, findings: args.findings.map((f) => ({ ...f, path: f.path.replace(/^(\.|[ab])\//, "") })) };
-      await keep("bloodroam.review", data, `review:${api.taskId}`);
+      await keep("ichor.review", data, `review:${api.taskId}`);
       reviewing = false;
       emit({ type: "review", ...data });
       return { output: [{ type: "text", text: "Handed in." }], control: { terminate: true } };

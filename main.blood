@@ -1,4 +1,4 @@
-namespace bloodroam
+namespace ichor
 
 priv fn usage_text() -> str {
     """
@@ -145,7 +145,7 @@ pub fn main() -> u8 {
                 live_page = true
                 i += 1
             } else {
-                std.sys.Stdio.eprintln("unknown argument '$a' (try 'bloodroam help')")
+                std.sys.Stdio.eprintln("unknown argument '$a' (try 'ichor help')")
                 return 1
             }
         }
@@ -172,10 +172,10 @@ pub fn main() -> u8 {
         let pi_config = PiConfig {
             node_bin
             engine_path: std.path.join(home, "engine/main.mjs")
-            durable_dir: std.path.join(home, ".bloodroam/durable")
-            undo_dir: std.path.join(home, ".bloodroam/undo")
-            legacy_dir: std.path.join(home, ".bloodroam/pi-sessions")
-            extension_path: std.path.join(home, "extensions/bloodroam-control.ts")
+            durable_dir: std.path.join(home, ".ichor/durable")
+            undo_dir: std.path.join(home, ".ichor/undo")
+            legacy_dir: std.path.join(home, ".ichor/pi-sessions")
+            extension_path: std.path.join(home, "extensions/ichor-control.ts")
             server_url: "http://127.0.0.1:$port"
             model
         }
@@ -191,7 +191,7 @@ pub fn main() -> u8 {
             }
         } catch {
             std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("cannot read web/ files; start bloodroam from its own folder")
+                std.sys.Stdio.eprintln("cannot read web/ files; start ichor from its own folder")
                 1
             }
         }

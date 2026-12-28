@@ -28,7 +28,7 @@ pub extern service Gtk {
     fn present(w: Obj) = "gtk_window_present"
 
     fn connect(from: Obj, name: std.ffi.CStr, f: Obj, queue: Obj, destroy: u64, flags: i32) -> u64 = "g_signal_connect_data"
-    fn callback(n: i32) -> Obj = "bloodroam_callback"
+    fn callback(n: i32) -> Obj = "ichor_callback"
     fn queue_new() -> Obj = "g_async_queue_new"
     fn push(q: Obj, data: Obj) = "g_async_queue_push"
     fn pop(q: Obj) -> Option<Obj> = "g_async_queue_try_pop"
@@ -72,19 +72,19 @@ pub extern service Gtk {
 }
 
 /// `window.destroy` and `app.activate`: that it happened is all there is to say.
-@c_fn("bloodroam_on_event")
+@c_fn("ichor_on_event")
 fn on_event(from: Obj, q: Obj) {
     provide { Gtk } { Gtk.push(q, from) }
 }
 
-@c_fn("bloodroam_on_message")
+@c_fn("ichor_on_message")
 fn on_message(_manager: Obj, message: Obj, q: Obj) {
     provide { Gtk } { Gtk.push(q, Gtk.value_text(Gtk.message_value(message))) }
 }
 
 /// A page wants to go somewhere (0) or open a window (1). Both are decided later; loading what was asked for (2) is
 /// WebKit's own business.
-@c_fn("bloodroam_on_policy")
+@c_fn("ichor_on_policy")
 fn on_policy(_view: Obj, decision: Obj, kind: i32, q: Obj) -> i32 {
     if kind > 1 {
         return 0
@@ -100,7 +100,7 @@ fn on_policy(_view: Obj, decision: Obj, kind: i32, q: Obj) -> i32 {
 
 /// A page could not be loaded. WebKit's own error page would leave nothing to press. Loads that were given up for another
 /// one (302), or refused by this app (102), are no failures.
-@c_fn("bloodroam_on_failed")
+@c_fn("ichor_on_failed")
 fn on_failed(_view: Obj, _event: i32, uri: Obj, error: Obj, q: Obj) -> i32 {
     provide { Gtk } {
         if Gtk.is_error(error, Gtk.network_error(), 302) == 0 && Gtk.is_error(error, Gtk.policy_error(), 102) == 0 {
@@ -110,7 +110,7 @@ fn on_failed(_view: Obj, _event: i32, uri: Obj, error: Obj, q: Obj) -> i32 {
     1
 }
 
-@c_fn("bloodroam_on_click")
+@c_fn("ichor_on_click")
 fn on_click(note: Obj, _action: Obj, q: Obj) {
     provide { Gtk } {
         if Gtk.get_text(note, c"tag") is .Some(tag) {
@@ -120,7 +120,7 @@ fn on_click(note: Obj, _action: Obj, q: Obj) {
 }
 
 /// Wakes the loop, so it looks at work that runs beside it.
-@c_fn("bloodroam_on_tick")
+@c_fn("ichor_on_tick")
 fn on_tick(_data: Option<Obj>) -> i32 {
     1
 }

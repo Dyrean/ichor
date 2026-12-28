@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { createUndo } from "./undo.mjs";
 
 function project(t) {
-  const base = mkdtempSync(join(tmpdir(), "bloodroam-undo-test-"));
+  const base = mkdtempSync(join(tmpdir(), "ichor-undo-test-"));
   t.after(() => rmSync(base, { recursive: true }));
   const cwd = join(base, "shop");
   mkdirSync(cwd);
@@ -86,7 +86,7 @@ test("ignored and very large new files are left alone", async (t) => {
 });
 
 test("without git there is nothing to remember", async (t) => {
-  const cwd = mkdtempSync(join(tmpdir(), "bloodroam-plain-"));
+  const cwd = mkdtempSync(join(tmpdir(), "ichor-plain-"));
   t.after(() => rmSync(cwd, { recursive: true }));
   const undo = createUndo({ cwd, store: join(cwd, "store") });
   assert.equal(await undo.available(), false);

@@ -17,7 +17,7 @@
   const board = document.querySelector(".board");
   let cards = [];
   const colOf = (c) => (COLS.some(([k]) => k === c.data.column) ? c.data.column : "todo");
-  const move = async (c, column) => { await bloodroam.save({ ...c, data: { ...c.data, column } }); await load(); };
+  const move = async (c, column) => { await ichor.save({ ...c, data: { ...c.data, column } }); await load(); };
 
   for (const [key, label] of COLS) {
     const col = document.createElement("div");
@@ -38,7 +38,7 @@
       const title = input.value.trim();
       if (!title) return;
       input.value = "";
-      await bloodroam.save({ kind: "kanban", title, data: { column: key } });
+      await ichor.save({ kind: "kanban", title, data: { column: key } });
       await load();
     };
     board.append(col);
@@ -53,7 +53,7 @@
   }
 
   async function load() {
-    cards = await bloodroam.list("kanban");
+    cards = await ichor.list("kanban");
     for (const col of board.children) {
       const key = col.dataset.key;
       const mine = cards.filter((c) => colOf(c) === key);
@@ -68,12 +68,12 @@
         const at = COLS.findIndex(([k]) => k === key);
         if (at < 2) row.append(button(COLS[at + 1][1], () => move(c, COLS[at + 1][0])));
         if (at > 0) row.append(button(COLS[at - 1][1], () => move(c, COLS[at - 1][0])));
-        row.append(button("Delete", async () => { await bloodroam.remove(c.id); await load(); }));
+        row.append(button("Delete", async () => { await ichor.remove(c.id); await load(); }));
         el.append(row);
         return el;
       }));
     }
   }
-  bloodroam.onChange(load);
+  ichor.onChange(load);
   load();
 </script>

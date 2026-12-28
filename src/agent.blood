@@ -1,4 +1,4 @@
-namespace bloodroam
+namespace ichor
 
 /// Live agent processes kept at once. The least recently used idle one is stopped past this.
 priv const MAX_LIVE_PI: u64 = 8
@@ -62,7 +62,7 @@ pub struct AgentTurnRequest {
     pub name: str = ""
     /// What the agent may do without asking: `ask`, `edit` or `full`.
     pub mode: str = "edit"
-    /// Who wrote it, as their number; 0 for Bloodroam itself, such as a lead's task for a helper.
+    /// Who wrote it, as their number; 0 for Ichor itself, such as a lead's task for a helper.
     pub sender: i64 = 0
     /// The prompt goes into the run that is already going, so `run_id` only identifies the message.
     pub joins_run: bool = false
@@ -281,13 +281,13 @@ priv fn spawn_agent(config: PiConfig, req: AgentTurnRequest) -> std.sys.IoChild 
     let cmd = std.sys.command("sh")
     cmd.cwd = req.cwd.clone()
     // Not as arguments, which every user of this computer can list.
-    let env: Vec<str> = ["BLOODROAM_URL=${config.server_url}", "BLOODROAM_TOKEN=${req.actor_token}", "BLOODROAM_LOG=${stderr_path(config, req.session_id)}"]
+    let env: Vec<str> = ["ICHOR_URL=${config.server_url}", "ICHOR_TOKEN=${req.actor_token}", "ICHOR_LOG=${stderr_path(config, req.session_id)}"]
     for entry in std.sys.Env.vars_bytes() {
         let name = try std.text.from_utf8_slice(entry.key.view_of())
         let value = try std.text.from_utf8_slice(entry.value.view_of())
         if name is .Ok(n) {
             if value is .Ok(v) {
-                if !n.starts_with("BLOODROAM_") {
+                if !n.starts_with("ICHOR_") {
                     env.push("$n=$v")
                 }
             }
@@ -296,7 +296,7 @@ priv fn spawn_agent(config: PiConfig, req: AgentTurnRequest) -> std.sys.IoChild 
     cmd.env = .Some(env)
     let argv: Vec<str> = [
         "-c"
-        r#"exec "$@" 2>"$BLOODROAM_LOG""#
+        r#"exec "$@" 2>"$ICHOR_LOG""#
         "sh"
         config.node_bin.clone()
         config.engine_path.clone()
