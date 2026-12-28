@@ -784,7 +784,8 @@ function parts(id) {
     } else if (row.author_kind === "output") {
       out.push({ key, cls: "output", html: commandOutput(row.body) });
     } else if (row.author_kind === "human") {
-      out.push({ key, cls: "you", html: `${people.size > 1 || row.author === "Captain" ? `<div class="who">${row.author === "Captain" ? "From the lead" : `${esc(row.author)}${answeredBy(s.items, n)}`}</div>` : ""}${esc(splitFiles(row.body).text)}${splitFiles(row.body).files.length ? `<div class="pics">${splitFiles(row.body).files.map((f) => fileChip(f).outerHTML).join("")}</div>` : ""}${row.images ? `<div class="pics">${row.images.split(",").map((n) => `<img data-image="${esc(n)}" alt="Attached image">`).join("")}</div>` : ""}${row.run_id && !live && canWrite() ? `<button class="undo" data-undo="${row.id}">Undo</button>` : ""}` });
+      const msgActs = !live && canWrite() ? `<span class="you-acts"><button type="button" class="fork" data-fork="${row.id}" title="Fork a new session from this message">Fork</button>${row.run_id ? `<button type="button" class="undo" data-undo="${row.id}">Undo</button>` : ""}</span>` : "";
+      out.push({ key, cls: "you", html: `${people.size > 1 || row.author === "Captain" ? `<div class="who">${row.author === "Captain" ? "From the lead" : `${esc(row.author)}${answeredBy(s.items, n)}`}</div>` : ""}${esc(splitFiles(row.body).text)}${splitFiles(row.body).files.length ? `<div class="pics">${splitFiles(row.body).files.map((f) => fileChip(f).outerHTML).join("")}</div>` : ""}${row.images ? `<div class="pics">${row.images.split(",").map((n) => `<img data-image="${esc(n)}" alt="Attached image">`).join("")}</div>` : ""}${msgActs}` });
     } else if (row.author_kind === "report") {
       out.push(reportPart(key, row));
     } else if (row.author_kind === "error") out.push({ key, cls: "note err", html: esc(row.body) });
@@ -878,6 +879,14 @@ $("log").onclick = guard(async (e) => {
   if (run) { run.disabled = true; stick = true; await api(`/api/sessions/${view.id}/messages`, { method: "POST", body: { body: run.dataset.run } }); await sync(view.id); }
   const answer = e.target.closest("[data-answer]");
   if (answer) await answerPermission(answer.closest("[data-permission]"), answer.dataset.answer);
+  const fork = e.target.closest("[data-fork]");
+  if (fork) {
+    fork.disabled = true;
+    const forked = await api(`/api/sessions/${view.id}/fork`, { method: "POST", body: { message_id: Number(fork.dataset.fork) } });
+    await loadSessions();
+    location.hash = `#/s/${forked.id}`;
+    toast(`Forked into "${forked.title}".`);
+  }
   const undo = e.target.closest("[data-undo]");
   if (undo) await undoMessage(Number(undo.dataset.undo));
   if (e.target.closest("[data-redo]")) { const id = view.id; if (!session(id).pi) await loadPi(id); await pi(id, "redo", {}, 60000); await loadChanges(id); }
@@ -1134,6 +1143,18 @@ async function chooseFolder(start) {
       if (e.key === "Enter") { e.preventDefault(); load(pathInput.value.trim()); }
     };
     filterInput.oninput = () => { filter = filterInput.value; renderList(); };
+    form.onkeydown = (e) => {
+      const items = [...list.querySelectorAll(".fb-item")];
+      if ((e.key === "ArrowDown" || e.key === "ArrowUp") && items.length) {
+        e.preventDefault();
+        const at = items.indexOf(document.activeElement);
+        const next = e.key === "ArrowDown" ? (at + 1) % items.length : (at <= 0 ? items.length - 1 : at - 1);
+        items[next].focus();
+      } else if (e.key === "Backspace" && !["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName) && state.parent) {
+        e.preventDefault();
+        load(state.parent);
+      }
+    };
     form.append(title, pathBar, crumbs, filterInput, errBox, list, foot);
     load(start || "");
   });
@@ -1268,6 +1289,7 @@ const openProjectSettings = guard(async (id) => {
   const cfg = await pi(id, "get_project_settings");
   s.project = cfg;
   let checks = (cfg.checks ?? []).map((c) => ({ ...c }));
+  let shortcuts = (cfg.shortcuts ?? []).map((x) => ({ ...x }));
   const models = s.pi?.models ?? [];
 
   const answer = await dialog((form) => {
@@ -1323,7 +1345,24 @@ const openProjectSettings = guard(async (id) => {
       memArea,
     );
 
-    // 3. Models & Budget pane
+    // 3. Shortcuts pane (/commands)
+    const scWrap = el("div", { className: "proj-checks" });
+    const renderShortcuts = () => {
+      scWrap.replaceChildren(
+        ...shortcuts.map((sc, idx) => {
+          const nameIn = el("input", { value: sc.name, placeholder: "name (e.g. audit)", className: "mono", oninput: () => { shortcuts[idx].name = nameIn.value; } });
+          const promptIn = el("input", { value: sc.prompt, placeholder: "Prompt text expanded when you run /name…", oninput: () => { shortcuts[idx].prompt = promptIn.value; } });
+          const rm = el("button", { type: "button", className: "quiet", textContent: "×", title: "Remove shortcut", onclick: () => { shortcuts.splice(idx, 1); renderShortcuts(); } });
+          return el("div", { className: "proj-check-row" }, nameIn, promptIn, rm);
+        }),
+        ...(shortcuts.length ? [] : [el("p", { className: "proj-empty", textContent: "No project shortcuts yet. Add reusable /commands (like /audit or /release) that show up in the slash menu." })]),
+      );
+    };
+    renderShortcuts();
+    const addSc = el("button", { type: "button", textContent: "+ Add shortcut", onclick: () => { shortcuts.push({ name: "", prompt: "" }); renderShortcuts(); } });
+    const paneShortcuts = el("div", { className: "dlg-pane", hidden: true }, scWrap, el("div", { className: "proj-inline" }, addSc));
+
+    // 4. Models & Budget pane
     const modelSelect = (current) => {
       const sel = el("select");
       sel.append(el("option", { value: "", textContent: "Same as session" }));
@@ -1345,7 +1384,7 @@ const openProjectSettings = guard(async (id) => {
       ),
     );
 
-    const panes = [["Checks", paneChecks], ["Memory", paneMemory], ["Models & budget", paneModels]];
+    const panes = [["Checks", paneChecks], ["Memory", paneMemory], ["Shortcuts", paneShortcuts], ["Models & budget", paneModels]];
     const tabs = el("div", { className: "dlg-tabs", role: "tablist" });
     const pickTab = (idx) => {
       panes.forEach(([, p], i) => { p.hidden = i !== idx; });
@@ -1357,10 +1396,11 @@ const openProjectSettings = guard(async (id) => {
       tabs.append(b);
     });
 
-    form.append(head, tabs, paneChecks, paneMemory, paneModels, row(cancel(), el("button", { value: "save", className: "primary", textContent: "Save" })));
+    form.append(head, tabs, paneChecks, paneMemory, paneShortcuts, paneModels, row(cancel(), el("button", { value: "save", className: "primary", textContent: "Save" })));
     form._getValues = () => ({
       checks: checks.filter((c) => c.command.trim()).map((c) => ({ name: c.name.trim() || c.command.trim(), command: c.command.trim() })),
       memory: memArea.value,
+      shortcuts: shortcuts.filter((x) => x.name.trim() && x.prompt.trim()).map((x) => ({ name: x.name.trim().replace(/^\/+/, ""), prompt: x.prompt.trim() })),
       scoutModel: scoutSel.value,
       reviewModel: reviewSel.value,
       budgetUsd: Number(budgetIn.value) || 0,
@@ -1551,7 +1591,10 @@ const suggest = guard(async () => {
   let items = [];
   if (slash) {
     const q = slash[1].toLowerCase();
-    items = (session(id).pi?.commands ?? []).filter((c) => c.name.toLowerCase().includes(q)).slice(0, 30)
+    const sc = (session(id).project?.shortcuts ?? []).map((s) => ({ name: s.name, description: s.prompt.slice(0, 90) }));
+    const seen = new Set(sc.map((s) => s.name.toLowerCase()));
+    const all = [...sc, ...(session(id).pi?.commands ?? []).filter((c) => !seen.has(c.name.toLowerCase()))];
+    items = all.filter((c) => c.name.toLowerCase().includes(q)).slice(0, 30)
       .map((c) => ({ label: `/${c.name}`, hint: c.description ?? "", from: 0, text: `/${c.name} ` }));
   } else if (at) {
     const q = at[1].toLowerCase();
@@ -2158,7 +2201,15 @@ $("hits").onclick = () => $("palette").close();
 $("palette").onclick = (e) => { if (e.target === $("palette")) $("palette").close(); };
 function openSearch() { if ($("palette").open || $("dialog").open) return; $("query").value = ""; $("palette").showModal(); lookUp(); }
 $("find").onclick = openSearch;
-addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") { e.preventDefault(); openSearch(); } });
+addEventListener("keydown", (e) => {
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") { e.preventDefault(); openSearch(); return; }
+  if ($("palette").open || $("dialog").open) return;
+  if (mod && !e.shiftKey && !e.altKey && e.key === "\\") { e.preventDefault(); $("dock-panel").click(); return; }
+  if ((e.altKey && !mod && e.key.toLowerCase() === "n") || (mod && e.shiftKey && e.key.toLowerCase() === "n")) { e.preventDefault(); location.hash = "#/"; input.focus(); return; }
+  if (mod && e.shiftKey && e.key.toLowerCase() === "a" && view.kind === "chat") { e.preventDefault(); showPanel(panel === "artifacts" ? null : "artifacts"); return; }
+  if (mod && e.shiftKey && e.key.toLowerCase() === "g" && view.kind === "chat" && !$("changes-toggle").hidden) { e.preventDefault(); showPanel(panel === "changes" ? null : "changes"); }
+});
 
 $("settings").onclick = guard(async () => {
   const themes = [null, ...(await api("/api/themes"))];

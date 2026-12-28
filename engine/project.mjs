@@ -16,6 +16,7 @@ const CHECK_TIMEOUT_MS = 90_000;
 export const EMPTY_PROJECT = {
   checks: [],
   memory: "",
+  shortcuts: [],
   scoutModel: "",
   reviewModel: "",
   budgetUsd: 0,
@@ -32,11 +33,21 @@ function sanitize(raw = {}) {
       }))
     : [];
   const memory = typeof raw.memory === "string" ? raw.memory.slice(0, MAX_MEMORY) : "";
+  const shortcuts = Array.isArray(raw.shortcuts)
+    ? raw.shortcuts
+      .filter((s) => s && typeof s.name === "string" && typeof s.prompt === "string" && s.name.trim() && s.prompt.trim())
+      .slice(0, 24)
+      .map((s) => ({
+        name: s.name.trim().replace(/^\/+/, "").replace(/\s+/g, "-").slice(0, 40),
+        prompt: s.prompt.trim().slice(0, 4000),
+      }))
+      .filter((s) => s.name)
+    : [];
   const scoutModel = typeof raw.scoutModel === "string" ? raw.scoutModel.trim().slice(0, 120) : "";
   const reviewModel = typeof raw.reviewModel === "string" ? raw.reviewModel.trim().slice(0, 120) : "";
   const budget = Number(raw.budgetUsd);
   const budgetUsd = Number.isFinite(budget) && budget > 0 ? Math.round(budget * 100) / 100 : 0;
-  return { checks, memory, scoutModel, reviewModel, budgetUsd };
+  return { checks, memory, shortcuts, scoutModel, reviewModel, budgetUsd };
 }
 
 /** Reads and writes per-project settings for `cwd` inside `rootDir` (typically `.bloodroam`). */

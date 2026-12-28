@@ -101,9 +101,10 @@ body.sizing{cursor:col-resize;user-select:none}
 .lines>span{display:block;counter-increment:n;min-height:1.55em}
 .lines>span::before{content:counter(n);display:inline-block;width:3.2em;margin-right:1.4em;text-align:right;color:var(--muted);opacity:.7;user-select:none}
 .you{position:relative}
-.you .undo{position:absolute;top:6px;right:6px;font-size:13px;opacity:0;background:var(--raise);padding:2px 9px}
-.you:hover .undo,.you .undo:focus-visible{opacity:1}
-@media (hover:none){.you .undo{opacity:1;position:static;margin-top:6px;display:block}}
+.you-acts{position:absolute;top:6px;right:6px;display:flex;gap:4px;opacity:0;transition:opacity .12s}
+.you-acts button{font-size:12.5px;background:var(--raise);padding:2px 8px}
+.you:hover .you-acts,.you:focus-within .you-acts{opacity:1}
+@media (hover:none){.you-acts{opacity:1;position:static;margin-top:6px}}
 .permission{border:1px solid var(--accent);border-radius:10px;padding:13px 15px;margin:14px 0}
 .permission h3{display:flex;align-items:center;gap:10px;margin:0 0 8px;font-size:15px;font-weight:600}
 .permission h3 .face{width:26px;height:26px;border-radius:6px}

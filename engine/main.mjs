@@ -5,7 +5,7 @@
 // `--import` names a session file of Pi's terminal app to copy in before the first message; the file is only read.
 // Everything is committed to DIR/ID.sqlite before it is reported. `--after` is the newest transcript entry the server
 // already saved, so entries committed while it was down are reported again and nothing is lost between the two.
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
@@ -333,6 +333,39 @@ async function importPiSession() {
   }, context);
   imported = true;
 }
+// Seed a forked session with the copied conversation history up to the fork point.
+const seedFile = join(args.dir, `${args.session}.seed.json`);
+if (isNew && existsSync(seedFile)) {
+  try {
+    const rawLines = JSON.parse(readFileSync(seedFile, "utf8"));
+    const parts = [];
+    for (const line of Array.isArray(rawLines) ? rawLines : []) {
+      if (line.startsWith("pi_record: ")) {
+        try {
+          const rec = JSON.parse(line.slice(11));
+          const msg = rec?.message;
+          if (msg?.role === "assistant" && Array.isArray(msg.content)) {
+            const t = msg.content.filter((c) => c.type === "text").map((c) => c.text).join("\n").trim();
+            if (t) parts.push(`assistant: ${t}`);
+          }
+        } catch {}
+      } else if (line.trim()) {
+        parts.push(line);
+      }
+    }
+    const said = parts.join("\n\n").slice(-60_000);
+    if (said) {
+      await root.submit({
+        type: "write",
+        entry: { kind: "bloodroam.forked", model: [{ role: "user", content: `Forked conversation history up to this point:\n\n${said}`, timestamp: Date.now() }] },
+      }, context);
+    }
+  } catch (err) {
+    console.error(`could not seed forked session: ${err.message}`);
+  } finally {
+    try { unlinkSync(seedFile); } catch {}
+  }
+}
 // A session from before Durable: give the model what was said, since only its text carries over.
 if (isNew && args.legacy && existsSync(args.legacy)) {
   const old = readdirSync(args.legacy).find((f) => f.endsWith(`_${args.session}.jsonl`));
@@ -434,6 +467,15 @@ async function prompt({ message, images = [], prefix = "", model: choice, thinki
     if (chosen && (chosen.provider !== before?.provider || chosen.id !== before?.id)) await setModel(chosen);
     if (thinking && getSupportedThinkingLevels(model()).includes(thinking)) await setThinking(thinking);
   }
+  // Expand project prompt shortcuts (e.g. `/audit extra context`) before Pi's slash-command check.
+  const shortcutMatch = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(message.trim());
+  if (shortcutMatch) {
+    const sc = (project.get().shortcuts ?? []).find((s) => s.name.toLowerCase() === shortcutMatch[1].toLowerCase());
+    if (sc) {
+      const extra = shortcutMatch[2]?.trim();
+      message = extra ? `${sc.prompt}\n\n${extra}` : sc.prompt;
+    }
+  }
   if (host.isCommand(message)) {
     // A command may have done half its work, so it is not run a second time.
     if (resumed) return live.run ? { disposition: "started" } : { disposition: "finished", error: "Ichor restarted while this command was running." };
@@ -463,9 +505,10 @@ const commands = {
   compact: ({ customInstructions }) => compact(customInstructions),
   get_state: () => ({ model: model(), thinkingLevel: agent.thinkingLevel, questions: [...questions.values()].map((q) => q.request), permissions: permissions.requests(), canRedo: lastUndo?.type === "undone", review: lastReview, reviewing: scouting.reviewing(), project: project.get(), plan: planner.state(), checks: lastChecks, artifacts: artifacts.list() }),
   get_project_settings: () => ({ ...project.get(), suggestedChecks: detectSuggestedChecks(args.cwd) }),
-  set_project_settings: ({ checks, memory, scoutModel, reviewModel, budgetUsd }) => project.save({
+  set_project_settings: ({ checks, memory, shortcuts, scoutModel, reviewModel, budgetUsd }) => project.save({
     ...(checks !== undefined && { checks }),
     ...(memory !== undefined && { memory }),
+    ...(shortcuts !== undefined && { shortcuts }),
     ...(scoutModel !== undefined && { scoutModel }),
     ...(reviewModel !== undefined && { reviewModel }),
     ...(budgetUsd !== undefined && { budgetUsd }),
@@ -535,7 +578,12 @@ const commands = {
     return { message: text };
   },
   get_available_models: () => ({ models: available().map((m) => ({ provider: m.provider, id: m.id, name: m.name, levels: getSupportedThinkingLevels(m) })) }),
-  get_commands: () => ({ commands: host.commands() }),
+  get_commands: () => ({
+    commands: [
+      ...(project.get().shortcuts ?? []).map((s) => ({ name: s.name, description: s.prompt.slice(0, 90), shortcut: true })),
+      ...host.commands(),
+    ],
+  }),
   async set_model({ provider, modelId }) {
     const found = available().find((m) => m.provider === provider && m.id === modelId);
     if (!found) throw new Error(`Model not available: ${provider}/${modelId}`);

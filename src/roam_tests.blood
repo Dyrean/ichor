@@ -460,7 +460,22 @@ test "RoamExchange routes compile with SSE and RPC endpoints" {
         let b = http.RouterBuilder.new()
         http.Exchange.routes(mut b)?
         let router = b.compile()?
-        assert router.len() == 57
+        assert router.len() == 58
+    }
+}
+
+test "forking a session copies messages up to the chosen point" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, http.SseHub.None } {
+        init_schema()?
+        let owner = ensure_owner()?
+        let s = create_session(owner, "Original", "")?
+        let m1 = post_message(owner, s.id, "first")?
+        let _ = post_message(owner, s.id, "second")?
+        let forked = fork_session(owner, s.id, m1[0].id)?
+        assert forked.id != s.id
+        assert forked.title == "Fork: Original"
+        let copied = list_messages(forked.id, 0)?
+        assert copied.len() == 1 && copied[0].body == "first"
     }
 }
 

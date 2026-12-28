@@ -447,6 +447,42 @@ pub fn set_archived(actor: Participant, session_id: str, on: bool) needs { sql.D
     }
 }
 
+/// Forks an existing session up to `up_to_message_id` (0 = all messages), copying visible messages
+/// and writing a seed transcript for the forked session's Pi Durable engine.
+pub fn fork_session(actor: Participant, source_id: str, up_to: i64) -> Session needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { RoamError } {
+    let source = get_session(actor, source_id)?
+    let base_title = if source.title.is_empty() { "Session" } else { source.title.clone() }
+    let title = if base_title.starts_with("Fork: ") { base_title.clone() } else { "Fork: $base_title" }
+    let forked = create_session(actor, title, source.cwd.clone())?
+    if !source.mode.is_empty() && source.mode != "edit" {
+        let _ = sql.exec("INSERT OR REPLACE INTO session_modes(session_id, mode) VALUES(?, ?)", [sql.text(forked.id), sql.text(source.mode)]) catch { err => fail map_sql_err(err) }
+    }
+    let msgs = list_messages(source_id, 0)?
+    let seed_lines: Vec<str> = []
+    for m in msgs {
+        if up_to > 0 && m.id > up_to {
+            break
+        }
+        let _ = sql.exec(
+            "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, ?, ?, ?, ?)",
+            [sql.text(forked.id), sql.text(m.author), sql.text(m.author_kind), sql.text(m.body), sql.text(m.created_at)],
+        ) catch { err => fail map_sql_err(err) }
+        if m.author_kind == "human" {
+            seed_lines.push("user: ${m.body}")
+        } else if m.author_kind == "agent" {
+            seed_lines.push("assistant: ${m.body}")
+        } else if m.author_kind == "pi" {
+            seed_lines.push("pi_record: ${m.body}")
+        }
+    }
+    if !seed_lines.is_empty() {
+        let durable_dir = ".bloodroam/durable"
+        let _ = std.sys.Fs.make_dir_all(durable_dir) catch { std.sys.IoError { .. } => {} }
+        let _ = std.sys.write_text("$durable_dir/${forked.id}.seed.json", std.json.encode(seed_lines)) catch { std.sys.IoError { .. } => {} }
+    }
+    forked
+}
+
 /// The newest Pi Durable entry of a session that is saved here.
 pub fn last_entry(session_id: str) -> i64 needs { sql.Db } fails { RoamError } {
     let row = sql.query_one<CountRow>(

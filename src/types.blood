@@ -266,3 +266,8 @@ pub struct HealthResponse {
     pub version: str
     pub engine: str
 }
+
+@derive(std.Json)
+pub struct ForkSessionBody {
+    pub message_id: i64 = 0
+}
