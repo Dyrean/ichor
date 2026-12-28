@@ -131,6 +131,8 @@ pub struct Message {
     pub created_at: str
     /// The run a person's message started, which is what undoing it refers to. Empty for other messages.
     pub run_id: str
+    /// Names of the pictures sent with it, separated by commas.
+    pub images: str
 }
 
 /// A shared Chord-style typed JSON object (Kanban card, note, tracker item, etc.).
@@ -219,6 +221,10 @@ pub struct PostMessageBody {
     pub model: str = ""
     /// Thinking level to switch to first; empty keeps it.
     pub thinking: str = ""
+    /// Names of pictures uploaded for this session.
+    pub images: Vec<str> = []
+    /// Wait until the session's current work is done instead of joining it.
+    pub queue: bool = false
 }
 
 @derive(std.Json, Eq, Show)

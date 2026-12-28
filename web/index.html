@@ -13,13 +13,14 @@
 <nav id="side" aria-label="Workspace">
   <a class="brand" href="#/"><svg viewBox="0 0 8 8" aria-hidden="true"><path d="M3 0h2v2h1v1h1v3H6v1H5v1H3V7H2V6H1V3h1V2h1z"/></svg>Bloodroam</a>
   <a class="new" href="#/">New session</a>
+  <button id="find" class="quiet">Search <kbd>Ctrl K</kbd></button>
   <div class="side-scroll">
     <div id="working"></div>
     <div id="apps"></div>
     <div id="sessions"></div>
   </div>
   <div class="grip" data-size="side" role="separator" aria-orientation="vertical" aria-label="Resize sessions" tabindex="0"></div>
-  <div class="side-foot"><span id="me"></span><button id="share" class="quiet" hidden>Share</button></div>
+  <div class="side-foot"><span id="me"></span><span><button id="settings" class="quiet">Settings</button><button id="share" class="quiet" hidden>Share</button></span></div>
 </nav>
 <div id="scrim"></div>
 
@@ -48,8 +49,10 @@
     <div id="scroll"><div id="log" aria-live="polite"></div></div>
     <button id="jump" hidden>Jump to latest</button>
     <div id="chat-slot">
+      <div id="queue" hidden></div>
       <form id="composer">
         <div id="menu-pop" role="listbox" hidden></div>
+        <div id="attached" hidden></div>
         <textarea id="input" rows="1" aria-label="Message Pi"></textarea>
         <div class="bar">
           <select id="folder-pick" aria-label="Project folder" hidden></select>
@@ -63,6 +66,9 @@
           <button type="button" id="captain" class="quiet" aria-pressed="false" title="Let this session split work between up to 4 helpers" hidden>Captain</button>
           <button type="button" id="usage" class="quiet" title="Summarise older messages to free up context" hidden></button>
           <span class="grow"></span>
+          <button type="button" id="attach" class="quiet" aria-label="Attach images" title="Attach images"><svg viewBox="0 0 16 16"><path d="M2 3h12v10H2zM2 11l4-4 3 3 2-2 3 3"/></svg></button>
+          <input type="file" id="pick-images" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+          <button type="button" id="later" title="Send after the current work (Alt+Enter)" hidden>Queue</button>
           <button type="button" id="stop" hidden>Stop</button>
           <button type="submit" id="send">Send</button>
         </div>
@@ -77,7 +83,8 @@
 <aside id="files" aria-label="Changes and files" hidden>
   <div class="grip" data-size="files" role="separator" aria-orientation="vertical" aria-label="Resize files" tabindex="0"></div>
   <div id="changes" hidden>
-    <div class="files-head"><span id="branch"></span><button id="changes-close" class="quiet">Close</button></div>
+    <div class="files-head"><span id="branch"></span><button id="review" class="quiet">Review</button><button id="changes-close" class="quiet">Close</button></div>
+    <div id="verdict" hidden></div>
     <div id="change-list"></div>
     <div id="notes" hidden><button type="button" id="notes-go"></button></div>
     <div id="bring" hidden><button type="button" id="bring-go" class="primary"></button></div>
@@ -94,6 +101,7 @@
 </aside>
 
 <dialog id="dialog"></dialog>
+<dialog id="palette" aria-label="Search"><input id="query" placeholder="Search sessions and what was said" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="true" aria-controls="hits"><div id="hits" role="listbox"></div></dialog>
 <div id="toasts" role="status"></div>
 <script src="/app.js" type="module"></script>
 </body>

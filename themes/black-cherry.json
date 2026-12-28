@@ -1,0 +1,18 @@
+{
+  "name": "Black Cherry",
+  "scheme": "dark",
+  "colors": {
+    "bg": "#170f13",
+    "panel": "#21161b",
+    "raised": "#1d1317",
+    "text": "#f1e6ea",
+    "muted": "#a78f98",
+    "line": "#37262d",
+    "accent": "#e0476a",
+    "onAccent": "#1a060c",
+    "added": "#15291a",
+    "addedText": "#8fd6a0",
+    "removed": "#341a1d",
+    "removedText": "#f0a3a3"
+  }
+}

@@ -1,0 +1,133 @@
+namespace bloodroam
+
+// Finding sessions by what was said in them, Pi's own sessions included.
+
+/// One session that matches a search, with the words around the match.
+@derive(std.Json, Eq, Show)
+pub struct SearchHit {
+    pub session_id: str
+    pub text: str
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct SearchRow {
+    session_id: str
+    author_kind: str
+    body: str
+}
+
+priv const MAX_HITS: u64 = 30
+
+/// ASCII capitals as small letters, byte for byte, so positions stay the same.
+priv fn small(text: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(text) {
+        out.push(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    let same = std.text.from_utf8_slice(out) catch { std.Malformed { .. } => return text.clone() }
+    same.clone()
+}
+
+/// The nearest place at or before `at` where a character starts.
+priv fn character_start(text: str, at: u64) -> u64 {
+    let bytes = std.bytes.of_str(text)
+    let i = if at < bytes.len() { at } else { bytes.len() }
+    while i > 0 && i < bytes.len() && bytes[i] >= 128u8 && bytes[i] < 192u8 {
+        i -= 1
+    }
+    i
+}
+
+/// The words around the first match of `needle`, which must be in small letters.
+pub fn snippet(text: str, needle: str) -> Option<str> {
+    let at = small(text).find(needle) catch { std.NotFound { .. } => return .None }
+    let from = character_start(text, if at > 50 { at - 50 } else { 0 })
+    let to = character_start(text, at + needle.len() + 110)
+    let middle = text[from..to].clone().replace("\n", " ")
+    .Some("${if from > 0 { "…" } else { "" }}${middle.trim()}${if to < text.len() { "…" } else { "" }}")
+}
+
+/// `text` as a pattern that finds it anywhere, with nothing in it special.
+priv fn like(text: str) -> str {
+    let plain = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    "%$plain%"
+}
+
+/// Sessions the actor can see in which `query` was said, newest first.
+pub fn search(actor: Participant, query: str) -> Vec<SearchHit> needs { sql.Db } fails { RoamError } {
+    let needle = small(query.trim())
+    if needle.len() < 2 {
+        return []
+    }
+    // Pi's messages are stored as JSON, where some characters are written differently.
+    let quoted = std.json.encode(needle.clone())
+    let in_json = quoted[1..(quoted.len() - 1)]
+    let rows = sql.query_as<SearchRow>(
+        """
+        SELECT m.session_id, m.author_kind, m.body FROM messages m JOIN sessions s ON s.id = m.session_id
+        WHERE s.workspace_id = ? AND ((m.author_kind IN ('human', 'agent') AND m.body LIKE ? ESCAPE '\\') OR (m.author_kind = 'pi' AND m.body LIKE ? ESCAPE '\\'))
+              AND NOT EXISTS (SELECT 1 FROM undone_messages u WHERE u.message_id = m.id)
+        ORDER BY m.id DESC LIMIT 400
+        """,
+        [sql.text(actor.workspace_id), sql.text(like(needle)), sql.text(like(in_json))],
+    ) catch { err => fail map_sql_err(err) }
+    if participant_role(actor).can_admin() {
+        let from_pi = sql.query_as<SearchRow>(
+            """
+            SELECT i.id AS session_id, 'text' AS author_kind, t.text AS body FROM pi_text t JOIN pi_index i ON i.path = t.path
+            WHERE i.id <> '' AND t.text LIKE ? ESCAPE '\\' AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = i.id)
+            ORDER BY i.active_at DESC LIMIT 60
+            """,
+            [sql.text(like(needle))],
+        ) catch { err => fail map_sql_err(err) }
+        for row in from_pi {
+            rows.push(row.clone())
+        }
+    }
+    let out: Vec<SearchHit> = []
+    let seen: Vec<str> = []
+    for row in rows {
+        if out.len() >= MAX_HITS {
+            break
+        }
+        if seen.contains(row.session_id) {
+            continue
+        }
+        let text = if row.author_kind == "pi" { said_by_pi(row.body) } else { row.body.clone() }
+        if snippet(text, needle) is .Some(around) {
+            seen.push(row.session_id.clone())
+            out.push(SearchHit { session_id: row.session_id.clone(), text: around })
+        }
+    }
+    out
+}
+
+/// What Pi said in a stored `message_end` record, without its tool calls.
+priv fn said_by_pi(record: str) -> str {
+    let msg = std.json.Cursor.new(std.bytes.of_str(record)).opt_field("message") catch { std.json.Bad { .. } => return "" }
+    match msg {
+        .Some(m) => if json_str(m, "role") == "assistant" { message_text(m) } else { "" }
+        .None => ""
+    }
+}
+
+/// Everything people and Pi said in one of Pi's session files.
+pub fn said_in_file(text: str) -> str {
+    let parts: Vec<str> = []
+    for line in std.text.split_views(text, "\n") {
+        if !line.starts_with("{\"type\":\"message\"") {
+            continue
+        }
+        let msg = std.json.Cursor.new(std.bytes.of_str(line)).opt_field("message") catch { std.json.Bad { .. } => .None }
+        if msg is .Some(m) {
+            let role = json_str(m, "role")
+            if role == "user" || role == "assistant" {
+                let said = message_text(m)
+                if !said.is_empty() {
+                    parts.push(if role == "user" { typed_text(said) } else { said })
+                }
+            }
+        }
+    }
+    std.text.join(parts, "\n")
+}

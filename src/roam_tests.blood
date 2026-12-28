@@ -198,13 +198,13 @@ test "a Captain's helper reports once, and is deleted with it" {
         assert list_runs(owner.workspace_id)?.len() == 1
         assert get_session(owner, "sess_welcome_h1")?.captain_id == "sess_welcome"
         assert crew_role(get_session(owner, "sess_welcome")?) == "captain"
-        assert deliver_reports()?.is_empty()
+        assert deliver_reports()?.news.is_empty()
 
         let run = list_runs(owner.workspace_id)?[0].clone()
         record_pi_message("sess_welcome_h1", 5, "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Login fixed.\"}]}}")?
         finalize_durable_run(FinalizeRunSpec { workspace_id: owner.workspace_id.clone(), session_id: "sess_welcome_h1", run_id: run.id.clone() })?
-        assert deliver_reports()?.len() == 1
-        assert deliver_reports()?.is_empty()
+        assert deliver_reports()?.news.len() == 1
+        assert deliver_reports()?.news.is_empty()
         let told = list_messages("sess_welcome")?
         assert told[told.len() - 1].author_kind == "report"
         assert told[told.len() - 1].body.contains("Login fixed.")
@@ -277,6 +277,85 @@ test "a permission mode reaches helpers, and unknown ones are refused" {
         set_mode(owner, "sess_welcome", "full")?
         assert get_session(owner, "sess_welcome_h1")?.mode == "full"
         let refused = match try set_mode(owner, "sess_welcome", "yolo") {
+            .Err(RoamError.BadRequest { .. }) => true
+            _ => false
+        }
+        assert refused
+    }
+}
+
+test "search finds what was said, by anyone, in any case" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
+        init_schema()?
+        let owner = bootstrap_default("owner-tok")?
+        let guest = create_invite(owner, "Alice", "editor")?
+        let _ = post_message(owner, "sess_welcome", "The Checkout is 100% broken")?
+        record_pi_message("sess_welcome", 5, "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"It said \\\"née\\\" twice\"}]}}")?
+        std.sys.Fs.make_dir_all("/pi/--proj--")?
+        std.sys.write_text("/pi/--proj--/x_abc.jsonl", pi_file())?
+        refresh_pi_index("/pi")?
+
+        assert search(owner, "CHECKOUT")?[0].text == "The Checkout is 100% broken"
+        assert search(owner, "100%")?.len() == 1
+        assert search(owner, "1_0")?.is_empty()
+        assert search(owner, "\"née\"")?.len() == 1
+        assert search(owner, "message_end")?.is_empty()
+        assert search(owner, "fix login")?[0].session_id == "pi_abc"
+        assert search(guest, "fix login")?.is_empty()
+        assert search(owner, "x")?.is_empty()
+    }
+}
+
+test "a snippet never cuts a character in half" {
+    let long = std.text.repeat("é", 60)
+    let .Some(around) = snippet("$long needle $long", "needle") else {
+        assert false
+        return
+    }
+    assert around.contains("needle")
+    assert around.starts_with("…")
+}
+
+test "queued messages wait for good work, in order" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_schema()?
+        let owner = bootstrap_default("owner-tok")?
+        provide { FakePiRpc(["sess_welcome"]) } {
+            queue_message(owner, "sess_welcome", "one", [])?
+            queue_message(owner, "sess_welcome", "two", [])?
+            assert start_queued()?.is_empty()
+            assert list_queue(owner, "sess_welcome")?.len() == 2
+        }
+        provide { FakePiRpc([]) } {
+            assert start_queued()?.len() == 1
+            assert list_messages("sess_welcome")?[0].body == "one"
+            let run = list_runs(owner.workspace_id)?[0].clone()
+            finalize_durable_run(FinalizeRunSpec { workspace_id: owner.workspace_id.clone(), session_id: "sess_welcome", run_id: run.id.clone(), status: "aborted" })?
+            assert start_queued()?.is_empty()
+            let left = list_queue(owner, "sess_welcome")?
+            assert left.len() == 1
+            let _ = send_queued(owner, left[0].id)?
+            assert list_queue(owner, "sess_welcome")?.is_empty()
+            assert list_messages("sess_welcome")?.len() == 2
+        }
+    }
+}
+
+test "only real images are stored, and only their names are read back" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let png: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0, 0]
+        let name = save_image("s1", png)?
+        assert name.ends_with(".png")
+        assert image_path("s1", name)?.ends_with(name)
+        let bad: Vec<str> = ["../../x.png", "a.png", "${std.text.repeat("a", 32)}.svg", name.replace(".png", ".jpg")]
+        for b in bad {
+            let refused = match try image_path("s1", b) {
+                .Ok(_) => false
+                .Err(_) => true
+            }
+            assert refused
+        }
+        let refused = match try save_image("s1", std.bytes.of_str("<svg onload=alert(1)>")) {
             .Err(RoamError.BadRequest { .. }) => true
             _ => false
         }
@@ -378,6 +457,6 @@ test "RoamExchange routes compile with SSE and RPC endpoints" {
         let b = http.RouterBuilder.new()
         http.Exchange.routes(mut b)?
         let router = b.compile()?
-        assert router.len() == 32
+        assert router.len() == 39
     }
 }

@@ -32,6 +32,13 @@ priv const ROUTE_HELPERS_LIST: u32 = 29
 priv const ROUTE_HELPERS_START: u32 = 30
 priv const ROUTE_HELPER_MESSAGE: u32 = 31
 priv const ROUTE_MODE: u32 = 32
+priv const ROUTE_IMAGE_SAVE: u32 = 33
+priv const ROUTE_IMAGE: u32 = 34
+priv const ROUTE_QUEUE: u32 = 35
+priv const ROUTE_QUEUE_SEND: u32 = 36
+priv const ROUTE_QUEUE_DROP: u32 = 37
+priv const ROUTE_SEARCH: u32 = 38
+priv const ROUTE_THEMES: u32 = 39
 
 priv fn query_param(req: http.Request, key: str) -> Option<str> {
     let raw = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => return .None }
@@ -98,6 +105,7 @@ priv fn is_allowed_command(raw: str) -> bool {
         "undo_preview"
         "undo"
         "redo"
+        "review"
     ]
     allowed.contains(parse_pi_event(raw).event_type)
 }
@@ -135,7 +143,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     if rid == ROUTE_HEALTH {
         return .Reply(http.Response.json(200, HealthResponse {
             status: "ok"
-            version: "0.7.0"
+            version: "0.8.0"
             engine: "blood-0.0.25+pi-durable-1.12.0"
         }))
     }
@@ -198,15 +206,18 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         let body = decode_json_body<PostMessageBody>(req)?
         require_write(actor)?
         adopt_pi_session(actor, get_session(actor, session_id)?)?
-        let _ = post_message(actor, session_id, body.body)?
-        publish_sync(actor.workspace_id, "message.created")
+        if body.queue && PiRpc.busy_sessions().contains(session_id) {
+            queue_message(actor, session_id, body.body, body.images)?
+            publish_sync(actor.workspace_id, "queue.changed")
+            return .Reply(http.Response.json(202, "queued"))
+        }
         if body.run_agent && !is_local_slash_command(body.body) {
-            let run = start_durable_turn(actor, session_id, body.body, ModelChoice { model: body.model.clone(), thinking: body.thinking.clone() })?
-            if run is .Some(started) {
-                link_run(started)?
-            }
+            let run = send_message(actor, session_id, body.body, ModelChoice { model: body.model.clone(), thinking: body.thinking.clone() }, body.images)?
+            publish_sync(actor.workspace_id, "message.created")
             return .Reply(http.Response.json(202, run))
         }
+        let _ = post_message(actor, session_id, body.body)?
+        publish_sync(actor.workspace_id, "message.created")
         let msgs = list_messages(session_id)?
         return .Reply(http.Response.json(201, msgs))
     }
@@ -222,6 +233,36 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         let _ = get_session(actor, session_id)?
         stop_session(session_id)?
         return .Reply(http.Response.json(202, "ok"))
+    }
+    if rid == ROUTE_IMAGE_SAVE {
+        require_write(actor)?
+        let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
+        adopt_pi_session(actor, get_session(actor, session_id)?)?
+        return .Reply(http.Response.json(201, save_image(session_id, req.body_bytes())?))
+    }
+    if rid == ROUTE_IMAGE {
+        let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
+        let name = req.param(1) ?? fail .BadRequest { message: "missing image name" }
+        let _ = get_session(actor, session_id)?
+        let path = image_path(session_id, name)?
+        let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail .NotFound { message: "image not found" } }
+        return .Reply(http.Response.bytes(200, move bytes).with_content_type(image_type(name)).with_header("X-Content-Type-Options", "nosniff"))
+    }
+    if rid == ROUTE_QUEUE {
+        let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
+        return .Reply(http.Response.json(200, list_queue(actor, session_id)?))
+    }
+    if rid == ROUTE_QUEUE_SEND || rid == ROUTE_QUEUE_DROP {
+        let id = std.num.parse_i64(req.param(0) ?? "") catch { std.Malformed { .. } | std.Overflow { .. } => fail .BadRequest { message: "not a queued message" } }
+        let _ = if rid == ROUTE_QUEUE_SEND { send_queued(actor, id)? } else { drop_queued(actor, id)? }
+        publish_sync(actor.workspace_id, "message.created")
+        return .Reply(http.Response.json(200, "ok"))
+    }
+    if rid == ROUTE_SEARCH {
+        return .Reply(http.Response.json(200, search(actor, query_param(req, "q") ?? "")?))
+    }
+    if rid == ROUTE_THEMES {
+        return .Reply(http.Response.text(200, list_themes()).with_content_type("application/json"))
     }
     if rid == ROUTE_MODE {
         let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
@@ -332,6 +373,13 @@ pub layer RoamExchange: http.Exchange needs { sql.Db, std.sys.Fs, std.sys.Clock,
         b.add(.Get, "/vendor/highlighter.js", ROUTE_HIGHLIGHTER_JS)?
         b.add(.Post, "/api/sessions/{id}/captain", ROUTE_CAPTAIN)?
         b.add(.Post, "/api/sessions/{id}/mode", ROUTE_MODE)?
+        b.add(.Post, "/api/sessions/{id}/images", ROUTE_IMAGE_SAVE)?
+        b.add(.Get, "/api/sessions/{id}/images/{name}", ROUTE_IMAGE)?
+        b.add(.Get, "/api/sessions/{id}/queue", ROUTE_QUEUE)?
+        b.add(.Post, "/api/queue/{id}/send", ROUTE_QUEUE_SEND)?
+        b.add(.Delete, "/api/queue/{id}", ROUTE_QUEUE_DROP)?
+        b.add(.Get, "/api/search", ROUTE_SEARCH)?
+        b.add(.Get, "/api/themes", ROUTE_THEMES)?
         b.add(.Get, "/api/sessions/{id}/helpers", ROUTE_HELPERS_LIST)?
         b.add(.Post, "/api/sessions/{id}/helpers", ROUTE_HELPERS_START)?
         b.add(.Post, "/api/helpers/{id}/messages", ROUTE_HELPER_MESSAGE)?
@@ -371,25 +419,62 @@ pub layer RoamExchange: http.Exchange needs { sql.Db, std.sys.Fs, std.sys.Clock,
     }
 }
 
-/// Passes finished helpers' reports on to their Captains and tells browsers about it.
-pub fn send_reports() needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, http.SseHub, PiRpc } {
-    let news = deliver_reports() catch {
+/// How long reports of helpers wait for each other.
+priv const GATHER_NS: i64 = 4000000000
+
+/// Does what finished work makes due: passes helpers' reports on to their Captains and starts queued
+/// messages. Returns whether something still waits and needs another look soon.
+pub fn follow_up() -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, http.SseHub, PiRpc } {
+    let delivery = deliver_reports(GATHER_NS) catch {
         err => {
             std.sys.Stdio.eprintln("could not deliver a helper's report: ${err.format()}")
-            return
+            Delivery {}
         }
     }
-    for workspace_id in news {
+    let started = start_queued() catch {
+        err => {
+            std.sys.Stdio.eprintln("could not start a queued message: ${err.format()}")
+            []
+        }
+    }
+    for workspace_id in delivery.news {
         publish_sync(workspace_id, "message.created")
     }
+    for workspace_id in started {
+        publish_sync(workspace_id, "message.created")
+    }
+    delivery.waiting
+}
+
+@derive(Copy)
+priv struct TickState {
+    due: bool = true
+    last_ms: u64 = 0
+}
+
+priv fn close_ticks(move mu: std.sync.Mutex<TickState>) {
+    let _ = std.sync.Mutex.into_inner(move mu)
 }
 
 /// Reactor ticker polling agent output every 20ms and fanning events out via SSE.
-pub layer RoamTicker: http.Ticker needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, http.SseHub, PiRpc } {
-    fn on_tick(_now_ms: u64) -> http.TickAction {
-        // Only an agent's output can end a run, and so make a report due.
-        if PiRpc.poll_events() > 0 {
-            send_reports()
+pub layer RoamTicker: http.Ticker needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, http.SseHub, PiRpc } {
+    let mu: std.sync.Mutex<TickState> = std.sync.Mutex.new(TickState {})
+    defer close_ticks(move mu)
+
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        // Only an agent's output can end a run, and so make something due.
+        let spoke = PiRpc.poll_events() > 0
+        let look = mu.with { mut t =>
+            t.due = t.due || spoke
+            let now = t.due && (now_ms < t.last_ms || now_ms - t.last_ms >= 500)
+            if now {
+                t.due = false
+                t.last_ms = now_ms
+            }
+            now
+        }
+        if look && follow_up() {
+            mu.with { mut t => t.due = true }
         }
         .Continue
     }

@@ -40,6 +40,8 @@ pub struct AgentTurnRequest {
     pub workspace_id: str
     pub actor_token: str
     pub prompt: str = ""
+    /// Files of the pictures sent with it.
+    pub images: Vec<str> = []
     /// Put before the prompt the model sees, to say who is speaking.
     pub prefix: str = ""
     /// What to switch the session to before the prompt.
@@ -169,6 +171,7 @@ priv struct RpcPromptCmd {
     id: str
     r#type: str = "prompt"
     message: str
+    images: Vec<str>
     prefix: str
     model: str
     thinking: str
@@ -491,6 +494,7 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
             let cmd = RpcPromptCmd {
                 id: "prompt_${pool.seq}"
                 message: req.prompt.clone()
+                images: req.images.clone()
                 prefix: req.prefix.clone()
                 model: req.choice.model.clone()
                 thinking: req.choice.thinking.clone()

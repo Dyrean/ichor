@@ -210,7 +210,7 @@ export function judgeCommand(command, cwd, root = cwd) {
 }
 
 const LOOKING_TOOLS = words("read ls grep find tool_search list_helpers review_helper list_mcp_resources list_mcp_resource_templates read_mcp_resource bloodroam_plugin_list bloodroam_object_list");
-const FREE_TOOLS = words("codemode stop_helper"); // what a script calls is asked about by itself
+const FREE_TOOLS = words("codemode stop_helper scout report_findings"); // what a script calls is asked about by itself
 
 /** Whether a tool call may run in `mode`: undefined, or why it needs a person and which rules would allow it. */
 export function needsPerson({ mode, name, args, cwd, readOnly = false, allowed = new Set() }) {
@@ -237,7 +237,7 @@ const digest = (value) => createHash("sha256").update(JSON.stringify(value)).dig
  * The gate every tool call passes. A call that needs a person sleeps in Pi Durable until someone answers, also across a
  * restart. `emit` tells browsers about requests, `remember(rules)` keeps what was allowed for the whole session.
  */
-export function createPermissions({ cwd, mode, allowed = [], readOnly, emit, remember, signal }) {
+export function createPermissions({ cwd, mode, allowed = [], readOnly, emit, remember, signal, looksOnly = () => false, onLook = () => {} }) {
   const waiting = new Map(); // task id -> request
   const rules = new Set(allowed);
   const state = { mode };
@@ -247,6 +247,13 @@ export function createPermissions({ cwd, mode, allowed = [], readOnly, emit, rem
     name: "permissions",
     hooks: [hook(ToolTask, {
       beforeTool: async (call, api, context) => {
+        // Scouts and the reviewer have nobody to ask, and nothing they could be allowed.
+        if (looksOnly(api.conversationId)) {
+          const no = needsPerson({ mode: "ask", name: call.name, args: call.arguments, cwd, readOnly: readOnly(call.name) });
+          if (no) return { block: `You can only look, and this ${no.why}. Find another way or report without it.` };
+          onLook(api.conversationId, call);
+          return undefined;
+        }
         const need = needsPerson({ mode: state.mode, name: call.name, args: call.arguments, cwd, readOnly: readOnly(call.name), allowed: rules });
         if (!need) { settle(api.taskId); return undefined; }
         // An answer counts only for exactly what was shown.

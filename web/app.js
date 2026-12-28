@@ -49,6 +49,36 @@ const guard = (fn) => async (...args) => {
   try { return await fn(...args); } catch (err) { toast(err.message); }
 };
 
+// ---- Themes: files in themes/, or the built-in one that follows the system ----------------------
+
+const COLORS = { bg: "bg", panel: "panel", raised: "raise", text: "fg", muted: "muted", line: "line", accent: "accent", onAccent: "on-accent", added: "add", addedText: "add-fg", removed: "del", removedText: "del-fg" };
+const isColor = (c) => typeof c === "string" && /^(#[0-9a-f]{3,8}|(rgb|hsl|oklch|oklab)\([\d.,%/ a-z-]+\))$/i.test(c);
+/** Shows a theme, or the built-in one for null. Anything in it that isn't a colour is ignored. */
+function applyTheme(theme) {
+  const root = document.documentElement;
+  for (const [name, css] of Object.entries(COLORS)) {
+    const value = theme?.colors?.[name];
+    if (isColor(value)) root.style.setProperty(`--${css}`, value); else root.style.removeProperty(`--${css}`);
+  }
+  root.style.colorScheme = ["light", "dark"].includes(theme?.scheme) ? theme.scheme : "";
+}
+try { applyTheme(JSON.parse(localStorage.getItem("bloodroam_theme"))?.theme); } catch {}
+function useTheme(one) {
+  if (one) localStorage.setItem("bloodroam_theme", JSON.stringify(one)); else localStorage.removeItem("bloodroam_theme");
+  applyTheme(one?.theme);
+  if (view.kind === "app") openApp();
+}
+
+// ---- Notifications, for when you look elsewhere ----
+
+const canNotify = () => "Notification" in window && isSecureContext;
+const wantsNotes = () => canNotify() && Notification.permission === "granted" && localStorage.getItem("bloodroam_notify") === "on";
+function tell(id, title, text) {
+  if (!wantsNotes() || (!document.hidden && document.hasFocus() && view.kind === "chat" && view.id === id)) return;
+  const n = new Notification(title, { body: text, tag: `bloodroam-${id}`, icon: "data:image/svg+xml," + encodeURIComponent(face(id, "asking").replace("<svg ", '<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" ')) });
+  n.onclick = () => { focus(); location.hash = `#/s/${id}`; n.close(); };
+}
+
 // ---- Syntax highlighting -----------------------------------------------------------------------
 
 let shiki = null;
@@ -96,7 +126,7 @@ const store = new Map(); // session id -> what this browser knows about it
 
 function session(id) {
   if (!store.has(id)) {
-    store.set(id, { items: [], lastId: 0, results: new Map(), tools: new Map(), partial: null, syncing: null, draft: "", files: null, changes: null, picked: new Map(), question: null, asked: new Set(), permissions: new Map(), canRedo: false, notes: null, doing: "", since: 0, pi: null, status: "", run: null });
+    store.set(id, { items: [], lastId: 0, results: new Map(), tools: new Map(), partial: null, syncing: null, draft: "", files: null, changes: null, picked: new Map(), question: null, asked: new Set(), permissions: new Map(), canRedo: false, notes: null, queue: [], reviewing: false, verdict: null, doing: "", since: 0, pi: null, status: "", run: null });
   }
   return store.get(id);
 }
@@ -172,6 +202,8 @@ function sync(id) {
         s.items.push(item);
       }
     } while (s.again);
+    s.queue = await api(`/api/sessions/${id}/queue`);
+    if (view.id === id) drawQueue();
   })().finally(() => { s.syncing = null; draw(id); });
   return s.syncing;
 }
@@ -219,6 +251,8 @@ function takeState(id, state) {
   const s = session(id);
   s.permissions = new Map(state.permissions.map((p) => [p.id, p]));
   s.canRedo = state.canRedo;
+  s.reviewing = state.reviewing;
+  if (state.review) takeReview(id, state.review);
   drawSide();
   draw(id);
 }
@@ -249,7 +283,7 @@ function connect() {
     else if (kind.startsWith("plugin.")) await loadApps();
     else {
       await loadSessions();
-      if (view.kind === "chat" && kind === "message.created" && !sending) await sync(view.id);
+      if (view.kind === "chat" && ["message.created", "queue.changed"].includes(kind) && !sending) await sync(view.id);
       if (view.kind === "chat" && !meta(view.id)) location.hash = "#/";
     }
   }));
@@ -280,6 +314,7 @@ async function onPi(id, ev) {
       return;
     case "permission_request":
       s.permissions.set(ev.request.id, ev.request);
+      if (meta(id)) tell(id, `${titleOf(meta(id))} needs you`, needs(id));
       drawSide(); drawHeader();
       break;
     case "permission_done":
@@ -339,7 +374,17 @@ async function onPi(id, ev) {
     case "compaction_end": s.status = ""; if (ev.errorMessage) toast(ev.errorMessage); break;
     case "auto_retry_start": s.status = "The model provider had a problem. Trying again…"; break;
     case "auto_retry_end": s.status = ""; break;
-    case "agent_settled": return settled(id);
+    case "agent_settled":
+      await settled(id);
+      // A helper's Captain hears from it; you hear from the Captain when all is done.
+      if (meta(id) && !meta(id).captain_id && !ev.aborted && !workingHelpers(id).length) tell(id, titleOf(meta(id)), ev.error ? `Didn't finish: ${ev.error}` : "Pi is done.");
+      return;
+    case "review":
+      s.reviewing = false;
+      if (ev.error) toast(ev.error); else takeReview(id, ev);
+      if (view.id === id && panel === "changes") drawChanges();
+      if (!ev.error) tell(id, `Review of ${titleOf(meta(id))}`, ev.summary);
+      return;
     case "pi_exited":
       s.pi = null;
       if (busy.has(id)) await settled(id, true);
@@ -374,10 +419,11 @@ const TOOLS = {
   read: ["Read", (a) => a.path], write: ["Wrote", (a) => a.path], edit: ["Edited", (a) => a.path],
   bash: ["Ran", (a) => a.command], grep: ["Searched", (a) => a.pattern], find: ["Found files", (a) => a.pattern], ls: ["Listed", (a) => a.path ?? "."],
   codemode: ["Ran script", (a) => a.code],
+  scout: ["Scouted", (a) => a.task],
   start_helper: ["Started", (a) => a.name], review_helper: ["Reviewed", (a) => a.helper], bring_in_helper: ["Brought in", (a) => a.helper],
   message_helper: ["Messaged", (a) => a.helper], stop_helper: ["Stopped", (a) => a.helper], list_helpers: ["Checked on helpers", () => ""],
 };
-const NOW = { Read: "Reading", Wrote: "Writing", Edited: "Editing", Ran: "Running", Searched: "Searching", "Found files": "Finding files", Listed: "Listing", "Ran script": "Running script", Started: "Starting", Reviewed: "Reviewing", "Brought in": "Bringing in", Messaged: "Messaging", Stopped: "Stopping", "Checked on helpers": "Checking on helpers" };
+const NOW = { Read: "Reading", Wrote: "Writing", Edited: "Editing", Ran: "Running", Searched: "Searching", "Found files": "Finding files", Listed: "Listing", "Ran script": "Running script", Started: "Starting", Scouted: "Scouting", Reviewed: "Reviewing", "Brought in": "Bringing in", Messaged: "Messaging", Stopped: "Stopping", "Checked on helpers": "Checking on helpers" };
 
 // A finished step never changes, so long sessions don't rebuild it on every streamed word.
 let doneParts = new WeakMap();
@@ -444,7 +490,7 @@ function sumUp(steps) {
   const kinds = new Map();
   for (const { did } of steps) {
     if (!did) continue;
-    const kind = ["read", "edit", "write", "bash", "codemode"].includes(did.tool) ? did.tool : ["grep", "find", "ls"].includes(did.tool) ? "look" : /_helpers?$/.test(did.tool) ? "crew" : "other";
+    const kind = ["read", "edit", "write", "bash", "codemode"].includes(did.tool) ? did.tool : ["grep", "find", "ls"].includes(did.tool) ? "look" : /_helpers?$/.test(did.tool) ? "crew" : did.tool === "scout" ? "scout" : "other";
     if (!kinds.has(kind)) kinds.set(kind, []);
     kinds.get(kind).push(did);
   }
@@ -452,7 +498,7 @@ function sumUp(steps) {
   const say = {
     read: (l) => `read ${files(l)}`, edit: (l) => `edited ${files(l)}`, write: (l) => `wrote ${files(l)}`,
     bash: (l) => `ran ${count(l.length, ["a", "command"], "commands")}`, codemode: (l) => `ran ${count(l.length, ["a", "script"], "scripts")}`,
-    look: () => "looked through files", crew: () => "worked with helpers",
+    look: () => "looked through files", crew: () => "worked with helpers", scout: (l) => `sent ${count(l.length, ["a", "scout"], "scouts")}`,
     other: (l) => (new Set(l.map((d) => d.name)).size === 1 ? `used ${l[0].name}` : `used ${l.length} other tools`),
   };
   const text = [...kinds].map(([kind, list]) => say[kind](list)).join(", ") || "thought";
@@ -592,7 +638,7 @@ function parts(id) {
     } else if (row.author_kind === "output") {
       out.push({ key, cls: "output", html: commandOutput(row.body) });
     } else if (row.author_kind === "human") {
-      out.push({ key, cls: "you", html: `${people.size > 1 || row.author === "Captain" ? `<div class="who">${esc(row.author)}</div>` : ""}${esc(row.body)}${row.run_id && !live && canWrite() ? `<button class="undo" data-undo="${row.id}">Undo</button>` : ""}` });
+      out.push({ key, cls: "you", html: `${people.size > 1 || row.author === "Captain" ? `<div class="who">${esc(row.author)}</div>` : ""}${esc(row.body)}${row.images ? `<div class="pics">${row.images.split(",").map((n) => `<img data-image="${esc(n)}" alt="Attached image">`).join("")}</div>` : ""}${row.run_id && !live && canWrite() ? `<button class="undo" data-undo="${row.id}">Undo</button>` : ""}` });
     } else if (row.author_kind === "report") {
       out.push(reportPart(key, row));
     } else if (row.author_kind === "error") out.push({ key, cls: "note err", html: esc(row.body) });
@@ -633,6 +679,7 @@ function paint() {
   const log = $("log");
   if (shown !== id) { log.replaceChildren(); nodes.clear(); shown = id; stick = true; }
   place(log, parts(id), nodes);
+  for (const img of log.querySelectorAll("img[data-image]:not([src])")) showImage(img, id);
   if (stick) $("scroll").scrollTop = $("scroll").scrollHeight;
   drawBar();
 }
@@ -795,7 +842,9 @@ function drawBar() {
   $("captain").hidden = !canWrite() || Boolean(s && (!m || m.captain_id || readOnly(view.id) || inPi(view.id)));
   $("captain").setAttribute("aria-pressed", s ? m?.is_captain === 1 : newCaptain);
   $("send").textContent = working ? "Steer" : "Send";
-  $("send").disabled = !$("input").value.trim();
+  $("send").disabled = $("later").disabled = !$("input").value.trim() && !pictures.length;
+  $("later").hidden = !working;
+  $("attach").hidden = !canWrite() || Boolean(s && readOnly(view.id));
   $("input").placeholder = !canWrite() ? "You can watch this session" : s && readOnly(view.id) ? "This session can only be read" : working ? "Steer Pi while it works" : s ? "Ask Pi anything. @ for files, / for commands" : "Ask Pi anything";
   $("input").disabled = s ? readOnly(view.id) : !canWrite();
   const p = s ? s.pi : canWrite() ? fresh() : null;
@@ -914,22 +963,90 @@ input.onkeydown = (e) => {
     if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); return choose(menu.at); }
     if (e.key === "Escape") return closeMenu();
   }
-  if (e.key === "Enter" && !e.shiftKey && !matchMedia("(hover:none)").matches) { e.preventDefault(); $("composer").requestSubmit(); }
+  if (e.key === "Enter" && !e.shiftKey && !matchMedia("(hover:none)").matches) { e.preventDefault(); queueNext = e.altKey; $("composer").requestSubmit(); }
   else if (e.key === "Escape" && view.kind === "chat" && busy.has(view.id)) stop();
 };
 
+// ---- Images -----------------------------------------------------------------------------------
+
+let pictures = []; // { blob, url }
+const MAX_PICTURES = 6;
+const LONGEST = 1568; // pixels; models see no more than this
+function drawPictures() {
+  $("attached").hidden = !pictures.length;
+  $("attached").replaceChildren(...pictures.map((p) => el("div", {}, el("img", { src: p.url, alt: "" }), el("button", { type: "button", textContent: "×", ariaLabel: "Remove image", onclick: () => { URL.revokeObjectURL(p.url); pictures = pictures.filter((x) => x !== p); drawPictures(); } }))));
+  drawBar();
+}
+/** A picture no larger than models can use, so sending it is quick. */
+async function smaller(file) {
+  const picture = await createImageBitmap(file).catch(() => { throw new Error(`${file.name || "That"} is not an image this browser can read.`); });
+  const scale = Math.min(1, LONGEST / Math.max(picture.width, picture.height));
+  if (scale === 1 && file.size < 2_000_000 && /^image\/(png|jpeg|webp|gif)$/.test(file.type)) return file;
+  const canvas = new OffscreenCanvas(Math.round(picture.width * scale), Math.round(picture.height * scale));
+  canvas.getContext("2d").drawImage(picture, 0, 0, canvas.width, canvas.height);
+  const png = await canvas.convertToBlob({ type: "image/png" });
+  return png.size < 2_000_000 ? png : canvas.convertToBlob({ type: "image/jpeg", quality: 0.88 });
+}
+const addPictures = guard(async (files) => {
+  for (const file of files) {
+    if (pictures.length >= MAX_PICTURES) throw new Error(`${MAX_PICTURES} images at most.`);
+    const blob = await smaller(file);
+    pictures.push({ blob, url: URL.createObjectURL(blob) });
+    drawPictures();
+  }
+});
+const imagesIn = (data) => [...(data?.files ?? [])].filter((f) => f.type.startsWith("image/"));
+$("attach").onclick = () => $("pick-images").click();
+$("pick-images").onchange = (e) => { addPictures([...e.target.files]); e.target.value = ""; };
+input.onpaste = (e) => { const files = imagesIn(e.clipboardData); if (files.length) { e.preventDefault(); addPictures(files); } };
+$("composer").ondragover = (e) => { if ([...e.dataTransfer.types].includes("Files")) { e.preventDefault(); $("composer").classList.add("drop"); } };
+$("composer").ondragleave = () => $("composer").classList.remove("drop");
+$("composer").ondrop = (e) => { e.preventDefault(); $("composer").classList.remove("drop"); addPictures(imagesIn(e.dataTransfer)); };
+async function upload(id, blob) {
+  const res = await fetch(`/api/sessions/${id}/images`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": blob.type }, body: blob });
+  const answer = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(answer.message?.replace(/^[a-z ]+: /, "") ?? "The image could not be sent.");
+  return answer;
+}
+const imageUrls = new Map();
+/** Pictures need the sign-in token, so an <img> can't load them by itself. */
+async function showImage(img, id) {
+  const name = img.dataset.image;
+  img.src = "data:,";
+  if (!imageUrls.has(name)) imageUrls.set(name, fetch(`/api/sessions/${id}/images/${name}`, { headers: { Authorization: `Bearer ${token}` } }).then((r) => (r.ok ? r.blob() : Promise.reject(new Error("gone")))).then((b) => URL.createObjectURL(b)));
+  try { img.src = await imageUrls.get(name); } catch { imageUrls.delete(name); img.replaceWith("[image no longer here]"); }
+}
+
+// ---- Messages that wait their turn ----
+
+function drawQueue() {
+  const list = view.kind === "chat" ? session(view.id).queue : [];
+  $("queue").hidden = !list.length;
+  $("queue").replaceChildren(...list.map((q) => el("div", {}, el("i", { textContent: "Next:" }), el("span", { textContent: `${q.body}${q.images ? " (with images)" : ""}`, title: q.body }),
+    ...(canWrite() ? [
+      el("button", { className: "quiet", textContent: busy.has(q.session_id) ? "Steer now" : "Send now", onclick: guard(() => api(`/api/queue/${q.id}/send`, { method: "POST" })) }),
+      el("button", { className: "quiet", textContent: "Edit", onclick: guard(async () => { await api(`/api/queue/${q.id}`, { method: "DELETE" }); if (!input.value.trim()) input.value = q.body; else input.value += `\n${q.body}`; fit(); drawBar(); input.focus(); }) }),
+      el("button", { className: "quiet", textContent: "Remove", onclick: guard(() => api(`/api/queue/${q.id}`, { method: "DELETE" })) }),
+    ] : []))));
+}
+
 let sending = false;
+let queueNext = false;
+$("later").onclick = () => { queueNext = true; $("composer").requestSubmit(); };
 $("composer").onsubmit = guard(async (e) => {
   e.preventDefault();
-  const text = input.value.trim();
+  const text = input.value.trim() || (pictures.length ? "Have a look at this." : "");
+  const queue = queueNext;
+  queueNext = false;
   if (!text || sending) return;
   sending = true;
+  const sent = pictures;
   closeMenu();
   const from = view;
   try {
     let id = from.id;
     const copying = from.kind === "chat" && inPi(id);
-    const body = { body: text };
+    const body = { body: text, queue };
     if (from.kind === "home") {
       const other = $("folder-pick").value === OTHER;
       const cwd = other ? $("cwd").value.trim() : $("folder-pick").value;
@@ -944,7 +1061,10 @@ $("composer").onsubmit = guard(async (e) => {
       $("folder-pick").dataset.sig = "";
       $("where").hidden = true;
     }
+    if (sent.length) body.images = await Promise.all(sent.map((p) => upload(id, p.blob)));
     await api(`/api/sessions/${id}/messages`, { method: "POST", body });
+    pictures = pictures.filter((p) => !sent.includes(p));
+    drawPictures();
     // Only once the server has it, so a failed send never loses the text; and only if that text is
     // still on screen, since people may have moved on to another session meanwhile.
     if (view === from) input.value = "";
@@ -1015,7 +1135,8 @@ function drawChanges() {
     box.setAttribute("aria-label", `Commit ${f.path}`);
     const name = el("span", { title: f.path });
     name.append(el("bdi", { textContent: f.path }));
-    const stat = el("span", { className: "stat", innerHTML: statOf(f) });
+    const found = notesOf(id).filter((n) => n.by && n.path === f.path).length;
+    const stat = el("span", { className: "stat", innerHTML: `${found ? `<em>${found} ${found === 1 ? "finding" : "findings"}</em> ` : ""}${statOf(f)}` });
     const node = el("div", { className: "change" }, el("div", {}, box, el("button", { type: "button", className: "open", onclick: guard(() => toggleDiff(node, f)) }, name, stat)));
     node.dataset.path = f.path;
     return node;
@@ -1036,6 +1157,11 @@ function drawChanges() {
   if (copy) $("branch").textContent = "Its own copy";
   $("bring").hidden = !copy || !files.length;
   $("commit").hidden = copy || !files.length;
+  $("review").hidden = !files.length;
+  $("review").disabled = s.reviewing;
+  $("review").textContent = s.reviewing ? "Reviewing…" : "Review";
+  $("verdict").hidden = !s.reviewing && !(s.verdict && files.length);
+  $("verdict").innerHTML = s.reviewing ? `${face(`${id}reviewer`, "working")}<span>The reviewer is reading your changes.</span>` : s.verdict ? `${face(`${id}reviewer`, s.verdict.findings.length ? "asking" : "awake")}<span>${esc(s.verdict.summary)}</span>` : "";
   drawNotes();
   if (!$("commit-message").value) $("commit-message").value = titleOf(meta(id));
   drawCommit();
@@ -1061,6 +1187,24 @@ function keepNotes(id) {
   if (notes.length) localStorage.setItem(notesKey(id), JSON.stringify(notes)); else localStorage.removeItem(notesKey(id));
   drawNotes();
 }
+/** Turns a review this browser hasn't seen into notes on the lines it is about. */
+function takeReview(id, r) {
+  const s = session(id);
+  s.verdict = r;
+  const key = `bloodroam_review_${id}`;
+  if (localStorage.getItem(key) === String(r.id)) return;
+  localStorage.setItem(key, r.id);
+  const notes = notesOf(id).filter((n) => !n.by);
+  notes.push(...r.findings.map((f) => ({ path: f.path, line: f.line, removed: false, code: "", text: f.problem, by: `Reviewer · ${f.severity}` })));
+  s.notes = notes;
+  if (notes.length) localStorage.setItem(notesKey(id), JSON.stringify(notes));
+}
+$("review").onclick = guard(async () => {
+  const id = view.id;
+  await pi(id, "review");
+  session(id).reviewing = true;
+  drawChanges();
+});
 function drawNotes() {
   const n = notesOf(view.id).length;
   $("notes").hidden = !n;
@@ -1082,11 +1226,11 @@ function takeNotes(pre, path, text) {
     if (l[0] !== "+") oldLine++;
     if (l[0] !== "-") newLine++;
     const place = { path, line, removed: l[0] === "-", code: l.slice(1) };
-    const mine = () => notesOf(id).find((n) => n.path === path && n.line === line && n.removed === place.removed && n.code === place.code);
+    const mine = () => notesOf(id).find((n) => n.path === path && n.line === line && n.removed === place.removed && (n.by || n.code === place.code));
     const show = (note) => {
       const area = el("textarea", { rows: 2, value: note?.text ?? "", placeholder: `Note on line ${line}` });
       area.setAttribute("aria-label", `Note on line ${line}`);
-      const box = el("div", { className: "line-note" }, area);
+      const box = el("div", { className: `line-note${note?.by ? " found" : ""}` }, ...(note?.by ? [el("b", { textContent: note.by })] : []), area);
       const drop = () => { const n = mine(); if (n) notesOf(id).splice(notesOf(id).indexOf(n), 1); box.remove(); keepNotes(id); };
       area.oninput = () => {
         const n = mine();
@@ -1098,14 +1242,14 @@ function takeNotes(pre, path, text) {
       return area;
     };
     rows[i].title = "Add a note";
-    rows[i].onclick = () => { if (getSelection().toString() || rows[i].nextSibling?.className === "line-note") return; show(mine()).focus(); };
+    rows[i].onclick = () => { if (getSelection().toString() || rows[i].nextSibling?.classList.contains("line-note")) return; show(mine()).focus(); };
     if (mine()) show(mine());
   });
 }
 $("notes-go").onclick = guard(async () => {
   const id = view.id;
   const notes = notesOf(id).toSorted((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
-  const text = `Please go through my notes on your changes:\n\n${notes.map((n) => `${n.path}, line ${n.line}${n.removed ? " (removed)" : ""}:\n> ${n.code.trim() || "(empty line)"}\n${n.text.trim()}`).join("\n\n")}`;
+  const text = `Please go through these notes on your changes:\n\n${notes.map((n) => `${n.path}, line ${n.line}${n.removed ? " (removed)" : ""}:\n${n.by ? "" : `> ${n.code.trim() || "(empty line)"}\n`}${n.text.trim()}`).join("\n\n")}`;
   $("notes-go").disabled = true;
   try {
     await api(`/api/sessions/${id}/messages`, { method: "POST", body: { body: text } });
@@ -1203,6 +1347,77 @@ $("file-back").onclick = closeFile;
 $("file-filter").oninput = guard(loadFiles);
 $("file-mention").onclick = () => mention($("file-name").textContent);
 
+// ---- Search ----------------------------------------------------------------------------------
+
+let hits = [];
+let hitAt = 0;
+let asked = 0;
+const marked = (text, q) => { const at = text.toLowerCase().indexOf(q.toLowerCase()); return at < 0 || !q ? esc(text) : `${esc(text.slice(0, at))}<mark>${esc(text.slice(at, at + q.length))}</mark>${esc(text.slice(at + q.length))}`; };
+function drawHits(q, looking) {
+  $("hits").innerHTML = hits.map((h, n) => `<a href="${h.href}" role="option" aria-selected="${n === hitAt}">${h.id ? face(h.id, mood(h.id)) : "<span></span>"}<span>${marked(h.title, q)}</span><i>${esc(h.where)}</i>${h.text ? `<small>${marked(h.text, q)}</small>` : ""}</a>`).join("") || `<p>${looking ? "Searching…" : "Nothing found."}</p>`;
+  $("hits").children[hitAt]?.scrollIntoView?.({ block: "nearest" });
+}
+const lookUp = guard(async () => {
+  const q = $("query").value.trim();
+  const mine = ++asked;
+  const low = q.toLowerCase();
+  const place = (s) => (s.captain_id ? `helper · ${folderName(s.cwd)}` : folderName(s.cwd));
+  const named = sessions.filter((s) => !q || `${titleOf(s)} ${folderName(s.cwd)}`.toLowerCase().includes(low)).slice(0, q ? 12 : 8).map((s) => ({ id: s.id, href: `#/s/${s.id}`, title: titleOf(s), where: place(s) }));
+  const places = [{ href: "#/", title: "New session", where: "" }, ...apps.map((a) => ({ href: `#/app/${encodeURIComponent(a.id)}`, title: a.title, where: "App" }))].filter((p) => q && p.title.toLowerCase().includes(low));
+  hits = [...named, ...places];
+  hitAt = 0;
+  drawHits(q, q.length > 1);
+  if (q.length < 2) return;
+  const said = await api(`/api/search?q=${encodeURIComponent(q)}`);
+  if (mine !== asked) return; // typed on meanwhile
+  for (const h of said) {
+    const s = meta(h.session_id);
+    const already = hits.find((x) => x.id === h.session_id);
+    if (already) already.text = h.text; else if (s) hits.push({ id: s.id, href: `#/s/${s.id}`, title: titleOf(s), where: place(s), text: h.text });
+  }
+  drawHits(q);
+});
+let typing = 0;
+$("query").oninput = () => { clearTimeout(typing); typing = setTimeout(lookUp, 90); };
+$("query").onkeydown = (e) => {
+  const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+  if (step && hits.length) { e.preventDefault(); hitAt = (hitAt + step + hits.length) % hits.length; drawHits($("query").value.trim()); }
+  if (e.key === "Enter" && hits[hitAt]) { e.preventDefault(); $("palette").close(); location.hash = hits[hitAt].href.slice(0); }
+};
+$("hits").onclick = () => $("palette").close();
+$("palette").onclick = (e) => { if (e.target === $("palette")) $("palette").close(); };
+function openSearch() { if ($("palette").open || $("dialog").open) return; $("query").value = ""; $("palette").showModal(); lookUp(); }
+$("find").onclick = openSearch;
+addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") { e.preventDefault(); openSearch(); } });
+
+$("settings").onclick = guard(async () => {
+  const themes = [null, ...(await api("/api/themes"))];
+  await dialog((form) => {
+    const grid = el("div", { className: "swatches" });
+    const now = () => { try { return JSON.parse(localStorage.getItem("bloodroam_theme"))?.id ?? null; } catch { return null; } };
+    const draw = () => grid.replaceChildren(...themes.map((t) => {
+      const c = t?.theme.colors ?? { bg: "light-dark(#fdfdfd,#141414)", accent: "light-dark(#a81c26,#e4505a)", text: "light-dark(#171717,#e9e9e9)", panel: "light-dark(#f4f4f4,#1d1d1d)" };
+      const b = el("button", { type: "button", onclick: () => { useTheme(t); draw(); } });
+      const strip = el("span");
+      if (!t || isColor(c.bg)) strip.style.background = c.bg;
+      for (const k of ["accent", "text", "panel"]) { const dot = el("i"); if (!t || isColor(c[k])) dot.style.background = c[k]; strip.append(dot); }
+      b.append(strip, el("b", { textContent: t ? String(t.theme.name ?? t.id) : "Blood" }));
+      b.setAttribute("aria-pressed", (t?.id ?? null) === now());
+      return b;
+    }));
+    draw();
+    const bell = el("input", { type: "checkbox", checked: wantsNotes(), disabled: !canNotify() });
+    bell.onchange = guard(async () => {
+      if (bell.checked && (await Notification.requestPermission()) !== "granted") { bell.checked = false; throw new Error("Your browser blocks notifications from Bloodroam. Allow them in its site settings."); }
+      localStorage.setItem("bloodroam_notify", bell.checked ? "on" : "off");
+    });
+    form.append(el("h3", { textContent: "Settings" }), el("p", { textContent: "Theme" }), grid,
+      el("label", { className: "tick" }, bell, "Notify me when Pi is done or needs me"),
+      ...(canNotify() ? [] : [el("p", { textContent: "Notifications need a secure address: this computer's own, or https." })]),
+      row(el("button", { value: "ok", className: "primary", textContent: "Done" })));
+  });
+});
+
 // ---- Dialogs --------------------------------------------------------------------------------
 
 // Resolves with the submitted button's value and the form, or null when dismissed.
@@ -1228,7 +1443,7 @@ async function askUser(id, req) {
   if (req.method === "notify") return (session(id).pi || ["warning", "error"].includes(req.notifyType)) && view.id === id ? toast(req.message) : undefined;
   if (!["select", "confirm", "input", "editor"].includes(req.method) || !canWrite()) return;
   const s = session(id);
-  if (view.kind !== "chat" || view.id !== id) { s.question = req; drawSide(); return; }
+  if (view.kind !== "chat" || view.id !== id) { s.question = req; if (meta(id)) tell(id, `${titleOf(meta(id))} needs you`, needs(id)); drawSide(); return; }
   if (s.asked.has(req.id)) return;
   s.asked.add(req.id);
   s.question = null;
@@ -1288,7 +1503,7 @@ function openApp() {
   const css = getComputedStyle(document.documentElement);
   const vars = ["bg", "fg", "muted", "line", "panel", "accent"].map((v) => `--${v}:${css.getPropertyValue(`--${v}`)}`).join(";");
   const html = p
-    ? `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline';img-src data: blob:;font-src data:;media-src data: blob:"><style>:root{color-scheme:light dark;${vars}}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}</style>${BRIDGE}${p.html_view}`
+    ? `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline';img-src data: blob:;font-src data:;media-src data: blob:"><style>:root{color-scheme:${document.documentElement.style.colorScheme || "light dark"};${vars}}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}</style>${BRIDGE}${p.html_view}`
     : "<p style='font:15px system-ui;padding:20px'>This app is no longer installed.</p>";
   if (html === appShown) return;
   $("frame").srcdoc = appShown = html;
@@ -1322,11 +1537,14 @@ const route = guard(async () => {
   if (view.kind === "app") return openApp();
   $(view.kind === "home" ? "home-slot" : "chat-slot").append($("composer"));
   input.value = view.kind === "chat" ? session(view.id).draft : "";
+  drawQueue();
   $("jump").hidden = true;
   fit();
   if (view.kind === "chat") {
-    if (!meta(view.id)) { location.hash = "#/"; return; }
+    // A link can be to a session made a moment ago.
     const here = view.id;
+    if (!meta(here)) { await loadSessions(); if (view.id !== here) return; }
+    if (!meta(here)) { location.hash = "#/"; return; }
     // Pi may have continued or rewound it since; its file is the truth.
     if (inPi(here)) reread(here);
     paint();

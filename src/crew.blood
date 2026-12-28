@@ -46,6 +46,7 @@ priv struct FinishedRunRow {
     name: str
     status: str
     error: str
+    finished_at: str
 }
 
 priv fn crew_row(session_id: str) -> Option<CrewRow> needs { sql.Db } fails { RoamError } {
@@ -188,7 +189,7 @@ pub fn message_helper(actor: Participant, helper_id: str, text: str) needs { sql
 /// The text of the last thing a session's agent said.
 priv fn last_answer(session_id: str) -> str needs { sql.Db } fails { RoamError } {
     let rows = sql.query_as<Message>(
-        "SELECT id, session_id, author, author_kind, body, created_at, '' AS run_id FROM messages WHERE session_id = ? AND author_kind = 'pi' ORDER BY id DESC LIMIT 20",
+        "SELECT id, session_id, author, author_kind, body, created_at, '' AS run_id, '' AS images FROM messages WHERE session_id = ? AND author_kind = 'pi' ORDER BY id DESC LIMIT 20",
         [sql.text(session_id)],
     ) catch { err => fail map_sql_err(err) }
     for row in rows {
@@ -227,7 +228,7 @@ pub fn list_helpers(actor: Participant, captain_id: str) -> Vec<HelperView> need
 priv fn undelivered() -> Vec<FinishedRunRow> needs { sql.Db } fails { RoamError } {
     sql.query_as<FinishedRunRow>(
         """
-        SELECT r.id AS run_id, r.session_id, r.workspace_id, c.captain_id, c.name, r.status, r.error
+        SELECT r.id AS run_id, r.session_id, r.workspace_id, c.captain_id, c.name, r.status, r.error, r.finished_at
         FROM crew c JOIN agent_runs r ON r.session_id = c.session_id
         WHERE r.status <> 'running' AND NOT EXISTS (SELECT 1 FROM crew_reports d WHERE d.run_id = r.id)
         ORDER BY r.finished_at
@@ -236,51 +237,90 @@ priv fn undelivered() -> Vec<FinishedRunRow> needs { sql.Db } fails { RoamError 
     ) catch { err => fail map_sql_err(err) }
 }
 
-/// Sends finished helpers' reports to their Captains. Returns the workspaces that have news.
-/// A report that can't be sent now, because too many sessions are working, is sent later.
-pub fn deliver_reports() -> Vec<str> needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } fails { RoamError } {
-    let news: Vec<str> = []
-    for run in undelivered()? {
-        let text = last_answer(run.session_id)?
-        let how = match run.status {
-            "completed" => "finished"
-            "aborted" => "was stopped by a person. Don't start it again unless they ask"
-            _ => "failed: ${run.error}"
+/// What `deliver_reports` did: the workspaces that have news, and whether some reports still wait.
+@derive(Eq, Show)
+pub struct Delivery {
+    pub news: Vec<str> = []
+    pub waiting: bool = false
+}
+
+/// Sends finished helpers' reports to their Captains. While other helpers of a Captain still work,
+/// its reports wait until none came for `gather_ns`, so that one wake-up covers those that finish
+/// close together. A report that can't be sent now, because too many sessions work, is sent later.
+pub fn deliver_reports(gather_ns: i64 = 0) -> Delivery needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } fails { RoamError } {
+    let out = Delivery {}
+    let due = undelivered()?
+    let captains: Vec<str> = []
+    for run in due {
+        if !captains.contains(run.captain_id) {
+            captains.push(run.captain_id.clone())
         }
-        let owner = workspace_owner(run.workspace_id)?
-        let req = turn_request(owner, run.captain_id)?
-        req.prompt = "[Report from your helper ${run.name} (${run.session_id}), which $how]\n\n$text"
-        req.run_id = "report_${run.run_id}"
-        let was_busy = PiRpc.busy_sessions().contains(run.captain_id)
-        req.joins_run = was_busy
-        let sent = try PiRpc.send_prompt(req)
-        if sent is .Err(_) {
+    }
+    let settled_before = std.time.format_rfc3339(std.time.Timestamp { ns: std.sys.Clock.wall().ns - gather_ns })
+    for captain_id in captains {
+        let runs: Vec<FinishedRunRow> = []
+        let newest = ""
+        for run in due {
+            if run.captain_id == captain_id {
+                newest = run.finished_at.clone()
+                runs.push(run.clone())
+            }
+        }
+        let busy = PiRpc.busy_sessions()
+        let others = crew_of(captain_id)?.filter { h => busy.contains(h.session_id) }.len() > 0
+        if others && newest > settled_before {
+            out.waiting = true
             continue
         }
-        let report = std.json.encode(HelperReport { helper: run.session_id.clone(), name: run.name.clone(), status: run.status.clone(), text })
+        let owner = workspace_owner(runs[0].workspace_id)?
+        let req = turn_request(owner, captain_id)?
+        let texts: Vec<str> = []
+        let ids: Vec<str> = []
+        let reports: Vec<str> = []
+        for run in runs {
+            let text = last_answer(run.session_id)?
+            let how = match run.status {
+                "completed" => "finished"
+                "aborted" => "was stopped by a person. Don't start it again unless they ask"
+                _ => "failed: ${run.error}"
+            }
+            texts.push("[Report from your helper ${run.name} (${run.session_id}), which $how]\n\n$text")
+            ids.push(run.run_id.clone())
+            reports.push(std.json.encode(HelperReport { helper: run.session_id.clone(), name: run.name.clone(), status: run.status.clone(), text }))
+        }
+        req.prompt = std.text.join(texts, "\n\n")
+        req.run_id = "report_${std.text.join(ids, "+")}"
+        req.joins_run = busy.contains(captain_id)
+        let sent = try PiRpc.send_prompt(req)
+        if sent is .Err(_) {
+            out.waiting = true
+            continue
+        }
         let now = now_iso()
         sql.tx { t =>
             provide { sql.InTx(t.id()) } {
-                insert_report(run, req, report, now)?
+                insert_reports(runs, req, reports, now)?
             }
         } catch { err => fail map_sql_err(err) }
-        if !news.contains(run.workspace_id) {
-            news.push(run.workspace_id.clone())
+        if !out.news.contains(runs[0].workspace_id) {
+            out.news.push(runs[0].workspace_id.clone())
         }
     }
-    news
+    out
 }
 
-priv fn insert_report(run: FinishedRunRow, req: AgentTurnRequest, report: str, now: str) needs { sql.Db } fails { sql.Error } {
-    let _ = sql.exec("INSERT INTO crew_reports(run_id) VALUES(?)", [sql.text(run.run_id)])?
-    let _ = sql.exec(
-        "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, ?, 'report', ?, ?)",
-        [sql.text(run.captain_id), sql.text(run.name), sql.text(report), sql.text(now)],
-    )?
+priv fn insert_reports(runs: Vec<FinishedRunRow>, req: AgentTurnRequest, reports: Vec<str>, now: str) needs { sql.Db } fails { sql.Error } {
+    for i in 0..runs.len() {
+        let _ = sql.exec("INSERT INTO crew_reports(run_id) VALUES(?)", [sql.text(runs[i].run_id)])?
+        let _ = sql.exec(
+            "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, ?, 'report', ?, ?)",
+            [sql.text(runs[i].captain_id), sql.text(runs[i].name), sql.text(reports[i]), sql.text(now)],
+        )?
+    }
     if !req.joins_run {
         let _ = sql.exec(
             "INSERT OR IGNORE INTO agent_runs(id, session_id, workspace_id, actor_name, prompt, status, tools_json, error, created_at, finished_at) VALUES(?, ?, ?, ?, ?, 'running', '[]', '', ?, '')",
-            [sql.text(req.run_id), sql.text(run.captain_id), sql.text(run.workspace_id), sql.text(run.name), sql.text(req.prompt), sql.text(now)],
+            [sql.text(req.run_id), sql.text(runs[0].captain_id), sql.text(runs[0].workspace_id), sql.text(runs[0].name), sql.text(req.prompt), sql.text(now)],
         )?
     }
 }

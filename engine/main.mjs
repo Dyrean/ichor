@@ -24,6 +24,8 @@ import * as git from "./git.mjs";
 import { liveEvents, settledEvent } from "./live.mjs";
 import { createPermissions, MODES } from "./permissions.mjs";
 import { createPiHost } from "./pi-host.mjs";
+import { loadRoles } from "./roles.mjs";
+import { createScouts } from "./scouts.mjs";
 import { createUndo } from "./undo.mjs";
 
 const { values: args } = parseArgs({
@@ -142,11 +144,25 @@ async function compact(instructions) {
 }
 // ---- Captain and helpers ----
 
+const roles = loadRoles(args.cwd);
 const crew = createCrew({
+  roles,
   session: args.session, cwd: args.cwd, root: join(dirname(args.dir), "worktrees"),
   choice: () => ({ model: agent.model ? `${agent.model.provider}/${agent.model.modelId}` : "", thinking: agent.thinkingLevel }),
 });
 if (args.role === "captain") registry.install(crew.extension);
+const scouting = createScouts({
+  cwd: args.cwd, harness: () => harness, context, roles, crew: [crew.extension], emit,
+  lookTools: CodingTools.tools.filter((t) => t.name === "read" || t.name === "bash"),
+  own: () => ({ model: agent.model, thinkingLevel: agent.thinkingLevel }),
+  modelFor: (name) => { const m = available.find((x) => `${x.provider}/${x.id}` === name || x.id === name); return m && ref(m); },
+  keep: (kind, data, requestId) => root.submit({ type: "write", entry: { kind, data }, requestId }, context),
+});
+registry.install(scouting.scouts);
+registry.install(scouting.reviewer);
+// Reports are the reviewer's to write.
+await root.configure({ extensions: { remove: [scouting.reviewer] } }, context);
+let lastReview;
 const HELPER = `You are ${args.name}, a helper doing one part of a larger job for a Captain.
 - Do exactly the task you were given. If something outside it needs changing, say so in your report instead.
 - Your folder may be your own copy of the project: work only inside it, and don't commit, push or switch branches. Ignored files such as .env aren't in a copy.
@@ -189,6 +205,8 @@ const permissions = createPermissions({
   cwd: args.cwd, mode: args.mode, readOnly: host.readOnly, emit,
   remember: (rules) => root.submit({ type: "write", entry: { kind: "bloodroam.allowed", data: { rules } } }, context),
   signal: (...a) => harness.signal(...a, context),
+  looksOnly: (conversation) => conversation !== root.id,
+  onLook: (conversation, call) => scouting.progress(conversation, call.name === "bash" ? call.arguments.command.replace(/^export GIT_EDITOR=.*\n/, "").split("\n")[0] : `${call.name} ${call.arguments.path ?? ""}`),
 });
 
 // ---- Undo: messages the model no longer sees, and files as they were around each run ----
@@ -265,6 +283,7 @@ for await (const entry of entriesAfter(0)) {
   host.replay(entry);
   trackUndo(entry);
   if (entry.kind === "bloodroam.allowed") permissions.allow(entry.data.rules);
+  if (entry.kind === "bloodroam.review") lastReview = entry.data;
   if (entry.id > reported) reportEntry(entry);
   else if (entry.kind === "pi.assistant") lastAnswer = entry.model[0];
   reported = Math.max(reported, entry.id);
@@ -307,7 +326,7 @@ function toolDetail(callId) {
   return text.split("\n").find((l) => l.trim())?.trim().slice(0, 160) ?? "";
 }
 async function report(view) {
-  for await (const entry of entriesAfter(reported)) { reported = entry.id; host.replay(entry); reportEntry(entry); if (entry.kind === "pi.user") lastUndo = null; }
+  for await (const entry of entriesAfter(reported)) { reported = entry.id; host.replay(entry); reportEntry(entry); if (entry.kind === "pi.user") lastUndo = null; if (entry.kind === "bloodroam.review") lastReview = entry.data; }
   const next = view.docs["pi.live"] ?? {};
   const before = live;
   live = next;
@@ -331,7 +350,7 @@ harness.resume();
 
 // `resumed` marks a prompt the server sends again after a restart, because its run hadn't ended. Durable knows it by
 // its `requestId`, so it is never submitted twice.
-async function prompt({ message, prefix = "", model: choice, thinking, requestId, resumed }) {
+async function prompt({ message, images = [], prefix = "", model: choice, thinking, requestId, resumed }) {
   requestId ||= undefined;
   const earlier = requestId && (await harness.commit((tx) => tx.submissionByRequest(root.id, requestId), context));
   // Sent again after a restart, and already part of a run that is still going.
@@ -361,7 +380,10 @@ async function prompt({ message, prefix = "", model: choice, thinking, requestId
     const tree = await remembered();
     if (tree) await note("bloodroam.before", { tree });
   }
-  await root.submit({ type: "input", content: prefix + text, whenBusy: "steer", requestId }, context);
+  const content = images.length
+    ? [{ type: "text", text: prefix + text }, ...images.map((path) => ({ type: "image", data: readFileSync(path).toString("base64"), mimeType: `image/${path.split(".").pop().replace("jpg", "jpeg")}` }))]
+    : prefix + text;
+  await root.submit({ type: "input", content, whenBusy: "steer", requestId }, context);
   return { disposition: busy ? "queued" : "started" };
 }
 
@@ -369,7 +391,8 @@ const commands = {
   prompt,
   abort: () => root.abort(context).then(() => undefined),
   compact: ({ customInstructions }) => compact(customInstructions),
-  get_state: () => ({ model: model(), thinkingLevel: agent.thinkingLevel, questions: [...questions.values()].map((q) => q.request), permissions: permissions.requests(), canRedo: lastUndo?.type === "undone" }),
+  get_state: () => ({ model: model(), thinkingLevel: agent.thinkingLevel, questions: [...questions.values()].map((q) => q.request), permissions: permissions.requests(), canRedo: lastUndo?.type === "undone", review: lastReview, reviewing: scouting.reviewing() }),
+  review: () => scouting.review(),
   answer_permission: (answer) => permissions.answer(answer),
   set_mode({ mode }) {
     if (!MODES.includes(mode)) throw new Error(`Unknown mode: ${mode}`);

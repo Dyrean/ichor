@@ -135,6 +135,25 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
         session_id TEXT NOT NULL,
         undo_id INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS message_images (
+        message_id INTEGER NOT NULL,
+        name TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS images_by_message ON message_images(message_id);
+    CREATE TABLE IF NOT EXISTS queued (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        token TEXT NOT NULL,
+        author TEXT NOT NULL,
+        body TEXT NOT NULL,
+        images TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS pi_text (
+        path TEXT PRIMARY KEY,
+        text TEXT NOT NULL
+    );
+    DELETE FROM pi_index WHERE path NOT IN (SELECT path FROM pi_text);
     CREATE INDEX IF NOT EXISTS runs_by_session ON agent_runs(session_id, created_at);
     CREATE INDEX IF NOT EXISTS messages_by_session ON messages(session_id, id);
     """
@@ -356,6 +375,9 @@ pub fn delete_session(actor: Participant, session_id: str) needs { sql.Db, std.s
     }
     PiRpc.forget(session_id)
     disband(actor, session_id)?
+    let _ = sql.exec("DELETE FROM message_images WHERE message_id IN (SELECT id FROM messages WHERE session_id = ?)", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    let _ = sql.exec("DELETE FROM queued WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    std.sys.Fs.remove_tree(std.path.join(IMAGES_DIR, session_id)) catch { std.sys.IoError { .. } => fail .Storage { message: "could not delete this session's images" } }
     let _ = sql.exec("DELETE FROM run_messages WHERE message_id IN (SELECT id FROM messages WHERE session_id = ?)", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     let _ = sql.exec("DELETE FROM undone_messages WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     let _ = sql.exec("DELETE FROM session_modes WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
@@ -449,7 +471,8 @@ pub fn record_command_output(session_id: str, text: str, level: str) needs { sql
 pub fn list_messages(session_id: str, after_id: i64 = 0) -> Vec<Message> needs { sql.Db } fails { RoamError } {
     sql.query_as<Message>(
         """
-        SELECT m.id, m.session_id, m.author, m.author_kind, m.body, m.created_at, COALESCE(r.run_id, '') AS run_id
+        SELECT m.id, m.session_id, m.author, m.author_kind, m.body, m.created_at, COALESCE(r.run_id, '') AS run_id,
+               COALESCE((SELECT GROUP_CONCAT(i.name, ',') FROM message_images i WHERE i.message_id = m.id), '') AS images
         FROM messages m LEFT JOIN run_messages r ON r.message_id = m.id
         WHERE m.session_id = ? AND m.id > ? AND NOT EXISTS (SELECT 1 FROM undone_messages u WHERE u.message_id = m.id)
         ORDER BY m.id ASC
@@ -724,6 +747,7 @@ priv fn resume_run(run: AgentRun) needs { sql.Db, std.sys.Fs, PiRpc } fails { Ro
     let req = turn_request(workspace_owner(run.workspace_id)?, run.session_id)?
     req.run_id = run.id.clone()
     req.prompt = run.prompt.clone()
+    req.images = run_images(run)?
     req.resumed = true
     PiRpc.send_prompt(req)?
 }
@@ -792,13 +816,14 @@ pub fn session_root(session: Session) -> str needs { std.sys.Fs } fails { RoamEr
 
 /// Sends `prompt` to the session's Pi. An idle session gets a new durable run; a busy one is
 /// steered within the run it already has, which returns `None`.
-pub fn start_durable_turn(actor: Participant, session_id: str, prompt: str, choice: ModelChoice = ModelChoice {}) -> Option<AgentRun> needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } fails { RoamError } {
+pub fn start_durable_turn(actor: Participant, session_id: str, prompt: str, choice: ModelChoice = ModelChoice {}, images: Vec<str> = []) -> Option<AgentRun> needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } fails { RoamError } {
     if !participant_role(actor).can_write() {
         fail .Forbidden { message: "viewers cannot invoke the agent" }
     }
     let req = turn_request(actor, session_id)?
     req.prompt = prompt.clone()
     req.choice = choice.clone()
+    req.images = images.clone()
     if list_participants(actor.workspace_id)?.len() > 1 {
         req.prefix = "[${actor.name}]: "
     }
@@ -877,5 +902,5 @@ pub fn retry_run(actor: Participant, run_id: str) -> Option<AgentRun> needs { sq
     let .Some(prev) = found else {
         fail .NotFound { message: "run '$run_id' not found" }
     }
-    start_durable_turn(actor, prev.session_id, prev.prompt)?
+    start_durable_turn(actor, prev.session_id, prev.prompt, ModelChoice {}, run_images(prev)?)?
 }

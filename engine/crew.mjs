@@ -19,7 +19,7 @@ async function api(path, body) {
 }
 
 /** `choice()` gives the Captain's model and thinking level, which its helpers start with. */
-export function createCrew({ session, cwd, root, choice }) {
+export function createCrew({ session, cwd, root, choice, roles }) {
   const list = () => api(`/api/sessions/${session}/helpers`);
   async function find(who) {
     const helpers = await list();
@@ -45,17 +45,22 @@ export function createCrew({ session, cwd, root, choice }) {
       parameters: obj({
         name: str({ description: "One short word for its job, such as Fixer or Tester" }),
         task: str({ description: "Everything it needs: the goal, the files involved, what done means and how to check it. It sees nothing of this conversation." }),
+        role: opt(str({ description: "A role from the list of roles" })),
         looks_only: opt(bool({ description: "True for research or review that changes no files: it then reads this folder directly" })),
       }),
       replay: "safe",
       execute: async (args, toolApi) => {
         const id = `${session}_h${toolApi.taskId}`;
+        const role = args.role ? roles.get(args.role.toLowerCase()) : undefined;
+        if (args.role && !role) throw new Error(`No role called ${args.role}. There are: ${[...roles.keys()].join(", ")}.`);
+        const looksOnly = args.looks_only ?? role?.looksOnly ?? false;
+        const own = choice();
         const repo = await repoOf(cwd);
-        if (!repo && !args.looks_only) throw new Error("This folder is not a git repository, so helpers can't get a copy to edit. Start helpers with looks_only, or do the edits yourself.");
+        if (!repo && !looksOnly) throw new Error("This folder is not a git repository, so helpers can't get a copy to edit. Start helpers with looks_only, or do the edits yourself.");
         await tidy({ cwd, root, session });
-        const dir = args.looks_only ? "" : join(root, id);
-        const folder = args.looks_only ? cwd : await createCopy({ cwd, dir, id });
-        await api(`/api/sessions/${session}/helpers`, { id, name: args.name, task: args.task, cwd: folder, copy: dir, ...choice() });
+        const dir = looksOnly ? "" : join(root, id);
+        const folder = looksOnly ? cwd : await createCopy({ cwd, dir, id });
+        await api(`/api/sessions/${session}/helpers`, { id, name: args.name, task: role ? `${role.prompt}\n\nYour task:\n${args.task}` : args.task, cwd: folder, copy: dir, model: role?.model ?? own.model, thinking: role?.thinking ?? own.thinking });
         return say(`${args.name} is working. Its report will arrive as a message. Start any other helpers now, then end your turn.`, { helper: id, name: args.name });
       },
     }),

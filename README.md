@@ -51,6 +51,17 @@ Open the link it prints. The link contains your sign-in token.
   Captain reads their changes and brings good work into your folder, uncommitted, for you to check.
   Helpers use your model limits like any session does. This needs a git repository; in other folders
   helpers can only look.
+- **Scouts.** In any session Pi can send read-only scouts to look things up, so the main chat
+  stays short. Scouts, the reviewer and helpers follow roles: text files you can add in
+  `~/.config/bloodroam/roles/` or `<project>/.bloodroam/roles/` (see `engine/roles/` for examples).
+- **Reviewer.** *Review* in the changes panel has a second, read-only agent read your changes. What it
+  finds is pinned to the exact lines; send the notes you agree with to Pi.
+- **Images.** Paste, drop or attach up to 6 images to a message.
+- **Queue.** While Pi works, *Queue* (Alt+Enter) keeps a message for after the current work.
+- **Search.** Ctrl+K finds sessions by name and by what was said in them.
+- **Notifications.** Turn them on in *Settings* to hear when Pi is done or needs you. They work while
+  Bloodroam is open in a tab, on this computer or over https.
+- **Themes.** Pick one in *Settings*. A theme is one file in `themes/`; copy one to make your own.
 - **Code** is highlighted in chats, diffs and files.
 - **Apps.** An app is a folder, `plugins/<id>/`, with `plugin.json` and `index.html`. Ask Pi to build
   one and it appears for everyone. `plugins/kanban` is an example.
@@ -90,6 +101,8 @@ copy. A ref under `refs/bloodroam/` in your repository remembers where each one 
 | `engine/permissions.mjs`, `engine/undo.mjs` | What Pi must ask about, and taking back what it did |
 | `engine/` | The agent: Pi Durable, plus your Pi extensions, MCP servers and skills |
 | `src/store.blood` | SQLite: sessions, messages, runs, invites, shared objects, apps |
+| `src/queue.blood`, `src/search.blood`, `src/images.blood`, `src/themes.blood` | Waiting messages, search, attached images, themes |
+| `engine/scouts.mjs`, `engine/roles/` | Scouts, the reviewer and the built-in roles |
 | `src/crew.blood` | Captains, helpers and their reports |
 | `src/pi_sessions.blood` | Finding, reading and copying Pi's own sessions |
 | `src/files.blood` | Listing and reading project files |

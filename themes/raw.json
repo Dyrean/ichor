@@ -1,0 +1,18 @@
+{
+  "name": "Raw",
+  "scheme": "light",
+  "colors": {
+    "bg": "#fff6f6",
+    "panel": "#fbe9ea",
+    "raised": "#ffffff",
+    "text": "#2b1518",
+    "muted": "#7d5a5f",
+    "line": "#efd3d5",
+    "accent": "#c21f3a",
+    "onAccent": "#ffffff",
+    "added": "#e2f3e4",
+    "addedText": "#17602b",
+    "removed": "#fbe2e2",
+    "removedText": "#8f1d1d"
+  }
+}

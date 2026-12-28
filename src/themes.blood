@@ -1,0 +1,25 @@
+namespace bloodroam
+
+/// The themes in `themes/`, as a JSON list of `{"id", "theme"}`. A file that isn't a JSON object is
+/// left out; the browser checks what is in it.
+pub fn list_themes() -> str needs { std.sys.Fs } {
+    let parts: Vec<str> = []
+    let files = std.sys.Fs.list("themes") catch { std.sys.IoError { .. } => [] }
+    for file in files {
+        if !file.name.ends_with(".json") {
+            continue
+        }
+        let text = std.sys.Fs.read_text(std.path.join("themes", file.name)) catch {
+            std.sys.IoError { .. } => continue
+            std.Malformed { .. } => continue
+        }
+        let whole = std.json.Cursor.new(std.bytes.of_str(text.trim()))
+        let kind = whole.kind() catch { std.json.Bad { .. } => continue }
+        let raw = whole.raw() catch { std.json.Bad { .. } => continue }
+        if kind is .Object {
+            let body = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => continue }
+            parts.push("{\"id\":${std.json.encode(file.name[0..(file.name.len() - 5)].clone())},\"theme\":$body}")
+        }
+    }
+    "[${std.text.join(parts, ",")}]"
+}

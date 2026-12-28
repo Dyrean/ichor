@@ -141,11 +141,13 @@ pub fn refresh_pi_index(dir: str) needs { sql.Db, std.sys.Fs } fails { RoamError
                     sql.text(std.time.format_rfc3339(stat.modified))
                 ],
             ) catch { err => fail map_sql_err(err) }
+            let _ = sql.exec("INSERT OR REPLACE INTO pi_text(path, text) VALUES(?, ?)", [sql.text(path), sql.text(said_in_file(text))]) catch { err => fail map_sql_err(err) }
         }
     }
     for k in known {
         if !seen.contains(k.path) {
             let _ = sql.exec("DELETE FROM pi_index WHERE path = ?", [sql.text(k.path)]) catch { err => fail map_sql_err(err) }
+            let _ = sql.exec("DELETE FROM pi_text WHERE path = ?", [sql.text(k.path)]) catch { err => fail map_sql_err(err) }
         }
     }
 }
@@ -209,6 +211,7 @@ pub fn pi_transcript(text: str, session_id: str, author: str) -> Vec<Message> {
             body: ""
             created_at: json_str(cur, "timestamp")
             run_id: ""
+            images: ""
         }
         if kind == "compaction" {
             row.body = "Pi summarised the messages above to free up context."
