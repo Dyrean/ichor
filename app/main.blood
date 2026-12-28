@@ -190,7 +190,7 @@ fn look_at_job(mut app: App) needs { Gtk, std.sys.Env, std.sys.Fs, std.sys.Proce
 fn notify(mut app: App, asked: Asked) needs { Gtk } {
     let body = asked.body.replace("&", "&amp;").replace("<", "&lt;")
     provide { std.mem.Arena } {
-        let title = std.ffi.CStr.from_str(first(asked.title, 120)) catch { std.Malformed { .. } => c"Bloodroam" }
+        let title = std.ffi.CStr.from_str(first(asked.title, 120)) catch { std.Malformed { .. } => c"Ichor" }
         let text = std.ffi.CStr.from_str(first(body, 400)) catch { std.Malformed { .. } => c"" }
         let tag = std.ffi.CStr.from_str(first(asked.tag, 200)) catch { std.Malformed { .. } => c"" }
         let note = Gtk.note_new(title, text, c"dev.bloodroam.app")
@@ -385,7 +385,7 @@ pub fn main() -> u8 {
             let _ = Gtk.iterate(0, 0)
             return 0
         }
-        let _ = Gtk.notify_init(c"Bloodroam")
+        let _ = Gtk.notify_init(c"Ichor")
 
         let (closed, called, messages, policies, failures, clicks) = (Gtk.queue_new(), Gtk.queue_new(), Gtk.queue_new(), Gtk.queue_new(), Gtk.queue_new(), Gtk.queue_new())
         let _ = Gtk.connect(one, c"activate", Gtk.callback(0), called, 0, 0)
@@ -404,7 +404,7 @@ pub fn main() -> u8 {
         let _ = Gtk.connect(view, c"decide-policy", Gtk.callback(2), policies, 0, 0)
         let _ = Gtk.connect(view, c"load-failed", Gtk.callback(3), failures, 0, 0)
         let window = Gtk.window_new(one)
-        Gtk.set_title(window, c"Bloodroam")
+        Gtk.set_title(window, c"Ichor")
         Gtk.set_icon(window, c"dev.bloodroam.app")
         Gtk.set_size(window, 1280, 840)
         Gtk.set_least(view, 360, 480)

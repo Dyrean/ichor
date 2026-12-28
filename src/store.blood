@@ -162,6 +162,7 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
         installed_at TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS plugins_off (id TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS archived_sessions (session_id TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS queued_choice (queued_id INTEGER PRIMARY KEY, model TEXT NOT NULL, thinking TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS lenders (
         person_id INTEGER PRIMARY KEY,
@@ -327,11 +328,13 @@ pub fn list_sessions(actor: Participant) -> Vec<Session> needs { sql.Db } fails 
                '' AS source, 0 AS folder_gone, COALESCE(c.captain_id, '') AS captain_id,
                EXISTS (SELECT 1 FROM captains k WHERE k.session_id = s.id) AS is_captain,
                COALESCE((SELECT r.status FROM agent_runs r WHERE r.session_id = s.id ORDER BY r.created_at DESC LIMIT 1), '') AS run_status,
-               COALESCE((SELECT p.mode FROM session_modes p WHERE p.session_id = s.id), 'edit') AS mode
+               COALESCE((SELECT p.mode FROM session_modes p WHERE p.session_id = s.id), 'edit') AS mode,
+               EXISTS (SELECT 1 FROM archived_sessions a WHERE a.session_id = s.id) AS archived
         FROM sessions s LEFT JOIN session_dirs d ON d.session_id = s.id LEFT JOIN crew c ON c.session_id = s.id
         WHERE s.workspace_id = ?
         UNION ALL
-        SELECT i.id, ?, i.title, 'Pi', i.created_at, i.cwd, i.active_at, 'pi', 0, '', 0, '', 'edit'
+        SELECT i.id, ?, i.title, 'Pi', i.created_at, i.cwd, i.active_at, 'pi', 0, '', 0, '', 'edit',
+               EXISTS (SELECT 1 FROM archived_sessions a WHERE a.session_id = i.id) AS archived
         FROM pi_index i
         WHERE ? = 1 AND i.id <> '' AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = i.id)
         ORDER BY active_at DESC
@@ -428,6 +431,20 @@ pub fn delete_session(actor: Participant, session_id: str) needs { sql.Db, std.s
     let _ = sql.exec("DELETE FROM pi_imports WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     let _ = sql.exec("DELETE FROM session_dirs WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     let _ = sql.exec("DELETE FROM sessions WHERE id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    let _ = sql.exec("DELETE FROM archived_sessions WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+}
+
+/// Archives or restores a session in the sidebar without deleting its messages.
+pub fn set_archived(actor: Participant, session_id: str, on: bool) needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    if !participant_role(actor).can_write() {
+        fail .Forbidden { message: "viewers cannot archive sessions" }
+    }
+    let _ = get_session(actor, session_id)?
+    if on {
+        let _ = sql.exec("INSERT OR IGNORE INTO archived_sessions(session_id) VALUES(?)", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    } else {
+        let _ = sql.exec("DELETE FROM archived_sessions WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    }
 }
 
 /// The newest Pi Durable entry of a session that is saved here.

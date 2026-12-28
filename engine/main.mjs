@@ -25,6 +25,7 @@ import { liveEvents, settledEvent } from "./live.mjs";
 import { createPermissions, MODES } from "./permissions.mjs";
 import { createPiHost } from "./pi-host.mjs";
 import { createDocuments } from "./documents.mjs";
+import { createArtifacts } from "./artifacts.mjs";
 import { createPlanner } from "./plan.mjs";
 import { loadPlugins } from "./plugins.mjs";
 import { createProjectStore, detectSuggestedChecks, runChecks } from "./project.mjs";
@@ -163,10 +164,11 @@ const crew = createCrew({
 });
 if (args.role === "captain") registry.install(crew.extension);
 const documents = createDocuments({ session: args.session, helper: args.role === "helper", panels: plugins.panels, guides: plugins.guides });
+const artifacts = createArtifacts({ emit, keep: (data) => note("bloodroam.artifact", data) });
 const project = createProjectStore({ rootDir: dirname(args.dir), cwd: args.cwd, emit });
 const planner = createPlanner({ emit, keep: (data) => note("bloodroam.plan", data) });
 const scouting = createScouts({
-  cwd: args.cwd, harness: () => harness, context, roles, crew: [crew.extension, documents, planner.extension], emit,
+  cwd: args.cwd, harness: () => harness, context, roles, crew: [crew.extension, documents, artifacts.extension, planner.extension], emit,
   lookTools: CodingTools.tools.filter((t) => t.name === "read" || t.name === "bash"),
   own: () => ({ model: agent.model, thinkingLevel: agent.thinkingLevel }),
   modelFor: (name) => { const m = available().find((x) => `${x.provider}/${x.id}` === name || x.id === name); return m && ref(m); },
@@ -175,6 +177,7 @@ const scouting = createScouts({
 });
 registry.install(scouting.scouts);
 registry.install(documents);
+registry.install(artifacts.extension);
 registry.install(project.memoryExtension);
 if (args.role !== "helper") registry.install(planner.extension);
 registry.install(scouting.reviewer);
@@ -312,6 +315,7 @@ for await (const entry of entriesAfter(0)) {
   host.replay(entry);
   trackUndo(entry);
   planner.replay(entry);
+  artifacts.replay(entry);
   if (entry.kind === "bloodroam.allowed") permissions.allow(entry.data.rules);
   if (entry.kind === "bloodroam.review") lastReview = entry.data;
   if (entry.id > reported) reportEntry(entry);
@@ -356,7 +360,7 @@ function toolDetail(callId) {
   return text.split("\n").find((l) => l.trim())?.trim().slice(0, 160) ?? "";
 }
 async function report(view) {
-  for await (const entry of entriesAfter(reported)) { reported = entry.id; host.replay(entry); planner.replay(entry); reportEntry(entry); if (entry.kind === "pi.user") lastUndo = null; if (entry.kind === "bloodroam.review") lastReview = entry.data; }
+  for await (const entry of entriesAfter(reported)) { reported = entry.id; host.replay(entry); planner.replay(entry); artifacts.replay(entry); reportEntry(entry); if (entry.kind === "pi.user") lastUndo = null; if (entry.kind === "bloodroam.review") lastReview = entry.data; }
   const next = view.docs["pi.live"] ?? {};
   const before = live;
   live = next;
@@ -457,7 +461,7 @@ const commands = {
   prompt,
   abort: () => root.abort(context).then(() => undefined),
   compact: ({ customInstructions }) => compact(customInstructions),
-  get_state: () => ({ model: model(), thinkingLevel: agent.thinkingLevel, questions: [...questions.values()].map((q) => q.request), permissions: permissions.requests(), canRedo: lastUndo?.type === "undone", review: lastReview, reviewing: scouting.reviewing(), project: project.get(), plan: planner.state(), checks: lastChecks }),
+  get_state: () => ({ model: model(), thinkingLevel: agent.thinkingLevel, questions: [...questions.values()].map((q) => q.request), permissions: permissions.requests(), canRedo: lastUndo?.type === "undone", review: lastReview, reviewing: scouting.reviewing(), project: project.get(), plan: planner.state(), checks: lastChecks, artifacts: artifacts.list() }),
   get_project_settings: () => ({ ...project.get(), suggestedChecks: detectSuggestedChecks(args.cwd) }),
   set_project_settings: ({ checks, memory, scoutModel, reviewModel, budgetUsd }) => project.save({
     ...(checks !== undefined && { checks }),
@@ -509,6 +513,27 @@ const commands = {
   git_changes: () => git.changes(args.cwd),
   git_diff: ({ path }) => git.diff(args.cwd, path),
   git_commit: ({ message, paths }) => git.commit(args.cwd, message, paths),
+  async git_commit_message({ paths = [] }) {
+    const m = model();
+    if (!m) throw new Error("No model selected to generate a commit message.");
+    const picked = Array.isArray(paths) && paths.length ? paths : (await git.changes(args.cwd)).files.map((f) => f.path);
+    if (!picked.length) throw new Error("Select at least one changed file first.");
+    let combined = "";
+    for (const p of picked) {
+      if (combined.length >= 16_000) break;
+      try {
+        const d = (await git.diff(args.cwd, p)).diff || "";
+        combined += `\n--- ${p} ---\n${d.slice(0, 4000)}\n`;
+      } catch {}
+    }
+    const res = await models.completeSimple(m, {
+      systemPrompt: "Write a concise, clear git commit message for the given diff. Use a single crisp subject line (<= 72 chars, imperative mood). Add a blank line and 2-3 short bullet points only if the diff spans multiple distinct changes. Output ONLY the commit message, with no markdown fences or extra commentary.",
+      messages: [{ role: "user", content: `Files (${picked.length}): ${picked.join(", ")}\n${combined.slice(0, 16_000)}`, timestamp: Date.now() }],
+    });
+    const text = (res?.content ?? []).filter((c) => c.type === "text").map((c) => c.text).join("").trim().replace(/^```[^\n]*\n?|\n?```$/g, "").trim();
+    if (!text) throw new Error("Model returned an empty commit message.");
+    return { message: text };
+  },
   get_available_models: () => ({ models: available().map((m) => ({ provider: m.provider, id: m.id, name: m.name, levels: getSupportedThinkingLevels(m) })) }),
   get_commands: () => ({ commands: host.commands() }),
   async set_model({ provider, modelId }) {

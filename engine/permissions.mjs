@@ -231,7 +231,7 @@ export function judgeCommand(command, cwd, root = cwd) {
 
 const LOOKING_TOOLS = words("read ls grep find tool_search list_helpers review_helper list_mcp_resources list_mcp_resource_templates read_mcp_resource bloodroam_plugin_list bloodroam_object_list list_documents read_document");
 // What a script calls is asked about by itself. Documents belong to the session and touch no files.
-const FREE_TOOLS = words("codemode stop_helper scout report_findings write_document edit_document propose_plan update_plan_step save_project_memory");
+const FREE_TOOLS = words("codemode stop_helper scout report_findings write_document edit_document propose_plan update_plan_step save_project_memory create_artifact update_artifact");
 
 /** What a guest's Pi may run without asking: programs that can only show files named right there. */
 const GUEST_LOOKS = words(`ls cat head tail wc rg grep egrep fgrep uniq cut tr diff cmp file stat du pwd echo printf date test [ true false sort nl tac column

@@ -137,6 +137,8 @@ pub struct Session {
     pub run_status: str
     /// What its agent may do without asking: `ask`, `edit` or `full`.
     pub mode: str
+    /// 1 when archived from the active sidebar list.
+    pub archived: i64 = 0
 }
 
 /// A single durable message in a session. `author_kind` is `human`, `agent` (plain text), `error`, `output` (of a

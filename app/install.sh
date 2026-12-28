@@ -19,8 +19,8 @@ mkdir -p "$data/applications"
 cat > "$data/applications/dev.bloodroam.app.desktop" <<ENTRY
 [Desktop Entry]
 Type=Application
-Name=Bloodroam
-Comment=Work with Pi, here or on your server
+Name=Ichor
+Comment=Work with Pi, here or over Tailscale
 Exec="$bin/bloodroam-app"
 Icon=dev.bloodroam.app
 Terminal=false

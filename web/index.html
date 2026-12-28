@@ -5,22 +5,32 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <meta name="color-scheme" content="light dark">
 <meta name="referrer" content="no-referrer">
-<title>Bloodroam</title>
+<title>Ichor</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8'><path fill='%23b3202a' d='M3 0h2v2h1v1h1v3H6v1H5v1H3V7H2V6H1V3h1V2h1z'/></svg>">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
 <nav id="side" aria-label="Workspace">
-  <a class="brand" href="#/"><svg viewBox="0 0 8 8" aria-hidden="true"><path d="M3 0h2v2h1v1h1v3H6v1H5v1H3V7H2V6H1V3h1V2h1z"/></svg>Bloodroam</a>
-  <a class="new" href="#/">New session</a>
-  <button id="find" class="quiet">Search <kbd>Ctrl K</kbd></button>
+  <div class="side-top">
+    <a class="side-act new" href="#/"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg><span>New</span></a>
+    <button id="find" class="side-act"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg><span>Search</span><kbd>Ctrl K</kbd></button>
+  </div>
   <div class="side-scroll">
     <div id="working"></div>
-    <div id="apps"></div>
     <div id="sessions"></div>
+    <div id="archive-wrap" hidden></div>
+    <div id="apps"></div>
   </div>
   <div class="grip" data-size="side" role="separator" aria-orientation="vertical" aria-label="Resize sessions" tabindex="0"></div>
-  <div class="side-foot"><span id="me"></span><span><button id="settings" class="quiet">Settings</button></span></div>
+  <div class="side-dock">
+    <a class="dock-brand" href="#/" title="Ichor Home"><svg viewBox="0 0 8 8" aria-hidden="true"><path d="M3 0h2v2h1v1h1v3H6v1H5v1H3V7H2V6H1V3h1V2h1z"/></svg></a>
+    <button id="dock-panel" class="dock-btn" title="Toggle right panel" aria-label="Toggle right panel"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.8"/><path d="M10 2.5v11"/></svg></button>
+    <span class="grow"></span>
+    <span id="me" hidden></span>
+    <button id="dock-artifacts" class="dock-btn" title="Artifacts" aria-label="Artifacts" hidden><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1.8"/><path d="M2.5 11l3-3 2.5 2.5 2-2 3.5 3.5"/></svg></button>
+    <button id="dock-files" class="dock-btn" title="Changes & Files" aria-label="Changes and Files" hidden><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2L2 5.5 8 9l6-3.5L8 2zM2 8.5L8 12l6-3.5M2 11.5L8 15l6-3.5"/></svg></button>
+    <button id="settings" class="dock-btn" title="Settings" aria-label="Settings"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 2v1.6M8 12.4V14M2 8h1.6M12.4 8H14M3.7 3.7l1.1 1.1M11.2 11.2l1.1 1.1M12.3 3.7l-1.1 1.1M4.8 11.2l-1.1 1.1"/></svg></button>
+  </div>
 </nav>
 <div id="scrim"></div>
 
@@ -33,6 +43,8 @@
     <span id="offline" hidden>Reconnecting…</span>
     <span id="panel-toggles"></span>
     <button id="project-btn" class="quiet" hidden>Project</button>
+    <button id="artifacts-toggle" class="quiet" aria-expanded="false" hidden>Artifacts</button>
+    <button id="threads-toggle" class="quiet" aria-expanded="false" hidden>Threads</button>
     <button id="changes-toggle" class="quiet" aria-expanded="false" hidden>Changes</button>
     <button id="files-toggle" class="quiet" aria-expanded="false" hidden>Files</button>
     <button id="delete" class="quiet" hidden>Delete</button>
@@ -79,8 +91,8 @@
   <section id="gate" hidden><div class="home-in"><h2>Sign in this device</h2><p id="gate-say">On a device that is signed in, open <b>Settings</b>, choose <b>Add a device</b> and enter this code:</p><output id="gate-code" aria-live="polite">····-····</output><p>No other device? On the server, run <code id="gate-run">bloodroam approve</code>.</p><details><summary>I have a link</summary><form id="gate-form"><input id="gate-input" aria-label="Link" placeholder="Paste the link"><button>Open</button></form></details></div></section>
 </main>
 
-<aside id="files" aria-label="Changes, files and panels" hidden>
-  <div class="grip" data-size="files" role="separator" aria-orientation="vertical" aria-label="Resize files" tabindex="0"></div>
+<aside id="files" aria-label="Changes, files, threads and artifacts" hidden>
+  <div class="grip" data-size="files" role="separator" aria-orientation="vertical" aria-label="Resize panel" tabindex="0"></div>
   <div id="changes" hidden>
     <div class="files-head"><span id="branch"></span><button id="review" class="quiet">Review</button><button id="changes-close" class="quiet">Close</button></div>
     <div id="verdict" hidden></div>
@@ -89,8 +101,20 @@
     <div id="bring" hidden><button type="button" id="bring-go" class="primary"></button></div>
     <form id="commit" hidden>
       <textarea id="commit-message" rows="2" aria-label="Commit message" placeholder="What changed?"></textarea>
-      <button id="commit-go" class="primary">Commit</button>
+      <div class="commit-acts">
+        <button type="button" id="commit-gen" class="quiet" title="Generate commit message from selected files">✨ Generate</button>
+        <button id="commit-go" class="primary">Commit</button>
+      </div>
     </form>
+  </div>
+  <div id="artifacts-panel" hidden>
+    <div class="files-head"><span id="artifact-title">Artifacts</span><button id="artifact-save" class="quiet" hidden>Save</button><button id="artifact-wide" class="quiet">Wide</button><button id="artifacts-close" class="quiet">Close</button></div>
+    <div id="artifact-tabs"></div>
+    <div id="artifact-body"></div>
+  </div>
+  <div id="threads-panel" hidden>
+    <div class="files-head"><span id="threads-title">Threads</span><button id="threads-close" class="quiet">Close</button></div>
+    <div id="threads-list"></div>
   </div>
   <div id="plugin-panel" hidden>
     <div class="files-head"><span id="plugin-title"></span><button id="plugin-wide" class="quiet">Wide</button><button id="plugin-close" class="quiet">Close</button></div>

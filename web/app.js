@@ -141,7 +141,7 @@ const store = new Map(); // session id -> what this browser knows about it
 
 function session(id) {
   if (!store.has(id)) {
-    store.set(id, { items: [], lastId: 0, results: new Map(), tools: new Map(), partial: null, syncing: null, draft: "", files: null, changes: null, picked: new Map(), question: null, asked: new Set(), permissions: new Map(), canRedo: false, notes: null, queue: [], reviewing: false, verdict: null, news: new Set(), doing: "", since: 0, pi: null, status: "", run: null, project: null, plan: { mode: false, plan: null }, checks: null });
+    store.set(id, { items: [], lastId: 0, results: new Map(), tools: new Map(), partial: null, syncing: null, draft: "", files: null, changes: null, picked: new Map(), question: null, asked: new Set(), permissions: new Map(), canRedo: false, notes: null, queue: [], reviewing: false, verdict: null, news: new Set(), doing: "", since: 0, pi: null, status: "", run: null, project: null, plan: { mode: false, plan: null }, checks: null, artifacts: [], activeArtifact: null });
   }
   return store.get(id);
 }
@@ -282,12 +282,13 @@ async function loadPi(id) {
   if (state.project) s.project = state.project;
   if (state.plan) s.plan = state.plan;
   if (state.checks !== undefined) s.checks = state.checks;
+  if (Array.isArray(state.artifacts)) { s.artifacts = state.artifacts; s.activeArtifact ??= s.artifacts.at(-1)?.id ?? null; }
   keepModels(s.pi, id);
   if (s.pi.model) localStorage.setItem("bloodroam_models", JSON.stringify({ models: usable, model: { provider: s.pi.model.provider, id: s.pi.model.id, name: s.pi.model.name }, level: s.pi.level }));
   s.pi.levels = levelsOf(s.pi);
   drawBar();
   drawHeader();
-  if (view.kind === "chat" && view.id === id) { drawPlan(id); drawChecks(id); }
+  if (view.kind === "chat" && view.id === id) { drawPlan(id); drawChecks(id); if (panel === "artifacts") drawArtifacts(id); }
   for (const q of state.questions) askUser(id, q).catch((err) => toast(err.message));
   await loadChanges(id);
 }
@@ -299,10 +300,11 @@ function takeState(id, state) {
   if (state.project) s.project = state.project;
   if (state.plan) s.plan = state.plan;
   if (state.checks !== undefined) s.checks = state.checks;
+  if (Array.isArray(state.artifacts)) { s.artifacts = state.artifacts; s.activeArtifact ??= s.artifacts.at(-1)?.id ?? null; }
   if (state.review) takeReview(id, state.review);
   drawSide();
   draw(id);
-  if (view.kind === "chat" && view.id === id) { drawPlan(id); drawChecks(id); }
+  if (view.kind === "chat" && view.id === id) { drawPlan(id); drawChecks(id); if (panel === "artifacts") drawArtifacts(id); }
 }
 const levelsOf = ({ models, model }) => models.find((m) => m.provider === model?.provider && m.id === model?.id)?.levels ?? [];
 
@@ -507,6 +509,18 @@ async function onPi(id, ev) {
     case "checks_state":
       s.checks = ev;
       if (view.id === id) drawChecks(id);
+      return;
+    case "artifact":
+      if (ev.artifact) {
+        const idx = s.artifacts.findIndex((a) => a.id === ev.artifact.id);
+        if (idx >= 0) s.artifacts[idx] = ev.artifact; else s.artifacts.push(ev.artifact);
+        s.activeArtifact = ev.artifact.id;
+        if (view.kind === "chat" && view.id === id) {
+          drawHeader();
+          showPanel("artifacts");
+          drawArtifacts(id);
+        }
+      }
       return;
     case "pi_exited":
       s.pi = null;
@@ -889,23 +903,93 @@ function drawWorking() {
   }));
 }
 setInterval(() => { if (busy.size) drawWorking(); }, 30000);
+let archiveOpen = false;
+function shortAgo(iso) {
+  const m = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 60000));
+  if (m < 1) return "now";
+  if (m < 60) return `${m}m`;
+  const h = Math.round(m / 60);
+  if (h < 24) return `${h}h`;
+  return `${Math.round(h / 24)}d`;
+}
+function dotClass(id) {
+  const m = mood(id);
+  return m === "asking" ? "s-dot ask" : m === "working" ? "s-dot work" : m === "failed" ? "s-dot bad" : "s-dot";
+}
+function helperGrid(id) {
+  const hs = helpersOf(id);
+  if (!hs.length) return null;
+  return el("span", { className: "h-grid", title: `${hs.length} helper ${hs.length === 1 ? "thread" : "threads"}` },
+    ...hs.slice(0, 9).map((h) => el("i", { className: mood(h.id) })));
+}
+function sessionRow(s, archived) {
+  const active = view.kind === "chat" && view.id === s.id;
+  const a = el("a", { href: `#/s/${s.id}`, className: `s-row${s.folder_gone ? " old" : ""}` });
+  if (active) a.setAttribute("aria-current", "page");
+  if (s.folder_gone) a.title = "Its folder no longer exists";
+  const grid = helperGrid(s.id);
+  const right = grid ?? el("time", { className: "s-time", textContent: shortAgo(s.active_at) });
+  const archBtn = canWrite() ? el("button", {
+    type: "button",
+    className: "s-arch",
+    title: archived ? "Restore from archive" : "Archive session",
+    textContent: archived ? "↩" : "↓",
+    onclick: guard(async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      await api(`/api/sessions/${s.id}/archive`, { method: "POST", body: { on: !archived } });
+      await loadSessions();
+    }),
+  }) : null;
+  a.append(el("span", { className: dotClass(s.id) }), el("span", { className: "s-title", textContent: titleOf(s) }), right, ...(archBtn ? [archBtn] : []));
+  return a;
+}
 function drawSide() {
   drawWorking();
   $("me").textContent = me.name;
   document.querySelector(".new").hidden = !canWrite();
   $("apps").replaceChildren(...(apps.length ? [el("div", { className: "group", textContent: "Apps" })] : []),
     ...apps.map((p) => link(`#/app/${encodeURIComponent(p.id)}`, p.title, view.kind === "app" && view.id === p.id)));
-  const own = sessions.filter((s) => !s.captain_id);
+  const own = sessions.filter((s) => !s.captain_id && !s.archived);
+  const archived = sessions.filter((s) => !s.captain_id && s.archived);
   const groups = Map.groupBy ? Map.groupBy(own, (s) => s.cwd) : own.reduce((m, s) => m.set(s.cwd, [...(m.get(s.cwd) ?? []), s]), new Map());
-  $("sessions").replaceChildren(...[...groups].flatMap(([cwd, list]) => [
-    el("div", { className: "group", textContent: folderName(cwd), title: cwd }),
-    ...list.filter((s, n) => n < SHOWN || expanded.has(cwd) || busy.has(s.id) || (view.kind === "chat" && (view.id === s.id || meta(view.id)?.captain_id === s.id)) || workingHelpers(s.id).length).flatMap((s) => {
-      const a = link(`#/s/${s.id}`, titleOf(s), view.kind === "chat" && view.id === s.id, faceOf(s.id));
-      if (s.folder_gone) { a.classList.add("old"); a.title = "Its folder no longer exists"; }
-      return [a, ...helpersOf(s.id).toReversed().map((h) => { const b = link(`#/s/${h.id}`, titleOf(h), view.kind === "chat" && view.id === h.id, faceOf(h.id)); b.classList.add("helper"); return b; })];
+  const addProjBtn = canWrite() ? el("button", {
+    type: "button",
+    className: "proj-add",
+    title: "New session in another folder",
+    textContent: "+",
+    onclick: guard(async () => {
+      const picked = await chooseFolder(newFolder || "");
+      if (picked) {
+        newFolder = picked;
+        localStorage.setItem("bloodroam_folder", picked);
+        location.hash = "#/";
+        drawHome();
+        input.focus();
+      }
     }),
-    ...(list.length > SHOWN ? [el("button", { className: "more", textContent: expanded.has(cwd) ? "Show fewer" : `Show all ${list.length}`, onclick: () => { expanded.has(cwd) ? expanded.delete(cwd) : expanded.add(cwd); drawSide(); } })] : []),
-  ]));
+  }) : null;
+  $("sessions").replaceChildren(
+    el("div", { className: "side-sec" }, el("span", { textContent: "Projects" }), ...(addProjBtn ? [addProjBtn] : [])),
+    ...[...groups].flatMap(([cwd, list]) => [
+      el("div", { className: "group", textContent: folderName(cwd), title: cwd }),
+      ...list.filter((s, n) => n < SHOWN || expanded.has(cwd) || busy.has(s.id) || (view.kind === "chat" && (view.id === s.id || meta(view.id)?.captain_id === s.id)) || workingHelpers(s.id).length).flatMap((s) => [
+        sessionRow(s, false),
+        ...helpersOf(s.id).toReversed().map((h) => { const b = sessionRow(h, false); b.classList.add("helper"); return b; }),
+      ]),
+      ...(list.length > SHOWN ? [el("button", { className: "more", textContent: expanded.has(cwd) ? "Show fewer" : `Show all ${list.length}`, onclick: () => { expanded.has(cwd) ? expanded.delete(cwd) : expanded.add(cwd); drawSide(); } })] : []),
+    ]),
+  );
+  $("archive-wrap").hidden = !archived.length;
+  if (archived.length) {
+    const toggle = el("button", {
+      type: "button",
+      className: `arch-toggle${archiveOpen ? " open" : ""}`,
+      onclick: () => { archiveOpen = !archiveOpen; drawSide(); },
+    });
+    toggle.innerHTML = `<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="3" rx="1"/><path d="M3 6v6.5A1.5 1.5 0 004.5 14h7a1.5 1.5 0 001.5-1.5V6M6.5 9.5h3"/></svg><span>Archive</span><em>${archived.length}</em><i>›</i>`;
+    $("archive-wrap").replaceChildren(toggle, ...(archiveOpen ? archived.map((s) => sessionRow(s, true)) : []));
+  }
   drawHome();
 }
 // ---- New session page ----
@@ -1061,7 +1145,7 @@ function drawHeader() {
   const title = s ? titleOf(s) : app ? app.title : view.kind === "home" ? "Home" : "";
   $("title").textContent = title;
   $("face").replaceChildren(...(s ? [faceOf(s.id)] : []));
-  document.title = title && title !== "Home" ? `${title} · Bloodroam` : "Bloodroam";
+  document.title = title && title !== "Home" ? `${title} · Ichor` : "Ichor";
   $("folder").textContent = s?.cwd ? folderName(s.cwd) : "";
   $("folder").title = s ? s.cwd : "";
   if (s?.captain_id && meta(s.captain_id)) $("folder").replaceChildren("helper of ", el("a", { href: `#/s/${s.captain_id}`, textContent: titleOf(meta(s.captain_id)) }));
@@ -1075,6 +1159,15 @@ function drawHeader() {
   }));
   $("changes-toggle").hidden = $("files-toggle").hidden || !changed?.repo;
   $("changes-toggle").textContent = changed?.files.length ? `Changes ${changed.files.length}` : "Changes";
+  const arts = s ? session(view.id).artifacts : [];
+  $("artifacts-toggle").hidden = !s || !arts.length;
+  $("artifacts-toggle").textContent = arts.length ? `Artifacts ${arts.length}` : "Artifacts";
+  const hs = s ? helpersOf(view.id) : [];
+  $("threads-toggle").hidden = !s || !hs.length;
+  $("threads-toggle").textContent = hs.length ? `Threads ${hs.length}` : "Threads";
+  $("dock-artifacts").hidden = !s;
+  $("dock-artifacts").classList.toggle("has-dot", arts.length > 0);
+  $("dock-files").hidden = !s || readOnly(view.id);
   const proj = s ? session(view.id).project : null;
   $("project-btn").hidden = !s || readOnly(view.id) || Boolean(s.captain_id);
   $("project-btn").textContent = proj?.checks?.length ? `Project (${proj.checks.length})` : "Project";
@@ -1632,19 +1725,118 @@ $("stop").onclick = stop;
 
 // ---- Changes: the uncommitted work in a session's folder ----------------------------------------
 
-let panel = null; // "changes", "files", "plugin:<id>" or null
+let panel = null; // "changes", "files", "threads", "artifacts", "plugin:<id>" or null
 const panelPlugin = () => (panel?.startsWith("plugin:") ? panel.slice(7) : undefined);
 function showPanel(which) {
   panel = which;
   $("files").hidden = !which;
   $("changes").hidden = which !== "changes";
   $("file-panel").hidden = which !== "files";
+  $("threads-panel").hidden = which !== "threads";
+  $("artifacts-panel").hidden = which !== "artifacts";
   $("plugin-panel").hidden = !panelPlugin();
-  if (!panelPlugin()) { $("plugin-frame").replaceChildren(); document.body.classList.remove("wide"); }
+  if (!panelPlugin() && which !== "artifacts") { $("plugin-frame").replaceChildren(); document.body.classList.remove("wide"); }
+  if (which === "artifacts" && view.kind === "chat") drawArtifacts(view.id);
+  if (which === "threads" && view.kind === "chat") drawThreads(view.id);
   for (const b of $("panel-toggles").children) b.setAttribute("aria-expanded", false);
   $("changes-toggle").setAttribute("aria-expanded", which === "changes");
   $("files-toggle").setAttribute("aria-expanded", which === "files");
+  $("threads-toggle").setAttribute("aria-expanded", which === "threads");
+  $("artifacts-toggle").setAttribute("aria-expanded", which === "artifacts");
 }
+
+function drawArtifacts(id) {
+  const s = session(id);
+  const arts = s.artifacts ?? [];
+  const active = arts.find((a) => a.id === s.activeArtifact) ?? arts.at(-1) ?? null;
+  s.activeArtifact = active?.id ?? null;
+  $("artifact-title").textContent = active ? active.title : "Artifacts";
+  $("artifact-save").hidden = !active;
+  $("artifact-tabs").replaceChildren(...arts.map((a) => el("button", {
+    type: "button",
+    className: `art-tab${a.id === active?.id ? " on" : ""}`,
+    textContent: a.title,
+    onclick: () => { s.activeArtifact = a.id; drawArtifacts(id); },
+  })));
+  if (!active) {
+    $("artifact-body").replaceChildren(el("p", { className: "empty art-empty", textContent: "Ask Pi for a dashboard, chart, diagram, or prototype and it will appear live here." }));
+    return;
+  }
+  if (active.kind === "markdown") {
+    const box = el("div", { className: "md art-md" });
+    box.innerHTML = markdown(active.content);
+    $("artifact-body").replaceChildren(box);
+  } else {
+    const html = active.kind === "svg"
+      ? `<div style="display:grid;place-items:center;min-height:100vh;padding:16px">${active.content}</div>`
+      : active.content;
+    const frame = el("iframe", {
+      title: active.title,
+      sandbox: "allow-scripts allow-forms",
+      srcdoc: sealed(html),
+    });
+    $("artifact-body").replaceChildren(frame);
+  }
+  $("artifact-save").onclick = guard(async () => {
+    const ext = active.kind === "markdown" ? "md" : active.kind === "svg" ? "svg" : "html";
+    const ans = await dialog((form) => form.append(
+      el("h3", { textContent: `Save "${active.title}" to project` }),
+      el("input", { name: "path", value: `${active.id}.${ext}`, required: true }),
+      row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Save" })),
+    ));
+    if (!ans) return;
+    await api(`/api/sessions/${id}/file`, { method: "POST", body: { path: ans.form.elements.path.value.trim(), text: active.content, replace: true } });
+    toast(`Saved ${ans.form.elements.path.value.trim()}`);
+  });
+}
+
+function drawThreads(id) {
+  const hs = helpersOf(id);
+  $("threads-title").textContent = `Threads (${hs.length})`;
+  if (!hs.length) {
+    $("threads-list").replaceChildren(el("p", { className: "empty art-empty", textContent: "No helper threads yet. Switch to Team mode and give Pi a multi-part task." }));
+    return;
+  }
+  $("threads-list").replaceChildren(...hs.map((h) => {
+    const st = busy.has(h.id) ? (needs(h.id) ? "Waiting on you" : "Working…") : h.run_status === "failed" ? "Failed" : "Ready";
+    const card = el("div", { className: "thread-card" });
+    const head = el("a", { href: `#/s/${h.id}`, className: "thread-go" },
+      el("span", { className: dotClass(h.id) }),
+      el("strong", { textContent: titleOf(h) }),
+      el("span", { className: `thread-st ${mood(h.id)}`, textContent: st }),
+    );
+    card.append(head);
+    if (!busy.has(h.id)) {
+      const bring = el("button", {
+        type: "button",
+        className: "quiet",
+        textContent: "Bring changes in",
+        onclick: guard(async () => {
+          const { files } = await pi(id, "crew_bring_in", { helper: h.id }, 60000);
+          toast(files.length ? `Brought in ${files.length} ${files.length === 1 ? "file" : "files"}.` : "Nothing new to bring in.");
+          await loadChanges(id);
+        }),
+      });
+      card.append(el("div", { className: "thread-acts" }, bring));
+    }
+    return card;
+  }));
+}
+
+$("artifacts-toggle").onclick = () => showPanel(panel === "artifacts" ? null : "artifacts");
+$("artifacts-close").onclick = () => showPanel(null);
+$("artifact-wide").onclick = () => { const wide = document.body.classList.toggle("wide"); $("artifact-wide").textContent = wide ? "Beside chat" : "Wide"; };
+$("threads-toggle").onclick = () => showPanel(panel === "threads" ? null : "threads");
+$("threads-close").onclick = () => showPanel(null);
+$("dock-artifacts").onclick = () => showPanel(panel === "artifacts" ? null : "artifacts");
+$("dock-files").onclick = () => showPanel(panel === "changes" || panel === "files" ? null : ($("changes-toggle").hidden ? "files" : "changes"));
+$("dock-panel").onclick = () => {
+  if (panel) return showPanel(null);
+  if (view.kind !== "chat") return;
+  if (session(view.id).artifacts?.length) return showPanel("artifacts");
+  if (!$("changes-toggle").hidden) return showPanel("changes");
+  if (!$("files-toggle").hidden) return showPanel("files");
+};
 async function loadChanges(id) {
   const s = session(id);
   if (readOnly(id)) return;
@@ -1723,7 +1915,23 @@ function drawCommit() {
   const n = chosen().length;
   $("commit-go").textContent = busy.has(view.id) ? "Pi is still working" : n ? `Commit ${n} ${n === 1 ? "file" : "files"}` : "Choose files to commit";
   $("commit-go").disabled = !n || busy.has(view.id);
+  $("commit-gen").disabled = !n || busy.has(view.id);
 }
+$("commit-gen").onclick = guard(async () => {
+  const id = view.id;
+  const paths = chosen();
+  if (!paths.length) return toast("Select at least one file first.");
+  $("commit-gen").disabled = true;
+  const prev = $("commit-gen").textContent;
+  $("commit-gen").textContent = "Generating…";
+  try {
+    const { message } = await pi(id, "git_commit_message", { paths }, 60000);
+    if (view.id === id && message) $("commit-message").value = message;
+  } finally {
+    $("commit-gen").textContent = prev;
+    if (view.id === id) drawCommit();
+  }
+});
 // ---- Notes on lines, sent to Pi together ----
 
 const notesKey = (id) => `bloodroam_notes_${id}`;

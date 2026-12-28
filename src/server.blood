@@ -58,6 +58,7 @@ priv const ROUTE_DOCUMENT_DELETE: u32 = 60
 priv const ROUTE_FILE_SAVE: u32 = 61
 priv const ROUTE_ATTACH: u32 = 67
 priv const ROUTE_FOLDERS: u32 = 68
+priv const ROUTE_ARCHIVE: u32 = 69
 
 priv fn query_param(req: http.Request, key: str) -> Option<str> {
     let raw = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => return .None }
@@ -110,6 +111,7 @@ priv fn is_allowed_command(raw: str) -> bool {
         "git_changes"
         "git_diff"
         "git_commit"
+        "git_commit_message"
         "crew_bring_in"
         "answer_permission"
         "undo_preview"
@@ -170,7 +172,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     if rid == ROUTE_HEALTH {
         return .Reply(http.Response.json(200, HealthResponse {
             status: "ok"
-            version: "0.16.0"
+            version: "0.17.0"
             engine: "blood-0.0.25+pi-durable-1.12.0"
         }))
     }
@@ -300,6 +302,14 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         let _ = get_session(actor, session_id)?
         stop_session(session_id)?
         return .Reply(http.Response.json(202, "ok"))
+    }
+    if rid == ROUTE_ARCHIVE {
+        require_write(actor)?
+        let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
+        let on = decode_json_body<SetCaptainBody>(req)?.on
+        set_archived(actor, session_id, on)?
+        publish_sync(actor.workspace_id, "session.updated")
+        return .Reply(http.Response.json(200, "ok"))
     }
     if rid == ROUTE_IMAGE_SAVE {
         require_write(actor)?
@@ -501,6 +511,7 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Get, "/vendor/{name}", ROUTE_VENDOR)?
         b.add(.Post, "/api/sessions/{id}/captain", ROUTE_CAPTAIN)?
         b.add(.Post, "/api/sessions/{id}/mode", ROUTE_MODE)?
+        b.add(.Post, "/api/sessions/{id}/archive", ROUTE_ARCHIVE)?
         b.add(.Post, "/api/sessions/{id}/images", ROUTE_IMAGE_SAVE)?
         b.add(.Post, "/api/sessions/{id}/attachments", ROUTE_ATTACH)?
         b.add(.Get, "/api/sessions/{id}/images/{name}", ROUTE_IMAGE)?

@@ -151,7 +151,7 @@ pub fn start_server(folder: str, ours: u64) -> Started needs { std.sys.Fs, std.s
     let running = running_version()
     if running is .Some(version) {
         let said = ask(program, ["version"], folder, 5)
-        if !said.is_empty() && said != "bloodroam $version" && is_running(ours, program) {
+        if !said.is_empty() && said != "ichor $version" && said != "bloodroam $version" && is_running(ours, program) {
             end(ours)
             for _ in 0..80 {
                 if !is_running(ours, program) {
