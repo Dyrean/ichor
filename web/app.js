@@ -2449,7 +2449,7 @@ if(m.bloodroam==="change")subs.forEach((f)=>f());
 else if(m.bloodroam==="document")docs.forEach((f)=>f({name:m.name,version:m.version}));
 else if(m.bloodroam==="reply"){const w=wait.get(m.n);wait.delete(m.n);if(w)m.error?w.no(new Error(m.error)):w.ok(m.value)}});
 const off=(l,f)=>(l.push(f),()=>{const at=l.indexOf(f);if(at>=0)l.splice(at,1)});
-window.bloodroam={...FACTS,list:(kind)=>call("list",kind),save:(o)=>call("save",o),remove:(id)=>call("remove",id),onChange:(f)=>off(subs,f),
+window.ichor=window.bloodroam={...FACTS,list:(kind)=>call("list",kind),save:(o)=>call("save",o),remove:(id)=>call("remove",id),onChange:(f)=>off(subs,f),
 docs:{list:()=>call("docs.list"),read:(name)=>call("docs.read",name),write:(name,text,more)=>call("docs.write",name,text,more),remove:(name)=>call("docs.remove",name),onChange:(f)=>off(docs,f)},
 files:{list:()=>call("files.list"),read:(path)=>call("files.read",path)},
 attach:(image,text)=>call("attach",image,text),saveToProject:(name,text)=>call("saveToProject",name,text)};})()`;

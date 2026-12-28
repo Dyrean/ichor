@@ -35,14 +35,14 @@ They are one HTML page, or a fragment, with styles and scripts inside. The frame
 cookies, no localStorage and no access to the page around it. It gets this:
 
 ```js
-bloodroam.theme      // "light" or "dark"
-bloodroam.canWrite   // false for people who can only watch
+ichor.theme      // "light" or "dark"
+ichor.canWrite   // false for read-only views
 
-// Shared by everyone, for apps and panels
-bloodroam.list(kind)                         // [{ id, kind, title, data }]
-bloodroam.save({ id, kind, title, data })
-bloodroam.remove(id)
-bloodroam.onChange(() => {})
+// Shared data, for apps and panels
+ichor.list(kind)                         // [{ id, kind, title, data }]
+ichor.save({ id, kind, title, data })
+ichor.remove(id)
+ichor.onChange(() => {})
 ```
 
 Colours follow the theme through `--bg --fg --muted --line --panel --accent --on-accent`.
@@ -52,7 +52,7 @@ Pi reads and changes them with its tools `list_documents`, `read_document`, `wri
 `edit_document`, so describe their format in `guide.md`. One item per line makes them easy for Pi to edit.
 
 ```js
-const { docs } = bloodroam;
+const { docs } = ichor;
 await docs.list();                 // [{ name, version, by }]
 await docs.read(name);             // { name, text, version }
 await docs.write(name, text, { version, picture });  // the new version
@@ -65,9 +65,9 @@ docs.onChange(({ name, version }) => {});            // also for your own saves;
 document looks, which Pi sees when it reads it.
 
 ```js
-bloodroam.attach("data:image/png;base64,…", "text")  // puts a picture in the person's message box
-bloodroam.saveToProject("name.txt", text)            // asks the person, then writes the file
-bloodroam.files.list(); bloodroam.files.read(path)   // only with "needs": ["read-files"]
+ichor.attach("data:image/png;base64,…", "text")  // puts a picture in the message box
+ichor.saveToProject("name.txt", text)            // asks first, then writes the file
+ichor.files.list(); ichor.files.read(path)       // only with "needs": ["read-files"]
 ```
 
 `plugins/excalidraw` is a full example. Its source is in `tools/excalidraw`.
