@@ -56,40 +56,32 @@ Ichor wraps **Pi Durable** inside a single static **Blood** server binary and a 
 
 ## Quick Start
 
-### Prerequisites
-- [Blood](https://blood-lang.org) compiler (`blood`)
-- Node.js 22+ and `npm`
-- A configured [Pi](https://earendil.com) login/provider
+### One-Line Install (Linux)
 
-### Build & Run
+Requires [Blood](https://blood-lang.org), Node.js 22+, `npm`, and `git` (plus `webkit2gtk-4.1` and `libnotify` for the native desktop app):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Dyrean/ichor/main/install.sh | sh
+```
+
+### CLI
+
+| Command | Action |
+|---|---|
+| `ichor` / `ichor app` | Open the Ichor desktop app (falls back to browser) |
+| `ichor web` | Start the local server if needed and open in your browser |
+| `ichor .` / `ichor <dir>` | Open a new session rooted in the current (or given) folder |
+| `ichor update` | Pull latest changes, rebuild server & app, restart |
+| `ichor uninstall` | Remove the CLI and desktop app (keeps settings) |
+| `ichor uninstall --all` | Remove everything including config, cache, and managed install |
+| `ichor serve` / `link` / `approve` | Direct server & device-pairing commands |
+
+### Manual Build from Source
 
 ```sh
 git clone https://github.com/Dyrean/ichor.git
 cd ichor
-
-# 1. Install the Pi Durable engine dependencies
-npm ci --prefix engine --ignore-scripts
-
-# 2. Fetch Blood packages and build the server
-blood pkg fetch && blood build -o target/ichor
-
-# 3. Start Ichor locally (http://127.0.0.1:7777)
-./target/ichor serve
-```
-
-### Desktop App (Linux)
-
-Requires WebKitGTK 4.1 and libnotify (`sudo pacman -S --needed webkit2gtk-4.1 libnotify` on Arch, or `sudo apt install libwebkit2gtk-4.1-dev libnotify-dev` on Debian/Ubuntu):
-
-```sh
-./app/install.sh        # builds and installs ichor-app + Wayland/X11 desktop icon
-./app/uninstall.sh      # removes the desktop app (add --purge to remove saved settings)
-```
-
-### Updating
-
-```sh
-git pull && ./tools/update.sh
+./install.sh
 ```
 
 ---

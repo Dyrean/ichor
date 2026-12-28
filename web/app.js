@@ -2611,7 +2611,17 @@ const addPlugin = guard(async (source) => {
 
 const route = guard(async () => {
   if (view.kind === "chat") session(view.id).draft = input.value;
-  const [, kind, id] = location.hash.split("/");
+  const rawHash = location.hash.slice(1);
+  const [pathPart, queryPart] = rawHash.split("?");
+  const [, kind, id] = pathPart.split("/");
+  if (kind === "new" && queryPart) {
+    const cwd = new URLSearchParams(queryPart).get("cwd");
+    if (cwd) {
+      newFolder = cwd;
+      localStorage.setItem("bloodroam_folder", cwd);
+    }
+    history.replaceState(null, "", "#/");
+  }
   view = kind === "s" && id ? { kind: "chat", id } : kind === "app" && id ? { kind: "app", id: decodeURIComponent(id) } : { kind: "home" };
   document.body.classList.remove("nav");
   showPanel(null);
