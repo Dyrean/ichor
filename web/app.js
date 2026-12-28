@@ -1,3 +1,4 @@
+import { face } from "/faces.js";
 import { esc, markdown } from "/markdown.js";
 
 const $ = (id) => document.getElementById(id);
@@ -59,12 +60,21 @@ const store = new Map(); // session id -> what this browser knows about it
 
 function session(id) {
   if (!store.has(id)) {
-    store.set(id, { items: [], lastId: 0, results: new Map(), tools: new Map(), partial: null, syncing: null, draft: "", files: null, pi: null, status: "", run: null });
+    store.set(id, { items: [], lastId: 0, results: new Map(), tools: new Map(), partial: null, syncing: null, draft: "", files: null, changes: null, picked: new Map(), question: null, asked: new Set(), doing: "", since: 0, pi: null, status: "", run: null });
   }
   return store.get(id);
 }
 const canWrite = () => me && me.role !== "viewer";
 const meta = (id) => sessions.find((s) => s.id === id);
+/** How a session is doing, as its face shows it. */
+function mood(id) {
+  const s = store.get(id);
+  if (s?.question) return "asking";
+  if (busy.has(id)) return "working";
+  if (["failed", "interrupted"].includes(s?.run?.status)) return "failed";
+  return view.kind === "chat" && view.id === id ? "awake" : "asleep";
+}
+const faceOf = (id) => { const t = document.createElement("template"); t.innerHTML = face(id, mood(id)); return t.content.firstChild; };
 const titleOf = (s) => s.title || "New session";
 const folderName = (cwd) => (cwd ? cwd.split("/").filter(Boolean).pop() ?? "/" : "Bloodroam");
 // A session that exists only in Pi's files: shown from there, and copied here by the first message.
@@ -147,6 +157,8 @@ async function loadPi(id) {
   s.pi = { model: state.model, level: state.thinkingLevel, ...s.choice, models: models.models, commands: commands.commands, context: stats.contextUsage, cost: stats.cost };
   s.pi.levels = levelsOf(s.pi);
   drawBar();
+  for (const q of state.questions) askUser(id, q).catch((err) => toast(err.message));
+  await loadChanges(id);
 }
 const levelsOf = ({ models, model }) => models.find((m) => m.provider === model?.provider && m.id === model?.id)?.levels ?? [];
 
@@ -159,6 +171,7 @@ function connect() {
     busy.clear();
     for (const id of JSON.parse(e.data).busy) busy.add(id);
     for (const s of store.values()) { s.partial = null; s.tools.clear(); }
+    if (busy.size) for (const r of await api("/api/runs")) if (r.status === "running") session(r.session_id).since = Date.parse(r.created_at);
     await Promise.all([loadSessions(), loadApps()]);
     if (view.kind === "chat") {
       const id = view.id;
@@ -205,6 +218,7 @@ async function onPi(id, ev) {
       if (s.pi) { Object.assign(s.pi, s.choice); s.pi.levels = levelsOf(s.pi); drawBar(); }
       return;
     case "agent_start":
+      if (!busy.has(id)) { s.since = Date.now(); s.doing = ""; }
       busy.add(id); s.status = ""; s.run = null;
       drawSide();
       break;
@@ -231,7 +245,13 @@ async function onPi(id, ev) {
         if (view.kind === "chat" && view.id === id) await sync(id);
       }
       return;
-    case "tool_execution_start": s.tools.set(ev.toolCallId, ""); break;
+    case "tool_execution_start": {
+      s.tools.set(ev.toolCallId, "");
+      const verb = TOOLS[ev.toolName]?.[0];
+      s.doing = `${NOW[verb] ?? verb ?? `Using ${/^mcp__(.+?)__/.exec(ev.toolName)?.[1] ?? ev.toolName}`} ${ev.detail ?? ""}`.trim();
+      drawWorking();
+      break;
+    }
     case "tool_execution_update": s.tools.set(ev.toolCallId, textOf(ev.partialResult)); break;
     case "compaction_start": s.status = "Summarising older messages…"; break;
     case "compaction_end": s.status = ""; if (ev.errorMessage) toast(ev.errorMessage); break;
@@ -252,15 +272,17 @@ async function onPi(id, ev) {
 async function settled(id, exited) {
   const s = session(id);
   busy.delete(id);
-  s.partial = null; s.status = ""; s.files = null;
+  drawWorking();
+  s.partial = null; s.status = ""; s.files = null; s.question = null; s.doing = "";
   s.tools.clear();
   if (view.kind === "chat" && view.id === id) await Promise.all([sync(id), loadRun(id)]);
   await Promise.all([loadSessions(), loadApps()]);
-  if (!$("files").hidden && view.id === id) await loadFiles();
+  if (panel === "files" && view.id === id) await loadFiles();
   if (!exited && s.pi) {
     const stats = await pi(id, "get_session_stats");
     s.pi.context = stats.contextUsage; s.pi.cost = stats.cost;
     drawBar();
+    await loadChanges(id);
   }
 }
 
@@ -431,8 +453,8 @@ function parts(id) {
     else out.push({ key, cls: "md", html: markdown(row.body) });
   }
   if (s.partial) blocks(s.partial, `p${s.lastId}`, true);
-  if (s.status) out.push({ key: "status", cls: "working", html: esc(s.status) });
-  else if (live && !s.tools.size && !s.partial?.some(Boolean)) out.push({ key: "working", cls: "working", html: "Working…" });
+  if (s.status) out.push({ key: "status", cls: "working", html: `${face(id, "working")}<span>${esc(s.status)}</span>` });
+  else if (live && !s.tools.size && !s.partial?.some(Boolean)) out.push({ key: "working", cls: "working", html: `${face(id, "working")}<span>Working…</span>` });
   if (!live && s.run && ["interrupted", "failed", "aborted"].includes(s.run.status)) {
     const why = { interrupted: "This run could not be continued after a restart.", failed: "This run didn't finish.", aborted: "Stopped." }[s.run.status];
     out.push({ key: `run.${s.run.id}`, cls: "note", html: `<span>${why}</span>${canWrite() ? `<button data-retry="${esc(s.run.id)}">Run again</button>` : ""}` });
@@ -512,13 +534,24 @@ $("log").onclick = guard(async (e) => {
 
 // ---- Chrome ---------------------------------------------------------------------------------
 
-function link(href, label, current, working) {
-  const a = el("a", { className: "link", href }, el("span", { textContent: label, title: label }));
+function link(href, label, current, icon) {
+  const a = el("a", { className: "link", href }, ...(icon ? [icon] : []), el("span", { textContent: label, title: label }));
   if (current) a.setAttribute("aria-current", "page");
-  if (working) a.append(el("span", { className: "busy", title: "Pi is working" }));
   return a;
 }
+/** Sessions with work going on, wherever they are in the list below. */
+function drawWorking() {
+  const ids = sessions.map((s) => s.id).filter((id) => busy.has(id) || store.get(id)?.question);
+  $("working").replaceChildren(...(ids.length ? [el("div", { className: "group", textContent: "Working now" })] : []), ...ids.map((id) => {
+    const s = session(id);
+    const minutes = s.since ? Math.floor((Date.now() - s.since) / 60000) : 0;
+    return el("a", { className: "now", href: `#/s/${id}` }, faceOf(id), el("span", { textContent: titleOf(meta(id)) }), el("time", { textContent: minutes ? `${minutes}m` : "" }),
+      el("small", { className: s.question ? "need" : "", textContent: s.question ? `Needs you: ${s.question.title ?? "a question"}` : s.doing || "Thinking" }));
+  }));
+}
+setInterval(() => { if (busy.size) drawWorking(); }, 30000);
 function drawSide() {
+  drawWorking();
   $("me").textContent = `${me.name}${me.role === "viewer" ? " · view only" : ""}`;
   $("share").hidden = me.role !== "owner";
   document.querySelector(".new").hidden = !canWrite();
@@ -528,7 +561,7 @@ function drawSide() {
   $("sessions").replaceChildren(...[...groups].flatMap(([cwd, list]) => [
     el("div", { className: "group", textContent: folderName(cwd), title: cwd }),
     ...list.filter((s, n) => n < SHOWN || expanded.has(cwd) || busy.has(s.id) || (view.kind === "chat" && view.id === s.id)).map((s) => {
-      const a = link(`#/s/${s.id}`, titleOf(s), view.kind === "chat" && view.id === s.id, busy.has(s.id));
+      const a = link(`#/s/${s.id}`, titleOf(s), view.kind === "chat" && view.id === s.id, faceOf(s.id));
       if (s.folder_gone) { a.classList.add("old"); a.title = "Its folder no longer exists"; }
       return a;
     }),
@@ -560,7 +593,7 @@ function drawHome() {
   ], value);
   pick.title = value === OTHER ? "" : value;
   const recent = sessions.slice(0, 6);
-  $("recent").replaceChildren(...(recent.length ? [el("h3", { textContent: "Continue" }), ...recent.map((s) => el("a", { href: `#/s/${s.id}` },
+  $("recent").replaceChildren(...(recent.length ? [el("h3", { textContent: "Continue" }), ...recent.map((s) => el("a", { href: `#/s/${s.id}` }, faceOf(s.id),
     el("span", { textContent: titleOf(s) }), el("span", { textContent: folderName(s.cwd), title: s.cwd }), el("time", { dateTime: s.active_at, textContent: since(s.active_at) })))] : []));
 }
 $("folder-pick").onchange = (e) => {
@@ -574,10 +607,14 @@ function drawHeader() {
   const app = view.kind === "app" && apps.find((p) => p.id === view.id);
   const title = s ? titleOf(s) : app ? app.title : view.kind === "home" ? "Home" : "";
   $("title").textContent = title;
+  $("face").replaceChildren(...(s ? [faceOf(s.id)] : []));
   document.title = title && title !== "Home" ? `${title} · Bloodroam` : "Bloodroam";
   $("folder").textContent = s?.cwd ? folderName(s.cwd) : "";
   $("folder").title = s ? s.cwd : "";
   $("files-toggle").hidden = !s || readOnly(view.id);
+  const changed = s ? session(view.id).changes : null;
+  $("changes-toggle").hidden = $("files-toggle").hidden || !changed?.repo;
+  $("changes-toggle").textContent = changed?.files.length ? `Changes ${changed.files.length}` : "Changes";
   $("delete").hidden = !s || !canWrite() || inPi(view.id);
 }
 function options(select, list, value) {
@@ -707,11 +744,12 @@ $("composer").onsubmit = guard(async (e) => {
   if (!text || sending) return;
   sending = true;
   closeMenu();
+  const from = view;
   try {
-    let id = view.id;
-    const copying = view.kind === "chat" && inPi(id);
+    let id = from.id;
+    const copying = from.kind === "chat" && inPi(id);
     const body = { body: text };
-    if (view.kind === "home") {
+    if (from.kind === "home") {
       const other = $("folder-pick").value === OTHER;
       const cwd = other ? $("cwd").value.trim() : $("folder-pick").value;
       if (other && !cwd) { $("cwd").focus(); throw new Error("Enter the folder Pi should work in."); }
@@ -725,7 +763,9 @@ $("composer").onsubmit = guard(async (e) => {
       $("where").hidden = true;
     }
     await api(`/api/sessions/${id}/messages`, { method: "POST", body });
-    input.value = ""; // only once the server has it, so a failed send never loses the text
+    // Only once the server has it, so a failed send never loses the text; and only if that text is
+    // still on screen, since people may have moved on to another session meanwhile.
+    if (view === from) input.value = "";
     if (copying) {
       // The messages now come from the copy, with IDs of its own.
       Object.assign(session(id), { items: [], lastId: 0 });
@@ -736,12 +776,125 @@ $("composer").onsubmit = guard(async (e) => {
     session(id).draft = "";
     session(id).run = null;
     fit();
+    if (from.kind === "home") await loadSessions();
+    if (view !== from) return;
     stick = true;
-    if (view.kind === "home") { await loadSessions(); location.hash = `#/s/${id}`; } else await sync(id);
+    if (from.kind === "home") location.hash = `#/s/${id}`; else await sync(id);
   } finally { sending = false; drawBar(); }
 });
 const stop = guard(() => api(`/api/sessions/${view.id}/abort`, { method: "POST" }));
 $("stop").onclick = stop;
+
+// ---- Changes: the uncommitted work in a session's folder ----------------------------------------
+
+let panel = null; // "changes", "files" or null
+function showPanel(which) {
+  panel = which;
+  $("files").hidden = !which;
+  $("changes").hidden = which !== "changes";
+  $("file-panel").hidden = which !== "files";
+  $("changes-toggle").setAttribute("aria-expanded", which === "changes");
+  $("files-toggle").setAttribute("aria-expanded", which === "files");
+}
+async function loadChanges(id) {
+  const s = session(id);
+  if (readOnly(id)) return;
+  s.changes = await pi(id, "git_changes");
+  if (view.kind !== "chat" || view.id !== id) return;
+  drawHeader();
+  if (panel === "changes") s.changes.repo ? drawChanges() : showPanel(null);
+}
+/** Files this session's Pi wrote with its own tools. Files a command or script made aren't known. */
+function touchedBy(id) {
+  const root = `${meta(id)?.cwd ?? ""}/`;
+  const paths = new Set();
+  for (const { msg } of session(id).items) {
+    if (msg?.role !== "assistant") continue;
+    for (const c of msg.content ?? []) {
+      if (c.type === "toolCall" && ["edit", "write"].includes(c.name) && typeof c.arguments?.path === "string") paths.add(c.arguments.path.replace(/^@/, "").replace(root, "").replace(/^\.\//, ""));
+    }
+  }
+  return paths;
+}
+const statOf = (f) => (f.status === "conflict" ? "conflict" : f.add === null ? f.status : `<i>+${f.add}</i> <s>−${f.del}</s>`);
+function diffHtml(text) {
+  const lines = text.replace(/\n$/, "").split("\n");
+  const start = lines.findIndex((l) => l.startsWith("@@"));
+  if (start < 0) return `<div class="h">${esc(lines.find((l) => /^Binary|^old mode|^deleted/.test(l)) ?? "No text changes")}</div>`;
+  return lines.slice(start).map((l) => `<div class="${l[0] === "+" ? "a" : l[0] === "-" ? "d" : l[0] === "@" ? "h" : ""}">${esc(l) || " "}</div>`).join("");
+}
+function drawChanges() {
+  const id = view.id;
+  const s = session(id);
+  const { branch, files } = s.changes;
+  $("branch").textContent = branch || "No branch";
+  const touched = touchedBy(id);
+  const picked = (f) => s.picked.get(f.path) ?? touched.has(f.path);
+  const rowOf = (f) => {
+    const box = el("input", { type: "checkbox", checked: picked(f), disabled: f.status === "conflict", onchange: (e) => { s.picked.set(f.path, e.target.checked); drawCommit(); } });
+    box.setAttribute("aria-label", `Commit ${f.path}`);
+    const name = el("span", { title: f.path });
+    name.append(el("bdi", { textContent: f.path }));
+    const stat = el("span", { className: "stat", innerHTML: statOf(f) });
+    const node = el("div", { className: "change" }, el("div", {}, box, el("button", { type: "button", className: "open", onclick: guard(() => toggleDiff(node, f)) }, name, stat)));
+    node.dataset.path = f.path;
+    return node;
+  };
+  const open = [...$("change-list").querySelectorAll(".change[data-open]")].map((n) => n.dataset.path);
+  const mine = files.filter((f) => touched.has(f.path));
+  const rest = files.filter((f) => !touched.has(f.path));
+  const part = (title, list) => {
+    if (!list.length) return [];
+    const all = list.every(picked);
+    return [el("h3", {}, title, el("button", { type: "button", className: "quiet", textContent: all ? "Select none" : "Select all", onclick: () => { for (const f of list) if (f.status !== "conflict") s.picked.set(f.path, !all); drawChanges(); } })), ...list.map(rowOf)];
+  };
+  $("change-list").replaceChildren(...part("Edited by Pi here", mine), ...part(mine.length ? "Other changes in this folder" : "Changes in this folder", rest),
+    ...(files.length ? [] : [el("p", { className: "empty", textContent: "Everything is committed." })]));
+  for (const node of $("change-list").querySelectorAll(".change")) if (open.includes(node.dataset.path)) guard(() => toggleDiff(node, files.find((f) => f.path === node.dataset.path)))();
+  $("commit").hidden = !files.length;
+  if (!$("commit-message").value) $("commit-message").value = titleOf(meta(id));
+  drawCommit();
+}
+const chosen = () => { const s = session(view.id); const touched = touchedBy(view.id); return s.changes.files.filter((f) => f.status !== "conflict" && (s.picked.get(f.path) ?? touched.has(f.path))).map((f) => f.path); };
+function drawCommit() {
+  const n = chosen().length;
+  $("commit-go").textContent = busy.has(view.id) ? "Pi is still working" : n ? `Commit ${n} ${n === 1 ? "file" : "files"}` : "Choose files to commit";
+  $("commit-go").disabled = !n || busy.has(view.id);
+}
+async function toggleDiff(node, f) {
+  if (node.dataset.open) { delete node.dataset.open; while (node.children.length > 1) node.lastChild.remove(); return; }
+  node.dataset.open = "1";
+  const { diff, cut } = await pi(view.id, "git_diff", { path: f.path });
+  if (!node.dataset.open || node.children.length > 1) return;
+  node.append(el("pre", { className: "diff", innerHTML: diffHtml(diff) + (cut ? `<div class="h">The rest is too long to show.</div>` : "") }),
+    el("button", { type: "button", className: "ask", textContent: "Ask Pi about this file", onclick: () => mention(f.path) }));
+}
+function mention(path) {
+  input.value = `${input.value}${input.value && !/\s$/.test(input.value) ? " " : ""}@${path} `;
+  if (matchMedia("(max-width:820px)").matches) showPanel(null);
+  fit(); drawBar(); input.focus();
+}
+$("changes-toggle").onclick = guard(async () => {
+  if (panel === "changes") return showPanel(null);
+  showPanel("changes");
+  $("commit-message").value = "";
+  drawChanges();
+  await loadChanges(view.id);
+});
+$("changes-close").onclick = () => showPanel(null);
+$("commit").onsubmit = guard(async (e) => {
+  e.preventDefault();
+  const id = view.id;
+  $("commit-go").disabled = true;
+  $("commit-go").textContent = "Committing…";
+  try {
+    const { commit } = await pi(id, "git_commit", { message: $("commit-message").value, paths: chosen() }, 130000);
+    session(id).picked.clear();
+    $("commit-message").value = "";
+    toast(`Committed as ${commit}.`);
+    await loadChanges(id);
+  } finally { if (view.id === id && panel === "changes") drawCommit(); }
+});
 
 // ---- Files ----------------------------------------------------------------------------------
 
@@ -769,25 +922,17 @@ async function openFile(path) {
   $("file-md").innerHTML = isMarkdown ? markdown(text.replace(/^---\n[\s\S]*?\n---\n/, "")) : "";
   $("file-name").textContent = path;
   $("file-view").hidden = false;
-  $("file-list").hidden = document.querySelector("#files > .files-head").hidden = true;
+  $("file-list").hidden = document.querySelector("#file-panel > .files-head").hidden = true;
 }
 function closeFile() {
   $("file-view").hidden = true;
-  $("file-list").hidden = document.querySelector("#files > .files-head").hidden = false;
+  $("file-list").hidden = document.querySelector("#file-panel > .files-head").hidden = false;
 }
-function toggleFiles(open) {
-  $("files").hidden = !open;
-  $("files-toggle").setAttribute("aria-expanded", open);
-}
-$("files-toggle").onclick = guard(async () => { toggleFiles($("files").hidden); if (!$("files").hidden) { closeFile(); await loadFiles(); } });
-$("files-close").onclick = () => toggleFiles(false);
+$("files-toggle").onclick = guard(async () => { showPanel(panel === "files" ? null : "files"); if (panel) { closeFile(); await loadFiles(); } });
+$("files-close").onclick = () => showPanel(null);
 $("file-back").onclick = closeFile;
 $("file-filter").oninput = guard(loadFiles);
-$("file-mention").onclick = () => {
-  input.value = `${input.value}${input.value && !/\s$/.test(input.value) ? " " : ""}@${$("file-name").textContent} `;
-  if (matchMedia("(max-width:820px)").matches) toggleFiles(false);
-  fit(); drawBar(); input.focus();
-};
+$("file-mention").onclick = () => mention($("file-name").textContent);
 
 // ---- Dialogs --------------------------------------------------------------------------------
 
@@ -812,7 +957,13 @@ const cancel = () => el("button", { type: "button", textContent: "Cancel", oncli
 async function askUser(id, req) {
   // Extensions announce themselves while Pi starts; only problems are worth interrupting for then.
   if (req.method === "notify") return (session(id).pi || ["warning", "error"].includes(req.notifyType)) && view.id === id ? toast(req.message) : undefined;
-  if (!["select", "confirm", "input", "editor"].includes(req.method) || !canWrite() || view.id !== id) return;
+  if (!["select", "confirm", "input", "editor"].includes(req.method) || !canWrite()) return;
+  const s = session(id);
+  if (view.kind !== "chat" || view.id !== id) { s.question = req; drawSide(); return; }
+  if (s.asked.has(req.id)) return;
+  s.asked.add(req.id);
+  s.question = null;
+  drawSide();
   const answer = await dialog((form) => {
     form.append(el("h3", { textContent: req.title ?? "Pi has a question" }));
     if (req.message) form.append(el("p", { textContent: req.message }));
@@ -894,7 +1045,7 @@ const route = guard(async () => {
   const [, kind, id] = location.hash.split("/");
   view = kind === "s" && id ? { kind: "chat", id } : kind === "app" && id ? { kind: "app", id: decodeURIComponent(id) } : { kind: "home" };
   document.body.classList.remove("nav");
-  toggleFiles(false);
+  showPanel(null);
   closeMenu();
   for (const k of ["home", "chat", "app"]) $(k).hidden = view.kind !== k;
   drawSide(); drawHeader();
@@ -911,6 +1062,15 @@ const route = guard(async () => {
     paint();
     await Promise.all([sync(here), loadRun(here)]);
     if (matchMedia("(hover:hover)").matches) input.focus();
+    const waits = session(here).question;
+    if (waits && session(here).pi) {
+      // Someone may have answered it from another browser.
+      const { questions } = await pi(here, "get_state");
+      session(here).question = null;
+      drawSide(); drawHeader();
+      for (const q of questions) askUser(here, q).catch((err) => toast(err.message));
+    }
+    if (session(here).pi) loadChanges(here).catch((err) => toast(err.message));
     if (!session(here).pi && !$("offline").dataset.first) await loadPi(here);
   } else {
     drawBar();

@@ -25,6 +25,7 @@ priv const ROUTE_FILE_READ: u32 = 22
 priv const ROUTE_STYLE: u32 = 23
 priv const ROUTE_APP_JS: u32 = 24
 priv const ROUTE_MARKDOWN_JS: u32 = 25
+priv const ROUTE_FACES_JS: u32 = 26
 
 priv fn query_param(req: http.Request, key: str) -> Option<str> {
     let raw = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => return .None }
@@ -83,6 +84,9 @@ priv fn is_allowed_command(raw: str) -> bool {
         "get_session_stats"
         "compact"
         "extension_ui_response"
+        "git_changes"
+        "git_diff"
+        "git_commit"
     ]
     allowed.contains(parse_pi_event(raw).event_type)
 }
@@ -108,13 +112,16 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     if rid == ROUTE_APP_JS {
         return .Reply(web_asset("app.js", "text/javascript; charset=utf-8")?)
     }
+    if rid == ROUTE_FACES_JS {
+        return .Reply(web_asset("faces.js", "text/javascript; charset=utf-8")?)
+    }
     if rid == ROUTE_MARKDOWN_JS {
         return .Reply(web_asset("markdown.js", "text/javascript; charset=utf-8")?)
     }
     if rid == ROUTE_HEALTH {
         return .Reply(http.Response.json(200, HealthResponse {
             status: "ok"
-            version: "0.4.0"
+            version: "0.5.0"
             engine: "blood-0.0.25+pi-durable-1.12.0"
         }))
     }
@@ -123,6 +130,10 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
 
     if rid == ROUTE_SSE_STREAM {
         let _ = http.SseHub.subscribe(meta.conn_id, "ws:${actor.workspace_id}")
+        // Answers to commands can hold file contents, so only people who can use Pi get them.
+        if (Role.parse(actor.role) ?? .Viewer).can_write() {
+            let _ = http.SseHub.subscribe(meta.conn_id, "answers:${actor.workspace_id}")
+        }
         let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame {
             event: "ready"
             data: "{\"busy\":${std.json.encode(PiRpc.busy_sessions())}}"
@@ -268,6 +279,7 @@ pub layer RoamExchange: http.Exchange needs { sql.Db, std.sys.Fs, std.sys.Clock,
         b.add(.Get, "/style.css", ROUTE_STYLE)?
         b.add(.Get, "/app.js", ROUTE_APP_JS)?
         b.add(.Get, "/markdown.js", ROUTE_MARKDOWN_JS)?
+        b.add(.Get, "/faces.js", ROUTE_FACES_JS)?
         b.add(.Get, "/api/health", ROUTE_HEALTH)?
         b.add(.Get, "/api/stream", ROUTE_SSE_STREAM)?
         b.add(.Get, "/api/me", ROUTE_ME)?

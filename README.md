@@ -31,6 +31,12 @@ Open the link it prints. The link contains your sign-in token.
 - **Your Pi setup.** Logins, models, extensions, MCP servers, skills and `AGENTS.md` files come from
   Pi. Extension parts that draw in the terminal do nothing here. A project's own extensions load
   only if you trusted that folder in Pi.
+- **Faces.** Every session has its own pixel blood drop, so you can tell them apart. It sleeps when
+  idle, looks around while it works, hops when it needs you and has crossed-out eyes when a run
+  failed. *Working now* in the sidebar lists what is running and what waits for you.
+- **Changes.** In a git repository you can read what changed next to the chat and commit it. Files
+  Pi edited in that session are chosen for you; anything else in the folder is left alone unless you
+  tick it. Your git hooks run as usual.
 - **Apps.** An app is a folder, `plugins/<id>/`, with `plugin.json` and `index.html`. Ask Pi to build
   one and it appears for everyone. `plugins/kanban` is an example.
 - **Sharing.** Owners create invite links that let someone watch or use Pi.
@@ -63,6 +69,7 @@ message when the other one stops.
 | `src/store.blood` | SQLite: sessions, messages, runs, invites, shared objects, apps |
 | `src/pi_sessions.blood` | Finding, reading and copying Pi's own sessions |
 | `src/files.blood` | Listing and reading project files |
+| `web/faces.js` | Draws the faces |
 | `web/` | The interface, plain HTML, CSS and JavaScript, read from disk on each load |
 | `extensions/bloodroam-control.ts` | Tools Pi gets for apps, shared objects and invites |
 

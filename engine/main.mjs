@@ -19,6 +19,7 @@ import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
+import * as git from "./git.mjs";
 import { liveEvents, settledEvent } from "./live.mjs";
 import { createPiHost } from "./pi-host.mjs";
 
@@ -149,7 +150,7 @@ const host = await createPiHost({
     emit,
     ask: (request) => new Promise((resolve) => {
       const id = crypto.randomUUID();
-      questions.set(id, resolve);
+      questions.set(id, { request: { id, ...request }, resolve });
       emit({ type: "extension_ui_request", id, ...request });
     }),
     submit: (text, whenBusy) => root.submit({ type: "input", content: text, whenBusy, entry: { kind: "bloodroam.injected" } }, context).catch(failed),
@@ -198,12 +199,18 @@ await host.start(isNew ? "new" : "resume");
 // ---- Reporting: entries first, then live state, so a finished message never flickers ----
 
 const watch = await root.watch(context);
+/** What a tool call is about, in one short line, for people looking at another session. */
+function toolDetail(callId) {
+  const args = lastAnswer?.content.find((c) => c.type === "toolCall" && c.id === callId)?.arguments ?? {};
+  const text = args.path ?? args.command ?? args.pattern ?? Object.values(args).find((v) => typeof v === "string") ?? "";
+  return text.split("\n").find((l) => l.trim())?.trim().slice(0, 160) ?? "";
+}
 async function report(view) {
   for await (const entry of entriesAfter(reported)) { reported = entry.id; host.replay(entry); reportEntry(entry); }
   const next = view.docs["pi.live"] ?? {};
   const before = live;
   live = next;
-  for (const event of liveEvents(before, next)) emit(event);
+  for (const event of liveEvents(before, next)) emit(event.type === "tool_execution_start" ? { ...event, detail: toolDetail(event.toolCallId) } : event);
   if (next.run && !before.run) await host.emit({ type: "agent_start" });
   if (!next.run && before.run) {
     const settled = settledEvent(next);
@@ -251,7 +258,10 @@ const commands = {
   prompt,
   abort: () => root.abort(context).then(() => undefined),
   compact: ({ customInstructions }) => compact(customInstructions),
-  get_state: () => ({ model: model(), thinkingLevel: agent.thinkingLevel }),
+  get_state: () => ({ model: model(), thinkingLevel: agent.thinkingLevel, questions: [...questions.values()].map((q) => q.request) }),
+  git_changes: () => git.changes(args.cwd),
+  git_diff: ({ path }) => git.diff(args.cwd, path),
+  git_commit: ({ message, paths }) => git.commit(args.cwd, message, paths),
   get_available_models: () => ({ models: available.map((m) => ({ provider: m.provider, id: m.id, name: m.name, levels: getSupportedThinkingLevels(m) })) }),
   get_commands: () => ({ commands: host.commands() }),
   async set_model({ provider, modelId }) {
@@ -271,7 +281,7 @@ const commands = {
 async function handle(line) {
   const command = JSON.parse(line);
   if (command.type === "extension_ui_response") {
-    questions.get(command.id)?.(command.cancelled ? undefined : command);
+    questions.get(command.id)?.resolve(command.cancelled ? undefined : command);
     questions.delete(command.id);
     return;
   }

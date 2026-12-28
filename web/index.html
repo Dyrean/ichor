@@ -14,6 +14,7 @@
   <a class="brand" href="#/"><svg viewBox="0 0 8 8" aria-hidden="true"><path d="M3 0h2v2h1v1h1v3H6v1H5v1H3V7H2V6H1V3h1V2h1z"/></svg>Bloodroam</a>
   <a class="new" href="#/">New session</a>
   <div class="side-scroll">
+    <div id="working"></div>
     <div id="apps"></div>
     <div id="sessions"></div>
   </div>
@@ -25,9 +26,11 @@
 <main>
   <header>
     <button id="menu" class="icon" aria-label="Sessions"><svg viewBox="0 0 16 16"><path d="M2 4h12M2 8h12M2 12h12"/></svg></button>
+    <span id="face"></span>
     <h1 id="title"></h1>
     <span id="folder"></span>
     <span id="offline" hidden>Reconnecting…</span>
+    <button id="changes-toggle" class="quiet" aria-expanded="false" hidden>Changes</button>
     <button id="files-toggle" class="quiet" aria-expanded="false" hidden>Files</button>
     <button id="delete" class="quiet" hidden>Delete</button>
   </header>
@@ -65,11 +68,21 @@
   <section id="gate" hidden><div class="home-in"><h2>Open your invite link</h2><p>This browser isn't signed in to this workspace. Paste the link you were given, or the one printed when the server started.</p><form id="gate-form"><input id="gate-input" aria-label="Invite link" placeholder="http://127.0.0.1:7777/?token=…"><button>Open</button></form></div></section>
 </main>
 
-<aside id="files" aria-label="Files" hidden>
+<aside id="files" aria-label="Changes and files" hidden>
   <div class="grip" data-size="files" role="separator" aria-orientation="vertical" aria-label="Resize files" tabindex="0"></div>
+  <div id="changes" hidden>
+    <div class="files-head"><span id="branch"></span><button id="changes-close" class="quiet">Close</button></div>
+    <div id="change-list"></div>
+    <form id="commit" hidden>
+      <textarea id="commit-message" rows="2" aria-label="Commit message" placeholder="What changed?"></textarea>
+      <button id="commit-go" class="primary">Commit</button>
+    </form>
+  </div>
+  <div id="file-panel" hidden>
   <div class="files-head"><input id="file-filter" placeholder="Filter files" aria-label="Filter files" spellcheck="false"><button id="files-close" class="quiet">Close</button></div>
   <div id="file-list"></div>
   <div id="file-view" hidden><div class="files-head"><span id="file-name"></span><button id="file-mention" class="quiet">Mention</button><button id="file-back" class="quiet">Back</button></div><pre id="file-text"></pre><div id="file-md" class="md" hidden></div></div>
+  </div>
 </aside>
 
 <dialog id="dialog"></dialog>

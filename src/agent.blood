@@ -427,7 +427,11 @@ priv fn poll_proc(mut proc: PiProc) -> PolledSession needs { std.sys.Process } {
 }
 
 priv fn publish_pi(workspace_id: str, session_id: str, record: str) needs { http.SseHub } {
-    let _ = http.SseHub.publish("ws:$workspace_id", http.SseFrame {
+    publish_to("ws:$workspace_id", session_id, record)
+}
+
+priv fn publish_to(topic: str, session_id: str, record: str) needs { http.SseHub } {
+    let _ = http.SseHub.publish(topic, http.SseFrame {
         event: "pi"
         data: "{\"session_id\":\"$session_id\",\"event\":$record}"
     })
@@ -601,7 +605,9 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Fs, std.sys.Proces
                         err => publish_pi(p.workspace_id, p.session_id, std.json.encode(ServerNotice { message: err.format() }))
                     }
                 }
-                publish_pi(p.workspace_id, p.session_id, line)
+                // Everyone needs to know a prompt ended; other answers are for whoever may ask.
+                let private = event.event_type == "response" && event.command != "prompt"
+                publish_to(if private { "answers:${p.workspace_id}" } else { "ws:${p.workspace_id}" }, p.session_id, line)
             }
 
             if p.exited {
