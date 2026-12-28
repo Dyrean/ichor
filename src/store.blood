@@ -1,0 +1,804 @@
+namespace bloodroam
+
+priv fn now_iso() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+priv fn make_id(prefix: str) -> str needs { std.sys.Clock } {
+    let ticks = std.sys.Clock.now()
+    "${prefix}_${ticks}"
+}
+
+/// An unguessable credential: invite links are the only thing protecting a workspace.
+priv fn make_token() -> str needs { std.sys.Random } fails { RoamError } {
+    let raw = std.sys.Random.bytes(24) catch { _ => fail .Storage { message: "no system randomness available" } }
+    "roam_${std.enc.hex_str(raw)}"
+}
+
+priv fn map_sql_err(err: sql.Error) -> RoamError {
+    .Storage { message: std.text.show(err) }
+}
+
+/// Initializes the local SQLite schema for Bloodroam.
+pub fn init_schema() needs { sql.Db } fails { RoamError } {
+    let ddl = """
+    CREATE TABLE IF NOT EXISTS workspaces (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS participants (
+        token TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        role TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        author TEXT NOT NULL,
+        author_kind TEXT NOT NULL,
+        body TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS chord_objects (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        data_json TEXT NOT NULL,
+        updated_by TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS plugins (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL,
+        html_view TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS agent_runs (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        actor_name TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        status TEXT NOT NULL,
+        tools_json TEXT NOT NULL,
+        error TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        finished_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS session_dirs (
+        session_id TEXT PRIMARY KEY,
+        cwd TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS session_entries (
+        session_id TEXT PRIMARY KEY,
+        last_entry INTEGER NOT NULL
+    );
+    DELETE FROM messages WHERE author = 'Bloodroam' AND author_kind = 'agent' AND body LIKE 'Welcome to Bloodroam%';
+    CREATE TABLE IF NOT EXISTS pi_index (
+        path TEXT PRIMARY KEY,
+        size INTEGER NOT NULL,
+        modified INTEGER NOT NULL,
+        id TEXT NOT NULL,
+        cwd TEXT NOT NULL,
+        title TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        active_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS pi_imports (
+        session_id TEXT PRIMARY KEY,
+        path TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS messages_by_session ON messages(session_id, id);
+    """
+    sql.exec_script(ddl) catch { err => fail map_sql_err(err) }
+}
+
+/// Seeds the default workspace, owner token, starter session, and built-in plugins if empty.
+pub fn bootstrap_default(owner_token: str = "blood-owner-dev") -> Participant needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    let existing = sql.query_opt<Participant>(
+        "SELECT token, workspace_id, name, role, created_at FROM participants WHERE token = ?",
+        [sql.text(owner_token)],
+    ) catch { err => fail map_sql_err(err) }
+    if existing is .Some(p) {
+        return p
+    }
+
+    let now = now_iso()
+    let ws_id = "ws_home"
+
+    let _ = sql.exec(
+        "INSERT OR IGNORE INTO workspaces(id, name, created_at) VALUES(?, ?, ?)",
+        [sql.text(ws_id), sql.text("Bloodroam Home"), sql.text(now)],
+    ) catch { err => fail map_sql_err(err) }
+
+    let _ = sql.exec(
+        "INSERT INTO participants(token, workspace_id, name, role, created_at) VALUES(?, ?, ?, ?, ?)",
+        [sql.text(owner_token), sql.text(ws_id), sql.text("Host"), sql.text("owner"), sql.text(now)],
+    ) catch { err => fail map_sql_err(err) }
+
+    let _ = sql.exec(
+        "INSERT OR IGNORE INTO sessions(id, workspace_id, title, created_by, created_at) VALUES(?, ?, ?, ?, ?)",
+        [sql.text("sess_welcome"), sql.text(ws_id), sql.text("Welcome"), sql.text("Host"), sql.text(now)],
+    ) catch { err => fail map_sql_err(err) }
+
+    // Seed a starter Kanban card in the Chord object store
+    let _ = sql.exec(
+        "INSERT OR IGNORE INTO chord_objects(id, workspace_id, kind, title, data_json, updated_by, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
+        [
+            sql.text("obj_kanban_1")
+            sql.text(ws_id)
+            sql.text("kanban")
+            sql.text("Build your first custom Bloodroam plugin")
+            sql.text("{\"column\":\"todo\"}")
+            sql.text("Bloodroam")
+            sql.text(now)
+        ],
+    ) catch { err => fail map_sql_err(err) }
+
+    Participant {
+        token: owner_token.clone()
+        workspace_id: ws_id
+        name: "Host"
+        role: "owner"
+        created_at: now
+    }
+}
+
+/// Resolves a participant from an invite/session token.
+pub fn authenticate(token: str) -> Participant needs { sql.Db } fails { RoamError } {
+    if token.trim().is_empty() {
+        fail .Unauthorized { message: "missing token" }
+    }
+    let found = sql.query_opt<Participant>(
+        "SELECT token, workspace_id, name, role, created_at FROM participants WHERE token = ?",
+        [sql.text(token)],
+    ) catch { err => fail map_sql_err(err) }
+    match found {
+        .Some(p) => p
+        .None => fail .Unauthorized { message: "invalid token" }
+    }
+}
+
+priv fn participant_role(p: Participant) -> Role {
+    Role.parse(p.role) ?? .Viewer
+}
+
+/// Appends a monotonic sync event for live multiplayer fan-out.
+pub fn append_event(workspace_id: str, kind: str, payload_json: str) -> i64 needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    let now = now_iso()
+    let _ = sql.exec(
+        "INSERT INTO events(workspace_id, kind, payload_json, created_at) VALUES(?, ?, ?, ?)",
+        [sql.text(workspace_id), sql.text(kind), sql.text(payload_json), sql.text(now)],
+    ) catch { err => fail map_sql_err(err) }
+    let row = sql.query_one<CountRow>(
+        "SELECT COALESCE(MAX(seq), 0) AS total FROM events WHERE workspace_id = ?",
+        [sql.text(workspace_id)],
+    ) catch { err => fail map_sql_err(err) }
+    row.total
+}
+
+/// Lists sync events strictly after `after_seq`.
+pub fn list_events_since(workspace_id: str, after_seq: i64) -> Vec<SyncEvent> needs { sql.Db } fails { RoamError } {
+    sql.query_as<SyncEvent>(
+        "SELECT seq, workspace_id, kind, payload_json, created_at FROM events WHERE workspace_id = ? AND seq > ? ORDER BY seq ASC LIMIT 100",
+        [sql.text(workspace_id), sql.int(after_seq)],
+    ) catch { err => fail map_sql_err(err) }
+}
+
+/// Creates a multiplayer invite token for the workspace (Owner only).
+pub fn create_invite(actor: Participant, name: str, role_str: str) -> Participant needs { sql.Db, std.sys.Clock, std.sys.Random } fails { RoamError } {
+    if !participant_role(actor).can_admin() {
+        fail .Forbidden { message: "only owners can create invite links" }
+    }
+    let clean_name = name.trim()
+    if clean_name.is_empty() {
+        fail .BadRequest { message: "participant name is required" }
+    }
+    let .Some(role) = Role.parse(role_str.trim()) else {
+        fail .BadRequest { message: "role must be owner, editor, or viewer" }
+    }
+    let token = make_token()?
+    let now = now_iso()
+    let _ = sql.exec(
+        "INSERT INTO participants(token, workspace_id, name, role, created_at) VALUES(?, ?, ?, ?, ?)",
+        [sql.text(token), sql.text(actor.workspace_id), sql.text(clean_name), sql.text(role.as_str()), sql.text(now)],
+    ) catch { err => fail map_sql_err(err) }
+    let _ = append_event(actor.workspace_id, "participant.joined", "{\"token_issued\":true}")?
+    Participant {
+        token
+        workspace_id: actor.workspace_id.clone()
+        name: clean_name
+        role: role.as_str()
+        created_at: now
+    }
+}
+
+/// Lists all participants in a workspace.
+pub fn list_participants(workspace_id: str) -> Vec<Participant> needs { sql.Db } fails { RoamError } {
+    sql.query_as<Participant>(
+        "SELECT token, workspace_id, name, role, created_at FROM participants WHERE workspace_id = ? ORDER BY created_at ASC",
+        [sql.text(workspace_id)],
+    ) catch { err => fail map_sql_err(err) }
+}
+
+/// The sessions the actor can see, most recently active first. Pi's own sessions are the owner's
+/// private history, so only owners see them. `cwd` is empty for the server's folder.
+pub fn list_sessions(actor: Participant) -> Vec<Session> needs { sql.Db } fails { RoamError } {
+    let with_pi: i64 = if participant_role(actor).can_admin() { 1 } else { 0 }
+    sql.query_as<Session>(
+        """
+        SELECT s.id, s.workspace_id, s.title, s.created_by, s.created_at, COALESCE(d.cwd, '') AS cwd,
+               COALESCE((SELECT m.created_at FROM messages m WHERE m.session_id = s.id ORDER BY m.id DESC LIMIT 1), s.created_at) AS active_at,
+               '' AS source, 0 AS folder_gone
+        FROM sessions s LEFT JOIN session_dirs d ON d.session_id = s.id
+        WHERE s.workspace_id = ?
+        UNION ALL
+        SELECT i.id, ?, i.title, 'Pi', i.created_at, i.cwd, i.active_at, 'pi', 0
+        FROM pi_index i
+        WHERE ? = 1 AND i.id <> '' AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = i.id)
+        ORDER BY active_at DESC
+        """,
+        [sql.text(actor.workspace_id), sql.text(actor.workspace_id), sql.int(with_pi)],
+    ) catch { err => fail map_sql_err(err) }
+}
+
+/// The session, when the actor can see it.
+pub fn get_session(actor: Participant, session_id: str) -> Session needs { sql.Db } fails { RoamError } {
+    for s in list_sessions(actor)? {
+        if s.id == session_id {
+            return s.clone()
+        }
+    }
+    fail .NotFound { message: "session not found" }
+}
+
+/// Creates a session (Editor or Owner) whose agent works in `cwd`. An empty title is filled in from
+/// the first message.
+pub fn create_session(actor: Participant, title: str, cwd: str = "") -> Session needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { RoamError } {
+    if !participant_role(actor).can_write() {
+        fail .Forbidden { message: "viewers cannot create sessions" }
+    }
+    let dir = cwd.trim().clone()
+    if !dir.is_empty() {
+        dir = std.sys.Fs.resolve(dir) catch { std.sys.IoError { .. } => fail .BadRequest { message: "folder not found: $dir" } }
+        let _ = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => fail .BadRequest { message: "not a readable folder: $dir" } }
+    }
+    let clean = title.trim().clone()
+    let id = make_id("sess")
+    let now = now_iso()
+    let _ = sql.exec(
+        "INSERT INTO sessions(id, workspace_id, title, created_by, created_at) VALUES(?, ?, ?, ?, ?)",
+        [sql.text(id), sql.text(actor.workspace_id), sql.text(clean), sql.text(actor.name), sql.text(now)],
+    ) catch { err => fail map_sql_err(err) }
+    if !dir.is_empty() {
+        let _ = sql.exec(
+            "INSERT OR REPLACE INTO session_dirs(session_id, cwd) VALUES(?, ?)",
+            [sql.text(id), sql.text(dir)],
+        ) catch { err => fail map_sql_err(err) }
+    }
+    let _ = append_event(actor.workspace_id, "session.created", "{\"id\":\"$id\"}")?
+    Session {
+        id
+        workspace_id: actor.workspace_id.clone()
+        title: clean
+        created_by: actor.name.clone()
+        created_at: now.clone()
+        cwd: dir
+        active_at: now
+        source: ""
+        folder_gone: 0
+    }
+}
+
+/// Deletes a session with its messages, runs and Pi Durable file. A session that came from Pi goes
+/// back to being the untouched original in Pi's own files.
+pub fn delete_session(actor: Participant, session_id: str) needs { sql.Db, std.sys.Clock, PiRpc } fails { RoamError } {
+    if !participant_role(actor).can_write() {
+        fail .Forbidden { message: "viewers cannot delete sessions" }
+    }
+    if get_session(actor, session_id)?.source == "pi" {
+        fail .BadRequest { message: "this session belongs to Pi; delete it there" }
+    }
+    PiRpc.forget(session_id)
+    let _ = sql.exec("DELETE FROM messages WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    let _ = sql.exec("DELETE FROM agent_runs WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    let _ = sql.exec("DELETE FROM session_entries WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    let _ = sql.exec("DELETE FROM pi_imports WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    let _ = sql.exec("DELETE FROM session_dirs WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    let _ = sql.exec("DELETE FROM sessions WHERE id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    let _ = append_event(actor.workspace_id, "session.deleted", "{\"id\":\"$session_id\"}")?
+}
+
+/// The newest Pi Durable entry of a session that is saved here.
+pub fn last_entry(session_id: str) -> i64 needs { sql.Db } fails { RoamError } {
+    let row = sql.query_one<CountRow>(
+        "SELECT COALESCE(MAX(last_entry), 0) AS total FROM session_entries WHERE session_id = ?",
+        [sql.text(session_id)],
+    ) catch { err => fail map_sql_err(err) }
+    row.total
+}
+
+/// Stores one finished message as the engine's raw `message_end` record, so a reopened session shows
+/// the same tool calls, diffs and thinking as the live one. An entry reported twice is stored once.
+pub fn record_pi_message(session_id: str, entry_id: i64, record: str) needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    if entry_id <= last_entry(session_id)? {
+        return
+    }
+    record_entry(session_id, entry_id, record) catch { err => fail map_sql_err(err) }
+}
+
+/// The message and the saved position change together, or a crash in between would repeat or lose it.
+priv fn record_entry(session_id: str, entry_id: i64, record: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_iso()
+    sql.tx { t =>
+        provide { sql.InTx(t.id()) } {
+            insert_entry(session_id, entry_id, record, now)?
+        }
+    }?
+}
+
+priv fn insert_entry(session_id: str, entry_id: i64, record: str, now: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, 'Pi', 'pi', ?, ?)",
+        [sql.text(session_id), sql.text(record), sql.text(now)],
+    )?
+    let _ = sql.exec(
+        "INSERT OR REPLACE INTO session_entries(session_id, last_entry) VALUES(?, ?)",
+        [sql.text(session_id), sql.int(entry_id)],
+    )?
+}
+
+/// Stores what a slash command printed, as part of the conversation.
+pub fn record_command_output(session_id: str, text: str, level: str) needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    let kind = if level == "error" { "error" } else { "output" }
+    let _ = sql.exec(
+        "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, 'Bloodroam', ?, ?, ?)",
+        [sql.text(session_id), sql.text(kind), sql.text(text), sql.text(now_iso())],
+    ) catch { err => fail map_sql_err(err) }
+}
+
+/// Lists a session's messages after `after_id`, oldest first.
+pub fn list_messages(session_id: str, after_id: i64 = 0) -> Vec<Message> needs { sql.Db } fails { RoamError } {
+    sql.query_as<Message>(
+        "SELECT id, session_id, author, author_kind, body, created_at FROM messages WHERE session_id = ? AND id > ? ORDER BY id ASC",
+        [sql.text(session_id), sql.int(after_id)],
+    ) catch { err => fail map_sql_err(err) }
+}
+
+/// A session title from its first message: the first line, at most 60 characters.
+pub fn first_line_title(body: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    for c in body.trim().chars() {
+        if c == '\n' {
+            break
+        }
+        if count == 60 {
+            out.push("…")
+            break
+        }
+        out.push_char(c)
+        count += 1
+    }
+    out
+}
+
+/// Posts a message to a session and handles built-in Bloodroam slash actions (`/kanban`, `/note`, `/invite`).
+pub fn post_message(actor: Participant, session_id: str, body: str) -> Vec<Message> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { RoamError } {
+    if !participant_role(actor).can_write() {
+        fail .Forbidden { message: "viewers cannot post messages" }
+    }
+    let clean = body.trim()
+    if clean.is_empty() {
+        fail .BadRequest { message: "message body cannot be empty" }
+    }
+    let _ = get_session(actor, session_id)?
+    let now = now_iso()
+    let title = first_line_title(clean)
+    let _ = sql.exec(
+        "UPDATE sessions SET title = ? WHERE id = ? AND title = ''",
+        [sql.text(title), sql.text(session_id)],
+    ) catch { err => fail map_sql_err(err) }
+    let _ = sql.exec(
+        "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, ?, ?, ?, ?)",
+        [sql.text(session_id), sql.text(actor.name), sql.text("human"), sql.text(clean), sql.text(now)],
+    ) catch { err => fail map_sql_err(err) }
+    let _ = append_event(actor.workspace_id, "message.created", "{\"session_id\":\"$session_id\"}")?
+
+    // Built-in agentic slash commands so the workspace is immediately interactive
+    if clean.starts_with("/kanban ") {
+        let title = clean[8..clean.len()].trim()
+        if !title.is_empty() {
+            let obj = upsert_object(actor, UpsertObjectBody { kind: "kanban", title: title.clone(), data_json: "{\"column\":\"todo\"}" })?
+            let reply = "Added Kanban card **${obj.title}** (`${obj.id}`)."
+            let _ = sql.exec(
+                "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, ?, ?, ?, ?)",
+                [sql.text(session_id), sql.text("Bloodroam"), sql.text("agent"), sql.text(reply), sql.text(now_iso())],
+            ) catch { err => fail map_sql_err(err) }
+        }
+    } else if clean.starts_with("/note ") {
+        let title = clean[6..clean.len()].trim()
+        if !title.is_empty() {
+            let obj = upsert_object(actor, UpsertObjectBody { kind: "note", title: title.clone(), data_json: "{}" })?
+            let reply = "Saved Chord note **${obj.title}** (`${obj.id}`)."
+            let _ = sql.exec(
+                "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, ?, ?, ?, ?)",
+                [sql.text(session_id), sql.text("Bloodroam"), sql.text("agent"), sql.text(reply), sql.text(now_iso())],
+            ) catch { err => fail map_sql_err(err) }
+        }
+    } else if clean.starts_with("/invite ") {
+        let rest = clean[8..clean.len()].trim()
+        let parts = rest.split(" ")
+        if !parts.is_empty() {
+            let who = parts[0].clone()
+            let role = if parts.len() >= 2 { parts[1].clone() } else { "editor" }
+            let invite_res = try create_invite(actor, who, role)
+            let reply = match invite_res {
+                .Ok(p) => "Created **${p.role}** invite for **${p.name}**: `/?token=${p.token}`"
+                .Err(e) => "Could not create invite: ${e.format()}"
+            }
+            let _ = sql.exec(
+                "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, ?, ?, ?, ?)",
+                [sql.text(session_id), sql.text("Bloodroam"), sql.text("agent"), sql.text(reply), sql.text(now_iso())],
+            ) catch { err => fail map_sql_err(err) }
+        }
+    }
+
+    list_messages(session_id)?
+}
+
+/// Lists Chord objects in a workspace, optionally filtered by `kind`.
+pub fn list_objects(workspace_id: str, kind: Option<str> = .None) -> Vec<ChordObject> needs { sql.Db } fails { RoamError } {
+    match kind {
+        .Some(k) => sql.query_as<ChordObject>(
+            "SELECT id, workspace_id, kind, title, data_json, updated_by, updated_at FROM chord_objects WHERE workspace_id = ? AND kind = ? ORDER BY updated_at DESC",
+            [sql.text(workspace_id), sql.text(k)],
+        ) catch { err => fail map_sql_err(err) }
+        .None => sql.query_as<ChordObject>(
+            "SELECT id, workspace_id, kind, title, data_json, updated_by, updated_at FROM chord_objects WHERE workspace_id = ? ORDER BY updated_at DESC",
+            [sql.text(workspace_id)],
+        ) catch { err => fail map_sql_err(err) }
+    }
+}
+
+/// Inserts or updates a Chord object (Editor or Owner).
+pub fn upsert_object(actor: Participant, body: UpsertObjectBody) -> ChordObject needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    if !participant_role(actor).can_write() {
+        fail .Forbidden { message: "viewers cannot modify objects" }
+    }
+    let clean_kind = body.kind.trim()
+    let clean_title = body.title.trim()
+    if clean_kind.is_empty() || clean_title.is_empty() {
+        fail .BadRequest { message: "object kind and title are required" }
+    }
+    let id = if body.id.trim().is_empty() { make_id("obj") } else { body.id.trim() }
+    let now = now_iso()
+    let _ = sql.exec(
+        "INSERT OR REPLACE INTO chord_objects(id, workspace_id, kind, title, data_json, updated_by, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
+        [
+            sql.text(id)
+            sql.text(actor.workspace_id)
+            sql.text(clean_kind)
+            sql.text(clean_title)
+            sql.text(body.data_json)
+            sql.text(actor.name)
+            sql.text(now)
+        ],
+    ) catch { err => fail map_sql_err(err) }
+    let _ = append_event(actor.workspace_id, "object.updated", "{\"id\":\"$id\",\"kind\":\"$clean_kind\"}")?
+    ChordObject {
+        id
+        workspace_id: actor.workspace_id.clone()
+        kind: clean_kind
+        title: clean_title
+        data_json: body.data_json.clone()
+        updated_by: actor.name.clone()
+        updated_at: now
+    }
+}
+
+/// Deletes a Chord object by ID (Editor or Owner).
+pub fn delete_object(actor: Participant, id: str) needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    if !participant_role(actor).can_write() {
+        fail .Forbidden { message: "viewers cannot delete objects" }
+    }
+    let _ = sql.exec(
+        "DELETE FROM chord_objects WHERE id = ? AND workspace_id = ?",
+        [sql.text(id), sql.text(actor.workspace_id)],
+    ) catch { err => fail map_sql_err(err) }
+    let _ = append_event(actor.workspace_id, "object.deleted", "{\"id\":\"$id\"}")?
+}
+
+/// Lists installed plugins in a workspace (merging on-disk `plugins/<id>/plugin.json` + SQLite).
+pub fn list_plugins(workspace_id: str, plugins_dir: str = "plugins") -> Vec<PluginRecord> needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    let result: Vec<PluginRecord> = []
+    let seen_ids: Vec<str> = []
+
+    // 1. Load on-disk plugins from `plugins/<id>/plugin.json` + `index.html`
+    let has_dir = std.sys.Fs.exists(plugins_dir) catch { std.sys.IoError { .. } => false }
+    if has_dir {
+        let entries = std.sys.Fs.list(plugins_dir) catch { std.sys.IoError { .. } => [] }
+        for entry in entries {
+            let folder = std.path.join(plugins_dir, entry.name)
+            let manifest_path = std.path.join(folder, "plugin.json")
+            let has_manifest = std.sys.Fs.exists(manifest_path) catch { std.sys.IoError { .. } => false }
+            if !has_manifest {
+                continue
+            }
+            let manifest_raw = std.sys.Fs.read_text(manifest_path) catch {
+                std.sys.IoError { .. } => continue
+                std.Malformed { .. } => continue
+            }
+            let mbytes = std.bytes.of_str(manifest_raw)
+            let cur = std.json.Cursor.new(mbytes)
+            let pid = (cur.opt_str("id") catch { std.json.Bad { .. } => .None }) ?? entry.name.clone()
+            let title = (cur.opt_str("title") catch { std.json.Bad { .. } => .None }) ?? pid.clone()
+            let desc = (cur.opt_str("description") catch { std.json.Bad { .. } => .None }) ?? ""
+            let html_path = std.path.join(folder, "index.html")
+            let html_view = std.sys.Fs.read_text(html_path) catch {
+                std.sys.IoError { .. } => "<div class='plugin-card'><h3>$title</h3><p class='muted'>Missing index.html</p></div>"
+                std.Malformed { .. } => "<div class='plugin-card'><h3>$title</h3><p class='muted'>Invalid UTF-8 in index.html</p></div>"
+            }
+            seen_ids.push(pid.clone())
+            result.push(PluginRecord {
+                id: pid
+                workspace_id: workspace_id.clone()
+                title
+                description: desc
+                html_view
+                enabled: 1
+                created_by: "disk"
+                created_at: "disk"
+            })
+        }
+    }
+
+    // 2. Merge SQLite-installed plugins
+    let db_plugins = sql.query_as<PluginRecord>(
+        "SELECT id, workspace_id, title, description, html_view, enabled, created_by, created_at FROM plugins WHERE workspace_id = ? ORDER BY created_at ASC",
+        [sql.text(workspace_id)],
+    ) catch { err => fail map_sql_err(err) }
+    for p in db_plugins {
+        if !seen_ids.contains(p.id) {
+            result.push(p.clone())
+        }
+    }
+    result
+}
+
+/// Installs or updates a live workspace plugin (Editor or Owner).
+pub fn install_plugin(actor: Participant, body: InstallPluginBody) -> PluginRecord needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    if !participant_role(actor).can_write() {
+        fail .Forbidden { message: "viewers cannot install plugins" }
+    }
+    let clean_id = body.id.trim()
+    let clean_title = body.title.trim()
+    if clean_id.is_empty() || clean_title.is_empty() {
+        fail .BadRequest { message: "plugin id and title are required" }
+    }
+    let now = now_iso()
+    let _ = sql.exec(
+        "INSERT OR REPLACE INTO plugins(id, workspace_id, title, description, html_view, enabled, created_by, created_at) VALUES(?, ?, ?, ?, ?, 1, ?, ?)",
+        [
+            sql.text(clean_id)
+            sql.text(actor.workspace_id)
+            sql.text(clean_title)
+            sql.text(body.description)
+            sql.text(body.html_view)
+            sql.text(actor.name)
+            sql.text(now)
+        ],
+    ) catch { err => fail map_sql_err(err) }
+    let _ = append_event(actor.workspace_id, "plugin.installed", "{\"id\":\"$clean_id\"}")?
+    PluginRecord {
+        id: clean_id
+        workspace_id: actor.workspace_id.clone()
+        title: clean_title
+        description: body.description.clone()
+        html_view: body.html_view.clone()
+        enabled: 1
+        created_by: actor.name.clone()
+        created_at: now
+    }
+}
+
+/// Continues every run that was still working when the server last stopped. Pi Durable knows each run
+/// by its ID and picks it up after its last finished step. Returns how many were continued.
+pub fn resume_runs() -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } fails { RoamError } {
+    let runs = sql.query_as<AgentRun>(
+        "SELECT id, session_id, workspace_id, actor_name, prompt, status, tools_json, error, created_at, finished_at FROM agent_runs WHERE status = 'running' ORDER BY created_at ASC",
+        [],
+    ) catch { err => fail map_sql_err(err) }
+    let continued: u64 = 0
+    for run in runs {
+        let result = try resume_run(run)
+        match result {
+            .Ok(_) => continued += 1
+            .Err(err) => finalize_durable_run(FinalizeRunSpec {
+                workspace_id: run.workspace_id.clone()
+                session_id: run.session_id.clone()
+                run_id: run.id.clone()
+                status: "interrupted"
+                error: err.format()
+                show_error: true
+            })?
+        }
+    }
+    continued
+}
+
+priv fn resume_run(run: AgentRun) needs { sql.Db, std.sys.Fs, PiRpc } fails { RoamError } {
+    // The run belongs to the workspace, so an owner's access stands in for whoever started it.
+    for person in list_participants(run.workspace_id)? {
+        if person.role == "owner" {
+            let req = turn_request(person, run.session_id)?
+            req.run_id = run.id.clone()
+            req.prompt = run.prompt.clone()
+            req.resumed = true
+            PiRpc.send_prompt(req)?
+            return
+        }
+    }
+    fail .NotFound { message: "this workspace has no owner" }
+}
+
+/// Lists recent durable agent runs in a workspace.
+pub fn list_runs(workspace_id: str) -> Vec<AgentRun> needs { sql.Db } fails { RoamError } {
+    sql.query_as<AgentRun>(
+        "SELECT id, session_id, workspace_id, actor_name, prompt, status, tools_json, error, created_at, finished_at FROM agent_runs WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 30",
+        [sql.text(workspace_id)],
+    ) catch { err => fail map_sql_err(err) }
+}
+
+/// Builds the workspace context appended to Pi's system prompt.
+pub fn build_agent_context(actor: Participant) -> str needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    let plugins_dir = std.sys.Fs.resolve("plugins") catch { std.sys.IoError { .. } => "plugins" }
+    let plugin_names: Vec<str> = []
+    for p in list_plugins(actor.workspace_id)? {
+        plugin_names.push("${p.id} (${p.title})")
+    }
+    let people: Vec<str> = []
+    for p in list_participants(actor.workspace_id)? {
+        people.push("${p.name} (${p.role})")
+    }
+    let lines: Vec<str> = [
+        "You are running inside Bloodroam, a shared workspace people use from a browser."
+        "People: ${std.text.join(people, ", ")}. When several people take part, each message starts with [Name]."
+        "Installed apps: ${std.text.join(plugin_names, ", ")}."
+        "An app is a folder $plugins_dir/<id>/ with plugin.json ({\"id\",\"title\",\"description\"}) and index.html, a full page or a fragment with its own <style> and <script>. Write those files to create or change an app; it reloads for everyone when your turn ends."
+        "Apps run in a sandboxed iframe without network, cookies or localStorage. They keep shared data through these async globals: bloodroam.list(kind) returns [{id, kind, title, data}], bloodroam.save({id?, kind, title, data}) creates or updates, bloodroam.remove(id), and bloodroam.onChange(fn) runs fn when anyone changes data. Colours follow the theme through the CSS variables --bg, --fg, --muted, --line, --panel and --accent."
+    ]
+    std.text.join(lines, "\n")
+}
+
+/// Everything `PiRpc` needs to run this session's `pi`.
+pub fn turn_request(actor: Participant, session_id: str) -> AgentTurnRequest needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    let session = get_session(actor, session_id)?
+    AgentTurnRequest {
+        session_id: session.id.clone()
+        workspace_id: actor.workspace_id.clone()
+        actor_token: actor.token.clone()
+        system_context: build_agent_context(actor)?
+        cwd: session_root(session)?
+        after_entry: last_entry(session_id)?
+        import_path: pi_source(session)?
+    }
+}
+
+/// The absolute folder a session's agent works in.
+pub fn session_root(session: Session) -> str needs { std.sys.Fs } fails { RoamError } {
+    let dir = if session.cwd.is_empty() { "." } else { session.cwd.clone() }
+    std.sys.Fs.resolve(dir) catch { std.sys.IoError { .. } => fail .NotFound { message: "folder no longer exists: $dir" } }
+}
+
+/// Sends `prompt` to the session's Pi. An idle session gets a new durable run; a busy one is
+/// steered within the run it already has, which returns `None`.
+pub fn start_durable_turn(actor: Participant, session_id: str, prompt: str, choice: ModelChoice = ModelChoice {}) -> Option<AgentRun> needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } fails { RoamError } {
+    if !participant_role(actor).can_write() {
+        fail .Forbidden { message: "viewers cannot invoke the agent" }
+    }
+    let req = turn_request(actor, session_id)?
+    req.prompt = prompt.clone()
+    req.choice = choice.clone()
+    if list_participants(actor.workspace_id)?.len() > 1 {
+        req.prefix = "[${actor.name}]: "
+    }
+
+    if PiRpc.busy_sessions().contains(session_id) {
+        PiRpc.send_prompt(req)?
+        return .None
+    }
+
+    let run = AgentRun {
+        id: make_id("run")
+        session_id: session_id.clone()
+        workspace_id: actor.workspace_id.clone()
+        actor_name: actor.name.clone()
+        prompt: prompt.clone()
+        status: "running"
+        tools_json: "[]"
+        error: ""
+        created_at: now_iso()
+        finished_at: ""
+    }
+    let _ = sql.exec(
+        "INSERT INTO agent_runs(id, session_id, workspace_id, actor_name, prompt, status, tools_json, error, created_at, finished_at) VALUES(?, ?, ?, ?, ?, 'running', '[]', '', ?, '')",
+        [
+            sql.text(run.id)
+            sql.text(session_id)
+            sql.text(actor.workspace_id)
+            sql.text(actor.name)
+            sql.text(prompt)
+            sql.text(run.created_at)
+        ],
+    ) catch { err => fail map_sql_err(err) }
+
+    req.run_id = run.id.clone()
+    let started = try PiRpc.send_prompt(req)
+    if started is .Err(err) {
+        run.status = "failed"
+        run.error = err.format()
+        finalize_durable_run(FinalizeRunSpec {
+            workspace_id: actor.workspace_id.clone()
+            session_id: session_id.clone()
+            run_id: run.id.clone()
+            status: "failed"
+            error: run.error.clone()
+            show_error: true
+        })?
+    }
+    .Some(run)
+}
+
+/// Records how a run ended.
+pub fn finalize_durable_run(spec: FinalizeRunSpec) needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    let finished = now_iso()
+    let _ = sql.exec(
+        "UPDATE agent_runs SET status = ?, error = ?, finished_at = ? WHERE id = ?",
+        [sql.text(spec.status), sql.text(spec.error), sql.text(finished), sql.text(spec.run_id)],
+    ) catch { err => fail map_sql_err(err) }
+    if spec.show_error {
+        let _ = sql.exec(
+            "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, 'Bloodroam', 'error', ?, ?)",
+            [sql.text(spec.session_id), sql.text(spec.error), sql.text(finished)],
+        ) catch { err => fail map_sql_err(err) }
+    }
+    let _ = append_event(spec.workspace_id, "run.${spec.status}", "{\"id\":\"${spec.run_id}\",\"session_id\":\"${spec.session_id}\"}")?
+}
+
+/// Runs the prompt of an interrupted, failed or aborted run again.
+pub fn retry_run(actor: Participant, run_id: str) -> Option<AgentRun> needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } fails { RoamError } {
+    if !participant_role(actor).can_write() {
+        fail .Forbidden { message: "viewers cannot retry runs" }
+    }
+    let found = sql.query_opt<AgentRun>(
+        "SELECT id, session_id, workspace_id, actor_name, prompt, status, tools_json, error, created_at, finished_at FROM agent_runs WHERE id = ? AND workspace_id = ?",
+        [sql.text(run_id), sql.text(actor.workspace_id)],
+    ) catch { err => fail map_sql_err(err) }
+    let .Some(prev) = found else {
+        fail .NotFound { message: "run '$run_id' not found" }
+    }
+    start_durable_turn(actor, prev.session_id, prev.prompt)?
+}

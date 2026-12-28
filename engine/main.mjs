@@ -1,0 +1,311 @@
+// One Bloodroam session's agent, on Pi Durable. Speaks JSON lines: commands on stdin, records on stdout.
+//
+//   node main.mjs --session ID --dir DIR --cwd DIR --after ENTRY [--model PROVIDER/ID] [--context TEXT] [--legacy DIR] [--extension FILE] [--import FILE]
+//
+// `--import` names a session file of Pi's terminal app to copy in before the first message; the file is only read.
+// Everything is committed to DIR/ID.sqlite before it is reported. `--after` is the newest transcript entry the server
+// already saved, so entries committed while it was down are reported again and nothing is lost between the two.
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { parseArgs } from "node:util";
+import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
+import { CodemodeSandbox } from "@earendil-works/pi-codemode";
+import * as pi from "@earendil-works/pi-coding-agent";
+import { createRegistry, Harness, LiveDoc, UsageDoc } from "@earendil-works/pi-durable";
+import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
+import { CodingTools } from "@earendil-works/pi-durable/tools";
+import { liveEvents, settledEvent } from "./live.mjs";
+import { createPiHost } from "./pi-host.mjs";
+
+const { values: args } = parseArgs({
+  options: { session: { type: "string" }, dir: { type: "string" }, cwd: { type: "string" }, after: { type: "string", default: "0" }, model: { type: "string" }, context: { type: "string", default: "" }, legacy: { type: "string" }, extension: { type: "string" }, import: { type: "string", default: "" } },
+});
+const emit = (record) => process.stdout.write(`${JSON.stringify(record)}\n`);
+
+// Extensions print to the console; stdout belongs to the protocol.
+console.log = console.info = console.debug = console.error;
+
+mkdirSync(args.dir, { recursive: true });
+const file = join(args.dir, `${args.session}.sqlite`);
+// Durable allows one process per session file. The lock is the operating system's, so it ends with its process.
+const lock = new DatabaseSync(`${file}.lock`, { timeout: 10_000 });
+lock.exec("BEGIN EXCLUSIVE");
+
+const isNew = !existsSync(file);
+const models = await pi.ModelRuntime.create({});
+const registry = createRegistry();
+const builtins = [
+  CodingTools,
+  createCodemodeExtension({ sandbox: new CodemodeSandbox({ memoryLimitBytes: 256 * 1024 * 1024 }) }),
+  createToolSearchExtension(),
+];
+for (const extension of builtins) registry.install(extension);
+
+let piSettings;
+const harness = await Harness.open(await openNodeSqliteStorage(file), {
+  models,
+  registry,
+  env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? args.cwd }),
+  settings: () => piSettings && { compaction: piSettings.getCompactionSettings(), retry: piSettings.getRetrySettings() },
+  onReport: (r) => console.error(`${r.kind}: ${r.error?.stack ?? r.error}`),
+}, context);
+
+// ---- Model choice: this session's, else the last one picked in Bloodroam, else Pi's own default ----
+
+const prefsFile = join(args.dir, "preferences.json");
+const readPrefs = () => { try { return JSON.parse(readFileSync(prefsFile, "utf8")); } catch { return {}; } };
+const savePrefs = (change) => writeFileSync(prefsFile, JSON.stringify({ ...readPrefs(), ...change }));
+const available = await models.getAvailable();
+const usable = (ref) => ref && available.find((m) => m.provider === ref.provider && (m.id === ref.modelId || m.id === ref.id));
+async function defaultModel() {
+  if (args.model) {
+    const found = available.find((m) => `${m.provider}/${m.id}` === args.model || m.id === args.model);
+    if (found) return found;
+  }
+  const saved = usable(readPrefs().model);
+  if (saved) return saved;
+  const { session } = await pi.createAgentSession({ cwd: args.cwd, modelRuntime: models, sessionManager: pi.SessionManager.inMemory(args.cwd), noTools: "all" });
+  return session.model;
+}
+/** What Pi's terminal app would send the model next for one of its session files, without changing the file. */
+function readPiSession(path) {
+  const entries = pi.parseSessionEntries(readFileSync(path, "utf8"));
+  pi.migrateSessionEntries(entries);
+  const { messages, model, thinkingLevel } = pi.buildSessionContext(entries.filter((e) => e.type !== "session"));
+  return { model, thinkingLevel, messages: pi.convertToLlm(messages).filter((m) => ["user", "assistant", "toolResult"].includes(m.role)) };
+}
+const ref = (m) => ({ provider: m.provider, modelId: m.id });
+
+const root = await harness.root(context, { agent: { cwd: args.cwd } });
+let agent = await root.agent(context);
+const source = args.import ? readPiSession(args.import) : undefined;
+if (!usable(agent.model)) {
+  const model = usable(source?.model) ?? (await defaultModel());
+  await root.configure({ cwd: args.cwd, ...(model && { model: ref(model) }), ...(isNew && { thinkingLevel: source?.thinkingLevel ?? readPrefs().thinking ?? pi.SettingsManager.create(args.cwd).getDefaultThinkingLevel() ?? "medium" }) }, context);
+  agent = await root.agent(context);
+}
+const model = () => agent.model && models.getModel(agent.model.provider, agent.model.modelId);
+const configure = async (change) => {
+  const before = agent;
+  await root.configure(change, context);
+  agent = await root.agent(context);
+  if (agent.thinkingLevel !== before.thinkingLevel || agent.model?.provider !== before.model?.provider || agent.model?.modelId !== before.model?.modelId) {
+    const m = model();
+    emit({ type: "agent_changed", model: m && { provider: m.provider, id: m.id, name: m.name }, thinkingLevel: agent.thinkingLevel });
+  }
+};
+
+// ---- Transcript ----
+
+async function* entriesAfter(id) {
+  for (;;) {
+    const page = await root.entries({ minEntryId: id + 1, order: "ascending" }, 100, undefined, context);
+    if (!page.items.length) return;
+    for (const entry of page.items) { yield entry; id = entry.id; }
+  }
+}
+let live = {};
+let reported = Number(args.after);
+let lastAnswer;
+function reportEntry(entry) {
+  const message = entry.model?.[0];
+  if (message?.role === "assistant") lastAnswer = message;
+  if (entry.kind === "pi.compaction") lastAnswer = undefined;
+  const shown = entry.kind === "pi.assistant" || entry.kind === "pi.tool-result" || entry.kind === "bloodroam.injected";
+  if (shown) emit({ type: "message_end", entryId: entry.id, message });
+}
+const contextUsage = () => {
+  const window = model()?.contextWindow;
+  if (!window) return undefined;
+  const tokens = lastAnswer?.usage?.totalTokens || null;
+  return { tokens, contextWindow: window, percent: tokens === null ? null : (tokens / window) * 100 };
+};
+
+// ---- Pi extensions ----
+
+const questions = new Map();
+const failed = (err) => emit({ type: "server_error", message: err.message ?? String(err) });
+async function compact(instructions) {
+  const id = await root.compact(instructions, context);
+  const { outcome } = (await harness.waitForTask(id, context)).state;
+  if (outcome.status !== "completed") throw new Error(outcome.error?.message ?? "Couldn't summarise the conversation.");
+  if (outcome.result.submissionId === undefined && outcome.result.entryId === undefined) throw new Error("There is nothing to summarise yet.");
+}
+const setModel = async (m) => {
+  const levels = getSupportedThinkingLevels(m);
+  const level = levels.includes(agent.thinkingLevel) ? agent.thinkingLevel : levels.includes("medium") ? "medium" : levels.at(-1);
+  await configure({ model: ref(m), thinkingLevel: level });
+  savePrefs({ model: ref(m) });
+};
+const setThinking = async (level) => { await configure({ thinkingLevel: level }); savePrefs({ thinking: level }); };
+const host = await createPiHost({
+  cwd: args.cwd, models, registry, builtinTools: builtins.flatMap((e) => e.tools), workspaceContext: args.context, extension: args.extension,
+  host: {
+    emit,
+    ask: (request) => new Promise((resolve) => {
+      const id = crypto.randomUUID();
+      questions.set(id, resolve);
+      emit({ type: "extension_ui_request", id, ...request });
+    }),
+    submit: (text, whenBusy) => root.submit({ type: "input", content: text, whenBusy, entry: { kind: "bloodroam.injected" } }, context).catch(failed),
+    write: (entry) => root.submit({ type: "write", entry }, context).catch(failed),
+    idle: () => !live.run,
+    waitForIdle: () => root.waitForIdle(context),
+    abort: () => { root.abort(context).catch(failed); },
+    compact, contextUsage, model, setModel,
+    thinking: () => agent.thinkingLevel,
+    setThinking: (level) => { configure({ thinkingLevel: level }).catch(failed); },
+    setHidden: (tools) => configure({ modelTools: tools.length ? { remove: tools } : null }).catch(failed),
+  },
+});
+piSettings = host.settings;
+
+for await (const entry of entriesAfter(0)) {
+  host.replay(entry);
+  if (entry.id > reported) reportEntry(entry);
+  else if (entry.kind === "pi.assistant") lastAnswer = entry.model[0];
+  reported = Math.max(reported, entry.id);
+}
+// Copied when the first message arrives, so work done in the terminal until then is included.
+let imported = !args.import || reported > 0;
+async function importPiSession() {
+  if (imported) return;
+  const { messages } = readPiSession(args.import);
+  // One commit: the whole conversation is there, or none of it.
+  await root.commit(async (tx) => {
+    for (const message of messages) await tx.appendEntry(root.id, { kind: "bloodroam.imported", model: [message] });
+  }, context);
+  imported = true;
+}
+// A session from before Durable: give the model what was said, since only its text carries over.
+if (isNew && args.legacy && existsSync(args.legacy)) {
+  const old = readdirSync(args.legacy).find((f) => f.endsWith(`_${args.session}.jsonl`));
+  if (old) {
+    const said = pi.SessionManager.open(join(args.legacy, old)).buildSessionContext().messages
+      .filter((m) => m.role === "user" || m.role === "assistant")
+      .map((m) => [m.role, typeof m.content === "string" ? m.content : m.content.filter((c) => c.type === "text").map((c) => c.text).join("\n")])
+      .filter(([, text]) => text.trim()).map(([role, text]) => `${role}: ${text}`).join("\n\n");
+    if (said) await root.submit({ type: "write", entry: { kind: "bloodroam.history", model: [{ role: "user", content: `Earlier in this conversation:\n\n${said.slice(-60_000)}`, timestamp: Date.now() }] } }, context);
+  }
+}
+await host.start(isNew ? "new" : "resume");
+
+// ---- Reporting: entries first, then live state, so a finished message never flickers ----
+
+const watch = await root.watch(context);
+async function report(view) {
+  for await (const entry of entriesAfter(reported)) { reported = entry.id; host.replay(entry); reportEntry(entry); }
+  const next = view.docs["pi.live"] ?? {};
+  const before = live;
+  live = next;
+  for (const event of liveEvents(before, next)) emit(event);
+  if (next.run && !before.run) await host.emit({ type: "agent_start" });
+  if (!next.run && before.run) {
+    const settled = settledEvent(next);
+    await host.emit({ type: "agent_end", messages: lastAnswer ? [lastAnswer] : [] });
+    await host.emit({ type: "agent_settled", aborted: settled.aborted });
+    emit(settled);
+  }
+}
+await report(watch.value);
+watch.start((call) => (call.kind === "value" ? report(call.value).catch(failed) : undefined));
+harness.resume();
+
+// ---- Commands ----
+
+// `resumed` marks a prompt the server sends again after a restart, because its run hadn't ended. Durable knows it by
+// its `requestId`, so it is never submitted twice.
+async function prompt({ message, prefix = "", model: choice, thinking, requestId, resumed }) {
+  requestId ||= undefined;
+  const earlier = requestId && (await harness.commit((tx) => tx.submissionByRequest(root.id, requestId), context));
+  if (earlier?.status === "done" || earlier?.status === "unanswered") {
+    const { aborted, error } = settledEvent(earlier.status === "done" ? undefined : live);
+    return { disposition: "finished", aborted, error };
+  }
+  if (earlier) return { disposition: "started" };
+  await importPiSession();
+  const chosen = choice && available.find((m) => `${m.provider}/${m.id}` === choice);
+  if (chosen) await setModel(chosen);
+  if (thinking) await setThinking(thinking);
+  if (host.isCommand(message)) {
+    // A command may have done half its work, so it is not run a second time.
+    if (resumed) return live.run ? { disposition: "started" } : { disposition: "finished", error: "Bloodroam restarted while this command was running." };
+    emit({ type: "command_start", message });
+    await host.runCommand(message);
+    return { disposition: live.run ? "started" : "handled" };
+  }
+  const busy = live.run !== undefined;
+  const text = await host.prepare(message, busy);
+  if (text === undefined) return { disposition: live.run ? "started" : "handled" };
+  if (!busy) await configure({ instructions: host.instructions() || null });
+  await root.submit({ type: "input", content: prefix + text, whenBusy: "steer", requestId }, context);
+  return { disposition: busy ? "queued" : "started" };
+}
+
+const commands = {
+  prompt,
+  abort: () => root.abort(context).then(() => undefined),
+  compact: ({ customInstructions }) => compact(customInstructions),
+  get_state: () => ({ model: model(), thinkingLevel: agent.thinkingLevel }),
+  get_available_models: () => ({ models: available.map((m) => ({ provider: m.provider, id: m.id, name: m.name, levels: getSupportedThinkingLevels(m) })) }),
+  get_commands: () => ({ commands: host.commands() }),
+  async set_model({ provider, modelId }) {
+    const found = available.find((m) => m.provider === provider && m.id === modelId);
+    if (!found) throw new Error(`Model not available: ${provider}/${modelId}`);
+    await setModel(found);
+    return { provider, id: modelId, name: found.name };
+  },
+  set_thinking_level: ({ level }) => setThinking(level),
+  async get_session_stats() {
+    const usage = await harness.snapshot(UsageDoc, root.id, context);
+    const cost = Object.values(usage?.models ?? {}).concat(Object.values(usage?.tools ?? {})).reduce((sum, u) => sum + (u.cost?.total ?? 0), 0);
+    return { contextUsage: contextUsage(), cost };
+  },
+};
+
+async function handle(line) {
+  const command = JSON.parse(line);
+  if (command.type === "extension_ui_response") {
+    questions.get(command.id)?.(command.cancelled ? undefined : command);
+    questions.delete(command.id);
+    return;
+  }
+  const reply = { type: "response", id: command.id, command: command.type };
+  try {
+    if (!Object.hasOwn(commands, command.type)) throw new Error(`Unknown command: ${command.type}`);
+    emit({ ...reply, success: true, data: await commands[command.type](command) });
+  } catch (err) {
+    // A message that fails while Pi works must not look like the end of the run it was meant to steer.
+    if (command.type === "prompt" && live.run) {
+      emit({ type: "command_output", level: "error", message: err.message ?? String(err) });
+      return emit({ ...reply, success: true, data: { disposition: "started" } });
+    }
+    emit({ ...reply, success: false, error: err.message ?? String(err) });
+  }
+}
+
+let closing = false;
+async function close() {
+  if (closing) return;
+  closing = true;
+  // Closing leaves unfinished work pending; the next process continues it.
+  setTimeout(() => process.exit(0), 3000);
+  await Promise.allSettled([harness.close(context), host.stop()]);
+  process.exit(0);
+}
+process.on("SIGTERM", close);
+process.on("SIGHUP", close);
+process.stdin.on("end", close);
+process.stdout.on("error", close);
+
+let rest = "";
+process.stdin.setEncoding("utf8").on("data", (chunk) => {
+  const lines = (rest + chunk).split("\n");
+  rest = lines.pop();
+  for (const line of lines) if (line.trim()) handle(line).catch(failed);
+});

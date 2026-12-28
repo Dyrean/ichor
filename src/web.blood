@@ -1,0 +1,10 @@
+namespace bloodroam
+
+/// One file of the web UI, read from `web/` so edits show on reload.
+pub fn web_asset(name: str, content_type: str) -> http.Response needs { std.sys.Fs } fails { RoamError } {
+    let body = std.sys.Fs.read_text("web/$name") catch {
+        std.sys.IoError { .. } => fail .NotFound { message: "web/$name is missing; start bloodroam from its own folder" }
+        std.Malformed { .. } => fail .Storage { message: "web/$name is not valid UTF-8" }
+    }
+    http.Response.text(200, body).with_content_type(content_type).with_header("Cache-Control", "no-cache")
+}

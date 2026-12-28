@@ -1,0 +1,69 @@
+# bloodroam
+
+A shared browser workspace for [Pi](https://pi.dev), with its server written in Blood. Inspired by
+[Pi Roam](https://pi.dev/roam); it is not Pi Roam and does not use its code.
+
+You need Blood `0.0.25`, Node.js 22.19 or newer, Linux or macOS, and a signed-in
+[`pi`](https://pi.dev).
+
+```sh
+npm ci --prefix engine --ignore-scripts
+mkdir -p target && blood build -o target/bloodroam
+./target/bloodroam serve            # run it from this folder
+```
+
+Open the link it prints. The link contains your sign-in token.
+
+## What it does
+
+- **Sessions.** Each session has its own agent and its own project folder, so several can work at
+  once. Up to 6 agents stay running; idle ones restart when you need them.
+- **Your Pi sessions.** Sessions from Pi's terminal app are listed by folder, and only owners see
+  them. Opening one reads Pi's file and changes nothing. Sending a message copies it, with its tool
+  calls and results, and continues the copy here, where everyone in the workspace can see it. The
+  original stays as it was, and the two don't sync afterwards.
+- **Live work.** Replies, thinking, tool calls and diffs stream in. Send a message while Pi works to
+  steer it, or stop it. `@` completes files and `/` completes Pi's commands and skills.
+- **Durable work.** The agent runs on [Pi Durable](https://docs.earendil.com/pi/latest/durable).
+  If anything crashes mid-task, the task continues after its last finished step when Bloodroam
+  starts again. A shell command that was cut off is not repeated blindly: Pi is told it was
+  interrupted and decides what to do.
+- **Your Pi setup.** Logins, models, extensions, MCP servers, skills and `AGENTS.md` files come from
+  Pi. Extension parts that draw in the terminal do nothing here. A project's own extensions load
+  only if you trusted that folder in Pi.
+- **Apps.** An app is a folder, `plugins/<id>/`, with `plugin.json` and `index.html`. Ask Pi to build
+  one and it appears for everyone. `plugins/kanban` is an example.
+- **Sharing.** Owners create invite links that let someone watch or use Pi.
+
+## Security
+
+- Anyone who can use Pi can run commands on this computer as you. Give those links only to people
+  you trust that much. People who can only watch still see everything in the conversations.
+- The server listens on `127.0.0.1` only. To reach it from other devices, put a private tunnel such
+  as Tailscale in front of it, and start it with your own `--token` instead of the default.
+- Apps run in a sandboxed frame without network access or your token. They can only read and write
+  the workspace's shared objects.
+
+## How it fits together
+
+The Blood server owns people, sessions, apps and the web interface, and keeps them in
+`bloodroam.db`. For each active session it runs `engine/main.mjs`, a small Node.js program that hosts
+Pi Durable and your Pi extensions, and stores the conversation in `.bloodroam/durable/`. They talk in
+JSON lines. The server remembers the newest entry it saved, so neither side loses or repeats a
+message when the other one stops.
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `main.blood` | Command line and wiring |
+| `src/server.blood` | HTTP routes and the event stream |
+| `src/agent.blood` | The engine processes |
+| `engine/` | The agent: Pi Durable, plus your Pi extensions, MCP servers and skills |
+| `src/store.blood` | SQLite: sessions, messages, runs, invites, shared objects, apps |
+| `src/pi_sessions.blood` | Finding, reading and copying Pi's own sessions |
+| `src/files.blood` | Listing and reading project files |
+| `web/` | The interface, plain HTML, CSS and JavaScript, read from disk on each load |
+| `extensions/bloodroam-control.ts` | Tools Pi gets for apps, shared objects and invites |
+
+Check changes with `blood test`, `blood check`, `blood lint` and `npm test --prefix engine`.

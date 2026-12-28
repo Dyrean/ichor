@@ -1,0 +1,152 @@
+namespace bloodroam
+
+priv fn usage_text() -> str {
+    """
+    bloodroam — Blood-native multiplayer Pi Roam server (Pi Durable + SSE + SQLite)
+
+    Usage:
+      bloodroam serve [--port 7777] [--db bloodroam.db] [--token blood-owner-dev]
+                      [--node-bin node] [--model PROVIDER/ID]
+      bloodroam version
+      bloodroam help
+    """
+}
+
+priv fn write_out_line(text: str) -> u8 needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if !args.is_empty() {
+            let cmd = args[0].clone()
+            if cmd == "help" || cmd == "--help" || cmd == "-h" {
+                return write_out_line(usage_text())
+            }
+            if cmd == "version" || cmd == "--version" || cmd == "-V" {
+                return write_out_line("bloodroam 0.4.0\n")
+            }
+        }
+
+        let port: u16 = 7777
+        let db_path = "bloodroam.db"
+        let owner_token = "blood-owner-dev"
+        let node_bin = "node"
+        let model: Option<str> = .None
+
+        let i: u64 = if !args.is_empty() && args[0] == "serve" { 1 } else { 0 }
+        while i < args.len() {
+            let a = args[i].clone()
+            if a == "--port" && i + 1 < args.len() {
+                let parsed = std.num.parse_u64(args[i + 1]) catch {
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("invalid --port value")
+                        return 1
+                    }
+                    std.Overflow { .. } => {
+                        std.sys.Stdio.eprintln("--port value overflows")
+                        return 1
+                    }
+                }
+                if parsed == 0 || parsed > 65535 {
+                    std.sys.Stdio.eprintln("--port must be between 1 and 65535")
+                    return 1
+                }
+                port = parsed.to_u16()
+                i += 2
+            } else if a == "--db" && i + 1 < args.len() {
+                db_path = args[i + 1].clone()
+                i += 2
+            } else if a == "--token" && i + 1 < args.len() {
+                owner_token = args[i + 1].clone()
+                i += 2
+            } else if a == "--node-bin" && i + 1 < args.len() {
+                node_bin = args[i + 1].clone()
+                i += 2
+            } else if a == "--model" && i + 1 < args.len() {
+                model = .Some(args[i + 1].clone())
+                i += 2
+            } else {
+                std.sys.Stdio.eprintln("unknown argument '$a' (try 'bloodroam help')")
+                return 1
+            }
+        }
+
+        // Pi runs in each session's own folder, so the paths it is given must not be relative.
+        let home = std.sys.Fs.resolve(".") catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("cannot read the current folder")
+                return 1
+            }
+        }
+        let engine_deps = std.path.join(home, "engine/node_modules")
+        if !(std.sys.Fs.exists(engine_deps) catch { std.sys.IoError { .. } => false }) {
+            std.sys.Stdio.eprintln("the agent engine is not installed yet; run: npm ci --prefix engine --ignore-scripts")
+            return 1
+        }
+        let pi_config = PiConfig {
+            node_bin
+            engine_path: std.path.join(home, "engine/main.mjs")
+            durable_dir: std.path.join(home, ".bloodroam/durable")
+            legacy_dir: std.path.join(home, ".bloodroam/pi-sessions")
+            extension_path: std.path.join(home, "extensions/bloodroam-control.ts")
+            server_url: "http://127.0.0.1:$port"
+            model
+        }
+
+        try {
+            provide {
+                sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}),
+                http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 8192 }),
+                http.WorkerLane.None,
+                http.PipeLane.None,
+                PiRpc.Live(pi_config),
+                RoamExchange,
+                RoamTicker,
+            } {
+                init_schema() catch {
+                    err => {
+                        std.sys.Stdio.eprintln(err.format())
+                        return 1
+                    }
+                }
+                let owner = bootstrap_default(owner_token) catch {
+                    err => {
+                        std.sys.Stdio.eprintln(err.format())
+                        return 1
+                    }
+                }
+                let resumed = resume_runs() catch {
+                    err => {
+                        std.sys.Stdio.eprintln(err.format())
+                        return 1
+                    }
+                }
+                let banner = "bloodroam v0.4 listening on http://127.0.0.1:$port/?token=${owner.token}\nresumed runs: $resumed\n"
+                let _ = write_out_line(banner)
+                http.serve_exchange(port, http.ServeOptions { tick_ms: .Some(20) }) catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("HTTP server I/O error on port $port")
+                        return 1
+                    }
+                    conflict => {
+                        std.sys.Stdio.eprintln("HTTP route conflict: ${std.text.show(conflict)}")
+                        return 1
+                    }
+                }
+            }
+            0
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("failed to initialize SSE hub I/O")
+                1
+            }
+            err => {
+                std.sys.Stdio.eprintln("failed to open sqlite db '$db_path': ${std.text.show(err)}")
+                1
+            }
+        }
+    }
+}

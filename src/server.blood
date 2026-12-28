@@ -1,0 +1,313 @@
+namespace bloodroam
+
+priv const ROUTE_INDEX: u32 = 1
+priv const ROUTE_HEALTH: u32 = 2
+priv const ROUTE_ME: u32 = 3
+priv const ROUTE_INVITES_POST: u32 = 4
+priv const ROUTE_SESSIONS_LIST: u32 = 5
+priv const ROUTE_SESSIONS_CREATE: u32 = 6
+priv const ROUTE_MESSAGES_LIST: u32 = 7
+priv const ROUTE_MESSAGES_POST: u32 = 8
+priv const ROUTE_OBJECTS_LIST: u32 = 9
+priv const ROUTE_OBJECTS_UPSERT: u32 = 10
+priv const ROUTE_OBJECTS_DELETE: u32 = 11
+priv const ROUTE_PLUGINS_LIST: u32 = 12
+priv const ROUTE_PLUGINS_INSTALL: u32 = 13
+priv const ROUTE_EVENTS_LIST: u32 = 14
+priv const ROUTE_RUNS_LIST: u32 = 15
+priv const ROUTE_RUNS_RETRY: u32 = 16
+priv const ROUTE_SSE_STREAM: u32 = 17
+priv const ROUTE_SESSIONS_DELETE: u32 = 18
+priv const ROUTE_RPC_ABORT: u32 = 19
+priv const ROUTE_RPC_COMMAND: u32 = 20
+priv const ROUTE_FILES_LIST: u32 = 21
+priv const ROUTE_FILE_READ: u32 = 22
+priv const ROUTE_STYLE: u32 = 23
+priv const ROUTE_APP_JS: u32 = 24
+priv const ROUTE_MARKDOWN_JS: u32 = 25
+
+priv fn query_param(req: http.Request, key: str) -> Option<str> {
+    let raw = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => return .None }
+    let pairs = http.parse_query_pairs(raw) catch { http.QueryError.MalformedQuery { .. } | http.QueryError.MissingField { .. } | http.QueryError.DuplicateField { .. } | http.QueryError.InvalidField { .. } => return .None }
+    for pair in pairs {
+        if pair.0 == key {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+/// A whole-number query parameter, or 0 when it is absent or not a number.
+priv fn query_i64(req: http.Request, key: str) -> i64 {
+    std.num.parse_i64(query_param(req, key) ?? "0") catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0
+    }
+}
+
+/// Only the event stream takes its token from the URL, because `EventSource` can't send headers.
+/// Everywhere else that would let any website post to this server with a known token.
+priv fn extract_token(req: http.Request) -> str {
+    if req.route_id() == ROUTE_SSE_STREAM {
+        return query_param(req, "token") ?? ""
+    }
+    req.bearer() ?? ""
+}
+
+priv fn error_response(err: RoamError) -> http.Response {
+    http.Response.error_json(err.http_status(), "roam_error", err.format())
+}
+
+priv fn decode_json_body<T: std.Json>(req: http.Request) -> T fails { RoamError } {
+    let body_bytes = req.body_bytes()
+    std.json.decode_bytes<T>(body_bytes) catch {
+        err => fail .BadRequest { message: "invalid JSON body: ${err.format()}" }
+    }
+}
+
+priv fn require_write(actor: Participant) fails { RoamError } {
+    if !(Role.parse(actor.role) ?? .Viewer).can_write() {
+        fail .Forbidden { message: "viewers can only watch" }
+    }
+}
+
+priv fn is_allowed_command(raw: str) -> bool {
+    if raw.contains("\n") {
+        return false
+    }
+    let allowed: Vec<str> = [
+        "get_state"
+        "get_available_models"
+        "set_model"
+        "set_thinking_level"
+        "get_commands"
+        "get_session_stats"
+        "compact"
+        "extension_ui_response"
+    ]
+    allowed.contains(parse_pi_event(raw).event_type)
+}
+
+priv fn is_local_slash_command(body: str) -> bool {
+    let trimmed = body.trim()
+    trimmed.starts_with("/kanban ") || trimmed.starts_with("/note ") || trimmed.starts_with("/invite ")
+}
+
+priv fn publish_sync(workspace_id: str, kind: str) needs { http.SseHub } {
+    let _ = http.SseHub.publish("ws:$workspace_id", http.SseFrame { event: "sync", data: "{\"kind\":\"$kind\"}" })
+}
+
+priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.Outcome needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, http.SseHub, PiRpc } fails { RoamError } {
+    let rid = req.route_id()
+
+    if rid == ROUTE_INDEX {
+        return .Reply(web_asset("index.html", "text/html; charset=utf-8")?)
+    }
+    if rid == ROUTE_STYLE {
+        return .Reply(web_asset("style.css", "text/css; charset=utf-8")?)
+    }
+    if rid == ROUTE_APP_JS {
+        return .Reply(web_asset("app.js", "text/javascript; charset=utf-8")?)
+    }
+    if rid == ROUTE_MARKDOWN_JS {
+        return .Reply(web_asset("markdown.js", "text/javascript; charset=utf-8")?)
+    }
+    if rid == ROUTE_HEALTH {
+        return .Reply(http.Response.json(200, HealthResponse {
+            status: "ok"
+            version: "0.4.0"
+            engine: "blood-0.0.25+pi-durable-1.12.0"
+        }))
+    }
+
+    let actor = authenticate(extract_token(req))?
+
+    if rid == ROUTE_SSE_STREAM {
+        let _ = http.SseHub.subscribe(meta.conn_id, "ws:${actor.workspace_id}")
+        let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame {
+            event: "ready"
+            data: "{\"busy\":${std.json.encode(PiRpc.busy_sessions())}}"
+        })
+        return .Sse { head: http.ResponseHead {} }
+    }
+    if rid == ROUTE_ME {
+        return .Reply(http.Response.json(200, actor))
+    }
+    if rid == ROUTE_INVITES_POST {
+        let body = decode_json_body<CreateInviteBody>(req)?
+        let created = create_invite(actor, body.name, body.role)?
+        publish_sync(actor.workspace_id, "participant.joined")
+        return .Reply(http.Response.json(201, created))
+    }
+    if rid == ROUTE_SESSIONS_LIST {
+        if (Role.parse(actor.role) ?? .Viewer).can_admin() {
+            refresh_pi_index(pi_sessions_dir())?
+        }
+        let sessions = list_sessions(actor)?
+        let home = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "." }
+        for s in mut sessions {
+            if s.cwd.is_empty() {
+                s.cwd = home.clone()
+            } else if !(std.sys.Fs.exists(s.cwd) catch { std.sys.IoError { .. } => false }) {
+                s.folder_gone = 1
+            }
+        }
+        return .Reply(http.Response.json(200, sessions))
+    }
+    if rid == ROUTE_SESSIONS_CREATE {
+        let body = decode_json_body<CreateSessionBody>(req)?
+        let created = create_session(actor, body.title, body.cwd)?
+        publish_sync(actor.workspace_id, "session.created")
+        return .Reply(http.Response.json(201, created))
+    }
+    if rid == ROUTE_MESSAGES_LIST {
+        let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
+        let msgs = session_messages(actor, get_session(actor, session_id)?, query_i64(req, "after"))?
+        return .Reply(http.Response.json(200, msgs))
+    }
+    if rid == ROUTE_MESSAGES_POST {
+        let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
+        let body = decode_json_body<PostMessageBody>(req)?
+        require_write(actor)?
+        adopt_pi_session(actor, get_session(actor, session_id)?)?
+        let _ = post_message(actor, session_id, body.body)?
+        publish_sync(actor.workspace_id, "message.created")
+        if body.run_agent && !is_local_slash_command(body.body) {
+            let run = start_durable_turn(actor, session_id, body.body, ModelChoice { model: body.model.clone(), thinking: body.thinking.clone() })?
+            return .Reply(http.Response.json(202, run))
+        }
+        let msgs = list_messages(session_id)?
+        return .Reply(http.Response.json(201, msgs))
+    }
+    if rid == ROUTE_SESSIONS_DELETE {
+        let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
+        delete_session(actor, session_id)?
+        publish_sync(actor.workspace_id, "session.deleted")
+        return .Reply(http.Response.no_content())
+    }
+    if rid == ROUTE_RPC_ABORT {
+        require_write(actor)?
+        let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
+        let _ = get_session(actor, session_id)?
+        PiRpc.abort(session_id)?
+        return .Reply(http.Response.json(202, "ok"))
+    }
+    if rid == ROUTE_RPC_COMMAND {
+        require_write(actor)?
+        let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
+        let raw = std.text.from_utf8_slice(req.body_bytes()) catch {
+            std.Malformed { .. } => fail .BadRequest { message: "invalid UTF-8 RPC payload" }
+        }
+        if !is_allowed_command(raw) {
+            fail .BadRequest { message: "that Pi command is not available here" }
+        }
+        PiRpc.ensure_started(turn_request(actor, session_id)?)?
+        PiRpc.send_command(session_id, raw)?
+        return .Reply(http.Response.json(202, "ok"))
+    }
+    if rid == ROUTE_FILES_LIST {
+        require_write(actor)?
+        let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
+        let root = session_root(get_session(actor, session_id)?)?
+        return .Reply(http.Response.json(200, list_project_files(root)))
+    }
+    if rid == ROUTE_FILE_READ {
+        require_write(actor)?
+        let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
+        let path = query_param(req, "path") ?? fail .BadRequest { message: "missing path" }
+        let root = session_root(get_session(actor, session_id)?)?
+        return .Reply(http.Response.text(200, read_project_file(root, path)?))
+    }
+    if rid == ROUTE_OBJECTS_LIST {
+        let kind = query_param(req, "kind")
+        let objs = list_objects(actor.workspace_id, kind)?
+        return .Reply(http.Response.json(200, objs))
+    }
+    if rid == ROUTE_OBJECTS_UPSERT {
+        let body = decode_json_body<UpsertObjectBody>(req)?
+        let obj = upsert_object(actor, body)?
+        publish_sync(actor.workspace_id, "object.updated")
+        return .Reply(http.Response.json(201, obj))
+    }
+    if rid == ROUTE_OBJECTS_DELETE {
+        let id = req.param(0) ?? fail .BadRequest { message: "missing object id" }
+        delete_object(actor, id)?
+        publish_sync(actor.workspace_id, "object.deleted")
+        return .Reply(http.Response.no_content())
+    }
+    if rid == ROUTE_PLUGINS_LIST {
+        let plugins = list_plugins(actor.workspace_id)?
+        return .Reply(http.Response.json(200, plugins))
+    }
+    if rid == ROUTE_PLUGINS_INSTALL {
+        let body = decode_json_body<InstallPluginBody>(req)?
+        let plugin = install_plugin(actor, body)?
+        publish_sync(actor.workspace_id, "plugin.installed")
+        return .Reply(http.Response.json(201, plugin))
+    }
+    if rid == ROUTE_EVENTS_LIST {
+        let events = list_events_since(actor.workspace_id, query_i64(req, "since"))?
+        return .Reply(http.Response.json(200, events))
+    }
+    if rid == ROUTE_RUNS_LIST {
+        let runs = list_runs(actor.workspace_id)?
+        return .Reply(http.Response.json(200, runs))
+    }
+    if rid == ROUTE_RUNS_RETRY {
+        let run_id = req.param(0) ?? fail .BadRequest { message: "missing run id" }
+        let retried = retry_run(actor, run_id)?
+        return .Reply(http.Response.json(202, retried))
+    }
+
+    .Reply(http.Response.error_json(404, "not_found", "route not found"))
+}
+
+/// Bloodroam streaming HTTP + SSE Exchange layer.
+pub layer RoamExchange: http.Exchange needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, http.SseHub, PiRpc } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", ROUTE_INDEX)?
+        b.add(.Get, "/style.css", ROUTE_STYLE)?
+        b.add(.Get, "/app.js", ROUTE_APP_JS)?
+        b.add(.Get, "/markdown.js", ROUTE_MARKDOWN_JS)?
+        b.add(.Get, "/api/health", ROUTE_HEALTH)?
+        b.add(.Get, "/api/stream", ROUTE_SSE_STREAM)?
+        b.add(.Get, "/api/me", ROUTE_ME)?
+        b.add(.Post, "/api/invites", ROUTE_INVITES_POST)?
+        b.add(.Get, "/api/sessions", ROUTE_SESSIONS_LIST)?
+        b.add(.Post, "/api/sessions", ROUTE_SESSIONS_CREATE)?
+        b.add(.Get, "/api/sessions/{id}/messages", ROUTE_MESSAGES_LIST)?
+        b.add(.Post, "/api/sessions/{id}/messages", ROUTE_MESSAGES_POST)?
+        b.add(.Post, "/api/sessions/{id}/command", ROUTE_RPC_COMMAND)?
+        b.add(.Post, "/api/sessions/{id}/abort", ROUTE_RPC_ABORT)?
+        b.add(.Delete, "/api/sessions/{id}", ROUTE_SESSIONS_DELETE)?
+        b.add(.Get, "/api/objects", ROUTE_OBJECTS_LIST)?
+        b.add(.Post, "/api/objects", ROUTE_OBJECTS_UPSERT)?
+        b.add(.Delete, "/api/objects/{id}", ROUTE_OBJECTS_DELETE)?
+        b.add(.Get, "/api/plugins", ROUTE_PLUGINS_LIST)?
+        b.add(.Post, "/api/plugins", ROUTE_PLUGINS_INSTALL)?
+        b.add(.Get, "/api/events", ROUTE_EVENTS_LIST)?
+        b.add(.Get, "/api/runs", ROUTE_RUNS_LIST)?
+        b.add(.Post, "/api/runs/{id}/retry", ROUTE_RUNS_RETRY)?
+        b.add(.Get, "/api/sessions/{id}/files", ROUTE_FILES_LIST)?
+        b.add(.Get, "/api/sessions/{id}/file", ROUTE_FILE_READ)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        try {
+            handle_exchange_req(meta, req)?
+        } catch {
+            err => .Reply(error_response(err))
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        http.SseHub.unsubscribe_all(meta.conn_id)
+    }
+}
+
+/// Reactor ticker polling agent output every 20ms and fanning events out via SSE.
+pub layer RoamTicker: http.Ticker needs { sql.Db, std.sys.Clock, http.SseHub, PiRpc } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let _ = PiRpc.poll_events()
+        .Continue
+    }
+}

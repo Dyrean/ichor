@@ -1,0 +1,272 @@
+namespace bloodroam
+
+priv layer FakePiRpc(busy: Vec<str>): PiRpc {
+    fn ensure_started(_req: AgentTurnRequest) fails { RoamError } { () }
+    fn send_prompt(_req: AgentTurnRequest) fails { RoamError } { () }
+    fn send_command(_session_id: str, _cmd_json: str) fails { RoamError } { () }
+    fn abort(_session_id: str) fails { RoamError } { () }
+    fn stop(_session_id: str) { () }
+    fn forget(_session_id: str) { () }
+    fn busy_sessions() -> Vec<str> { busy.clone() }
+    fn poll_events() -> u64 { 0 }
+}
+
+test "bootstrap creates default workspace, owner, and session" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_schema()?
+        let owner = bootstrap_default("owner-tok")?
+        assert owner.role == "owner"
+        assert owner.workspace_id == "ws_home"
+
+        let sessions = list_sessions(owner)?
+        assert sessions.len() == 1
+        assert sessions[0].id == "sess_welcome"
+
+        let plugins = list_plugins(owner.workspace_id)?
+        assert plugins.is_empty()
+    }
+}
+
+test "on-disk plugins under plugins/<id>/plugin.json are discovered automatically" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_schema()?
+        let owner = bootstrap_default("owner-tok")?
+
+        std.sys.Fs.make_dir_all("plugins/habits")?
+        std.sys.write_text("plugins/habits/plugin.json", "{\"id\":\"habits\",\"title\":\"Habit Tracker\",\"description\":\"Daily habits\"}")?
+        std.sys.write_text("plugins/habits/index.html", "<div class='plugin-card'><h3>Habits</h3></div>")?
+
+        let plugins = list_plugins(owner.workspace_id)?
+        assert plugins.len() == 1
+        assert plugins[0].id == "habits"
+        assert plugins[0].created_by == "disk"
+    }
+}
+
+test "RBAC enforces viewer read-only, editor write, and owner admin" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_schema()?
+        let owner = bootstrap_default("owner-tok")?
+
+        let editor = create_invite(owner, "Alice", "editor")?
+        let viewer = create_invite(owner, "Bob", "viewer")?
+
+        let sess = create_session(editor, "Sprint Planning")?
+        assert sess.title == "Sprint Planning"
+
+        let editor_invite = try create_invite(editor, "Charlie", "viewer")
+        let editor_blocked = match editor_invite {
+            .Err(RoamError.Forbidden { .. }) => true
+            _ => false
+        }
+        assert editor_blocked
+
+        let viewer_post = try post_message(viewer, sess.id, "hello")
+        let viewer_blocked = match viewer_post {
+            .Err(RoamError.Forbidden { .. }) => true
+            _ => false
+        }
+        assert viewer_blocked
+    }
+}
+
+test "invite tokens are random, not derived from the clock" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_schema()?
+        let owner = bootstrap_default("owner-tok")?
+        let a = create_invite(owner, "Alice", "editor")?
+        let b = create_invite(owner, "Bob", "editor")?
+        assert a.token.len() == 53
+        assert a.token[0..20] != b.token[0..20]
+    }
+}
+
+test "parse_pi_event reads errors, dispositions and aborts" {
+    let failed = parse_pi_event("{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[],\"stopReason\":\"error\",\"errorMessage\":\"429 slow down\"}}")
+    assert failed.role == "assistant"
+    assert failed.stop_reason == "error"
+    assert failed.error == "429 slow down"
+
+    let handled = parse_pi_event("{\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"handled\"}}")
+    assert handled.disposition == "handled"
+
+    let settled = parse_pi_event("{\"type\":\"agent_settled\",\"aborted\":true}")
+    assert settled.aborted
+
+    let again = parse_pi_event("{\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"finished\",\"error\":\"boom\"}}")
+    assert again.disposition == "finished"
+    assert again.error == "boom"
+    assert parse_pi_event("not json").event_type == ""
+}
+
+test "an entry reported again after a crash is stored once" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_schema()?
+        let _ = bootstrap_default("owner-tok")?
+        record_pi_message("sess_welcome", 11, "{\"type\":\"message_end\"}")?
+        record_pi_message("sess_welcome", 13, "{\"type\":\"message_end\"}")?
+        record_pi_message("sess_welcome", 11, "{\"type\":\"message_end\"}")?
+        assert last_entry("sess_welcome")? == 13
+        assert list_messages("sess_welcome")?.len() == 2
+    }
+}
+
+priv fn pi_file() -> str {
+    let lines: Vec<str> = [
+        "{\"type\":\"session\",\"version\":3,\"id\":\"abc\",\"timestamp\":\"2026-10-01T10:00:00.000Z\",\"cwd\":\"/proj\"}"
+        "{\"type\":\"message\",\"id\":\"1\",\"parentId\":null,\"timestamp\":\"t1\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Fix login\"}]}}"
+        "{\"type\":\"message\",\"id\":\"2\",\"parentId\":\"1\",\"timestamp\":\"t2\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"dropped branch\"}]}}"
+        "{\"type\":\"message\",\"id\":\"3\",\"parentId\":\"1\",\"timestamp\":\"t3\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Done\"}]}}"
+        "{\"type\":\"session_info\",\"id\":\"4\",\"parentId\":\"3\",\"timestamp\":\"t4\",\"name\":\"Login bug\"}"
+        "{\"type\":\"message\",\"id\":\"5\",\"parentId\":\"4\",\"timestamp\":\"t5\",\"message\":{\"role\":\"user\",\"content\":\"<skill name=\\\"bro\\\" location=\\\"x\\\">\\nlong\\n</skill>\\n\\nthanks\"}}"
+    ]
+    std.text.join(lines, "\n")
+}
+
+test "a Pi session is read along its current branch" {
+    let .Some(info) = read_pi_session_info(pi_file()) else {
+        assert false
+        return
+    }
+    assert info.id == "pi_abc"
+    assert info.cwd == "/proj"
+    assert info.title == "Login bug"
+
+    let rows = pi_transcript(pi_file(), "pi_abc", "Host")
+    assert rows.len() == 3
+    assert rows[0].author_kind == "human"
+    assert rows[0].body == "Fix login"
+    assert rows[1].author_kind == "pi"
+    assert rows[1].body.contains("Done")
+    assert rows[2].body == "/skill:bro thanks"
+    assert rows[2].id == 3
+}
+
+test "Pi sessions are the owner's until continued, and the original stays" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
+        init_schema()?
+        let owner = bootstrap_default("owner-tok")?
+        let guest = create_invite(owner, "Alice", "editor")?
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.make_dir_all("/pi/--proj--")?
+        std.sys.write_text("/pi/--proj--/x_abc.jsonl", pi_file())?
+        refresh_pi_index("/pi")?
+        refresh_pi_index("/pi")?
+
+        assert list_sessions(owner)?.len() == 2
+        assert list_sessions(guest)?.len() == 1
+        let found = get_session(owner, "pi_abc")?
+        assert found.source == "pi"
+        assert session_messages(owner, found, 1)?.len() == 2
+        assert list_messages("pi_abc")?.is_empty()
+
+        adopt_pi_session(owner, found)?
+        let here = get_session(guest, "pi_abc")?
+        assert here.source == ""
+        assert here.title == "Login bug"
+        assert list_messages("pi_abc")?.len() == 3
+        assert turn_request(owner, "pi_abc")?.import_path == "/pi/--proj--/x_abc.jsonl"
+        assert std.sys.Fs.read_text("/pi/--proj--/x_abc.jsonl")? == pi_file()
+
+        delete_session(owner, "pi_abc")?
+        assert get_session(owner, "pi_abc")?.source == "pi"
+    }
+}
+
+test "take_lines keeps a partial record for the next read" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(std.bytes.of_str("{\"a\":1}\r\n\n{\"b\":2}\n{\"c\""))
+    let first = take_lines(mut buf)
+    assert first.len() == 2
+    assert first[0] == "{\"a\":1}"
+    buf.push_bytes(std.bytes.of_str(":3}\n"))
+    let second = take_lines(mut buf)
+    assert second.len() == 1
+    assert second[0] == "{\"c\":3}"
+}
+
+test "sessions are titled from their first message and list newest activity first" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
+        init_schema()?
+        let owner = bootstrap_default("owner-tok")?
+        let sess = create_session(owner, "")?
+        let _ = post_message(owner, sess.id, "Fix the login page\nIt is broken")?
+        let listed = list_sessions(owner)?
+        assert listed[0].id == sess.id
+        assert listed[0].title == "Fix the login page"
+
+        delete_session(owner, sess.id)?
+        assert list_sessions(owner)?.len() == 1
+        assert list_messages(sess.id)?.is_empty()
+    }
+}
+
+test "project files stay inside the session folder" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/src")?
+        std.sys.Fs.make_dir_all("/proj/node_modules")?
+        std.sys.write_text("/proj/src/a.txt", "hello")?
+        std.sys.write_text("/proj/node_modules/x.js", "x")?
+        std.sys.write_text("/secret.txt", "no")?
+        let files = list_project_files("/proj")
+        assert files.len() == 1
+        assert files[0] == "src/a.txt"
+        assert read_project_file("/proj", "src/a.txt")? == "hello"
+        let escaped = match try read_project_file("/proj", "../secret.txt") {
+            .Err(RoamError.Forbidden { .. }) => true
+            _ => false
+        }
+        assert escaped
+    }
+}
+
+test "runs continue after a restart, fail visibly, and can be retried" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
+        init_schema()?
+        let owner = bootstrap_default("owner-tok")?
+        let .Some(run) = start_durable_turn(owner, "sess_welcome", "build a habit tracker")? else {
+            assert false
+            return
+        }
+        assert run.status == "running"
+        assert resume_runs()? == 1
+        assert list_runs(owner.workspace_id)?[0].status == "running"
+
+        let .Some(again) = retry_run(owner, run.id)? else {
+            assert false
+            return
+        }
+        assert again.prompt == "build a habit tracker"
+        finalize_durable_run(FinalizeRunSpec {
+            workspace_id: owner.workspace_id.clone()
+            session_id: "sess_welcome"
+            run_id: again.id.clone()
+            status: "failed"
+            error: "Pi exited: boom"
+            show_error: true
+        })?
+        let msgs = list_messages("sess_welcome")?
+        assert msgs[msgs.len() - 1].author_kind == "error"
+        assert msgs[msgs.len() - 1].body == "Pi exited: boom"
+    }
+}
+
+test "a message to a busy session steers it instead of starting another run" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc(["sess_welcome"]) } {
+        init_schema()?
+        let owner = bootstrap_default("owner-tok")?
+        assert start_durable_turn(owner, "sess_welcome", "also do this")?.is_none()
+        assert list_runs(owner.workspace_id)?.is_empty()
+    }
+}
+
+test "RoamExchange routes compile with SSE and RPC endpoints" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test, sql.sqlite.Memory, http.SseHub.None, FakePiRpc([]), RoamExchange } {
+        init_schema()?
+        let _ = bootstrap_default("owner-tok")?
+        let b = http.RouterBuilder.new()
+        http.Exchange.routes(mut b)?
+        let router = b.compile()?
+        assert router.len() == 25
+    }
+}

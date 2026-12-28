@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>Bloodroam</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8'><path fill='%23b3202a' d='M3 0h2v2h1v1h1v3H6v1H5v1H3V7H2V6H1V3h1V2h1z'/></svg>">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<nav id="side" aria-label="Workspace">
+  <a class="brand" href="#/"><svg viewBox="0 0 8 8" aria-hidden="true"><path d="M3 0h2v2h1v1h1v3H6v1H5v1H3V7H2V6H1V3h1V2h1z"/></svg>Bloodroam</a>
+  <a class="new" href="#/">New session</a>
+  <div class="side-scroll">
+    <div id="apps"></div>
+    <div id="sessions"></div>
+  </div>
+  <div class="grip" data-size="side" role="separator" aria-orientation="vertical" aria-label="Resize sessions" tabindex="0"></div>
+  <div class="side-foot"><span id="me"></span><button id="share" class="quiet" hidden>Share</button></div>
+</nav>
+<div id="scrim"></div>
+
+<main>
+  <header>
+    <button id="menu" class="icon" aria-label="Sessions"><svg viewBox="0 0 16 16"><path d="M2 4h12M2 8h12M2 12h12"/></svg></button>
+    <h1 id="title"></h1>
+    <span id="folder"></span>
+    <span id="offline" hidden>Reconnecting…</span>
+    <button id="files-toggle" class="quiet" aria-expanded="false" hidden>Files</button>
+    <button id="delete" class="quiet" hidden>Delete</button>
+  </header>
+
+  <section id="home" hidden>
+    <div class="home-in">
+      <h2>What should Pi work on?</h2>
+      <div id="home-slot"></div>
+      <label id="where" hidden>Folder path <input id="cwd" placeholder="/home/you/project" spellcheck="false" autocomplete="off"></label>
+      <div id="recent"></div>
+    </div>
+  </section>
+
+  <section id="chat" hidden>
+    <div id="scroll"><div id="log" aria-live="polite"></div></div>
+    <button id="jump" hidden>Jump to latest</button>
+    <div id="chat-slot">
+      <form id="composer">
+        <div id="menu-pop" role="listbox" hidden></div>
+        <textarea id="input" rows="1" aria-label="Message Pi"></textarea>
+        <div class="bar">
+          <select id="folder-pick" aria-label="Project folder" hidden></select>
+          <select id="model" aria-label="Model" hidden></select>
+          <select id="think" aria-label="Thinking level" hidden></select>
+          <button type="button" id="usage" class="quiet" title="Summarise older messages to free up context" hidden></button>
+          <span class="grow"></span>
+          <button type="button" id="stop" hidden>Stop</button>
+          <button type="submit" id="send">Send</button>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <section id="app" hidden><iframe id="frame" title="App" sandbox="allow-scripts allow-forms allow-modals"></iframe></section>
+  <section id="gate" hidden><div class="home-in"><h2>Open your invite link</h2><p>This browser isn't signed in to this workspace. Paste the link you were given, or the one printed when the server started.</p><form id="gate-form"><input id="gate-input" aria-label="Invite link" placeholder="http://127.0.0.1:7777/?token=…"><button>Open</button></form></div></section>
+</main>
+
+<aside id="files" aria-label="Files" hidden>
+  <div class="grip" data-size="files" role="separator" aria-orientation="vertical" aria-label="Resize files" tabindex="0"></div>
+  <div class="files-head"><input id="file-filter" placeholder="Filter files" aria-label="Filter files" spellcheck="false"><button id="files-close" class="quiet">Close</button></div>
+  <div id="file-list"></div>
+  <div id="file-view" hidden><div class="files-head"><span id="file-name"></span><button id="file-mention" class="quiet">Mention</button><button id="file-back" class="quiet">Back</button></div><pre id="file-text"></pre><div id="file-md" class="md" hidden></div></div>
+</aside>
+
+<dialog id="dialog"></dialog>
+<div id="toasts" role="status"></div>
+<script src="/app.js" type="module"></script>
+</body>
+</html>

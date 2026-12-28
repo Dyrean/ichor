@@ -1,0 +1,644 @@
+namespace bloodroam
+
+/// Live agent processes kept at once. The least recently used idle one is stopped past this.
+priv const MAX_LIVE_PI: u64 = 6
+
+/// Reads drained from one agent process per reactor tick before yielding to HTTP work.
+priv const MAX_READS_PER_TICK: u64 = 32
+
+/// How to run the agent engine (`engine/main.mjs`), which runs one session on Pi Durable. Paths are
+/// absolute, because each session's agent works in its own project folder.
+@derive(Eq, Show)
+pub struct PiConfig {
+    pub node_bin: str = "node"
+    pub engine_path: str
+    /// Where Pi Durable keeps each session's transcript and unfinished work.
+    pub durable_dir: str
+    /// Pi session files from before Pi Durable, read once to give old sessions their context.
+    pub legacy_dir: str
+    pub extension_path: str
+    pub server_url: str
+    pub model: Option<str> = .None
+}
+
+/// A model and thinking level picked together. An empty field keeps what the session has.
+@derive(Eq, Show)
+pub struct ModelChoice {
+    /// `provider/model-id`
+    pub model: str = ""
+    pub thinking: str = ""
+}
+
+/// What `PiRpc` needs to run a session's agent, plus the prompt when starting a turn.
+@derive(Eq, Show)
+pub struct AgentTurnRequest {
+    /// Also the submission's ID in Pi Durable, so sending a run again never runs it twice.
+    pub run_id: str = ""
+    pub session_id: str
+    pub workspace_id: str
+    pub actor_token: str
+    pub prompt: str = ""
+    /// Put before the prompt the model sees, to say who is speaking.
+    pub prefix: str = ""
+    /// What to switch the session to before the prompt.
+    pub choice: ModelChoice = ModelChoice {}
+    /// The run was already sent before a restart.
+    pub resumed: bool = false
+    pub system_context: str
+    pub cwd: str
+    /// The newest Pi Durable entry already saved in this server's own database.
+    pub after_entry: i64 = 0
+    /// Pi session file to copy into Pi Durable before the first message, or empty.
+    pub import_path: str = ""
+}
+
+/// Durable agent run record stored in SQLite (`agent_runs`).
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct AgentRun {
+    pub id: str
+    pub session_id: str
+    pub workspace_id: str
+    pub actor_name: str
+    pub prompt: str
+    pub status: str
+    pub tools_json: str
+    pub error: str
+    pub created_at: str
+    pub finished_at: str
+}
+
+/// How a durable run ended.
+@derive(Eq, Show)
+pub struct FinalizeRunSpec {
+    pub workspace_id: str
+    pub session_id: str
+    pub run_id: str
+    pub status: str = "completed"
+    pub error: str = ""
+    /// Whether the transcript doesn't already hold the error, so it needs its own row.
+    pub show_error: bool = false
+}
+
+/// The fields of one engine record that the server acts on.
+@derive(Eq, Show)
+pub struct PiEvent {
+    pub event_type: str = ""
+    pub role: str = ""
+    pub stop_reason: str = ""
+    pub error: str = ""
+    pub command: str = ""
+    pub success: bool = true
+    pub disposition: str = ""
+    pub aborted: bool = false
+    /// Pi Durable's ID of a finished message.
+    pub entry_id: i64 = 0
+    /// Text and severity of `command_output`.
+    pub message: str = ""
+    pub level: str = ""
+}
+
+priv fn json_str(cur: std.json.Cursor, key: str) -> str {
+    (cur.opt_str(key) catch { std.json.Bad { .. } => .None }) ?? ""
+}
+
+priv fn json_bool(cur: std.json.Cursor, key: str, fallback: bool) -> bool {
+    (cur.opt_bool(key) catch { std.json.Bad { .. } => .None }) ?? fallback
+}
+
+/// Parses one JSONL record from the engine. Anything that isn't an object has no `event_type`.
+pub fn parse_pi_event(line: str) -> PiEvent {
+    if !line.starts_with("{") {
+        return PiEvent {}
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(line))
+    let event = PiEvent { event_type: json_str(cur, "type") }
+    if event.event_type == "message_start" || event.event_type == "message_end" {
+        event.entry_id = (cur.opt_i64("entryId") catch { std.json.Bad { .. } => .None }) ?? 0
+        let msg = cur.opt_field("message") catch { std.json.Bad { .. } => .None }
+        if msg is .Some(m) {
+            event.role = json_str(m, "role")
+            event.stop_reason = json_str(m, "stopReason")
+            event.error = json_str(m, "errorMessage")
+        }
+    } else if event.event_type == "response" {
+        event.command = json_str(cur, "command")
+        event.success = json_bool(cur, "success", true)
+        event.error = json_str(cur, "error")
+        let data = cur.opt_field("data") catch { std.json.Bad { .. } => .None }
+        if data is .Some(d) {
+            if event.command == "prompt" {
+                event.disposition = json_str(d, "disposition")
+                event.aborted = json_bool(d, "aborted", false)
+                if event.disposition == "finished" {
+                    event.error = json_str(d, "error")
+                }
+            }
+        }
+    } else if event.event_type == "agent_settled" {
+        event.aborted = json_bool(cur, "aborted", false)
+        event.error = json_str(cur, "error")
+    } else if event.event_type == "command_output" {
+        event.message = json_str(cur, "message")
+        event.level = json_str(cur, "level")
+    }
+    event
+}
+
+/// Starts a run when the agent is idle and steers it when it is busy, so a message that races the
+/// end of a run is never rejected.
+@derive(std.Json, Eq, Show)
+priv struct RpcPromptCmd {
+    id: str
+    r#type: str = "prompt"
+    message: str
+    prefix: str
+    model: str
+    thinking: str
+    requestId: str
+    resumed: bool
+}
+
+@derive(std.Json, Eq, Show)
+priv struct RpcSimpleCmd {
+    r#type: str
+}
+
+/// One agent process per session.
+pub service PiRpc default PiRpc.Disabled {
+    /// Starts the session's agent unless it is already running.
+    fn ensure_started(req: AgentTurnRequest) fails { RoamError }
+    /// Starts a run, or steers the current one when the session is busy.
+    fn send_prompt(req: AgentTurnRequest) fails { RoamError }
+    /// Writes one JSON command to a running session's agent.
+    fn send_command(session_id: str, cmd_json: str) fails { RoamError }
+    fn abort(session_id: str) fails { RoamError }
+    /// Stops the session's agent process, if any. Unfinished work stays in Pi Durable.
+    fn stop(session_id: str)
+    /// Stops the session's agent and deletes what Pi Durable stored for it.
+    fn forget(session_id: str)
+    /// Sessions whose agent is working right now.
+    fn busy_sessions() -> Vec<str>
+    /// Moves pending agent output into SQLite and on to browsers. Never blocks.
+    fn poll_events() -> u64
+}
+
+/// Fallback layer for unit tests that don't invoke live `pi`.
+pub layer PiRpc.Disabled: PiRpc {
+    fn ensure_started(_req: AgentTurnRequest) fails { RoamError } { () }
+    fn send_prompt(_req: AgentTurnRequest) fails { RoamError } {
+        fail .BadRequest { message: "pi rpc engine is not configured" }
+    }
+    fn send_command(_session_id: str, _cmd_json: str) fails { RoamError } {
+        fail .BadRequest { message: "pi rpc engine is not configured" }
+    }
+    fn abort(_session_id: str) fails { RoamError } {
+        fail .BadRequest { message: "pi rpc engine is not configured" }
+    }
+    fn stop(_session_id: str) { () }
+    fn forget(_session_id: str) { () }
+    fn busy_sessions() -> Vec<str> { [] }
+    fn poll_events() -> u64 { 0 }
+}
+
+priv struct PiProc {
+    child: Option<std.sys.IoChild> = .None
+    session_id: str
+    workspace_id: str
+    run_id: str = ""
+    busy: bool = false
+    last_error: str = ""
+    line_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    last_used: u64 = 0
+}
+
+priv struct PiPool {
+    procs: Vec<PiProc> = Vec.new_linear<PiProc>()
+    seq: u64 = 0
+}
+
+/// Lines read from one session's `pi` during a tick, and whether the process has exited.
+priv struct PolledSession {
+    session_id: str
+    workspace_id: str
+    lines: Vec<str>
+    exited: bool
+}
+
+priv struct FinishedRun {
+    run_id: str
+    error: str
+}
+
+priv fn stderr_path(config: PiConfig, session_id: str) -> str {
+    std.path.join(config.durable_dir, "$session_id.log")
+}
+
+priv fn spawn_agent(config: PiConfig, req: AgentTurnRequest) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process } fails { RoamError } {
+    std.sys.Fs.make_dir_all(config.durable_dir) catch {
+        std.sys.IoError { .. } => fail .Storage { message: "failed to create ${config.durable_dir}" }
+    }
+
+    // The shell only sends stderr to a file, so a crash can be explained; it then becomes the engine.
+    let cmd = std.sys.command("env")
+    cmd.cwd = req.cwd.clone()
+    let argv: Vec<str> = [
+        "BLOODROAM_URL=${config.server_url}"
+        "BLOODROAM_TOKEN=${req.actor_token}"
+        "BLOODROAM_LOG=${stderr_path(config, req.session_id)}"
+        "sh"
+        "-c"
+        r#"exec "$@" 2>"$BLOODROAM_LOG""#
+        "sh"
+        config.node_bin.clone()
+        config.engine_path.clone()
+        "--session"
+        req.session_id.clone()
+        "--dir"
+        config.durable_dir.clone()
+        "--cwd"
+        req.cwd.clone()
+        "--after"
+        "${req.after_entry}"
+        "--legacy"
+        config.legacy_dir.clone()
+        "--import"
+        req.import_path.clone()
+        "--extension"
+        config.extension_path.clone()
+        "--context"
+        req.system_context.clone()
+    ]
+    for a in argv {
+        cmd.args.push(a.clone())
+    }
+    if config.model is .Some(m) {
+        cmd.args.push("--model")
+        cmd.args.push(m.clone())
+    }
+
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Capture
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+    }
+    std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { .. } => fail .Storage { message: "could not start '${config.node_bin}' in ${req.cwd}" }
+    }
+}
+
+priv fn put_child(mut proc: PiProc, move next: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    let old = std.mem.replace(mut proc.child, move next)
+    match move old {
+        .Some(c) => c.abort()
+        .None => ()
+    }
+}
+
+priv fn drop_proc(move proc: PiProc) needs { std.sys.Process } {
+    let PiProc { child, .. } = move proc
+    match move child {
+        .Some(c) => c.abort()
+        .None => ()
+    }
+}
+
+priv fn close_pool(move mu: std.sync.Mutex<PiPool>) needs { std.sys.Process } {
+    let PiPool { procs, .. } = move std.sync.Mutex.into_inner(move mu)
+    Vec.drain_with(move procs) { move p => drop_proc(move p) }
+}
+
+priv fn find_proc(pool: PiPool, session_id: str) -> Option<u64> {
+    for i in 0..pool.procs.len() {
+        if pool.procs[i].session_id == session_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn remove_proc(mut pool: PiPool, i: u64) needs { std.sys.Process } {
+    let taken = try pool.procs.swap_remove(i)
+    match move taken {
+        .Ok(p) => drop_proc(move p)
+        .Err(_) => ()
+    }
+}
+
+/// Index of the session's live process, starting one (and evicting an idle one) when needed.
+priv fn ensure_proc(mut pool: PiPool, config: PiConfig, req: AgentTurnRequest) -> u64 needs { std.sys.Fs, std.sys.Process } fails { RoamError } {
+    pool.seq += 1
+    if find_proc(pool, req.session_id) is .Some(i) {
+        pool.procs[i].last_used = pool.seq
+        return i
+    }
+    if pool.procs.len() >= MAX_LIVE_PI {
+        let victim: Option<u64> = .None
+        for i in 0..pool.procs.len() {
+            if !pool.procs[i].busy {
+                let older = match victim {
+                    .Some(v) => pool.procs[i].last_used < pool.procs[v].last_used
+                    .None => true
+                }
+                if older {
+                    victim = .Some(i)
+                }
+            }
+        }
+        match victim {
+            .Some(v) => remove_proc(mut pool, v)
+            .None => fail .BadRequest { message: "$MAX_LIVE_PI sessions are already working; stop one first" }
+        }
+    }
+    let child = spawn_agent(config, req)?
+    pool.procs.push_linear(PiProc {
+        child: .Some(move child)
+        session_id: req.session_id.clone()
+        workspace_id: req.workspace_id.clone()
+        last_used: pool.seq
+    })
+    pool.procs.len() - 1
+}
+
+priv fn write_line(mut proc: PiProc, line_json: str) needs { std.sys.Process } fails { RoamError } {
+    let taken = std.mem.replace(mut proc.child, .None)
+    match move taken {
+        .Some(c) => {
+            let res = try c.write_all(std.bytes.of_str("$line_json\n"))
+            put_child(mut proc, .Some(move c))
+            match res {
+                .Ok(_) => ()
+                .Err(std.sys.IoError { .. }) => fail .Storage { message: "pi is no longer accepting input; send again to restart it" }
+            }
+        }
+        .None => fail .BadRequest { message: "pi is not running for this session" }
+    }
+}
+
+/// Splits complete LF-terminated records off the front of `buf`, keeping a partial tail.
+pub fn take_lines(mut buf: std.bytes.Bytes) -> Vec<str> {
+    let out: Vec<str> = []
+    let view = buf.view_of()
+    let start: u64 = 0
+    for i in 0..view.len() {
+        if view[i] == 10u8 {
+            let line = try std.text.from_utf8_slice(view[start..i])
+            if line is .Ok(text) {
+                let trimmed = text.trim()
+                if !trimmed.is_empty() {
+                    out.push(trimmed.clone())
+                }
+            }
+            start = i + 1
+        }
+    }
+    if start > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(view[start..view.len()])
+        buf = move rest
+    }
+    out
+}
+
+priv fn poll_proc(mut proc: PiProc) -> PolledSession needs { std.sys.Process } {
+    let exited = false
+    let taken = std.mem.replace(mut proc.child, .None)
+    match move taken {
+        .Some(c) => {
+            // Checked before the final drain, so output written just before exit is still read.
+            exited = (c.try_wait() catch { std.sys.IoError { .. } => .None }).is_some()
+            for _i in 0..MAX_READS_PER_TICK {
+                let n = c.read_stdout_within(mut proc.line_buf, 0) catch { std.sys.IoError { .. } => 0 }
+                if n == 0 {
+                    break
+                }
+            }
+            put_child(mut proc, .Some(move c))
+        }
+        .None => ()
+    }
+    PolledSession {
+        session_id: proc.session_id.clone()
+        workspace_id: proc.workspace_id.clone()
+        lines: take_lines(mut proc.line_buf)
+        exited
+    }
+}
+
+priv fn publish_pi(workspace_id: str, session_id: str, record: str) needs { http.SseHub } {
+    let _ = http.SseHub.publish("ws:$workspace_id", http.SseFrame {
+        event: "pi"
+        data: "{\"session_id\":\"$session_id\",\"event\":$record}"
+    })
+}
+
+priv fn last_log_line(config: PiConfig, session_id: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(stderr_path(config, session_id)) catch {
+        std.sys.IoError { .. } => return ""
+        std.Malformed { .. } => return ""
+    }
+    let last = ""
+    for line in text.split("\n") {
+        if !line.trim().is_empty() {
+            last = line.trim().clone()
+        }
+    }
+    last
+}
+
+/// Runs the engine processes, driven by the HTTP reactor's `Ticker`.
+pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Fs, std.sys.Process, sql.Db, std.sys.Clock, http.SseHub } {
+    let mu: std.sync.Mutex<PiPool> = std.sync.Mutex.new(PiPool {})
+    defer close_pool(move mu)
+
+    fn ensure_started(req: AgentTurnRequest) fails { RoamError } {
+        mu.with { mut pool =>
+            let _ = ensure_proc(mut pool, config, req)?
+        }
+    }
+
+    fn send_prompt(req: AgentTurnRequest) fails { RoamError } {
+        mu.with { mut pool =>
+            let i = ensure_proc(mut pool, config, req)?
+            let cmd = RpcPromptCmd {
+                id: "prompt_${pool.seq}"
+                message: req.prompt.clone()
+                prefix: req.prefix.clone()
+                model: req.choice.model.clone()
+                thinking: req.choice.thinking.clone()
+                requestId: req.run_id.clone()
+                resumed: req.resumed
+            }
+            write_line(mut pool.procs[i], std.json.encode(cmd))?
+            if !req.run_id.is_empty() {
+                pool.procs[i].run_id = req.run_id.clone()
+                pool.procs[i].last_error = ""
+                pool.procs[i].busy = true
+            }
+        }
+    }
+
+    fn send_command(session_id: str, cmd_json: str) fails { RoamError } {
+        mu.with { mut pool =>
+            match find_proc(pool, session_id) {
+                .Some(i) => write_line(mut pool.procs[i], cmd_json)?
+                .None => fail .BadRequest { message: "pi is not running for this session" }
+            }
+        }
+    }
+
+    fn abort(session_id: str) fails { RoamError } {
+        mu.with { mut pool =>
+            if find_proc(pool, session_id) is .Some(i) {
+                write_line(mut pool.procs[i], std.json.encode(RpcSimpleCmd { r#type: "abort" }))?
+            }
+        }
+    }
+
+    fn stop(session_id: str) {
+        mu.with { mut pool =>
+            if find_proc(pool, session_id) is .Some(i) {
+                remove_proc(mut pool, i)
+            }
+        }
+    }
+
+    fn forget(session_id: str) {
+        mu.with { mut pool =>
+            if find_proc(pool, session_id) is .Some(i) {
+                remove_proc(mut pool, i)
+            }
+        }
+        let suffixes: Vec<str> = [".sqlite", ".sqlite-wal", ".sqlite-shm", ".sqlite.lock", ".log"]
+        for suffix in suffixes {
+            let path = std.path.join(config.durable_dir, "$session_id$suffix")
+            std.sys.Fs.remove(path) catch {
+                // Most of these files usually don't exist; one that stays is only wasted space.
+                std.sys.IoError { .. } => continue
+            }
+        }
+    }
+
+    fn busy_sessions() -> Vec<str> {
+        mu.with { mut pool =>
+            let out: Vec<str> = []
+            for i in 0..pool.procs.len() {
+                if pool.procs[i].busy {
+                    out.push(pool.procs[i].session_id.clone())
+                }
+            }
+            out
+        }
+    }
+
+    fn poll_events() -> u64 {
+        let polled: Vec<PolledSession> = mu.with { mut pool =>
+            let out: Vec<PolledSession> = []
+            for i in 0..pool.procs.len() {
+                let p = poll_proc(mut pool.procs[i])
+                if p.exited || !p.lines.is_empty() {
+                    out.push(move p)
+                }
+            }
+            out
+        }
+
+        let total: u64 = 0
+        for p in polled {
+            total += p.lines.len()
+            for line in p.lines {
+                let event = parse_pi_event(line)
+                let ends_run = event.event_type == "agent_settled"
+                    || (event.command == "prompt" && (!event.success || event.disposition == "handled" || event.disposition == "finished"))
+
+                // Commit before showing: a browser never sees a step that a crash could lose.
+                if event.event_type == "message_end" && event.entry_id > 0 {
+                    record_pi_message(p.session_id, event.entry_id, line) catch {
+                        err => publish_pi(p.workspace_id, p.session_id, std.json.encode(ServerNotice { message: err.format() }))
+                    }
+                }
+                if event.event_type == "command_output" {
+                    record_command_output(p.session_id, event.message, event.level) catch {
+                        err => publish_pi(p.workspace_id, p.session_id, std.json.encode(ServerNotice { message: err.format() }))
+                    }
+                }
+
+                let finished: Option<FinishedRun> = mu.with { mut pool =>
+                    match find_proc(pool, p.session_id) {
+                        .Some(i) => {
+                            if event.event_type == "agent_start" {
+                                pool.procs[i].busy = true
+                            }
+                            if event.event_type == "message_end" && event.role == "assistant" {
+                                pool.procs[i].last_error = if event.stop_reason == "error" { event.error.clone() } else { "" }
+                            }
+                            if ends_run {
+                                pool.procs[i].busy = false
+                                .Some(FinishedRun {
+                                    run_id: std.mem.replace(mut pool.procs[i].run_id, "")
+                                    error: std.mem.replace(mut pool.procs[i].last_error, "")
+                                })
+                            } else {
+                                .None
+                            }
+                        }
+                        .None => .None
+                    }
+                }
+                if finished is .Some(run) {
+                    // The transcript already shows a model error; anything else needs its own row.
+                    let error = if event.error.is_empty() { run.error.clone() } else { event.error.clone() }
+                    let status = if event.aborted { "aborted" } else if error.is_empty() { "completed" } else { "failed" }
+                    finalize_durable_run(FinalizeRunSpec {
+                        workspace_id: p.workspace_id.clone()
+                        session_id: p.session_id.clone()
+                        run_id: run.run_id.clone()
+                        status
+                        error
+                        show_error: !event.error.is_empty() && run.error.is_empty()
+                    }) catch {
+                        err => publish_pi(p.workspace_id, p.session_id, std.json.encode(ServerNotice { message: err.format() }))
+                    }
+                }
+                publish_pi(p.workspace_id, p.session_id, line)
+            }
+
+            if p.exited {
+                let run_id: str = mu.with { mut pool =>
+                    match find_proc(pool, p.session_id) {
+                        .Some(i) => {
+                            let id = if pool.procs[i].busy { pool.procs[i].run_id.clone() } else { "" }
+                            remove_proc(mut pool, i)
+                            id
+                        }
+                        .None => ""
+                    }
+                }
+                let detail = last_log_line(config, p.session_id)
+                let error = if detail.is_empty() { "Pi exited unexpectedly." } else { "Pi exited: $detail" }
+                if !run_id.is_empty() {
+                    finalize_durable_run(FinalizeRunSpec {
+                        workspace_id: p.workspace_id.clone()
+                        session_id: p.session_id.clone()
+                        run_id
+                        status: "failed"
+                        error: error.clone()
+                        show_error: true
+                    }) catch {
+                        err => publish_pi(p.workspace_id, p.session_id, std.json.encode(ServerNotice { message: err.format() }))
+                    }
+                }
+                publish_pi(p.workspace_id, p.session_id, std.json.encode(ServerNotice { r#type: "pi_exited", message: error }))
+            }
+        }
+        total
+    }
+}
+
+/// A record the server itself adds to a session's event stream.
+@derive(std.Json, Eq, Show)
+priv struct ServerNotice {
+    r#type: str = "server_error"
+    message: str
+}

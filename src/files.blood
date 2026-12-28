@@ -1,0 +1,52 @@
+namespace bloodroam
+
+priv const MAX_LISTED_FILES: u64 = 3000
+priv const MAX_FILE_BYTES: u64 = 512000
+
+priv fn is_noise_dir(name: str) -> bool {
+    name.starts_with(".") || name == "node_modules" || name == "target" || name == "dist" || name == "__pycache__"
+}
+
+/// Relative paths of the files under `root`, nearest folders first, without hidden or build folders.
+/// Symbolic links aren't followed, and the list stops at 3000 files.
+pub fn list_project_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let queue: Vec<str> = [""]
+    let next: u64 = 0
+    while next < queue.len() && next < MAX_LISTED_FILES && out.len() < MAX_LISTED_FILES {
+        let rel = queue[next].clone()
+        next += 1
+        let entries = std.sys.Fs.list(std.path.join(root, rel)) catch { std.sys.IoError { .. } => continue }
+        for e in entries {
+            let path = std.path.join(rel, e.name)
+            if e.kind == .Dir {
+                if !is_noise_dir(e.name) {
+                    queue.push(path)
+                }
+            } else if e.kind == .File && !e.name.starts_with(".") && out.len() < MAX_LISTED_FILES {
+                out.push(path)
+            }
+        }
+    }
+    out
+}
+
+/// Reads a text file inside `root`, refusing paths and symbolic links that lead out of it.
+pub fn read_project_file(root: str, path: str) -> str needs { std.sys.Fs } fails { RoamError } {
+    let full = std.sys.Fs.resolve(std.path.join(root, path)) catch {
+        std.sys.IoError { .. } => fail .NotFound { message: "file not found: $path" }
+    }
+    if !full.starts_with("$root/") {
+        fail .Forbidden { message: "that file is outside this session's folder" }
+    }
+    let info = std.sys.Fs.stat(full) catch {
+        std.sys.IoError { .. } => fail .NotFound { message: "file not found: $path" }
+    }
+    if info.len > MAX_FILE_BYTES {
+        fail .BadRequest { message: "file is too large to preview (${info.len / 1024} KB)" }
+    }
+    std.sys.Fs.read_text(full) catch {
+        std.sys.IoError { .. } => fail .NotFound { message: "file not found: $path" }
+        std.Malformed { .. } => fail .BadRequest { message: "not a text file: $path" }
+    }
+}

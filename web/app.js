@@ -1,0 +1,982 @@
+import { esc, markdown } from "/markdown.js";
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...kids);
+  return node;
+};
+
+// ---- Server ---------------------------------------------------------------------------------
+
+const url = new URL(location.href);
+let token = url.searchParams.get("token");
+if (token) {
+  localStorage.setItem("bloodroam_token", token);
+  url.searchParams.delete("token"); // keep the credential out of the address bar and history
+  history.replaceState(null, "", url);
+} else {
+  token = localStorage.getItem("bloodroam_token");
+}
+
+async function api(path, { method = "GET", body, text } = {}) {
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      headers: { Authorization: `Bearer ${token}`, ...(body && { "Content-Type": "application/json" }) },
+      body: body && JSON.stringify(body),
+    });
+  } catch {
+    throw new Error("Can't reach the Bloodroam server. Is it still running?");
+  }
+  const raw = await res.text();
+  if (!res.ok) {
+    let message = raw || res.statusText;
+    try { const j = JSON.parse(raw); message = j.message ?? j.error?.message ?? message; } catch {}
+    throw Object.assign(new Error(message.replace(/^(bad request|not found|forbidden|storage error|unauthorized): /, "")), { status: res.status });
+  }
+  return text || !raw ? raw : JSON.parse(raw);
+}
+
+function toast(message) {
+  const t = el("div", { className: "toast", textContent: message });
+  $("toasts").append(t);
+  setTimeout(() => t.remove(), 7000);
+}
+const guard = (fn) => async (...args) => {
+  try { return await fn(...args); } catch (err) { toast(err.message); }
+};
+
+// ---- State ----------------------------------------------------------------------------------
+
+let me = null;
+let sessions = [];
+let apps = [];
+let view = { kind: "home" };
+const busy = new Set();
+const store = new Map(); // session id -> what this browser knows about it
+
+function session(id) {
+  if (!store.has(id)) {
+    store.set(id, { items: [], lastId: 0, results: new Map(), tools: new Map(), partial: null, syncing: null, draft: "", files: null, pi: null, status: "", run: null });
+  }
+  return store.get(id);
+}
+const canWrite = () => me && me.role !== "viewer";
+const meta = (id) => sessions.find((s) => s.id === id);
+const titleOf = (s) => s.title || "New session";
+const folderName = (cwd) => (cwd ? cwd.split("/").filter(Boolean).pop() ?? "/" : "Bloodroam");
+// A session that exists only in Pi's files: shown from there, and copied here by the first message.
+const inPi = (id) => meta(id)?.source === "pi";
+const readOnly = (id) => !canWrite() || Boolean(meta(id)?.folder_gone);
+const expanded = new Set();
+const SHOWN = 5;
+
+async function loadSessions() {
+  sessions = await api("/api/sessions");
+  drawSide();
+  drawHeader();
+}
+async function loadApps() {
+  apps = await api("/api/plugins");
+  drawSide();
+  if (view.kind === "app") openApp();
+}
+
+// Every message is committed by the server before it announces it, so new rows are always fetched
+// rather than rebuilt from the stream. Overlapping calls share one follow-up fetch.
+function sync(id) {
+  const s = session(id);
+  if (s.syncing) { s.again = true; return s.syncing; }
+  s.syncing = (async () => {
+    do {
+      s.again = false;
+      const rows = await api(`/api/sessions/${id}/messages?after=${s.lastId}`);
+      for (const row of rows) {
+        s.lastId = row.id;
+        const item = { row };
+        if (row.author_kind === "pi") {
+          item.msg = JSON.parse(row.body).message;
+          if (item.msg.role === "toolResult") {
+            s.results.set(item.msg.toolCallId, item.msg);
+            s.tools.delete(item.msg.toolCallId);
+          } else if (item.msg.role === "assistant") {
+            s.partial = null;
+          }
+        }
+        s.items.push(item);
+      }
+    } while (s.again);
+  })().finally(() => { s.syncing = null; draw(id); });
+  return s.syncing;
+}
+
+async function loadRun(id) {
+  const runs = await api("/api/runs");
+  session(id).run = runs.find((r) => r.session_id === id) ?? null;
+  draw(id);
+}
+
+// ---- Pi commands: sent over HTTP, answered on the event stream ---------------------------------
+
+const waiting = new Map();
+async function pi(id, type, args = {}, ms = 20000) {
+  const key = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+  const reply = new Promise((resolve, reject) => {
+    waiting.set(key, { resolve, reject });
+    setTimeout(() => { if (waiting.delete(key)) reject(new Error("Pi didn't answer in time.")); }, ms);
+  });
+  reply.catch(() => {});
+  try {
+    await api(`/api/sessions/${id}/command`, { method: "POST", body: { id: key, type, ...args } });
+  } catch (err) {
+    waiting.delete(key);
+    throw err;
+  }
+  return reply;
+}
+
+async function loadPi(id) {
+  if (readOnly(id)) return;
+  const s = session(id);
+  const [state, models, commands, stats] = await Promise.all([
+    pi(id, "get_state"), pi(id, "get_available_models"), pi(id, "get_commands"), pi(id, "get_session_stats"),
+  ]);
+  localStorage.setItem("bloodroam_models", JSON.stringify({ models: models.models, model: state.model && { provider: state.model.provider, id: state.model.id, name: state.model.name }, level: state.thinkingLevel }));
+  s.pi = { model: state.model, level: state.thinkingLevel, ...s.choice, models: models.models, commands: commands.commands, context: stats.contextUsage, cost: stats.cost };
+  s.pi.levels = levelsOf(s.pi);
+  drawBar();
+}
+const levelsOf = ({ models, model }) => models.find((m) => m.provider === model?.provider && m.id === model?.id)?.levels ?? [];
+
+// ---- Event stream ---------------------------------------------------------------------------
+
+function connect() {
+  const es = new EventSource(`/api/stream?token=${encodeURIComponent(token)}`);
+  es.addEventListener("ready", guard(async (e) => {
+    $("offline").hidden = true;
+    busy.clear();
+    for (const id of JSON.parse(e.data).busy) busy.add(id);
+    for (const s of store.values()) { s.partial = null; s.tools.clear(); }
+    await Promise.all([loadSessions(), loadApps()]);
+    if (view.kind === "chat") {
+      const id = view.id;
+      await Promise.all([sync(id), loadRun(id)]);
+      await loadPi(id);
+    }
+  }));
+  es.addEventListener("sync", guard(async (e) => {
+    const { kind } = JSON.parse(e.data);
+    if (kind.startsWith("object.")) $("frame").contentWindow?.postMessage({ bloodroam: "change" }, "*");
+    else if (kind.startsWith("plugin.")) await loadApps();
+    else {
+      await loadSessions();
+      if (view.kind === "chat" && kind === "message.created" && !sending) await sync(view.id);
+      if (view.kind === "chat" && !meta(view.id)) location.hash = "#/";
+    }
+  }));
+  es.addEventListener("pi", guard((e) => {
+    const { session_id, event } = JSON.parse(e.data);
+    return onPi(session_id, event);
+  }));
+  es.onerror = () => { $("offline").hidden = false; };
+}
+
+const textOf = (result) => (result?.content ?? []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
+
+async function onPi(id, ev) {
+  const s = session(id);
+  switch (ev.type) {
+    case "response": {
+      const w = waiting.get(ev.id);
+      waiting.delete(ev.id);
+      if (w) ev.success ? w.resolve(ev.data) : w.reject(new Error(ev.error || "Pi refused that command."));
+      if (ev.command === "prompt" && (!ev.success || ["handled", "finished"].includes(ev.data?.disposition))) await settled(id);
+      return;
+    }
+    case "command_start": s.status = `Running ${ev.message.split(/\s/)[0]}…`; break;
+    case "command_output":
+      if (view.kind === "chat" && view.id === id) await sync(id);
+      return;
+    case "agent_changed":
+      // Also covers a choice made in another browser, or sent along with a new session's first message.
+      s.choice = { model: ev.model, level: ev.thinkingLevel };
+      if (s.pi) { Object.assign(s.pi, s.choice); s.pi.levels = levelsOf(s.pi); drawBar(); }
+      return;
+    case "agent_start":
+      busy.add(id); s.status = ""; s.run = null;
+      drawSide();
+      break;
+    case "message_start":
+      if (ev.message.role === "assistant") s.partial = [];
+      break;
+    case "message_update": {
+      const a = ev.assistantMessageEvent;
+      if (!s.partial) return;
+      const at = a.contentIndex;
+      if (a.type === "text_start") s.partial[at] = { type: "text", text: "" };
+      else if (a.type === "thinking_start") s.partial[at] = { type: "thinking", thinking: "" };
+      else if (a.type === "toolcall_start") s.partial[at] = { type: "toolCall", id: a.id, name: a.toolName, arguments: {}, writing: true };
+      else if (a.type === "text_delta" && s.partial[at]) s.partial[at].text += a.delta;
+      else if (a.type === "text_end" && s.partial[at]) s.partial[at].text = a.content;
+      else if (a.type === "thinking_delta" && s.partial[at]) s.partial[at].thinking += a.delta;
+      else if (a.type === "thinking_end" && s.partial[at]) s.partial[at].thinking = a.content;
+      else if (a.type === "toolcall_end") s.partial[at] = { ...a.toolCall };
+      else return;
+      break;
+    }
+    case "message_end":
+      if (ev.entryId) {
+        if (view.kind === "chat" && view.id === id) await sync(id);
+      }
+      return;
+    case "tool_execution_start": s.tools.set(ev.toolCallId, ""); break;
+    case "tool_execution_update": s.tools.set(ev.toolCallId, textOf(ev.partialResult)); break;
+    case "compaction_start": s.status = "Summarising older messages…"; break;
+    case "compaction_end": s.status = ""; if (ev.errorMessage) toast(ev.errorMessage); break;
+    case "auto_retry_start": s.status = "The model provider had a problem. Trying again…"; break;
+    case "auto_retry_end": s.status = ""; break;
+    case "agent_settled": return settled(id);
+    case "pi_exited":
+      s.pi = null;
+      if (busy.has(id)) await settled(id, true);
+      return;
+    case "server_error": toast(ev.message); return;
+    case "extension_ui_request": return askUser(id, ev);
+    default: return;
+  }
+  draw(id);
+}
+
+async function settled(id, exited) {
+  const s = session(id);
+  busy.delete(id);
+  s.partial = null; s.status = ""; s.files = null;
+  s.tools.clear();
+  if (view.kind === "chat" && view.id === id) await Promise.all([sync(id), loadRun(id)]);
+  await Promise.all([loadSessions(), loadApps()]);
+  if (!$("files").hidden && view.id === id) await loadFiles();
+  if (!exited && s.pi) {
+    const stats = await pi(id, "get_session_stats");
+    s.pi.context = stats.contextUsage; s.pi.cost = stats.cost;
+    drawBar();
+  }
+}
+
+// ---- Transcript -----------------------------------------------------------------------------
+
+const TOOLS = {
+  read: ["Read", (a) => a.path], write: ["Wrote", (a) => a.path], edit: ["Edited", (a) => a.path],
+  bash: ["Ran", (a) => a.command], grep: ["Searched", (a) => a.pattern], find: ["Found files", (a) => a.pattern], ls: ["Listed", (a) => a.path ?? "."],
+  codemode: ["Ran script", (a) => a.code],
+};
+const NOW = { Read: "Reading", Wrote: "Writing", Edited: "Editing", Ran: "Running", Searched: "Searching", "Found files": "Finding files", Listed: "Listing", "Ran script": "Running script" };
+
+// A finished step never changes, so long sessions don't rebuild it on every streamed word.
+const doneParts = new WeakMap();
+function toolParts(call, s, live) {
+  const result = s.results.get(call.id);
+  if (!result) return buildToolParts(call, s, live);
+  if (!doneParts.has(result)) doneParts.set(result, buildToolParts(call, s, live));
+  return doneParts.get(result);
+}
+const rendered = new WeakMap();
+function blockHtml(block, text) {
+  const old = rendered.get(block);
+  if (old?.text === text) return old.html;
+  const html = markdown(text);
+  rendered.set(block, { text, html });
+  return html;
+}
+
+function buildToolParts(call, s, live) {
+  const args = call.arguments ?? {};
+  const known = TOOLS[call.name];
+  const result = s.results.get(call.id);
+  const running = !result && live;
+  let verb = known?.[0] ?? call.name.replace(/^mcp__/, "").replace(/_+/g, " ");
+  if (running) verb = NOW[verb] ?? verb;
+  const detail = known ? known[1](args) : Object.values(args).find((v) => typeof v === "string");
+  const arg = String(detail ?? "").split("\n").find((l) => l.trim()) ?? "";
+  const diff = result?.details?.diff;
+  const out = result ? textOf(result) : s.tools.get(call.id) ?? "";
+  let stat = "";
+  let add = 0;
+  let del = 0;
+  if (result?.isError) stat = "failed";
+  else if (diff) {
+    add = diff.split("\n").filter((l) => l[0] === "+").length;
+    del = diff.split("\n").filter((l) => l[0] === "-").length;
+    stat = `<i>+${add}</i> <s>−${del}</s>`;
+  } else if (!result && !live) stat = "not finished";
+  else if (result?.durationMs > 1500) stat = `${(result.durationMs / 1000).toFixed(1)}s`;
+
+  let body = "";
+  if (diff && !result.isError) {
+    body = `<pre class="diff">${diff.split("\n").map((l) => `<div class="${l[0] === "+" ? "a" : l[0] === "-" ? "d" : ""}">${esc(l) || " "}</div>`).join("")}</pre>`;
+  } else {
+    if (call.name === "bash" && arg !== args.command) body += `<pre>${esc(args.command)}</pre>`;
+    else if (call.name === "write" && args.content) body += `<pre>${esc(args.content)}</pre>`;
+    else if (!known && Object.keys(args).length) body += `<pre>${esc(JSON.stringify(args, null, 2))}</pre>`;
+    else if (call.name === "codemode" && args.code) body += `<pre>${esc(args.code)}</pre>`;
+    if (out && !(call.name === "write" && result && !result.isError)) body += `<pre>${esc(out)}</pre>`;
+  }
+  return {
+    did: { tool: call.name, name: /^mcp__(.+?)__/.exec(call.name)?.[1] ?? verb, path: args.path, add, del, failed: result?.isError === true },
+    cls: `step${result?.isError ? " bad" : ""}${running ? " run" : ""}`,
+    summary: `<span class="verb">${esc(verb)}</span><span class="arg">${esc(arg)}</span><span class="stat">${stat}</span>`,
+    body: body || `<p class="empty">No output</p>`,
+  };
+}
+
+const count = (n, one, many) => `${n === 1 ? one[0] : n} ${n === 1 ? one[1] : many}`;
+/** One line for a run of steps, such as "Read 3 files, ran 9 commands". */
+function sumUp(steps) {
+  const kinds = new Map();
+  for (const { did } of steps) {
+    if (!did) continue;
+    const kind = ["read", "edit", "write", "bash", "codemode"].includes(did.tool) ? did.tool : ["grep", "find", "ls"].includes(did.tool) ? "look" : "other";
+    if (!kinds.has(kind)) kinds.set(kind, []);
+    kinds.get(kind).push(did);
+  }
+  const files = (list) => count(new Set(list.map((d) => d.path)).size, ["a", "file"], "files");
+  const say = {
+    read: (l) => `read ${files(l)}`, edit: (l) => `edited ${files(l)}`, write: (l) => `wrote ${files(l)}`,
+    bash: (l) => `ran ${count(l.length, ["a", "command"], "commands")}`, codemode: (l) => `ran ${count(l.length, ["a", "script"], "scripts")}`,
+    look: () => "looked through files",
+    other: (l) => (new Set(l.map((d) => d.name)).size === 1 ? `used ${l[0].name}` : `used ${l.length} other tools`),
+  };
+  const text = [...kinds].map(([kind, list]) => say[kind](list)).join(", ") || "thought";
+  return text[0].toUpperCase() + text.slice(1);
+}
+/** Folds each run of two or more steps into one line. Its number names it, since runs are only ever added. */
+function fold(list, live) {
+  const out = [];
+  let groups = 0;
+  for (let i = 0; i < list.length;) {
+    let end = i;
+    while (list[end]?.step && !list[end].alone) end++;
+    if (end === i) { out.push(list[i++]); continue; }
+    const steps = list.slice(i, end);
+    groups++;
+    if (steps.length === 1) out.push(steps[0]);
+    else {
+      // While Pi works, the newest step is the interesting one.
+      const now = live && !list.slice(end).some((p) => p.cls !== "working");
+      const last = steps.at(-1);
+      const did = steps.map((p) => p.did).filter(Boolean);
+      const add = did.reduce((n, d) => n + d.add, 0);
+      const del = did.reduce((n, d) => n + d.del, 0);
+      const failed = did.filter((d) => d.failed).length;
+      const stat = [now && `${steps.length} steps`, add + del > 0 && `<i>+${add}</i> <s>−${del}</s>`, failed > 0 && `${failed} failed`].filter(Boolean).join(" · ");
+      out.push({
+        key: `group.${groups}`, step: true, children: steps, cls: `step fold${now && / run/.test(last.cls) ? " run" : ""}`,
+        summary: now ? `${last.summary.replace(/<span class="stat">.*$/, "")}<span class="stat">${stat}</span>` : `<span class="verb">${esc(sumUp(steps))}</span><span class="stat">${stat}</span>`,
+      });
+    }
+    i = end;
+  }
+  return out;
+}
+
+// What a slash command printed. Lines like "name: state" line up as a table, and a "run /command" hint
+// becomes a button that runs it.
+function commandOutput(text) {
+  const lines = text.split("\n").filter((l) => l.trim());
+  const pairs = lines.map((l) => /^([\w.@/-]+): (.+)$/.exec(l));
+  const act = (line) => {
+    const m = canWrite() && /,? ?run (\/[\w:-]+(?: [\w.-]+)*)/.exec(line);
+    if (!m) return line.split(/(https?:\/\/\S+)/).map((part, n) => (n % 2 ? `<a href="${esc(part)}" target="_blank" rel="noreferrer">${esc(part.length > 60 ? `${part.slice(0, 48)}…` : part)}</a>` : esc(part))).join("");
+    const label = /^\/mcp login /.test(m[1]) ? "Sign in" : `Run ${m[1]}`;
+    return `${esc(line.slice(0, m.index) + line.slice(m.index + m[0].length))} <button data-run="${esc(m[1])}">${esc(label)}</button>`;
+  };
+  if (lines.length > 1 && pairs.every(Boolean)) {
+    return `<dl>${pairs.map(([, name, state]) => `<dt>${esc(name)}</dt><dd>${act(state)}</dd>`).join("")}</dl>`;
+  }
+  return text.split("\n").map(act).join("\n");
+}
+
+// One DOM node per message part, updated only when its content changes, so an expanded step, a text
+// selection or the scroll position survives streaming.
+function parts(id) {
+  const s = session(id);
+  const out = [];
+  const people = new Set(s.items.filter((i) => i.row.author_kind === "human").map((i) => i.row.author));
+  const live = busy.has(id);
+  const blocks = (content, key, streaming) => content.forEach((c, n) => {
+    if (!c) return;
+    if (c.type === "text" && c.text.trim()) out.push({ key: `${key}.${n}`, cls: "md", html: blockHtml(c, c.text) });
+    else if (c.type === "thinking" && c.thinking?.trim()) {
+      out.push({ key: `${key}.${n}`, step: true, cls: `step${streaming && n === content.length - 1 ? " run" : ""}`, summary: `<span class="verb">${streaming && n === content.length - 1 ? "Thinking" : "Thought"}</span>`, body: `<div class="thought md">${blockHtml(c, c.thinking)}</div>` });
+    } else if (c.type === "toolCall") out.push({ key: `tool.${c.id}`, step: true, ...toolParts(c, s, live) });
+  });
+  for (const { row, msg } of s.items) {
+    const key = `m${row.id}`;
+    if (msg?.role === "user") {
+      // Sent to Pi by a command or extension, not typed by anyone.
+      const text = typeof msg.content === "string" ? msg.content : textOf(msg);
+      out.push({ key, step: true, alone: true, cls: "step", summary: `<span class="verb">Instructions</span><span class="arg">${esc(text.split("\n").find((l) => l.trim()) ?? "")}</span>`, body: `<pre>${esc(text)}</pre>` });
+    } else if (msg) {
+      if (msg.role !== "assistant") continue;
+      blocks(msg.content ?? [], key, false);
+      if (msg.stopReason === "error") out.push({ key: `${key}.err`, cls: "note err", html: esc(msg.errorMessage || "The model provider returned an error.") });
+    } else if (row.author_kind === "human" && /^\/\S/.test(row.body)) {
+      out.push({ key, cls: "command", html: esc(row.body) });
+    } else if (row.author_kind === "output") {
+      out.push({ key, cls: "output", html: commandOutput(row.body) });
+    } else if (row.author_kind === "human") {
+      out.push({ key, cls: "you", html: `${people.size > 1 ? `<div class="who">${esc(row.author)}</div>` : ""}${esc(row.body)}` });
+    } else if (row.author_kind === "error") out.push({ key, cls: "note err", html: esc(row.body) });
+    else out.push({ key, cls: "md", html: markdown(row.body) });
+  }
+  if (s.partial) blocks(s.partial, `p${s.lastId}`, true);
+  if (s.status) out.push({ key: "status", cls: "working", html: esc(s.status) });
+  else if (live && !s.tools.size && !s.partial?.some(Boolean)) out.push({ key: "working", cls: "working", html: "Working…" });
+  if (!live && s.run && ["interrupted", "failed", "aborted"].includes(s.run.status)) {
+    const why = { interrupted: "This run could not be continued after a restart.", failed: "This run didn't finish.", aborted: "Stopped." }[s.run.status];
+    out.push({ key: `run.${s.run.id}`, cls: "note", html: `<span>${why}</span>${canWrite() ? `<button data-retry="${esc(s.run.id)}">Run again</button>` : ""}` });
+  }
+  if (inPi(id)) {
+    out.push({ key: "from-pi", cls: "note", html: meta(id).folder_gone
+      ? `<span>From Pi. Its folder, ${esc(meta(id).cwd)}, no longer exists, so you can only read it.</span>`
+      : "<span>From Pi. Send a message to continue it here as a copy; the original in Pi stays as it is.</span>" });
+  }
+  if (!out.length && !live) out.push({ key: "empty", cls: "empty", html: "Nothing here yet. Ask Pi something, or type / to see its commands." });
+  return fold(out, live);
+}
+
+const nodes = new Map();
+let shown = null;
+let stick = true;
+let frame = 0;
+function draw(id) {
+  if (view.kind !== "chat" || view.id !== id || frame) return;
+  frame = requestAnimationFrame(() => { frame = 0; paint(); });
+}
+function paint() {
+  if (view.kind !== "chat") return;
+  const id = view.id;
+  const log = $("log");
+  if (shown !== id) { log.replaceChildren(); nodes.clear(); shown = id; stick = true; }
+  place(log, parts(id), nodes);
+  if (stick) $("scroll").scrollTop = $("scroll").scrollHeight;
+  drawBar();
+}
+/** Makes `box` show `list`, reusing the nodes it already has. A closed group's steps aren't built. */
+function place(box, list, nodes) {
+  const keep = new Set(list.map((p) => p.key));
+  for (const [key, n] of nodes) if (!keep.has(key)) { n.node.remove(); nodes.delete(key); }
+  let prev = null;
+  for (const p of list) {
+    let n = nodes.get(p.key);
+    if (!n) {
+      const node = document.createElement(p.step ? "details" : "div");
+      if (p.step) node.append(document.createElement("summary"), document.createElement("div"));
+      n = { node, inner: new Map() };
+      nodes.set(p.key, n);
+    }
+    if (n.cls !== p.cls) n.node.className = n.cls = p.cls;
+    if (p.step) {
+      if (n.summary !== p.summary) n.node.firstChild.innerHTML = n.summary = p.summary;
+      if (p.children) {
+        n.node.lastChild.className = "group-steps";
+        if (n.node.open) place(n.node.lastChild, p.children, n.inner);
+      } else if (n.body !== p.body) n.node.lastChild.innerHTML = n.body = p.body;
+    } else if (n.html !== p.html) n.node.innerHTML = n.html = p.html;
+    const next = prev ? prev.nextSibling : box.firstChild;
+    if (next !== n.node) box.insertBefore(n.node, next);
+    prev = n.node;
+  }
+}
+// Opening a step keeps it where it was clicked instead of jumping to the newest message.
+$("log").addEventListener("toggle", () => { stick = false; paint(); $("scroll").onscroll(); }, true);
+$("scroll").onscroll = () => {
+  const box = $("scroll");
+  stick = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+  $("jump").hidden = stick;
+};
+$("jump").onclick = () => { stick = true; $("jump").hidden = true; $("scroll").scrollTop = $("scroll").scrollHeight; };
+$("log").onclick = guard(async (e) => {
+  const copy = e.target.closest("[data-copy]");
+  if (copy) {
+    await navigator.clipboard.writeText(copy.previousSibling.textContent);
+    copy.textContent = "Copied";
+    setTimeout(() => { copy.textContent = "Copy"; }, 1500);
+  }
+  const run = e.target.closest("[data-run]");
+  if (run) { run.disabled = true; stick = true; await api(`/api/sessions/${view.id}/messages`, { method: "POST", body: { body: run.dataset.run } }); await sync(view.id); }
+  const retry = e.target.closest("[data-retry]");
+  if (retry) { retry.disabled = true; await api(`/api/runs/${retry.dataset.retry}/retry`, { method: "POST" }); }
+});
+
+// ---- Chrome ---------------------------------------------------------------------------------
+
+function link(href, label, current, working) {
+  const a = el("a", { className: "link", href }, el("span", { textContent: label, title: label }));
+  if (current) a.setAttribute("aria-current", "page");
+  if (working) a.append(el("span", { className: "busy", title: "Pi is working" }));
+  return a;
+}
+function drawSide() {
+  $("me").textContent = `${me.name}${me.role === "viewer" ? " · view only" : ""}`;
+  $("share").hidden = me.role !== "owner";
+  document.querySelector(".new").hidden = !canWrite();
+  $("apps").replaceChildren(...(apps.length ? [el("div", { className: "group", textContent: "Apps" })] : []),
+    ...apps.map((p) => link(`#/app/${encodeURIComponent(p.id)}`, p.title, view.kind === "app" && view.id === p.id)));
+  const groups = Map.groupBy ? Map.groupBy(sessions, (s) => s.cwd) : sessions.reduce((m, s) => m.set(s.cwd, [...(m.get(s.cwd) ?? []), s]), new Map());
+  $("sessions").replaceChildren(...[...groups].flatMap(([cwd, list]) => [
+    el("div", { className: "group", textContent: folderName(cwd), title: cwd }),
+    ...list.filter((s, n) => n < SHOWN || expanded.has(cwd) || busy.has(s.id) || (view.kind === "chat" && view.id === s.id)).map((s) => {
+      const a = link(`#/s/${s.id}`, titleOf(s), view.kind === "chat" && view.id === s.id, busy.has(s.id));
+      if (s.folder_gone) { a.classList.add("old"); a.title = "Its folder no longer exists"; }
+      return a;
+    }),
+    ...(list.length > SHOWN ? [el("button", { className: "more", textContent: expanded.has(cwd) ? "Show fewer" : `Show all ${list.length}`, onclick: () => { expanded.has(cwd) ? expanded.delete(cwd) : expanded.add(cwd); drawSide(); } })] : []),
+  ]));
+  drawHome();
+}
+// ---- New session page ----
+
+const OTHER = "\u0000other";
+const ago = new Intl.RelativeTimeFormat(undefined, { numeric: "auto", style: "short" });
+function since(iso) {
+  const minutes = (Date.parse(iso) - Date.now()) / 60000;
+  if (minutes > -60) return ago.format(Math.min(0, Math.round(minutes)), "minute");
+  if (minutes > -1440) return ago.format(Math.round(minutes / 60), "hour");
+  if (minutes > -43200) return ago.format(Math.round(minutes / 1440), "day");
+  return new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+}
+function drawHome() {
+  const folders = [...new Set(sessions.filter((s) => !s.folder_gone).map((s) => s.cwd))];
+  const saved = localStorage.getItem("bloodroam_folder");
+  const pick = $("folder-pick");
+  const value = pick.value || (folders.includes(saved) ? saved : folders[0]) || "";
+  const names = folders.map(folderName);
+  options(pick, [
+    ...folders.map((f, n) => [f, names.indexOf(names[n]) === names.lastIndexOf(names[n]) ? names[n] : f]),
+    ...(folders.length ? [] : [["", "Bloodroam's folder"]]),
+    [OTHER, "Other folder…"],
+  ], value);
+  pick.title = value === OTHER ? "" : value;
+  const recent = sessions.slice(0, 6);
+  $("recent").replaceChildren(...(recent.length ? [el("h3", { textContent: "Continue" }), ...recent.map((s) => el("a", { href: `#/s/${s.id}` },
+    el("span", { textContent: titleOf(s) }), el("span", { textContent: folderName(s.cwd), title: s.cwd }), el("time", { dateTime: s.active_at, textContent: since(s.active_at) })))] : []));
+}
+$("folder-pick").onchange = (e) => {
+  $("where").hidden = e.target.value !== OTHER;
+  e.target.title = e.target.value === OTHER ? "" : e.target.value;
+  (e.target.value === OTHER ? $("cwd") : input).focus();
+};
+
+function drawHeader() {
+  const s = view.kind === "chat" && meta(view.id);
+  const app = view.kind === "app" && apps.find((p) => p.id === view.id);
+  const title = s ? titleOf(s) : app ? app.title : view.kind === "home" ? "Home" : "";
+  $("title").textContent = title;
+  document.title = title && title !== "Home" ? `${title} · Bloodroam` : "Bloodroam";
+  $("folder").textContent = s?.cwd ? folderName(s.cwd) : "";
+  $("folder").title = s ? s.cwd : "";
+  $("files-toggle").hidden = !s || readOnly(view.id);
+  $("delete").hidden = !s || !canWrite() || inPi(view.id);
+}
+function options(select, list, value) {
+  const sig = JSON.stringify([list, value]);
+  if (select.dataset.sig === sig) return;
+  select.dataset.sig = sig;
+  select.replaceChildren(...list.map(([v, label]) => el("option", { value: v, textContent: label, selected: v === value })));
+}
+function drawBar() {
+  const s = view.kind === "chat" ? session(view.id) : null;
+  const working = s && busy.has(view.id);
+  $("stop").hidden = !working;
+  $("send").textContent = working ? "Steer" : "Send";
+  $("send").disabled = !$("input").value.trim();
+  $("input").placeholder = !canWrite() ? "You can watch this session" : s && readOnly(view.id) ? "This session can only be read" : working ? "Steer Pi while it works" : s ? "Ask Pi anything. @ for files, / for commands" : "Ask Pi anything";
+  $("input").disabled = s ? readOnly(view.id) : !canWrite();
+  const p = s ? s.pi : canWrite() ? fresh() : null;
+  $("folder-pick").hidden = Boolean(s) || !canWrite();
+  $("model").hidden = $("think").hidden = $("usage").hidden = !p;
+  if (!p) return;
+  const names = p.models.map((m) => [`${m.provider}/${m.id}`, m.name ?? m.id]);
+  const current = p.model ? `${p.model.provider}/${p.model.id}` : "";
+  if (p.model && !names.some(([v]) => v === current)) names.unshift([current, p.model.name ?? p.model.id]);
+  options($("model"), names, current);
+  options($("think"), p.levels.map((l) => [l, l === "off" ? "No thinking" : `${l[0].toUpperCase()}${l.slice(1)} thinking`]), p.level);
+  $("think").hidden = p.levels.length < 2;
+  const pct = p.context?.percent;
+  $("usage").textContent = [pct != null && `${Math.round(pct)}% context`, p.cost && `$${p.cost.toFixed(2)}`].filter(Boolean).join(" · ");
+  $("usage").hidden = pct == null;
+}
+/** What a new session will use: the models last seen, starting from the ones last used. */
+let newChoice = null;
+function fresh() {
+  if (!newChoice) { try { newChoice = JSON.parse(localStorage.getItem("bloodroam_models")); } catch {} }
+  if (!newChoice?.models?.length || !newChoice.model) return null;
+  const levels = levelsOf(newChoice);
+  if (levels.length && !levels.includes(newChoice.level)) newChoice.level = levels.includes("medium") ? "medium" : levels.at(-1);
+  return { ...newChoice, levels };
+}
+$("model").onchange = guard(async (e) => {
+  if (view.kind === "home") { newChoice.model = newChoice.models.find((m) => `${m.provider}/${m.id}` === e.target.value); return drawBar(); }
+  const id = view.id;
+  const pick = session(id).pi.models.find((m) => `${m.provider}/${m.id}` === e.target.value);
+  try { await pi(id, "set_model", { provider: pick.provider, modelId: pick.id }); } finally { $("model").dataset.sig = ""; drawBar(); }
+});
+$("think").onchange = guard(async (e) => {
+  if (view.kind === "home") { newChoice.level = e.target.value; return drawBar(); }
+  const p = session(view.id).pi;
+  const level = e.target.value;
+  try { await pi(view.id, "set_thinking_level", { level }); p.level = level; } finally { $("think").dataset.sig = ""; drawBar(); }
+});
+$("usage").onclick = guard(async () => {
+  const id = view.id;
+  if (busy.has(id)) return toast("Wait for Pi to finish first.");
+  await pi(id, "compact", {}, 180000);
+  toast("Older messages summarised.");
+  const stats = await pi(id, "get_session_stats");
+  session(id).pi.context = stats.contextUsage;
+  drawBar();
+});
+
+// ---- Composer -------------------------------------------------------------------------------
+
+const input = $("input");
+function fit() { input.style.height = "auto"; input.style.height = `${input.scrollHeight}px`; }
+
+let menu = { items: [], at: 0 };
+function closeMenu() { menu = { items: [], at: 0 }; $("menu-pop").hidden = true; }
+const suggest = guard(async () => {
+  if (view.kind !== "chat") return closeMenu();
+  const id = view.id;
+  const before = input.value.slice(0, input.selectionStart);
+  const slash = /^\/(\S*)$/.exec(before);
+  const at = /(?:^|\s)@(\S*)$/.exec(before);
+  let items = [];
+  if (slash) {
+    const q = slash[1].toLowerCase();
+    items = (session(id).pi?.commands ?? []).filter((c) => c.name.toLowerCase().includes(q)).slice(0, 30)
+      .map((c) => ({ label: `/${c.name}`, hint: c.description ?? "", from: 0, text: `/${c.name} ` }));
+  } else if (at) {
+    const q = at[1].toLowerCase();
+    const files = await filesOf(id);
+    if (input.value.slice(0, input.selectionStart) !== before) return;
+    items = files.filter((f) => f.toLowerCase().includes(q))
+      .sort((a, b) => b.split("/").pop().toLowerCase().startsWith(q) - a.split("/").pop().toLowerCase().startsWith(q) || a.length - b.length)
+      .slice(0, 30).map((f) => ({ label: f.split("/").pop(), hint: f.split("/").slice(0, -1).join("/"), from: before.length - at[1].length - 1, text: `@${f} ` }));
+  }
+  if (!items.length) return closeMenu();
+  menu = { items, at: 0 };
+  drawMenu();
+});
+function drawMenu() {
+  const pop = $("menu-pop");
+  pop.hidden = false;
+  pop.replaceChildren(...menu.items.map((it, n) => {
+    const row = el("div", { className: "opt" }, el("b", { textContent: it.label }), el("span", { textContent: it.hint }));
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", n === menu.at);
+    row.onmousedown = (e) => { e.preventDefault(); choose(n); };
+    return row;
+  }));
+  pop.children[menu.at].scrollIntoView({ block: "nearest" });
+}
+function choose(n) {
+  const it = menu.items[n];
+  input.setRangeText(it.text, it.from, input.selectionStart, "end");
+  closeMenu(); fit(); drawBar(); input.focus();
+}
+input.oninput = () => { fit(); drawBar(); suggest(); };
+input.onblur = closeMenu;
+input.onkeydown = (e) => {
+  if (e.isComposing) return;
+  if (menu.items.length) {
+    const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+    if (step) { e.preventDefault(); menu.at = (menu.at + step + menu.items.length) % menu.items.length; return drawMenu(); }
+    if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); return choose(menu.at); }
+    if (e.key === "Escape") return closeMenu();
+  }
+  if (e.key === "Enter" && !e.shiftKey && !matchMedia("(hover:none)").matches) { e.preventDefault(); $("composer").requestSubmit(); }
+  else if (e.key === "Escape" && view.kind === "chat" && busy.has(view.id)) stop();
+};
+
+let sending = false;
+$("composer").onsubmit = guard(async (e) => {
+  e.preventDefault();
+  const text = input.value.trim();
+  if (!text || sending) return;
+  sending = true;
+  closeMenu();
+  try {
+    let id = view.id;
+    const copying = view.kind === "chat" && inPi(id);
+    const body = { body: text };
+    if (view.kind === "home") {
+      const other = $("folder-pick").value === OTHER;
+      const cwd = other ? $("cwd").value.trim() : $("folder-pick").value;
+      if (other && !cwd) { $("cwd").focus(); throw new Error("Enter the folder Pi should work in."); }
+      const made = await api("/api/sessions", { method: "POST", body: { cwd } });
+      id = made.id;
+      localStorage.setItem("bloodroam_folder", made.cwd);
+      const p = fresh();
+      if (p) { body.model = `${p.model.provider}/${p.model.id}`; body.thinking = p.level ?? ""; }
+      $("folder-pick").replaceChildren();
+      $("folder-pick").dataset.sig = "";
+      $("where").hidden = true;
+    }
+    await api(`/api/sessions/${id}/messages`, { method: "POST", body });
+    input.value = ""; // only once the server has it, so a failed send never loses the text
+    if (copying) {
+      // The messages now come from the copy, with IDs of its own.
+      Object.assign(session(id), { items: [], lastId: 0 });
+      session(id).results.clear();
+      shown = null;
+      await loadSessions();
+    }
+    session(id).draft = "";
+    session(id).run = null;
+    fit();
+    stick = true;
+    if (view.kind === "home") { await loadSessions(); location.hash = `#/s/${id}`; } else await sync(id);
+  } finally { sending = false; drawBar(); }
+});
+const stop = guard(() => api(`/api/sessions/${view.id}/abort`, { method: "POST" }));
+$("stop").onclick = stop;
+
+// ---- Files ----------------------------------------------------------------------------------
+
+async function filesOf(id) {
+  const s = session(id);
+  return (s.files ??= await api(`/api/sessions/${id}/files`));
+}
+function drawFiles(files) {
+  const q = $("file-filter").value.toLowerCase();
+  const hits = files.filter((f) => f.toLowerCase().includes(q));
+  $("file-list").replaceChildren(...hits.slice(0, 500).map((f) => {
+    const cut = f.lastIndexOf("/") + 1;
+    const b = el("button", { title: f }, el("i", { textContent: f.slice(0, cut) }), f.slice(cut));
+    b.onclick = guard(() => openFile(f));
+    return b;
+  }), ...(hits.length ? [] : [el("p", { className: "empty", textContent: "No matching files." })]));
+}
+async function loadFiles() { drawFiles(await filesOf(view.id)); }
+async function openFile(path) {
+  const text = await api(`/api/sessions/${view.id}/file?path=${encodeURIComponent(path)}`, { text: true });
+  const isMarkdown = /\.(md|markdown)$/i.test(path);
+  $("file-text").hidden = isMarkdown;
+  $("file-md").hidden = !isMarkdown;
+  $("file-text").textContent = isMarkdown ? "" : text;
+  $("file-md").innerHTML = isMarkdown ? markdown(text.replace(/^---\n[\s\S]*?\n---\n/, "")) : "";
+  $("file-name").textContent = path;
+  $("file-view").hidden = false;
+  $("file-list").hidden = document.querySelector("#files > .files-head").hidden = true;
+}
+function closeFile() {
+  $("file-view").hidden = true;
+  $("file-list").hidden = document.querySelector("#files > .files-head").hidden = false;
+}
+function toggleFiles(open) {
+  $("files").hidden = !open;
+  $("files-toggle").setAttribute("aria-expanded", open);
+}
+$("files-toggle").onclick = guard(async () => { toggleFiles($("files").hidden); if (!$("files").hidden) { closeFile(); await loadFiles(); } });
+$("files-close").onclick = () => toggleFiles(false);
+$("file-back").onclick = closeFile;
+$("file-filter").oninput = guard(loadFiles);
+$("file-mention").onclick = () => {
+  input.value = `${input.value}${input.value && !/\s$/.test(input.value) ? " " : ""}@${$("file-name").textContent} `;
+  if (matchMedia("(max-width:820px)").matches) toggleFiles(false);
+  fit(); drawBar(); input.focus();
+};
+
+// ---- Dialogs --------------------------------------------------------------------------------
+
+// Resolves with the submitted button's value and the form, or null when dismissed.
+let dialogs = Promise.resolve();
+function dialog(build) {
+  const run = () => new Promise((resolve) => {
+    const d = $("dialog");
+    const form = el("form", { method: "dialog" });
+    build(form);
+    d.replaceChildren(form);
+    d.returnValue = "";
+    d.onclose = () => resolve(d.returnValue ? { value: d.returnValue, form } : null);
+    d.showModal();
+  });
+  return (dialogs = dialogs.then(run));
+}
+const row = (...buttons) => el("div", { className: "row" }, ...buttons);
+const cancel = () => el("button", { type: "button", textContent: "Cancel", onclick: () => $("dialog").close("") });
+
+// Pi extensions can ask the person something; Pi waits until it gets an answer.
+async function askUser(id, req) {
+  // Extensions announce themselves while Pi starts; only problems are worth interrupting for then.
+  if (req.method === "notify") return (session(id).pi || ["warning", "error"].includes(req.notifyType)) && view.id === id ? toast(req.message) : undefined;
+  if (!["select", "confirm", "input", "editor"].includes(req.method) || !canWrite() || view.id !== id) return;
+  const answer = await dialog((form) => {
+    form.append(el("h3", { textContent: req.title ?? "Pi has a question" }));
+    if (req.message) form.append(el("p", { textContent: req.message }));
+    if (req.method === "select") form.append(...req.options.map((o, n) => el("button", { className: "choice", value: `o${n}`, textContent: o })), row(cancel()));
+    else if (req.method === "confirm") form.append(row(el("button", { value: "no", textContent: "No" }), el("button", { value: "yes", className: "primary", textContent: "Yes" })));
+    else form.append(el(req.method === "editor" ? "textarea" : "input", { name: "text", rows: 8, value: req.prefill ?? "", placeholder: req.placeholder ?? "" }), row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Submit" })));
+  });
+  const body = { type: "extension_ui_response", id: req.id };
+  if (!answer) body.cancelled = true;
+  else if (req.method === "confirm") body.confirmed = answer.value === "yes";
+  else body.value = req.method === "select" ? req.options[+answer.value.slice(1)] : answer.form.elements.text.value;
+  await api(`/api/sessions/${id}/command`, { method: "POST", body });
+}
+
+$("share").onclick = guard(async () => {
+  const answer = await dialog((form) => {
+    const role = el("select", { name: "role" }, el("option", { value: "viewer", textContent: "Can watch" }), el("option", { value: "editor", textContent: "Can use Pi (gives access to this computer)" }));
+    form.append(el("h3", { textContent: "Invite someone" }), el("p", { textContent: "Anyone who can use Pi can run commands on this computer through it. Only invite people you trust with that." }),
+      el("input", { name: "name", placeholder: "Their name", required: true }), role, row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Create link" })));
+  });
+  if (!answer) return;
+  const { name, role } = answer.form.elements;
+  const invite = await api("/api/invites", { method: "POST", body: { name: name.value, role: role.value } });
+  const href = `${location.origin}/?token=${encodeURIComponent(invite.token)}`;
+  await dialog((form) => {
+    const copy = el("button", { type: "button", className: "primary", textContent: "Copy link", onclick: guard(async () => { await navigator.clipboard.writeText(href); copy.textContent = "Copied"; }) });
+    form.append(el("h3", { textContent: `Link for ${invite.name}` }), el("p", { textContent: "Whoever has this link is signed in as them." }), el("input", { readOnly: true, value: href, onfocus: (e) => e.target.select() }), row(el("button", { textContent: "Done", value: "ok" }), copy));
+  });
+});
+$("delete").onclick = guard(async () => {
+  const { id } = view;
+  const yes = await dialog((form) => form.append(el("h3", { textContent: `Delete “${titleOf(meta(id))}”?` }), el("p", { textContent: "Its messages are removed for everyone. Files Pi changed stay as they are." }), row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Delete" }))));
+  if (!yes) return;
+  await api(`/api/sessions/${id}`, { method: "DELETE" });
+  store.delete(id);
+  location.hash = "#/";
+});
+
+// ---- Apps -----------------------------------------------------------------------------------
+
+// Apps are written by an agent, so they run in an opaque-origin frame with no network. The only way
+// out is this bridge to the shared objects, which is why they never see the token.
+const BRIDGE = `<script>(()=>{let n=0;const wait=new Map(),subs=[];
+const call=(op,arg)=>new Promise((ok,no)=>{wait.set(++n,{ok,no});parent.postMessage({bloodroam:"call",n,op,arg},"*")});
+addEventListener("message",(e)=>{if(e.source!==parent)return;const m=e.data||{};
+if(m.bloodroam==="change")subs.forEach((f)=>f());
+else if(m.bloodroam==="reply"){const w=wait.get(m.n);wait.delete(m.n);if(w)m.error?w.no(new Error(m.error)):w.ok(m.value)}});
+window.bloodroam={list:(kind)=>call("list",kind),save:(o)=>call("save",o),remove:(id)=>call("remove",id),onChange:(f)=>{subs.push(f)}};})()<\/script>`;
+let appShown = "";
+function openApp() {
+  const p = apps.find((a) => a.id === view.id);
+  const css = getComputedStyle(document.documentElement);
+  const vars = ["bg", "fg", "muted", "line", "panel", "accent"].map((v) => `--${v}:${css.getPropertyValue(`--${v}`)}`).join(";");
+  const html = p
+    ? `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline';img-src data: blob:;font-src data:;media-src data: blob:"><style>:root{color-scheme:light dark;${vars}}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}</style>${BRIDGE}${p.html_view}`
+    : "<p style='font:15px system-ui;padding:20px'>This app is no longer installed.</p>";
+  if (html === appShown) return;
+  $("frame").srcdoc = appShown = html;
+}
+addEventListener("message", async (e) => {
+  const frameWin = $("frame").contentWindow;
+  const m = e.data ?? {};
+  if (e.source !== frameWin || m.bloodroam !== "call") return;
+  const reply = (r) => frameWin.postMessage({ bloodroam: "reply", n: m.n, ...r }, "*");
+  const read = (o) => { let data = {}; try { data = JSON.parse(o.data_json); } catch {} return { id: o.id, kind: o.kind, title: o.title, data }; };
+  try {
+    if (m.op === "list") reply({ value: (await api(`/api/objects${m.arg ? `?kind=${encodeURIComponent(m.arg)}` : ""}`)).map(read) });
+    else if (m.op === "save") reply({ value: read(await api("/api/objects", { method: "POST", body: { id: String(m.arg.id ?? ""), kind: String(m.arg.kind), title: String(m.arg.title ?? ""), data_json: JSON.stringify(m.arg.data ?? {}) } })) });
+    else if (m.op === "remove") { await api(`/api/objects/${encodeURIComponent(m.arg)}`, { method: "DELETE" }); reply({ value: true }); }
+    else reply({ error: "Unknown call" });
+  } catch (err) { reply({ error: err.message }); }
+});
+matchMedia("(prefers-color-scheme:dark)").addEventListener("change", () => { if (view.kind === "app") openApp(); });
+
+// ---- Routing --------------------------------------------------------------------------------
+
+const route = guard(async () => {
+  if (view.kind === "chat") session(view.id).draft = input.value;
+  const [, kind, id] = location.hash.split("/");
+  view = kind === "s" && id ? { kind: "chat", id } : kind === "app" && id ? { kind: "app", id: decodeURIComponent(id) } : { kind: "home" };
+  document.body.classList.remove("nav");
+  toggleFiles(false);
+  closeMenu();
+  for (const k of ["home", "chat", "app"]) $(k).hidden = view.kind !== k;
+  drawSide(); drawHeader();
+  if (view.kind === "app") return openApp();
+  $(view.kind === "home" ? "home-slot" : "chat-slot").append($("composer"));
+  input.value = view.kind === "chat" ? session(view.id).draft : "";
+  $("jump").hidden = true;
+  fit();
+  if (view.kind === "chat") {
+    if (!meta(view.id)) { location.hash = "#/"; return; }
+    const here = view.id;
+    // Pi may have continued or rewound it since; its file is the truth.
+    if (inPi(here)) { Object.assign(session(here), { items: [], lastId: 0 }); session(here).results.clear(); shown = null; }
+    paint();
+    await Promise.all([sync(here), loadRun(here)]);
+    if (matchMedia("(hover:hover)").matches) input.focus();
+    if (!session(here).pi && !$("offline").dataset.first) await loadPi(here);
+  } else {
+    drawBar();
+    if (matchMedia("(hover:hover)").matches) input.focus();
+  }
+});
+addEventListener("hashchange", route);
+$("menu").onclick = () => document.body.classList.toggle("nav");
+$("scrim").onclick = () => document.body.classList.remove("nav");
+
+// ---- Sidebar widths: drag, arrow keys, or double-click to reset ----
+
+const SIZES = { side: { min: 170, start: 252, grows: 1 }, files: { min: 240, start: 420, grows: -1 } };
+function resize(name, width) {
+  const { min } = SIZES[name];
+  const max = Math.max(min, innerWidth * (name === "side" ? 0.4 : 0.6));
+  const w = Math.round(Math.min(max, Math.max(min, width)));
+  document.documentElement.style.setProperty(`--${name}`, `${w}px`);
+  document.querySelector(`[data-size=${name}]`).setAttribute("aria-valuenow", w);
+  localStorage.setItem(`bloodroam_${name}`, w);
+}
+for (const grip of document.querySelectorAll(".grip")) {
+  const name = grip.dataset.size;
+  const { start, grows } = SIZES[name];
+  const saved = Number(localStorage.getItem(`bloodroam_${name}`));
+  if (saved) document.documentElement.style.setProperty(`--${name}`, `${saved}px`);
+  let from = null;
+  const done = () => { from = null; grip.classList.remove("on"); document.body.classList.remove("sizing"); };
+  grip.onmousedown = (e) => e.preventDefault(); // or the browser starts dragging a link beside it
+  grip.onpointerdown = (e) => {
+    if (e.button) return;
+    grip.setPointerCapture(e.pointerId); // keeps the drag alive over an app's frame
+    from = { x: e.clientX, width: grip.parentElement.offsetWidth };
+    grip.classList.add("on");
+    document.body.classList.add("sizing");
+  };
+  grip.onpointermove = (e) => { if (from) resize(name, from.width + (e.clientX - from.x) * grows); };
+  grip.onpointerup = grip.onpointercancel = done;
+  grip.ondblclick = () => resize(name, start);
+  grip.onkeydown = (e) => {
+    const step = { ArrowLeft: -20, ArrowRight: 20 }[e.key];
+    if (step) { e.preventDefault(); resize(name, grip.parentElement.offsetWidth + step * grows); }
+  };
+}
+$("gate-form").onsubmit = (e) => {
+  e.preventDefault();
+  const raw = $("gate-input").value.trim();
+  const found = /[?&]token=([^&#]+)/.exec(raw);
+  localStorage.setItem("bloodroam_token", found ? decodeURIComponent(found[1]) : raw);
+  location.reload();
+};
+
+async function start() {
+  try {
+    me = await api("/api/me");
+  } catch (err) {
+    if (err.status !== 401) return toast(err.message);
+    $("gate").hidden = false;
+    $("side").hidden = $("menu").hidden = true;
+    document.querySelector("header").hidden = true;
+    return;
+  }
+  [sessions, apps] = await Promise.all([api("/api/sessions"), api("/api/plugins")]);
+  $("offline").dataset.first = "1"; // the stream's first "ready" loads the open session's Pi state
+  await route();
+  connect();
+  delete $("offline").dataset.first;
+}
+start();

@@ -1,0 +1,210 @@
+namespace bloodroam
+
+/// Role-based access control level for multiplayer participants.
+@derive(Copy, Eq, Show)
+pub enum Role {
+    Owner
+    Editor
+    Viewer
+}
+
+pub fn Role.as_str(role: Role) -> str {
+    match role {
+        .Owner => "owner"
+        .Editor => "editor"
+        .Viewer => "viewer"
+    }
+}
+
+pub fn Role.parse(raw: str) -> Option<Role> {
+    if raw == "owner" {
+        return .Some(.Owner)
+    }
+    if raw == "editor" {
+        return .Some(.Editor)
+    }
+    if raw == "viewer" {
+        return .Some(.Viewer)
+    }
+    .None
+}
+
+pub fn Role.can_write(role: Role) -> bool {
+    match role {
+        .Owner => true
+        .Editor => true
+        .Viewer => false
+    }
+}
+
+pub fn Role.can_admin(role: Role) -> bool {
+    match role {
+        .Owner => true
+        .Editor => false
+        .Viewer => false
+    }
+}
+
+/// Typed errors across store, auth, and plugin operations.
+@derive(Eq, Show)
+pub enum RoamError {
+    Unauthorized { message: str }
+    Forbidden { message: str }
+    NotFound { message: str }
+    BadRequest { message: str }
+    Storage { message: str }
+}
+
+pub fn RoamError.format(e: RoamError) -> str {
+    match e {
+        .Unauthorized { message } => "unauthorized: $message"
+        .Forbidden { message } => "forbidden: $message"
+        .NotFound { message } => "not found: $message"
+        .BadRequest { message } => "bad request: $message"
+        .Storage { message } => "storage error: $message"
+    }
+}
+
+pub fn RoamError.http_status(e: RoamError) -> u16 {
+    match e {
+        .Unauthorized { .. } => 401
+        .Forbidden { .. } => 403
+        .NotFound { .. } => 404
+        .BadRequest { .. } => 400
+        .Storage { .. } => 500
+    }
+}
+
+/// A shared workspace in Bloodroam.
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct Workspace {
+    pub id: str
+    pub name: str
+    pub created_at: str
+}
+
+/// A multiplayer participant with an invite token and role.
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct Participant {
+    pub token: str
+    pub workspace_id: str
+    pub name: str
+    pub role: str
+    pub created_at: str
+}
+
+/// A durable conversation session inside a workspace.
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct Session {
+    pub id: str
+    pub workspace_id: str
+    pub title: str
+    pub created_by: str
+    pub created_at: str
+    /// Folder the agent works in; empty for the server's own folder.
+    pub cwd: str
+    pub active_at: str
+    /// `pi` while the session exists only in Pi's own files, else empty.
+    pub source: str
+    /// 1 when `cwd` no longer exists, so the session can only be read.
+    pub folder_gone: i64
+}
+
+/// A single durable message in a session. `author_kind` is `human`, `agent` (plain text), `error`, or
+/// `pi`, whose `body` is Pi's raw `message_end` record.
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct Message {
+    pub id: i64
+    pub session_id: str
+    pub author: str
+    pub author_kind: str
+    pub body: str
+    pub created_at: str
+}
+
+/// A shared Chord-style typed JSON object (Kanban card, note, tracker item, etc.).
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct ChordObject {
+    pub id: str
+    pub workspace_id: str
+    pub kind: str
+    pub title: str
+    pub data_json: str
+    pub updated_by: str
+    pub updated_at: str
+}
+
+/// A live self-extending workspace plugin (UI view + metadata).
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct PluginRecord {
+    pub id: str
+    pub workspace_id: str
+    pub title: str
+    pub description: str
+    pub html_view: str
+    pub enabled: i64
+    pub created_by: str
+    pub created_at: str
+}
+
+/// Monotonic multiplayer sync event.
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct SyncEvent {
+    pub seq: i64
+    pub workspace_id: str
+    pub kind: str
+    pub payload_json: str
+    pub created_at: str
+}
+
+/// Count helper for SQL scalar queries.
+@derive(Copy, sql.Row, Eq, Show)
+pub struct CountRow {
+    pub total: i64
+}
+
+/// Request payloads for HTTP JSON endpoints.
+@derive(std.Json, Eq, Show)
+pub struct CreateInviteBody {
+    pub name: str
+    pub role: str = "editor"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CreateSessionBody {
+    pub title: str = ""
+    pub cwd: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PostMessageBody {
+    pub body: str
+    pub run_agent: bool = true
+    /// `provider/model-id` to switch the session to first; empty keeps its model.
+    pub model: str = ""
+    /// Thinking level to switch to first; empty keeps it.
+    pub thinking: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UpsertObjectBody {
+    pub id: str = ""
+    pub kind: str
+    pub title: str
+    pub data_json: str = "{}"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct InstallPluginBody {
+    pub id: str
+    pub title: str
+    pub description: str = ""
+    pub html_view: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HealthResponse {
+    pub status: str
+    pub version: str
+    pub engine: str
+}

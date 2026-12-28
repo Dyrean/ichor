@@ -1,0 +1,293 @@
+namespace bloodroam
+
+// The owner's own Pi sessions, read from the files Pi's terminal app writes. Those files are never
+// changed. A session becomes a Bloodroam one, as a copy, when someone first sends it a message.
+
+/// Where Pi keeps its session files.
+pub fn pi_sessions_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("PI_CODING_AGENT_SESSION_DIR") is .Some(dir) {
+        return dir
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    let agent = std.sys.Env.var_non_empty("PI_CODING_AGENT_DIR") ?? std.path.join(home, ".pi/agent")
+    std.path.join(agent, "sessions")
+}
+
+/// What the sidebar needs to know about one session file.
+@derive(Eq, Show)
+pub struct PiSessionInfo {
+    pub id: str = ""
+    pub cwd: str = ""
+    pub title: str = ""
+    pub created_at: str = ""
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct IndexedFile {
+    path: str
+    size: i64
+    modified: i64
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct PathRow {
+    path: str
+}
+
+/// The text of a message's `content`, which is a string or a list of blocks.
+priv fn message_text(msg: std.json.Cursor) -> str {
+    let content = (msg.opt_field("content") catch { std.json.Bad { .. } => .None }) ?? return ""
+    if (content.kind() catch { std.json.Bad { .. } => return "" }) is .Str {
+        return (content.as_str() catch { std.json.Bad { .. } => return "" })
+    }
+    let parts: Vec<str> = []
+    let cur = content
+    while true {
+        let next = cur.next_elem() catch { std.json.Bad { .. } => .None }
+        let .Some(block) = next else { break }
+        let kind = json_str(block, "type")
+        if kind == "text" {
+            parts.push(json_str(block, "text"))
+        } else if kind == "image" {
+            parts.push("[image]")
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+/// A message that started with a skill shows as the command that was typed, not the whole skill.
+pub fn typed_text(text: str) -> str {
+    if !text.starts_with("<skill name=\"") {
+        return text.clone()
+    }
+    let name = text.split("\"")[1].clone()
+    let parts = text.split("\n</skill>")
+    let rest = parts[parts.len() - 1].trim()
+    if parts.len() < 2 || rest.is_empty() { "/skill:$name" } else { "/skill:$name $rest" }
+}
+
+/// Reads a session's identity from its file: the name given in Pi, else its first message.
+/// `None` when nobody said anything in it.
+pub fn read_pi_session_info(text: str) -> Option<PiSessionInfo> {
+    let info = PiSessionInfo {}
+    let first = ""
+    let name = ""
+    for line in std.text.split_views(text, "\n") {
+        // Only these short record types and the first user message are parsed; files can be large.
+        if info.id.is_empty() && line.starts_with("{\"type\":\"session\"") {
+            let cur = std.json.Cursor.new(std.bytes.of_str(line))
+            info.id = "pi_${json_str(cur, "id")}"
+            info.cwd = json_str(cur, "cwd")
+            info.created_at = json_str(cur, "timestamp")
+        } else if line.starts_with("{\"type\":\"session_info\"") {
+            name = json_str(std.json.Cursor.new(std.bytes.of_str(line)), "name")
+        } else if first.is_empty() && line.starts_with("{\"type\":\"message\"") {
+            let msg = std.json.Cursor.new(std.bytes.of_str(line)).opt_field("message") catch { std.json.Bad { .. } => .None }
+            if msg is .Some(m) {
+                if json_str(m, "role") == "user" {
+                    first = first_line_title(typed_text(message_text(m)))
+                }
+            }
+        }
+    }
+    if info.id == "" || info.id == "pi_" || first.is_empty() {
+        return .None
+    }
+    info.title = if name.trim().is_empty() { first } else { name.trim().clone() }
+    .Some(info)
+}
+
+/// Brings the index of Pi's session files up to date. Only files that changed are read again.
+pub fn refresh_pi_index(dir: str) needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    let known = sql.query_as<IndexedFile>("SELECT path, size, modified FROM pi_index", []) catch { err => fail map_sql_err(err) }
+    let seen: Vec<str> = []
+    let folders = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
+    for folder in folders {
+        let folder_path = std.path.join(dir, folder.name)
+        let files = std.sys.Fs.list(folder_path) catch { std.sys.IoError { .. } => continue }
+        for file in files {
+            if !file.name.ends_with(".jsonl") {
+                continue
+            }
+            let path = std.path.join(folder_path, file.name)
+            let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+            seen.push(path.clone())
+            let size = stat.len.to_i64()
+            let modified = stat.modified.ns
+            let current = for k in known {
+                if k.path == path && k.size == size && k.modified == modified {
+                    break true
+                }
+            } else { false }
+            if current {
+                continue
+            }
+            let text = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { .. } => continue
+                std.Malformed { .. } => continue
+            }
+            // A file without a conversation is indexed too, so it isn't read again until it changes.
+            let info = read_pi_session_info(text) ?? PiSessionInfo {}
+            let _ = sql.exec(
+                "INSERT OR REPLACE INTO pi_index(path, size, modified, id, cwd, title, created_at, active_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    sql.text(path)
+                    sql.int(size)
+                    sql.int(modified)
+                    sql.text(info.id)
+                    sql.text(info.cwd)
+                    sql.text(info.title)
+                    sql.text(info.created_at)
+                    sql.text(std.time.format_rfc3339(stat.modified))
+                ],
+            ) catch { err => fail map_sql_err(err) }
+        }
+    }
+    for k in known {
+        if !seen.contains(k.path) {
+            let _ = sql.exec("DELETE FROM pi_index WHERE path = ?", [sql.text(k.path)]) catch { err => fail map_sql_err(err) }
+        }
+    }
+}
+
+/// The Pi file a session comes from: one still only in Pi, or one that was continued here.
+/// Empty when the session started in Bloodroam.
+pub fn pi_source(session: Session) -> str needs { sql.Db } fails { RoamError } {
+    let query = if session.source == "pi" {
+        "SELECT path FROM pi_index WHERE id = ? ORDER BY active_at DESC LIMIT 1"
+    } else {
+        "SELECT path FROM pi_imports WHERE session_id = ?"
+    }
+    let row = sql.query_opt<PathRow>(query, [sql.text(session.id)]) catch { err => fail map_sql_err(err) }
+    match row {
+        .Some(r) => r.path
+        .None => ""
+    }
+}
+
+priv struct PiLine {
+    id: str
+    parent: str
+    line: view str
+}
+
+/// The messages of a Pi session file as Bloodroam stores them, along the branch Pi would continue.
+/// Their IDs count from 1.
+pub fn pi_transcript(text: str, session_id: str, author: str) -> Vec<Message> {
+    let lines: Vec<PiLine> = []
+    let at: std.Map<str, u64> = std.Map.new()
+    for line in std.text.split_views(text, "\n") {
+        if !line.starts_with("{") || line.starts_with("{\"type\":\"session\"") {
+            continue
+        }
+        let cur = std.json.Cursor.new(std.bytes.of_str(line))
+        let id = json_str(cur, "id")
+        at.insert(id.clone(), lines.len())
+        lines.push(PiLine { id, parent: json_str(cur, "parentId"), line })
+    }
+    // From the newest entry back to the first; then forwards.
+    let branch: Vec<u64> = []
+    let next: Option<u64> = if lines.is_empty() { .None } else { .Some(lines.len() - 1) }
+    while next is .Some(i) {
+        branch.push(i)
+        // A parent always comes earlier in the file; anything else is the first entry.
+        let parent = at.get(lines[i].parent) catch { std.NotFound { .. } => i }
+        next = if parent < i { .Some(parent) } else { .None }
+    }
+
+    let out: Vec<Message> = []
+    let left = branch.len()
+    while left > 0 {
+        left -= 1
+        let cur = std.json.Cursor.new(std.bytes.of_str(lines[branch[left]].line))
+        let kind = json_str(cur, "type")
+        let row = Message {
+            id: out.len().to_i64() + 1
+            session_id: session_id.clone()
+            author: "Pi"
+            author_kind: "output"
+            body: ""
+            created_at: json_str(cur, "timestamp")
+        }
+        if kind == "compaction" {
+            row.body = "Pi summarised the messages above to free up context."
+        } else if kind == "message" {
+            let found = cur.opt_field("message") catch { std.json.Bad { .. } => .None }
+            let .Some(msg) = found else { continue }
+            let role = json_str(msg, "role")
+            if role == "user" {
+                row.author = author.clone()
+                row.author_kind = "human"
+                row.body = typed_text(message_text(msg))
+            } else if role == "assistant" || role == "toolResult" {
+                let raw = msg.raw() catch { std.json.Bad { .. } => continue }
+                let raw_text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => continue }
+                row.author_kind = "pi"
+                row.body = "{\"type\":\"message_end\",\"message\":$raw_text}"
+            } else if role == "bashExecution" {
+                row.body = "$$ ${json_str(msg, "command")}\n${json_str(msg, "output")}"
+            }
+        }
+        if !row.body.is_empty() {
+            out.push(move row)
+        }
+    }
+    out
+}
+
+/// A session's messages after `after_id`, from Pi's file while the session still lives only there.
+pub fn session_messages(actor: Participant, session: Session, after_id: i64) -> Vec<Message> needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    if session.source != "pi" {
+        return list_messages(session.id, after_id)?
+    }
+    let out: Vec<Message> = []
+    for m in read_pi_transcript(actor, session)? {
+        if m.id > after_id {
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+priv fn read_pi_transcript(actor: Participant, session: Session) -> Vec<Message> needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    let path = pi_source(session)?
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail .NotFound { message: "Pi's file for this session is gone" }
+        std.Malformed { .. } => fail .Storage { message: "Pi's file for this session is damaged" }
+    }
+    pi_transcript(text, session.id, actor.name)
+}
+
+/// Copies a Pi session into Bloodroam so it can be continued here. The engine copies the model's
+/// side of it into Pi Durable from the same file. Does nothing for a session that is already here.
+pub fn adopt_pi_session(actor: Participant, session: Session) needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    if session.source != "pi" {
+        return
+    }
+    if !(Role.parse(actor.role) ?? .Viewer).can_admin() {
+        fail .Forbidden { message: "only owners can continue Pi sessions" }
+    }
+    let _ = session_root(session)?
+    let path = pi_source(session)?
+    let messages = read_pi_transcript(actor, session)?
+    sql.tx { t =>
+        provide { sql.InTx(t.id()) } {
+            insert_adopted(session, path, messages)?
+        }
+    } catch { err => fail map_sql_err(err) }
+}
+
+priv fn insert_adopted(session: Session, path: str, messages: Vec<Message>) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO sessions(id, workspace_id, title, created_by, created_at) VALUES(?, ?, ?, ?, ?)",
+        [sql.text(session.id), sql.text(session.workspace_id), sql.text(session.title), sql.text(session.created_by), sql.text(session.created_at)],
+    )?
+    let _ = sql.exec("INSERT OR REPLACE INTO session_dirs(session_id, cwd) VALUES(?, ?)", [sql.text(session.id), sql.text(session.cwd)])?
+    let _ = sql.exec("INSERT OR REPLACE INTO pi_imports(session_id, path) VALUES(?, ?)", [sql.text(session.id), sql.text(path)])?
+    for m in messages {
+        let _ = sql.exec(
+            "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, ?, ?, ?, ?)",
+            [sql.text(session.id), sql.text(m.author), sql.text(m.author_kind), sql.text(m.body), sql.text(m.created_at)],
+        )?
+    }
+}
