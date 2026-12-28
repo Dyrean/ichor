@@ -93,6 +93,9 @@ pub fn set_mode(actor: Participant, session_id: str, mode: str) needs { sql.Db, 
     if !participant_role(actor).can_write() {
         fail .Forbidden { message: "viewers cannot change sessions" }
     }
+    if !participant_role(actor).can_decide() {
+        fail .Forbidden { message: "guests can't change what Pi may do" }
+    }
     if mode != "ask" && mode != "edit" && mode != "full" {
         fail .BadRequest { message: "unknown permission mode: $mode" }
     }
@@ -118,8 +121,9 @@ pub fn set_mode(actor: Participant, session_id: str, mode: str) needs { sql.Db, 
 /// Creates a helper and gives it its task. Doing it again with the same ID changes nothing, because a
 /// Captain's tool call is repeated when a crash cuts it off.
 pub fn start_helper(actor: Participant, captain_id: str, body: StartHelperBody) needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } fails { RoamError } {
-    if !participant_role(actor).can_write() {
-        fail .Forbidden { message: "viewers cannot start helpers" }
+    // Only a lead's own agent does this, with the workspace's key.
+    if !participant_role(actor).can_decide() {
+        fail .Forbidden { message: "you cannot start helpers" }
     }
     let captain = get_session(actor, captain_id)?
     if captain.is_captain != 1 {
@@ -146,7 +150,7 @@ pub fn start_helper(actor: Participant, captain_id: str, body: StartHelperBody) 
         } catch { err => fail map_sql_err(err) }
     }
     if list_messages(body.id)?.is_empty() {
-        let _ = send_as_captain(actor, body.id, body.task, ModelChoice { model: body.model.clone(), thinking: body.thinking.clone() })?
+        let _ = send_as_captain(actor, body.id, body.task, ModelChoice { model: body.model.clone(), thinking: body.thinking.clone() }, body.guest)?
     }
 }
 
@@ -163,27 +167,27 @@ priv fn insert_helper(captain: Session, body: StartHelperBody, name: str, now: s
     let _ = sql.exec("INSERT OR REPLACE INTO session_modes(session_id, mode) VALUES(?, ?)", [sql.text(body.id), sql.text(captain.mode)])?
 }
 
-priv fn send_as_captain(actor: Participant, session_id: str, text: str, choice: ModelChoice) needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } fails { RoamError } {
+priv fn send_as_captain(actor: Participant, session_id: str, text: str, choice: ModelChoice, guest: bool) needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } fails { RoamError } {
     let captain = Participant { name: "Captain", ..actor.clone() }
     // Added directly rather than through `post_message`: a task that starts with "/note" is still a task.
     let _ = sql.exec(
         "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, 'Captain', 'human', ?, ?)",
         [sql.text(session_id), sql.text(text), sql.text(now_iso())],
     ) catch { err => fail map_sql_err(err) }
-    if start_durable_turn(captain, session_id, text, choice)? is .Some(run) {
+    if start_lead_turn(captain, session_id, text, choice, guest)? is .Some(run) {
         link_run(run)?
     }
 }
 
 /// Sends a helper more instructions from its Captain.
-pub fn message_helper(actor: Participant, helper_id: str, text: str) needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } fails { RoamError } {
-    if !participant_role(actor).can_write() {
-        fail .Forbidden { message: "viewers cannot message helpers" }
+pub fn message_helper(actor: Participant, helper_id: str, text: str, guest: bool = false) needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } fails { RoamError } {
+    if !participant_role(actor).can_decide() {
+        fail .Forbidden { message: "you cannot message helpers for their lead" }
     }
     if get_session(actor, helper_id)?.captain_id.is_empty() || text.trim().is_empty() {
         fail .BadRequest { message: "a message needs a helper and some text" }
     }
-    send_as_captain(actor, helper_id, text, ModelChoice {})?
+    send_as_captain(actor, helper_id, text, ModelChoice {}, guest)?
 }
 
 /// The text of the last thing a session's agent said.

@@ -146,6 +146,10 @@ function session(id) {
   return store.get(id);
 }
 const canWrite = () => me && me.role !== "viewer";
+/** Guests use Pi with their own models, and don't decide for others. */
+const isGuest = () => me?.role === "guest";
+/** Whether this person may use a model: the server's own unless they are a guest, and what they lend themselves. */
+const mayUse = (m) => Boolean(m) && (m.lentBy === undefined ? !isGuest() : m.lentBy === me.id);
 const meta = (id) => sessions.find((s) => s.id === id);
 /** How a session is doing, as its face shows it. */
 function mood(id) {
@@ -248,14 +252,39 @@ async function pi(id, type, args = {}, ms = 20000) {
   return reply;
 }
 
+/** The models of a session again, after someone's computer came or went. */
+async function loadModels(id) {
+  const { models } = await pi(id, "get_available_models");
+  const p = session(id).pi;
+  Object.assign(p, { models: models.filter(mayUse) });
+  keepModels(p);
+  p.levels = levelsOf(p);
+  drawBar();
+  picker.refresh();
+}
+const mineKey = (id) => `bloodroam_mine_${id}`;
+/** Makes sure the model shown is one this person may use: what they chose here, else one that is theirs to spend. */
+function keepModels(p, id = view.id) {
+  let mine;
+  try { mine = JSON.parse(localStorage.getItem(mineKey(id))); } catch {}
+  const find = (m) => p.models.find((x) => modelKey(x) === modelKey(m));
+  const now = find(p.model);
+  p.foreign = Boolean(p.model) && !now; // someone else's answered last
+  if (now) return;
+  const own = find(mine?.model) ?? (() => { try { return find(JSON.parse(localStorage.getItem("bloodroam_models")).model); } catch { return undefined; } })() ?? p.models[0];
+  p.model = own;
+  p.level = own && (own.levels.includes(mine?.level) ? mine.level : own.levels.includes("medium") ? "medium" : own.levels.at(-1));
+}
 async function loadPi(id) {
   if (readOnly(id)) return;
   const s = session(id);
   const [state, models, commands, stats] = await Promise.all([
     pi(id, "get_state"), pi(id, "get_available_models"), pi(id, "get_commands"), pi(id, "get_session_stats"),
   ]);
-  localStorage.setItem("bloodroam_models", JSON.stringify({ models: models.models, model: state.model && { provider: state.model.provider, id: state.model.id, name: state.model.name }, level: state.thinkingLevel }));
-  s.pi = { model: state.model, level: state.thinkingLevel, ...s.choice, models: models.models, commands: commands.commands, context: stats.contextUsage, cost: stats.cost };
+  const usable = models.models.filter(mayUse);
+  s.pi = { model: state.model, level: state.thinkingLevel, ...s.choice, models: usable, commands: commands.commands, context: stats.contextUsage, cost: stats.cost, lenders: stats.lenders };
+  keepModels(s.pi, id);
+  if (s.pi.model) localStorage.setItem("bloodroam_models", JSON.stringify({ models: usable, model: { provider: s.pi.model.provider, id: s.pi.model.id, name: s.pi.model.name }, level: s.pi.level }));
   s.pi.levels = levelsOf(s.pi);
   drawBar();
   for (const q of state.questions) askUser(id, q).catch((err) => toast(err.message));
@@ -293,6 +322,7 @@ const heard = {
   sync: guard(async (e) => {
     const { kind } = JSON.parse(e.data);
     if (kind === "device.joined") { if (me.role === "owner") toast("A new device signed in. See Settings."); }
+    else if (kind === "models.changed") { me = await api("/api/me"); await loadOffer(); if (view.kind === "chat" && session(view.id).pi) await loadModels(view.id); drawBar(); picker.refresh(); }
     else if (kind.startsWith("object.")) $("frame").contentWindow?.postMessage({ bloodroam: "change" }, "*");
     else if (kind.startsWith("plugin.")) { await loadApps(); drawHeader(); if (panelPlugin() && !plugins.some((p) => p.enabled && p.id === panelPlugin())) showPanel(null); }
     else {
@@ -381,6 +411,9 @@ async function onPi(id, ev) {
     case "command_output":
       if (view.kind === "chat" && view.id === id) await sync(id);
       return;
+    case "models_changed":
+      if (view.kind === "chat" && view.id === id && s.pi) loadModels(id).catch(() => {});
+      return;
     case "held_back":
       for (const title of ev.titles) if (!heldBack.has(title)) { heldBack.add(title); toast(`${title} changed since you approved it, so its code doesn't run. Update it in Settings.`); }
       return;
@@ -403,7 +436,7 @@ async function onPi(id, ev) {
     case "agent_changed":
       // Also covers a choice made in another browser, or sent along with a new session's first message.
       s.choice = { model: ev.model, level: ev.thinkingLevel };
-      if (s.pi) { Object.assign(s.pi, s.choice); s.pi.levels = levelsOf(s.pi); drawBar(); }
+      if (s.pi) { Object.assign(s.pi, s.choice); keepModels(s.pi, id); s.pi.levels = levelsOf(s.pi); drawBar(); }
       return;
     case "agent_start":
       s.canRedo = false;
@@ -608,6 +641,14 @@ function fold(list, live) {
 }
 
 /** A tool call that waits for a person: what exactly, why it asks, and the answers. */
+/** Which model answered the message at `n`, for conversations of several people. */
+function answeredBy(items, n) {
+  for (const { row, msg } of items.slice(n + 1)) {
+    if (row.author_kind === "human") return "";
+    if (msg?.role === "assistant" && msg.model) return `<em> · ${esc(msg.model.split("/").pop())}${msg.provider?.startsWith("lent-") ? ", their own" : ""}</em>`;
+  }
+  return "";
+}
 function permissionPart(id, p, who) {
   const a = p.args;
   const what = { bash: "run this command", edit: `change ${a.path}`, write: `write ${a.path}` }[p.tool] ?? `use ${p.tool.replace(/^mcp__/, "").replace(/_+/g, " ")}`;
@@ -617,7 +658,7 @@ function permissionPart(id, p, who) {
     : p.tool === "edit" ? `<pre class="diff">${edits.map((e) => diffLines([...e.oldText.split("\n").map((l) => `-${l}`), ...e.newText.split("\n").map((l) => `+${l}`)], a.path)).join("")}</pre>`
     : `<pre>${codeHtml(JSON.stringify(a, null, 2), { lang: "json" })}</pre>`;
   const always = p.rules?.map((r) => r.replace(/^tool mcp__/, "").replace(/^tool /, "").replace(/__/g, " ")).join(" and ");
-  const acts = canWrite() ? `<div class="acts" data-permission="${p.id}" data-session="${id}"><button class="primary" data-answer="yes">Allow</button>${always ? `<button data-answer="always">Always allow ${esc(always)} here</button>` : ""}<button data-answer="no">Don't allow</button><input placeholder="Or say what to do instead" aria-label="What to do instead"></div>` : "";
+  const acts = isGuest() ? "<p>Someone who hosts this has to decide.</p>" : canWrite() ? `<div class="acts" data-permission="${p.id}" data-session="${id}"><button class="primary" data-answer="yes">Allow</button>${always ? `<button data-answer="always">Always allow ${esc(always)} here</button>` : ""}<button data-answer="no">Don't allow</button><input placeholder="Or say what to do instead" aria-label="What to do instead"></div>` : "";
   return { key: `permission.${id}.${p.id}`, cls: "permission", html: `<h3>${face(id, "asking")}<span>${esc(who ?? "Pi")} wants to ${esc(what)}</span></h3>${shown}<p>It asks because this ${esc(p.why)}.</p>${acts}` };
 }
 async function answerPermission(box, answer) {
@@ -696,7 +737,7 @@ function parts(id) {
       out.push(started ? { key: `helper.${c.id}`, cls: "helper-card", html: helperCard(started, c.arguments.name) } : { key: `tool.${c.id}`, step: true, ...toolParts(c, s, live) });
     }
   });
-  for (const { row, msg } of s.items) {
+  for (const [n, { row, msg }] of s.items.entries()) {
     const key = `m${row.id}`;
     if (msg?.role === "user") {
       // Sent to Pi by a command or extension, not typed by anyone.
@@ -711,7 +752,7 @@ function parts(id) {
     } else if (row.author_kind === "output") {
       out.push({ key, cls: "output", html: commandOutput(row.body) });
     } else if (row.author_kind === "human") {
-      out.push({ key, cls: "you", html: `${people.size > 1 || row.author === "Captain" ? `<div class="who">${esc(row.author === "Captain" ? "From the lead" : row.author)}</div>` : ""}${esc(row.body)}${row.images ? `<div class="pics">${row.images.split(",").map((n) => `<img data-image="${esc(n)}" alt="Attached image">`).join("")}</div>` : ""}${row.run_id && !live && canWrite() ? `<button class="undo" data-undo="${row.id}">Undo</button>` : ""}` });
+      out.push({ key, cls: "you", html: `${people.size > 1 || row.author === "Captain" ? `<div class="who">${esc(row.author === "Captain" ? "From the lead" : row.author)}${answeredBy(s.items, n)}</div>` : ""}${esc(row.body)}${row.images ? `<div class="pics">${row.images.split(",").map((n) => `<img data-image="${esc(n)}" alt="Attached image">`).join("")}</div>` : ""}${row.run_id && !live && canWrite() ? `<button class="undo" data-undo="${row.id}">Undo</button>` : ""}` });
     } else if (row.author_kind === "report") {
       out.push(reportPart(key, row));
     } else if (row.author_kind === "error") out.push({ key, cls: "note err", html: esc(row.body) });
@@ -832,7 +873,7 @@ function drawWorking() {
 setInterval(() => { if (busy.size) drawWorking(); }, 30000);
 function drawSide() {
   drawWorking();
-  $("me").textContent = `${me.name}${me.role === "viewer" ? " · view only" : ""}`;
+  $("me").textContent = `${me.name}${{ viewer: " · view only", guest: " · guest" }[me.role] ?? ""}`;
   $("share").hidden = me.role !== "owner";
   document.querySelector(".new").hidden = !canWrite();
   $("apps").replaceChildren(...(apps.length ? [el("div", { className: "group", textContent: "Apps" })] : []),
@@ -870,7 +911,7 @@ function drawHome() {
   const nameOf = (f) => (f === OTHER ? "Other folder" : names.indexOf(folderName(f)) === names.lastIndexOf(folderName(f)) ? folderName(f) : f);
   chip("folder-pick", { sign: picker.SIGNS.folder, text: nameOf(newFolder), title: newFolder === OTHER ? "" : newFolder }, () => [
     picker.heading("Where Pi works"),
-    ...[...folders, ...(folders.length ? [] : [""]), OTHER].map((f) => picker.choice({ value: f, title: f === OTHER ? "Other folder…" : nameOf(f), text: f === OTHER ? "" : f, on: f === newFolder, pick: () => {
+    ...[...folders, ...(folders.length ? [] : [""]), ...(isGuest() ? [] : [OTHER])].map((f) => picker.choice({ value: f, title: f === OTHER ? "Other folder…" : nameOf(f), text: f === OTHER ? "" : f, on: f === newFolder, pick: () => {
       newFolder = f;
       picker.close();
       $("where").hidden = f !== OTHER;
@@ -929,7 +970,7 @@ function drawBar() {
   const m = s && meta(view.id);
   const settled = !canWrite() || Boolean(s && (!m || readOnly(view.id) || inPi(view.id)));
   const mode = s ? m?.mode ?? "edit" : newMode;
-  $("mode").hidden = settled;
+  $("mode").hidden = settled || isGuest();
   chip("mode", { sign: picker.SIGNS[mode], text: MODE[mode][0], title: MODE[mode][1], loud: mode === "full" }, () => [
     picker.heading("What Pi may do"),
     ...Object.entries(MODE).map(([value, [title, text]]) => picker.choice({ value, sign: picker.SIGNS[value], title, text, on: value === mode, pick: () => setMode(value) })),
@@ -948,7 +989,7 @@ function drawBar() {
   $("attach").hidden = !canWrite() || Boolean(s && readOnly(view.id));
   $("input").placeholder = !canWrite() ? "You can watch this session" : s && readOnly(view.id) ? "This session can only be read" : working ? "Steer Pi while it works" : s ? "Ask Pi anything. @ for files, / for commands" : "Ask Pi anything";
   $("input").disabled = s ? readOnly(view.id) : !canWrite();
-  const p = s ? s.pi : canWrite() ? fresh() : null;
+  const p = s ? s.pi : canWrite() ? fresh() ?? (isGuest() ? { models: [], levels: [] } : null) : null;
   $("folder-pick").hidden = Boolean(s) || !canWrite();
   $("model").hidden = $("usage").hidden = !p;
   if (!p) return;
@@ -962,26 +1003,45 @@ function drawBar() {
   $("usage").ariaLabel = $("usage").title = `${Math.round(pct)}% of Pi's memory used${spent && `, ${spent} so far`}`;
   $("usage").onclick = () => picker.open($("usage"), () => [
     picker.heading("Pi's memory"),
-    el("p", { textContent: `${Math.round(pct)}% used by this conversation.${spent && ` It cost ${spent} so far.`} When it fills up, Pi sums up the older messages by itself.` }),
-    el("button", { type: "button", className: "pick plain", textContent: "Sum up older messages now", onclick: () => { picker.close(); makeRoom(); } }),
+    el("p", { textContent: `${Math.round(pct)}% used by this conversation.${spent && ` It cost ${spent} so far${Object.keys(p.lenders ?? {}).length ? `, of which ${Object.entries(p.lenders).map(([who, c]) => `${who}'s account paid $${c.toFixed(2)}`).join(" and ")}` : ""}.`} When it fills up, Pi sums up the older messages by itself.` }),
+    !isGuest() && el("button", { type: "button", className: "pick plain", textContent: "Sum up older messages now", onclick: () => { picker.close(); makeRoom(); } }),
   ]);
 }
+/** Explains how a person's own computer answers for them here. */
+const howToLend = guard(async () => {
+  const link = `${location.origin}/#token=${me.role === "owner" ? "…" : token}`;
+  await dialog((form) => form.append(el("h3", { textContent: "Use your own models here" }),
+    el("p", { textContent: "Your computer answers with your own Pi login. The login never leaves it; what is said in the session does go through it. It works while your computer is on and connected." }),
+    ...(native ? [el("p", { textContent: "In this app: press “Change server”, turn on “My models” next to this server, and open it again." }), row(cancel(), el("button", { type: "button", className: "primary", textContent: "Change server", onclick: guard(() => native.home()) }))]
+      : [el("p", { textContent: "In Bloodroam's app, turn on “My models” next to this server. Or run this in Bloodroam's folder on your computer, and paste your link to this server when it asks:" }), el("pre", { className: "copy", textContent: "node engine/lend.mjs" }),
+        ...(me.role === "owner" ? [el("p", { textContent: "As an owner, use an invite link you made for yourself." })] : [el("input", { readOnly: true, value: link, ariaLabel: "Your link", onfocus: (e) => e.target.select() })]),
+        row(el("button", { value: "ok", className: "primary", textContent: "Done" }))])));
+});
 const modelKey = (m) => (m ? `${m.provider}/${m.id}` : "");
 let modelQuery = "";
 function drawModel(p) {
   const models = p.model && !p.models.some((m) => modelKey(m) === modelKey(p.model)) ? [p.model, ...p.models] : p.models;
   const levels = p.levels.length > 1 ? p.levels : [];
+  if (!models.length) {
+    chip("model", { sign: picker.drop(0), text: "Connect your models", loud: true }, () => []);
+    $("model").onclick = howToLend;
+    return;
+  }
   chip("model", { sign: picker.drop(levels.length ? picker.levelShare(levels, p.level) : 1), text: p.model?.name ?? p.model?.id ?? "Choose a model", more: levels.length ? picker.levelName(p.level) : "", title: "Model, and how hard it thinks" }, () => {
     const now = view.kind === "chat" ? session(view.id).pi : fresh();
     const words = modelQuery.toLowerCase().split(/\s+/);
     const shown = models.filter((m) => words.every((w) => `${m.name ?? ""} ${m.id} ${m.provider}`.toLowerCase().includes(w)));
-    const providers = [...new Set(shown.map((m) => m.provider))];
-    const list = el("div", { className: "models" }, ...providers.flatMap((name) => [
-      ...(providers.length > 1 ? [picker.heading(name)] : []),
-      ...shown.filter((m) => m.provider === name).map((m) => picker.choice({ value: modelKey(m), title: m.name ?? m.id, on: modelKey(m) === modelKey(now?.model), pick: () => setModel(m) })),
-    ]), ...(shown.length ? [] : [el("p", { textContent: "No model by that name." })]));
+    const groupOf = (m) => (m.lentBy !== undefined ? "Yours, from your computer" : m.provider);
+    const groups = [...new Set(shown.map(groupOf))].sort((a, b) => b.startsWith("Yours,") - a.startsWith("Yours,"));
+    const list = el("div", { className: "models" }, ...groups.flatMap((name) => [
+      ...(groups.length > 1 || name.startsWith("Yours,") ? [picker.heading(name)] : []),
+      ...shown.filter((m) => groupOf(m) === name).map((m) => picker.choice({ value: modelKey(m), title: m.name ?? m.id, on: modelKey(m) === modelKey(now?.model), pick: () => setModel(m) })),
+    ]), ...(shown.length || !models.length ? [] : [el("p", { textContent: "No model by that name." })]));
     const find = models.length > 8 && el("input", { type: "search", placeholder: "Find a model", value: modelQuery, ariaLabel: "Find a model", oninput: (e) => { modelQuery = e.target.value; picker.refresh(); const f = $("pop").querySelector("input"); f.focus(); f.setSelectionRange(modelQuery.length, modelQuery.length); } });
-    return [find, list, ...(now?.levels.length > 1 ? [picker.heading("Effort"), picker.effort(now.levels, now.level, setLevel)] : [])];
+    const away = models.some((m) => m.lentBy !== undefined) && !me.lending;
+    return [find, list, ...(now?.levels.length > 1 ? [picker.heading("Effort"), picker.effort(now.levels, now.level, setLevel)] : []),
+      ...(away ? [el("p", { className: "warn", textContent: "Your computer isn't connected, so your own models can't answer now." })] : []),
+      ...(!me.lending ? [el("button", { type: "button", className: "pick plain", textContent: isGuest() ? "Connect your own models" : "Use models from another computer of yours", onclick: () => { picker.close(); howToLend(); } })] : [])];
   });
 }
 let newTeam = false;
@@ -1001,7 +1061,18 @@ const setTeam = guard(async (on) => {
 });
 /** What a new session will use: the models last seen, starting from the ones last used. */
 let newChoice = null;
+let offered = []; // what a guest's own computer lends
+async function loadOffer() {
+  if (!isGuest()) return;
+  offered = (await api("/api/lend/models")).map((m) => ({ provider: `lent-${me.id}`, id: m.id, name: m.name, levels: m.levels ?? [], lentBy: me.id }));
+  if (newChoice && !offered.some((m) => modelKey(m) === modelKey(newChoice.model))) newChoice = null;
+}
 function fresh() {
+  if (isGuest()) {
+    if (!offered.length) return null;
+    newChoice = { model: offered[0], level: "medium", ...newChoice, models: offered };
+    newChoice.model = offered.find((m) => modelKey(m) === modelKey(newChoice.model)) ?? offered[0];
+  }
   if (!newChoice) { try { newChoice = JSON.parse(localStorage.getItem("bloodroam_models")); } catch {} }
   if (!newChoice?.models?.length || !newChoice.model) return null;
   const levels = levelsOf(newChoice);
@@ -1013,8 +1084,14 @@ const usualLevels = () => { try { return JSON.parse(localStorage.getItem("bloodr
 const setModel = guard(async (m) => {
   const usual = usualLevels()[modelKey(m)];
   if (view.kind === "home") newChoice = { ...newChoice, model: m, level: m.levels?.includes(usual) ? usual : newChoice.level };
-  else {
+  else if (isGuest() || m.lentBy !== undefined) {
+    const p = session(view.id).pi;
+    Object.assign(p, { model: m, level: m.levels.includes(usual) ? usual : m.levels.includes(p.level) ? p.level : m.levels.includes("medium") ? "medium" : m.levels.at(-1) });
+    p.levels = levelsOf(p);
+    localStorage.setItem(mineKey(view.id), JSON.stringify({ model: { provider: m.provider, id: m.id }, level: p.level }));
+  } else {
     const id = view.id;
+    localStorage.removeItem(mineKey(id));
     await pi(id, "set_model", { provider: m.provider, modelId: m.id });
     if (m.levels?.includes(usual)) await pi(id, "set_thinking_level", { level: usual });
   }
@@ -1023,7 +1100,8 @@ const setModel = guard(async (m) => {
 });
 const setLevel = guard(async (level) => {
   const p = view.kind === "home" ? newChoice : session(view.id).pi;
-  if (view.kind === "chat") await pi(view.id, "set_thinking_level", { level });
+  if (view.kind === "chat" && !isGuest() && p.model.lentBy === undefined) await pi(view.id, "set_thinking_level", { level });
+  else if (view.kind === "chat") localStorage.setItem(mineKey(view.id), JSON.stringify({ model: { provider: p.model.provider, id: p.model.id }, level }));
   p.level = level;
   localStorage.setItem("bloodroam_levels", JSON.stringify({ ...usualLevels(), [modelKey(p.model)]: level }));
   drawBar();
@@ -1194,6 +1272,8 @@ $("composer").onsubmit = guard(async (e) => {
       newFolder = null;
       $("where").hidden = true;
     }
+    const chosen = from.kind === "chat" ? session(id).pi : null;
+    if (chosen?.model) { body.model = modelKey(chosen.model); body.thinking = chosen.level ?? ""; }
     if (sent.length) body.images = await Promise.all(sent.map((p) => upload(id, p.blob)));
     await api(`/api/sessions/${id}/messages`, { method: "POST", body });
     pictures = pictures.filter((p) => !sent.includes(p));
@@ -1649,7 +1729,7 @@ async function drawAccess(box) {
     el("p", { textContent: "Your devices" }),
     list(devices.map((d) => el("li", {}, el("span", { textContent: d.name, title: d.name }), el("small", { textContent: d.here ? "this one" : d.online ? "connected" : `used ${since(d.seen_at)}` }), remove(`/api/devices/${d.id}`, d.here ? "Sign out here?" : "Sure?")))),
     el("button", { type: "button", textContent: "Add a device", onclick: () => { $("dialog").close(""); addDevice(); } }),
-    ...(people.length ? [el("p", { textContent: "People with a link" }), list(people.map((p) => el("li", {}, el("span", { textContent: p.name }), el("small", { textContent: { owner: "full access", editor: "can use Pi", viewer: "can watch" }[p.role] ?? p.role }), remove(`/api/people/${p.id}`, "Sure?"))))] : []),
+    ...(people.length ? [el("p", { textContent: "People with a link" }), list(people.map((p) => el("li", {}, el("span", { textContent: p.name }), el("small", { textContent: { owner: "full access", editor: "can use Pi", guest: "own models", viewer: "can watch" }[p.role] ?? p.role }), remove(`/api/people/${p.id}`, "Sure?"))))] : []),
   );
 }
 const addDevice = guard(async () => {
@@ -1715,8 +1795,8 @@ async function askUser(id, req) {
 
 $("share").onclick = guard(async () => {
   const answer = await dialog((form) => {
-    const role = el("select", { name: "role" }, el("option", { value: "viewer", textContent: "Can watch" }), el("option", { value: "editor", textContent: "Can use Pi (gives access to this computer)" }));
-    form.append(el("h3", { textContent: "Invite someone" }), el("p", { textContent: "Anyone who can use Pi can run commands on this computer through it. Only invite people you trust with that." }),
+    const role = el("select", { name: "role" }, el("option", { value: "viewer", textContent: "Can watch" }), el("option", { value: "guest", textContent: "Can use Pi with their own models" }), el("option", { value: "editor", textContent: "Can use Pi with your models" }));
+    form.append(el("h3", { textContent: "Invite someone" }), el("p", { textContent: "With their own models, they can't spend yours, and Pi asks you before it does more than look at the project for them. With your models, they can do on this computer whatever you can." }),
       el("input", { name: "name", placeholder: "Their name", required: true }), role, row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Create link" })));
   });
   if (!answer) return;
@@ -2032,6 +2112,9 @@ async function waitAtGate() {
   }
 }
 
+/** In the app, with “My models” turned on for this server: this computer answers for its person here. */
+const lendFromApp = () => native?.lend?.(token).catch((err) => toast(String(err)));
+
 async function start() {
   try {
     try {
@@ -2047,9 +2130,11 @@ async function start() {
     return;
   }
   [sessions, apps, plugins] = await Promise.all([api("/api/sessions"), api("/api/plugins"), api("/api/plugins/all")]);
+  await loadOffer();
   $("offline").dataset.first = "1"; // the stream's first "ready" loads the open session's Pi state
   await route();
   connect();
+  lendFromApp();
   delete $("offline").dataset.first;
 }
 start();

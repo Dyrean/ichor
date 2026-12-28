@@ -88,3 +88,11 @@ test("and still look when they only look", () => {
   all("look", ["sort a | uniq -c", "date +%s", "hostname", "man ls", "tree -L 2", "xxd a", "less a", "git ls-remote origin", "export FOO=bar", "rg --pretty foo", "ss -tln", "echo $'a\\nb'"]);
   all("work", ["sort -o src/a src/a", "curl http://localhost:$PORT/x", "python -m pytest", "cp -r src src2"]);
 });
+
+test("a guest only looks, only here, and what others allowed doesn't count", () => {
+  const why = (name, args) => needsPerson({ mode: "full", name, args, cwd, guest: true, allowed: new Set(["tool x", "npm test"]) })?.why;
+  for (const ok of ["ls", "cat src/a.js | grep -n foo", "git status", "rg foo src 2>/dev/null"]) assert.equal(why("bash", { command: ok }), undefined, ok);
+  for (const no of ["cat ~/.pi/agent/auth.json", "cat /etc/passwd", "cat ../x", "cat out/x", "cat < /etc/passwd", "cat $HOME/.ssh/id_rsa", "env", "npm test", "echo hi > a", "rm a", "cat `echo x`", "grep -r key ~", "printf '\\57etc' | xargs cat", "awk 1 a", "jq env a", "git config --list", "grep -f/etc/passwd x", "sort --files0-from=a", "find . -exec cat a \\;"]) assert.ok(why("bash", { command: no }), no);
+  assert.equal(why("read", { path: "src/a.js" }), undefined);
+  for (const [name, args] of [["read", { path: "/etc/passwd" }], ["read", { path: "out/secret" }], ["edit", { path: "src/a.js" }], ["mcp__x__y", {}], ["bloodroam_plugin_install", {}]]) assert.ok(why(name, args), name);
+});

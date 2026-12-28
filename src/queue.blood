@@ -14,6 +14,12 @@ pub struct QueuedMessage {
     pub images: str
 }
 
+@derive(sql.Row)
+priv struct ChoiceRow {
+    model: str
+    thinking: str
+}
+
 @derive(sql.Row, Eq, Show)
 priv struct QueuedRow {
     id: i64
@@ -24,7 +30,7 @@ priv struct QueuedRow {
     run_status: str
 }
 
-pub fn queue_message(actor: Participant, session_id: str, body: str, images: Vec<str>) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { RoamError } {
+pub fn queue_message(actor: Participant, session_id: str, body: str, images: Vec<str>, choice: ModelChoice = ModelChoice {}) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { RoamError } {
     let _ = get_session(actor, session_id)?
     let _ = image_paths(session_id, images)?
     if body.trim().is_empty() {
@@ -34,6 +40,7 @@ pub fn queue_message(actor: Participant, session_id: str, body: str, images: Vec
         "INSERT INTO queued(session_id, token, author, body, images, created_at) VALUES(?, ?, ?, ?, ?, ?)",
         [sql.text(session_id), sql.text(actor.token), sql.text(actor.name), sql.text(body.trim()), sql.text(std.text.join(images, ",")), sql.text(now_iso())],
     ) catch { err => fail map_sql_err(err) }
+    let _ = sql.exec("INSERT OR REPLACE INTO queued_choice(queued_id, model, thinking) SELECT MAX(id), ?, ? FROM queued", [sql.text(choice.model), sql.text(choice.thinking)]) catch { err => fail map_sql_err(err) }
 }
 
 pub fn list_queue(actor: Participant, session_id: str) -> Vec<QueuedMessage> needs { sql.Db } fails { RoamError } {
@@ -56,6 +63,7 @@ pub fn drop_queued(actor: Participant, id: i64) -> str needs { sql.Db } fails { 
     }
     let row = queued_row(id)?
     let _ = get_session(actor, row.session_id)?
+    let _ = sql.exec("DELETE FROM queued_choice WHERE queued_id = ?", [sql.int(id)]) catch { err => fail map_sql_err(err) }
     let _ = sql.exec("DELETE FROM queued WHERE id = ?", [sql.int(id)]) catch { err => fail map_sql_err(err) }
     row.session_id
 }
@@ -63,9 +71,12 @@ pub fn drop_queued(actor: Participant, id: i64) -> str needs { sql.Db } fails { 
 /// Sends a waiting message now. Returns its session.
 pub fn send_queued(actor: Participant, id: i64) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } fails { RoamError } {
     let row = queued_row(id)?
+    let choice = sql.query_opt<ChoiceRow>("SELECT model, thinking FROM queued_choice WHERE queued_id = ?", [sql.int(id)]) catch { err => fail map_sql_err(err) }
+    // It is the writer's message, whoever sends it on.
+    let writer = authenticate(row.token)?
     let session_id = drop_queued(actor, id)?
     let images: Vec<str> = if row.images.is_empty() { [] } else { row.images.split(",") }
-    let _ = send_message(actor, session_id, row.body, ModelChoice {}, images)?
+    let _ = send_message(writer, session_id, row.body, match choice { .Some(c) => ModelChoice { model: c.model.clone(), thinking: c.thinking.clone() }, .None => ModelChoice {} }, images)?
     session_id
 }
 

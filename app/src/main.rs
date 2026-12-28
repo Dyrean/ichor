@@ -23,10 +23,12 @@ struct Saved {
     folder: String,
     keep_running: bool,
     pid: u32,
+    /// Servers that may use this computer's models for this person's messages.
+    lending: Vec<String>,
 }
 impl Default for Saved {
     fn default() -> Self {
-        Saved { servers: vec![], last: String::new(), folder: String::new(), keep_running: true, pid: 0 }
+        Saved { servers: vec![], last: String::new(), folder: String::new(), keep_running: true, pid: 0, lending: vec![] }
     }
 }
 
@@ -36,6 +38,8 @@ struct App {
     open: Mutex<String>,
     /// Said once on the app's own page, such as why the last server could not be opened.
     trouble: Mutex<String>,
+    /// The program that lends models to the open server.
+    lender: Mutex<Option<std::process::Child>>,
 }
 
 fn file(app: &AppHandle) -> PathBuf {
@@ -57,11 +61,12 @@ fn window(app: &AppHandle) -> Result<WebviewWindow, String> {
 /// Lets one server's page show notifications and come back here. Nothing else, whatever that page does.
 fn allow_server(app: &AppHandle, origin: &str) -> Result<(), String> {
     let name = format!("server-{}", origin.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>());
-    app.add_capability(CapabilityBuilder::new(name).window("main").local(false).remote(format!("{origin}/*")).permission("allow-notify").permission("allow-home")).map_err(|e| e.to_string())
+    app.add_capability(CapabilityBuilder::new(name).window("main").local(false).remote(format!("{origin}/*")).permission("allow-notify").permission("allow-home").permission("allow-lend")).map_err(|e| e.to_string())
 }
 
 fn show(app: &AppHandle, url: Url) -> Result<(), String> {
     let origin = address::origin(&url);
+    stop_lending(app);
     allow_server(app, &origin)?;
     *app.state::<App>().open.lock().unwrap() = origin.clone();
     change(app, |s| {
@@ -108,7 +113,8 @@ fn start_here(app: AppHandle, folder: String) -> Result<(), String> {
         Some(rest) => app.path().home_dir().map_err(|e| e.to_string())?.join(rest),
         None => PathBuf::from(folder.trim()),
     };
-    let pid = here::start(&folder)?;
+    let ours = app.state::<App>().saved.lock().unwrap().pid;
+    let pid = here::start(&folder, ours)?;
     let link = here::link(&folder)?;
     change(&app, |s| {
         s.folder = folder.display().to_string();
@@ -124,9 +130,44 @@ fn keep_running(app: AppHandle, on: bool) -> Result<(), String> {
     change(&app, |s| s.keep_running = on)
 }
 
+/// Lets a server use this computer's models, or no longer. Only the app's own page can say so.
+#[tauri::command]
+fn set_lending(app: AppHandle, address: String, on: bool) -> Result<(), String> {
+    change(&app, |s| {
+        s.lending.retain(|x| *x != address);
+        if on {
+            s.lending.push(address);
+        }
+    })
+}
+
+/// The open server's page hands over its key, and lending starts if this person turned it on for that server.
+#[tauri::command(async)]
+fn lend(app: AppHandle, key: String) -> Result<bool, String> {
+    let state = app.state::<App>();
+    let origin = state.open.lock().unwrap().clone();
+    let saved = state.saved.lock().unwrap().clone();
+    if origin.is_empty() || !saved.lending.contains(&origin) || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Ok(false);
+    }
+    let mut lender = state.lender.lock().unwrap();
+    if lender.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))) {
+        return Ok(true);
+    }
+    *lender = Some(here::lend(&PathBuf::from(saved.folder), &format!("{origin}/#token={key}"))?);
+    Ok(true)
+}
+
+fn stop_lending(app: &AppHandle) {
+    if let Some(mut child) = app.state::<App>().lender.lock().unwrap().take() {
+        let _ = (child.kill(), child.wait());
+    }
+}
+
 /// Goes back to the list of servers.
 #[tauri::command]
 fn home(app: AppHandle) -> Result<(), String> {
+    stop_lending(&app);
     app.state::<App>().open.lock().unwrap().clear();
     change(&app, |s| s.last.clear())?;
     window(&app)?.navigate(own_page()).map_err(|e| e.to_string())
@@ -175,7 +216,7 @@ const IN_PAGE: &str = r#"(() => {
     }
     close() {}
   };
-  window.bloodroamApp = { device: DEVICE, home: () => call("home"), clicked: (tag) => shown.get(tag)?.onclick?.() };
+  window.bloodroamApp = { device: DEVICE, home: () => call("home"), lend: (key) => call("lend", { key }), clicked: (tag) => shown.get(tag)?.onclick?.() };
 })();"#;
 
 fn device() -> String {
@@ -230,7 +271,7 @@ fn main() {
             let saved: Saved = fs::read_to_string(file(&app)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
             let last = saved.last.clone();
             let folder = saved.folder.clone();
-            app.manage(App { saved: Mutex::new(saved), open: Mutex::default(), trouble: Mutex::default() });
+            app.manage(App { saved: Mutex::new(saved), open: Mutex::default(), trouble: Mutex::default(), lender: Mutex::default() });
             build_window(&app)?;
             if !last.is_empty() {
                 // Checked first, because a page that can't load leaves nothing to press.
@@ -244,11 +285,12 @@ fn main() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![state, open_server, forget_server, start_here, keep_running, notify, home])
+        .invoke_handler(tauri::generate_handler![state, open_server, forget_server, start_here, keep_running, notify, home, lend, set_lending])
         .build(tauri::generate_context!())
         .expect("the app could not start")
         .run(|app, event| {
             if let RunEvent::Exit = event {
+                stop_lending(app);
                 let saved = app.state::<App>().saved.lock().unwrap().clone();
                 if !saved.keep_running && saved.pid != 0 {
                     here::stop(saved.pid, &PathBuf::from(saved.folder));

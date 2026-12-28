@@ -380,3 +380,7 @@ select,dialog select{appearance:none;padding-right:26px!important;background-ima
   .chip{padding:0 8px}
   #mode>span,#team>span,#model>em{display:none}
 }
+.pick.plain{color:var(--accent);font-weight:500}
+#pop .warn{color:var(--accent)}
+.copy{background:var(--panel);border-radius:8px;padding:10px 12px;margin:0 0 12px;font:13px var(--mono);user-select:all;overflow-x:auto}
+.who em{font-style:normal;opacity:.8}

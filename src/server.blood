@@ -56,6 +56,11 @@ priv const ROUTE_DOCUMENT: u32 = 58
 priv const ROUTE_DOCUMENT_WRITE: u32 = 59
 priv const ROUTE_DOCUMENT_DELETE: u32 = 60
 priv const ROUTE_FILE_SAVE: u32 = 61
+priv const ROUTE_LEND: u32 = 62
+priv const ROUTE_LEND_MODELS: u32 = 63
+priv const ROUTE_CALL: u32 = 64
+priv const ROUTE_CALL_ANSWER: u32 = 65
+priv const ROUTE_LEND_MINE: u32 = 66
 
 priv fn query_param(req: http.Request, key: str) -> Option<str> {
     let raw = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => return .None }
@@ -127,6 +132,22 @@ priv fn publish_sync(workspace_id: str, kind: str) needs { http.SseHub } {
     let _ = http.SseHub.publish("ws:$workspace_id", http.SseFrame { event: "sync", data: "{\"kind\":\"$kind\"}" })
 }
 
+@derive(std.Json)
+priv struct Me {
+    id: i64
+    name: str
+    role: str
+    workspace_id: str
+    /// Whether this person's computer lends its models right now.
+    lending: bool
+}
+
+/// Commands that decide for others or spend this server's models, which guests may not.
+priv fn is_for_guests(raw: str) -> bool {
+    let kind = parse_pi_event(raw).event_type
+    !["set_model", "set_thinking_level", "compact", "review", "answer_permission"].any { c => c == kind }
+}
+
 /// Tells browsers a document changed; `version` 0 means it is gone.
 @derive(std.Json)
 priv struct DocumentNews {
@@ -154,7 +175,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     if rid == ROUTE_HEALTH {
         return .Reply(http.Response.json(200, HealthResponse {
             status: "ok"
-            version: "0.10.0"
+            version: "0.11.0"
             engine: "blood-0.0.25+pi-durable-1.12.0"
         }))
     }
@@ -190,9 +211,31 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         })
         return .Sse { head: http.ResponseHead {} }
     }
+    if rid == ROUTE_LEND {
+        stream_opened(meta.conn_id, actor.token, device_of(key)?)?
+        lender_came(actor, meta.conn_id)?
+        let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame { event: "ready", data: "{}" })
+        publish_sync(actor.workspace_id, "models.changed")
+        return .Sse { head: http.ResponseHead {} }
+    }
+    if rid == ROUTE_LEND_MODELS {
+        offer_models(actor, req.body_bytes())?
+        publish_sync(actor.workspace_id, "models.changed")
+        return .Reply(http.Response.json(200, "ok"))
+    }
+    if rid == ROUTE_LEND_MINE {
+        return .Reply(http.Response.text(200, own_offer(actor)?).with_content_type("application/json"))
+    }
+    if rid == ROUTE_CALL {
+        return .Reply(http.Response.text(200, read_call(actor, req.param(0) ?? "")?).with_content_type("application/json"))
+    }
+    if rid == ROUTE_CALL_ANSWER {
+        answer_call(actor, req.param(0) ?? "", req.body_bytes())?
+        return .Reply(http.Response.json(200, "ok"))
+    }
     if rid == ROUTE_ME {
         // A device never learns its owner's key, or removing the device would not end its access.
-        return .Reply(http.Response.json(200, Participant { token: "", ..actor }))
+        return .Reply(http.Response.json(200, Me { id: person_id(actor)?, name: actor.name.clone(), role: actor.role.clone(), workspace_id: actor.workspace_id.clone(), lending: lenders_here()?.contains(person_id(actor)?) }))
     }
     if rid == ROUTE_ACCESS {
         return .Reply(http.Response.json(200, list_access(actor, device_of(key)?)?))
@@ -235,7 +278,9 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     if rid == ROUTE_SESSIONS_CREATE {
         let body = decode_json_body<CreateSessionBody>(req)?
         let created = create_session(actor, body.title, body.cwd)?
-        set_mode(actor, created.id, body.mode)?
+        if (Role.parse(actor.role) ?? .Viewer).can_decide() {
+            set_mode(actor, created.id, body.mode)?
+        }
         if body.captain {
             set_captain(actor, created.id, true)?
         }
@@ -253,7 +298,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         require_write(actor)?
         adopt_pi_session(actor, get_session(actor, session_id)?)?
         if body.queue && PiRpc.busy_sessions().contains(session_id) {
-            queue_message(actor, session_id, body.body, body.images)?
+            queue_message(actor, session_id, body.body, body.images, ModelChoice { model: body.model.clone(), thinking: body.thinking.clone() })?
             publish_sync(actor.workspace_id, "queue.changed")
             return .Reply(http.Response.json(202, "queued"))
         }
@@ -342,7 +387,8 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     }
     if rid == ROUTE_HELPER_MESSAGE {
         let helper_id = req.param(0) ?? fail .BadRequest { message: "missing helper id" }
-        message_helper(actor, helper_id, decode_json_body<PostMessageBody>(req)?.body)?
+        let told = decode_json_body<PostMessageBody>(req)?
+        message_helper(actor, helper_id, told.body, told.guest)?
         publish_sync(actor.workspace_id, "message.created")
         return .Reply(http.Response.json(201, "ok"))
     }
@@ -354,6 +400,9 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         }
         if !is_allowed_command(raw) {
             fail .BadRequest { message: "that Pi command is not available here" }
+        }
+        if !(Role.parse(actor.role) ?? .Viewer).can_decide() && !is_for_guests(raw) {
+            fail .Forbidden { message: "guests can't do that here" }
         }
         PiRpc.ensure_started(turn_request(actor, session_id)?)?
         PiRpc.send_command(session_id, raw)?
@@ -480,6 +529,11 @@ pub layer RoamExchange: http.Exchange needs { sql.Db, std.sys.Stdio, std.sys.Fs,
         b.add(.Delete, "/api/queue/{id}", ROUTE_QUEUE_DROP)?
         b.add(.Get, "/api/search", ROUTE_SEARCH)?
         b.add(.Get, "/api/themes", ROUTE_THEMES)?
+        b.add(.Get, "/api/lend", ROUTE_LEND)?
+        b.add(.Post, "/api/lend/models", ROUTE_LEND_MODELS)?
+        b.add(.Get, "/api/lend/models", ROUTE_LEND_MINE)?
+        b.add(.Get, "/api/lend/calls/{id}", ROUTE_CALL)?
+        b.add(.Post, "/api/lend/calls/{id}", ROUTE_CALL_ANSWER)?
         b.add(.Post, "/api/themes/{id}", ROUTE_THEME_SAVE)?
         b.add(.Delete, "/api/themes/{id}", ROUTE_THEME_REMOVE)?
         b.add(.Get, "/api/plugins/all", ROUTE_PLUGINS_ALL)?
@@ -536,7 +590,11 @@ pub layer RoamExchange: http.Exchange needs { sql.Db, std.sys.Stdio, std.sys.Fs,
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
         http.SseHub.unsubscribe_all(meta.conn_id)
-        if meta.route_id == ROUTE_SSE_STREAM {
+        if meta.route_id == ROUTE_LEND {
+            let _ = lender_left(meta.conn_id) catch { err => { std.sys.Stdio.eprintln("could not note that a lender left: ${err.format()}"); false } }
+            publish_sync("ws_home", "models.changed")
+        }
+        if meta.route_id == ROUTE_SSE_STREAM || meta.route_id == ROUTE_LEND {
             stream_closed(meta.conn_id) catch { err => std.sys.Stdio.eprintln("could not note a closed stream: ${err.format()}") }
         }
     }

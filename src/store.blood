@@ -162,6 +162,19 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
         installed_at TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS plugins_off (id TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS queued_choice (queued_id INTEGER PRIMARY KEY, model TEXT NOT NULL, thinking TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS lenders (
+        person_id INTEGER PRIMARY KEY,
+        models TEXT NOT NULL,
+        slot INTEGER NOT NULL,
+        gen INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS model_calls (
+        call_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        person_id INTEGER NOT NULL,
+        body TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS devices (
         id TEXT PRIMARY KEY,
         key_hash TEXT NOT NULL UNIQUE,
@@ -278,7 +291,7 @@ pub fn create_invite(actor: Participant, name: str, role_str: str) -> Participan
         fail .BadRequest { message: "participant name is required" }
     }
     let .Some(role) = Role.parse(role_str.trim()) else {
-        fail .BadRequest { message: "role must be owner, editor, or viewer" }
+        fail .BadRequest { message: "role must be owner, editor, guest or viewer" }
     }
     let token = make_token()?
     let now = now_iso()
@@ -348,6 +361,15 @@ pub fn create_session(actor: Participant, title: str, cwd: str = "") -> Session 
         dir = std.sys.Fs.resolve(dir) catch { std.sys.IoError { .. } => fail .BadRequest { message: "folder not found: $dir" } }
         let _ = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => fail .BadRequest { message: "not a readable folder: $dir" } }
     }
+    if !participant_role(actor).can_decide() {
+        let known = false
+        for s in list_sessions(actor)? {
+            known = known || (s.cwd == dir && !dir.is_empty())
+        }
+        if !known {
+            fail .Forbidden { message: "guests can start sessions only in folders that are used here already" }
+        }
+    }
     let clean = title.trim().clone()
     let id = make_id("sess")
     let now = now_iso()
@@ -386,6 +408,9 @@ pub fn delete_session(actor: Participant, session_id: str) needs { sql.Db, std.s
     }
     if get_session(actor, session_id)?.source == "pi" {
         fail .BadRequest { message: "this session belongs to Pi; delete it there" }
+    }
+    if !participant_role(actor).can_decide() && get_session(actor, session_id)?.created_by != actor.name {
+        fail .Forbidden { message: "guests can delete only their own sessions" }
     }
     PiRpc.forget(session_id)
     disband(actor, session_id)?
@@ -773,7 +798,9 @@ pub fn turn_request(actor: Participant, session_id: str) -> AgentTurnRequest nee
     AgentTurnRequest {
         session_id: session.id.clone()
         workspace_id: actor.workspace_id.clone()
-        actor_token: actor.token.clone()
+        // The engine works for the workspace, whoever wrote first. `sender` says who asked.
+        actor_token: workspace_owner(actor.workspace_id)?.token
+        lent: lent_models()?
         system_context: build_agent_context(actor)?
         cwd: session_root(session)?
         after_entry: last_entry(session_id)?
@@ -810,10 +837,26 @@ pub fn start_durable_turn(actor: Participant, session_id: str, prompt: str, choi
     req.prompt = prompt.clone()
     req.choice = choice.clone()
     req.images = images.clone()
+    req.sender = person_id(actor)?
+    req.guest = !participant_role(actor).can_decide()
     if several_people(actor.workspace_id)? {
         req.prefix = "[${actor.name}]: "
     }
+    start_turn(actor, mut req)?
+}
 
+/// A lead's message to its helper: nobody's own model is due, and what a guest asked for stays a guest's.
+pub fn start_lead_turn(lead: Participant, session_id: str, prompt: str, choice: ModelChoice, guest: bool) -> Option<AgentRun> needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } fails { RoamError } {
+    let req = turn_request(lead, session_id)?
+    req.prompt = prompt.clone()
+    req.choice = choice.clone()
+    req.guest = guest
+    start_turn(lead, mut req)?
+}
+
+priv fn start_turn(actor: Participant, mut req: AgentTurnRequest) -> Option<AgentRun> needs { sql.Db, std.sys.Clock, PiRpc } fails { RoamError } {
+    let session_id = req.session_id.clone()
+    let prompt = req.prompt.clone()
     if PiRpc.busy_sessions().contains(session_id) {
         PiRpc.send_prompt(req)?
         return .None

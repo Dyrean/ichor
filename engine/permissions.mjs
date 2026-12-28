@@ -233,8 +233,37 @@ const LOOKING_TOOLS = words("read ls grep find tool_search list_helpers review_h
 // What a script calls is asked about by itself. Documents belong to the session and touch no files.
 const FREE_TOOLS = words("codemode stop_helper scout report_findings write_document edit_document");
 
-/** Whether a tool call may run in `mode`: undefined, or why it needs a person and which rules would allow it. */
-export function needsPerson({ mode, name, args, cwd, readOnly = false, allowed = new Set() }) {
+/** What a guest's Pi may run without asking: programs that can only show files named right there. */
+const GUEST_LOOKS = words(`ls cat head tail wc rg grep egrep fgrep uniq cut tr diff cmp file stat du pwd echo printf date test [ true false sort nl tac column
+  basename dirname realpath readlink tree cd find git`);
+const GUEST_GIT = words("status diff log show blame describe shortlog rev-parse ls-files grep branch");
+/** For a guest: undefined when a call only looks inside this folder, else why someone else must decide. */
+function beyondFolder(name, args, cwd) {
+  const outside = "looks outside this folder, and a guest asked for this";
+  if (["read", "ls", "grep", "find"].includes(name)) return args.path === undefined || place(args.path, cwd) === "inside" ? undefined : outside;
+  if (name === "bash") {
+    const command = args.command ?? "";
+    if (/(^|[\s"'=<(:,{])(\/(?!dev\/null)|~|\.\.)|\$|`/.test(command)) return outside;
+    for (const { words: [program, ...rest] } of simpleCommands(command)) {
+      if (!GUEST_LOOKS.has(program) || (program === "git" && !GUEST_GIT.has(rest[0]))) return `runs ${program}, and a guest asked for this`;
+      // Names of files can hide in options, and in files that list names.
+      if (rest.some((w) => (w.startsWith("-") ? /\/|from|^-(exec|ok)/.test(w) : place(w, cwd) !== "inside"))) return outside;
+    }
+    return undefined;
+  }
+  return ["tool_search", "list_helpers", "list_documents", "read_document", "codemode", "scout", "report_findings"].includes(name) ? undefined : `uses ${name}, and a guest asked for this`;
+}
+
+/**
+ * Whether a tool call may run in `mode`: undefined, or why it needs a person and which rules would allow it. What a
+ * `guest` asked for only looks, and only inside the folder; what was allowed before doesn't count for them.
+ */
+export function needsPerson({ mode, name, args, cwd, readOnly = false, allowed = new Set(), guest = false }) {
+  if (guest) {
+    const no = needsPerson({ mode: "ask", name, args, cwd, readOnly: false });
+    const why = no?.why ?? beyondFolder(name, args, cwd);
+    return why && { why };
+  }
   if (mode === "full" || LOOKING_TOOLS.has(name) || FREE_TOOLS.has(name) || readOnly) return undefined;
   let verdict;
   if (name === "bash") verdict = judgeCommand(args.command ?? "", cwd);
@@ -261,7 +290,7 @@ const digest = (value) => createHash("sha256").update(JSON.stringify(value)).dig
 export function createPermissions({ cwd, mode, allowed = [], readOnly, emit, remember, signal, looksOnly = () => false, onLook = () => {} }) {
   const waiting = new Map(); // task id -> request
   const rules = new Set(allowed);
-  const state = { mode };
+  const state = { mode, guest: false };
 
   const settle = (id) => { if (waiting.delete(id)) emit({ type: "permission_done", id }); };
   const extension = () => defineExtension({
@@ -270,12 +299,12 @@ export function createPermissions({ cwd, mode, allowed = [], readOnly, emit, rem
       beforeTool: async (call, api, context) => {
         // Scouts and the reviewer have nobody to ask, and nothing they could be allowed.
         if (looksOnly(api.conversationId)) {
-          const no = needsPerson({ mode: "ask", name: call.name, args: call.arguments, cwd, readOnly: readOnly(call.name) });
+          const no = needsPerson({ mode: "ask", name: call.name, args: call.arguments, cwd, readOnly: readOnly(call.name), guest: state.guest });
           if (no) return { block: `You can only look, and this ${no.why}. Find another way or report without it.` };
           onLook(api.conversationId, call);
           return undefined;
         }
-        const need = needsPerson({ mode: state.mode, name: call.name, args: call.arguments, cwd, readOnly: readOnly(call.name), allowed: rules });
+        const need = needsPerson({ mode: state.mode, name: call.name, args: call.arguments, cwd, readOnly: readOnly(call.name), allowed: rules, guest: state.guest });
         if (!need) { settle(api.taskId); return undefined; }
         // An answer counts only for exactly what was shown.
         const key = digest([call.name, call.arguments]);
@@ -300,6 +329,9 @@ export function createPermissions({ cwd, mode, allowed = [], readOnly, emit, rem
     requests: () => [...waiting.values()].map((w) => w.request),
     clear() { for (const id of [...waiting.keys()]) settle(id); },
     setMode(next) { state.mode = next; },
+    /** Whether the current work was asked for by a guest. */
+    guest: () => state.guest,
+    setGuest(on) { state.guest = on; },
     async answer({ id, allow, always, message }) {
       const w = waiting.get(id);
       if (!w) throw new Error("That was already answered.");

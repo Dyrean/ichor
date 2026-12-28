@@ -9,7 +9,7 @@ import { bringIn, copyDiff, createCopy, repoOf, tidy } from "./copies.mjs";
 const MAX_REVIEW = 60_000;
 
 /** `choice()` gives the Captain's model and thinking level, which its helpers start with. */
-export function createCrew({ session, cwd, root, choice, roles }) {
+export function createCrew({ session, cwd, root, choice, roles, guest = () => false }) {
   const list = () => api(`/api/sessions/${session}/helpers`);
   async function find(who) {
     const helpers = await list();
@@ -50,7 +50,8 @@ export function createCrew({ session, cwd, root, choice, roles }) {
         await tidy({ cwd, root, session });
         const dir = looksOnly ? "" : join(root, id);
         const folder = looksOnly ? cwd : await createCopy({ cwd, dir, id });
-        await api(`/api/sessions/${session}/helpers`, { id, name: args.name, task: role ? `${role.prompt}\n\nYour task:\n${args.task}` : args.task, cwd: folder, copy: dir, model: role?.model ?? own.model, thinking: role?.thinking ?? own.thinking });
+        await api(`/api/sessions/${session}/helpers`, { id, name: args.name, task: role ? `${role.prompt}\n\nYour task:\n${args.task}` : args.task, cwd: folder, copy: dir, // Whoever lends the model pays for the helpers too, so a role can't switch to someone else's.
+          model: own.model.startsWith("lent-") ? own.model : role?.model ?? own.model, thinking: role?.thinking ?? own.thinking, guest: guest() });
         return say(`${args.name} is working. Its report will arrive as a message. Start any other helpers now, then end your turn.`, { helper: id, name: args.name });
       },
     }),
@@ -70,7 +71,7 @@ export function createCrew({ session, cwd, root, choice, roles }) {
       parameters: obj({ helper, message: str() }),
       execute: async (args) => {
         const found = await find(args.helper);
-        await api(`/api/helpers/${found.id}/messages`, { body: args.message });
+        await api(`/api/helpers/${found.id}/messages`, { body: args.message, guest: guest() });
         return say(`Sent to ${found.name}. Its report will arrive as a message.`);
       },
     }),

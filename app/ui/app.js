@@ -26,7 +26,12 @@ async function refresh() {
     go.onclick = () => attempt(go, () => (local ? call("start_here", { folder: s.folder }) : call("open_server", { address })));
     const no = Object.assign(document.createElement("button"), { className: "no", textContent: "Remove", ariaLabel: `Remove ${address}` });
     no.onclick = () => attempt(no, async () => { await call("forget_server", { address }); await refresh(); });
-    li.append(go, no);
+    const mine = document.createElement("label");
+    mine.title = "Your messages there run on this computer's Pi login. It never leaves this computer.";
+    const on = Object.assign(document.createElement("input"), { type: "checkbox", checked: s.lending.includes(address) });
+    on.onchange = () => call("set_lending", { address, on: on.checked }).catch((err) => say(String(err)));
+    mine.append(on, "My models");
+    li.append(go, ...(address === s.here ? [] : [mine]), no);
     return li;
   }));
   $("folder").value ||= s.folder;

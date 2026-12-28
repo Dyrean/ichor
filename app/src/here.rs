@@ -9,13 +9,18 @@ pub const ADDRESS: &str = "http://127.0.0.1:7777";
 
 /// Whether a Bloodroam answers at `origin`, and if not, why.
 pub fn check(origin: &str) -> Result<(), String> {
+    version_at(origin).map(|_| ())
+}
+
+/// The version of the Bloodroam that answers at `origin`.
+fn version_at(origin: &str) -> Result<String, String> {
     let agent = ureq::Agent::new_with_config(ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).build());
     let mut answer = agent.get(format!("{origin}/api/health")).call().map_err(|e| match e {
         ureq::Error::StatusCode(_) => "Something else answers at that address, not Bloodroam.".to_string(),
         _ => "Nothing answers at that address. Is the server running, and are you on its network?".to_string(),
     })?;
     let health: serde_json::Value = answer.body_mut().read_json().unwrap_or_default();
-    if health["engine"].as_str().is_some_and(|e| e.contains("pi-durable")) { Ok(()) } else { Err("Something else answers at that address, not Bloodroam.".into()) }
+    if health["engine"].as_str().is_some_and(|e| e.contains("pi-durable")) { Ok(health["version"].as_str().unwrap_or_default().into()) } else { Err("Something else answers at that address, not Bloodroam.".into()) }
 }
 
 /// The program in Bloodroam's folder, whether it was built there or unpacked.
@@ -43,12 +48,21 @@ fn node() -> Option<PathBuf> {
     out.lines().rev().map(PathBuf::from).find(|p| p.is_absolute() && p.is_file())
 }
 
-/// Starts the server unless one runs already. Returns its process id when this started it.
-pub fn start(folder: &Path) -> Result<Option<u32>, String> {
-    if check(ADDRESS).is_ok() {
-        return Ok(None);
-    }
+/// Starts the server unless one runs already. Returns its process id when this started it. `ours` is the one an earlier
+/// start returned: when Bloodroam was updated since, that one is replaced, as its page and program no longer fit.
+pub fn start(folder: &Path, ours: u32) -> Result<Option<u32>, String> {
     let program = program(folder).ok_or("Bloodroam isn't in that folder. Choose the folder you built or unpacked it in.")?;
+    if let Ok(running) = version_at(ADDRESS) {
+        let said = Command::new(&program).arg("version").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        if said.is_empty() || said == format!("bloodroam {running}") || !is_ours(ours, folder) {
+            return Ok(None);
+        }
+        stop(ours, folder);
+        let asked = Instant::now();
+        while check(ADDRESS).is_ok() && asked.elapsed() < Duration::from_secs(8) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
     fs::create_dir_all(folder.join(".bloodroam")).map_err(|e| e.to_string())?;
     let log_path = folder.join(".bloodroam/server.log");
     let log = File::create(&log_path).map_err(|e| e.to_string())?;
@@ -84,13 +98,50 @@ pub fn link(folder: &Path) -> Result<String, String> {
     said.split_whitespace().find(|w| w.contains("#join=")).map(str::to_string).ok_or_else(|| "Bloodroam didn't give a sign-in link.".into())
 }
 
+/// Starts lending this computer's models to the server `link` leads to. It ends with the app.
+pub fn lend(folder: &Path, link: &str) -> Result<std::process::Child, String> {
+    let script = folder.join("engine/lend.mjs");
+    if !script.is_file() {
+        return Err("To use your own models, first say where Bloodroam is on this computer, under “Use this computer”.".into());
+    }
+    let node = node().unwrap_or_else(|| "node".into());
+    let path = std::env::var("PATH").unwrap_or_default();
+    // The link goes in the environment: arguments can be read by every user of this computer.
+    Command::new(&node)
+        .arg(script)
+        .env("BLOODROAM_LINK", link)
+        .env("PATH", format!("{}:{path}", node.parent().unwrap_or(Path::new("/")).display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "Node.js isn't installed on this computer.".to_string())
+}
+
+/// Whether `pid` is still the server this app started, and not something else that got its number.
+fn is_ours(pid: u32, folder: &Path) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // An updated program's old file is gone, which Linux adds to the name.
+        let exe = fs::read_link(format!("/proc/{pid}/exe")).map(|p| p.display().to_string()).unwrap_or_default();
+        let own = program(folder).and_then(|p| p.canonicalize().ok()).map(|p| p.display().to_string());
+        own.is_some_and(|own| exe.trim_end_matches(" (deleted)") == own)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = folder;
+        true
+    }
+}
+
 /// Ends the server this app started, if that process is still the same program.
 pub fn stop(pid: u32, folder: &Path) {
-    #[cfg(target_os = "linux")]
-    if fs::read_link(format!("/proc/{pid}/exe")).ok() != program(folder).and_then(|p| p.canonicalize().ok()) {
+    if !is_ours(pid, folder) {
         return;
     }
-    let _ = folder;
     #[cfg(unix)]
     let _ = Command::new("kill").arg(pid.to_string()).status();
 }

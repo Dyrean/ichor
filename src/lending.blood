@@ -1,0 +1,203 @@
+namespace bloodroam
+
+// Models people lend from their own computers. A lender keeps one event stream open; the engine's calls
+// are put in `model_calls`, the lender is told, fetches the call, and posts the answer in pieces, which
+// go back to the engine that asked. Logins never come here.
+
+priv const MAX_OFFER_BYTES: u64 = 1000000
+
+/// Someone who lent models at some time. `slot` and `gen` are their connection, 0 while they are away.
+@derive(sql.Row)
+priv struct LenderRow {
+    person_id: i64
+    name: str
+    models: str
+}
+
+@derive(sql.Row, Copy)
+priv struct PlaceRow {
+    slot: i64
+    gen: i64
+}
+
+@derive(sql.Row)
+priv struct CallRow {
+    session_id: str
+    body: str
+}
+
+@derive(sql.Row)
+priv struct OpenCallRow {
+    call_id: str
+    session_id: str
+}
+
+@derive(std.Json)
+priv struct LenderNews {
+    id: str
+}
+
+/// A person's number, which stands for them where their key must not go.
+pub fn person_id(actor: Participant) -> i64 needs { sql.Db } fails { RoamError } {
+    let row = sql.query_opt<CountRow>("SELECT rowid AS total FROM participants WHERE token = ?", [sql.text(actor.token)]) catch { err => fail map_sql_err(err) }
+    match row {
+        .Some(r) => r.total
+        .None => 0
+    }
+}
+
+/// What everyone lends, also those who are away, as JSON for the engine.
+pub fn lent_models() -> str needs { sql.Db } fails { RoamError } {
+    let rows = sql.query_as<LenderRow>(
+        "SELECT l.person_id, p.name, l.models FROM lenders l JOIN participants p ON p.rowid = l.person_id WHERE l.models <> '' ORDER BY l.person_id",
+        [],
+    ) catch { err => fail map_sql_err(err) }
+    let parts: Vec<str> = []
+    for r in rows {
+        parts.push("{\"id\":${r.person_id},\"name\":${std.json.encode(r.name)},\"models\":${r.models}}")
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// The numbers of the people whose computer is connected now.
+pub fn lenders_here() -> Vec<i64> needs { sql.Db } fails { RoamError } {
+    let rows = sql.query_as<CountRow>("SELECT person_id AS total FROM lenders WHERE gen <> 0", []) catch { err => fail map_sql_err(err) }
+    let out: Vec<i64> = []
+    for r in rows {
+        out.push(r.total)
+    }
+    out
+}
+
+/// A lender's computer connected. The newest one counts.
+pub fn lender_came(actor: Participant, conn: http.ConnId) needs { sql.Db, http.SseHub } fails { RoamError } {
+    if !participant_role(actor).can_write() {
+        fail .Forbidden { message: "people who can only watch have no use for models" }
+    }
+    let id = person_id(actor)?
+    let _ = sql.exec("INSERT OR IGNORE INTO lenders(person_id, models, slot, gen) VALUES(?, '', 0, 0)", [sql.int(id)]) catch { err => fail map_sql_err(err) }
+    let _ = sql.exec("UPDATE lenders SET slot = ?, gen = ? WHERE person_id = ?", [sql.int(conn.slot.to_i64()), sql.int(conn.gen.to_i64()), sql.int(id)]) catch { err => fail map_sql_err(err) }
+    let _ = http.SseHub.subscribe(conn, "all")
+}
+
+/// What the lender's computer can answer with.
+pub fn offer_models(actor: Participant, bytes: [u8]) needs { sql.Db, PiRpc } fails { RoamError } {
+    let whole = std.json.Cursor.new(bytes)
+    let kind = whole.kind() catch { std.json.Bad { .. } => fail .BadRequest { message: "not a list of models" } }
+    let raw = whole.raw() catch { std.json.Bad { .. } => fail .BadRequest { message: "not a list of models" } }
+    if bytes.len() > MAX_OFFER_BYTES || !(kind is .Array) {
+        fail .BadRequest { message: "not a list of models" }
+    }
+    let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail .BadRequest { message: "not a list of models" } }
+    let models = text.replace("\n", " ")
+    let id = person_id(actor)?
+    let changed = sql.exec("UPDATE lenders SET models = ? WHERE person_id = ? AND models <> ?", [sql.text(models), sql.int(id), sql.text(models)]) catch { err => fail map_sql_err(err) }
+    if changed > 0 {
+        tell_engines()?
+    }
+}
+
+/// What the actor's own computer lent last.
+pub fn own_offer(actor: Participant) -> str needs { sql.Db } fails { RoamError } {
+    let row = sql.query_opt<TextRow>("SELECT models AS value FROM lenders WHERE person_id = ? AND models <> ''", [sql.int(person_id(actor)?)]) catch { _ => fail .Storage { message: "could not read what you lend" } }
+    match row {
+        .Some(r) => r.value
+        .None => "[]"
+    }
+}
+
+priv fn tell_engines() needs { sql.Db, PiRpc } fails { RoamError } {
+    PiRpc.tell_all("{\"type\":\"lent\",\"people\":${lent_models()?}}")
+}
+
+/// Forgets what a person lent, when they are removed.
+pub fn forget_lender(id: i64) needs { sql.Db, PiRpc } fails { RoamError } {
+    let _ = sql.exec("DELETE FROM lenders WHERE person_id = ?", [sql.int(id)]) catch { err => fail map_sql_err(err) }
+    tell_engines()?
+}
+
+priv fn place_of(person: i64) -> Option<http.ConnId> needs { sql.Db } fails { RoamError } {
+    let row = sql.query_opt<PlaceRow>("SELECT slot, gen FROM lenders WHERE person_id = ? AND gen <> 0", [sql.int(person)]) catch { err => fail map_sql_err(err) }
+    match row {
+        .Some(r) => .Some(http.ConnId { slot: r.slot.to_u32(), gen: r.gen.to_u32() })
+        .None => .None
+    }
+}
+
+priv fn away(call_id: str) -> str {
+    "{\"type\":\"model_events\",\"callId\":${std.json.encode(call_id)},\"events\":[{\"type\":\"away\"}]}"
+}
+
+/// Passes a call of an engine on to the lender. Returns what to tell the engine when that person is away.
+pub fn pass_call(session_id: str, line: str) -> Option<str> needs { sql.Db, http.SseHub } fails { RoamError } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(line))
+    let call_id = json_str(cur, "callId")
+    let person = (cur.opt_i64("person") catch { std.json.Bad { .. } => .None }) ?? 0
+    let .Some(conn) = place_of(person)? else {
+        return .Some(away(call_id))
+    }
+    let _ = sql.exec("INSERT OR REPLACE INTO model_calls(call_id, session_id, person_id, body) VALUES(?, ?, ?, ?)", [sql.text(call_id), sql.text(session_id), sql.int(person), sql.text(line)]) catch { err => fail map_sql_err(err) }
+    if !http.SseHub.push_to(conn, http.SseFrame { event: "call", data: std.json.encode(LenderNews { id: call_id.clone() }) }) {
+        let _ = sql.exec("DELETE FROM model_calls WHERE call_id = ?", [sql.text(call_id)]) catch { err => fail map_sql_err(err) }
+        return .Some(away(call_id))
+    }
+    .None
+}
+
+/// The engine no longer wants an answer.
+pub fn cancel_call(line: str) needs { sql.Db, http.SseHub } fails { RoamError } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(line))
+    let call_id = json_str(cur, "callId")
+    let person = (cur.opt_i64("person") catch { std.json.Bad { .. } => .None }) ?? 0
+    let _ = sql.exec("DELETE FROM model_calls WHERE call_id = ?", [sql.text(call_id)]) catch { err => fail map_sql_err(err) }
+    if place_of(person)? is .Some(conn) {
+        let _ = http.SseHub.push_to(conn, http.SseFrame { event: "cancel", data: std.json.encode(LenderNews { id: call_id }) })
+    }
+}
+
+priv fn call_for(actor: Participant, call_id: str) -> CallRow needs { sql.Db } fails { RoamError } {
+    let id = person_id(actor)?
+    let row = sql.query_opt<CallRow>("SELECT session_id, body FROM model_calls WHERE call_id = ? AND person_id = ?", [sql.text(call_id), sql.int(id)]) catch { err => fail map_sql_err(err) }
+    match row {
+        .Some(r) => r
+        .None => fail .NotFound { message: "nobody waits for this answer any more" }
+    }
+}
+
+/// What a lender's model should answer.
+pub fn read_call(actor: Participant, call_id: str) -> str needs { sql.Db } fails { RoamError } {
+    call_for(actor, call_id)?.body
+}
+
+/// A piece of the answer, for the engine that asked.
+pub fn answer_call(actor: Participant, call_id: str, bytes: [u8]) needs { sql.Db, PiRpc } fails { RoamError } {
+    let call = call_for(actor, call_id)?
+    let whole = std.json.Cursor.new(bytes)
+    let events = whole.opt_field("events") catch { std.json.Bad { .. } => fail .BadRequest { message: "not an answer" } }
+    let .Some(field) = events else {
+        fail .BadRequest { message: "not an answer" }
+    }
+    let raw = field.raw() catch { std.json.Bad { .. } => fail .BadRequest { message: "not an answer" } }
+    let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail .BadRequest { message: "not an answer" } }
+    PiRpc.send_command(call.session_id, "{\"type\":\"model_events\",\"callId\":${std.json.encode(call_id)},\"events\":${text.replace("\n", " ")}}")?
+    if json_bool(whole, "last", false) {
+        let _ = sql.exec("DELETE FROM model_calls WHERE call_id = ?", [sql.text(call_id)]) catch { err => fail map_sql_err(err) }
+    }
+}
+
+/// A connection ended. When it was a lender's, whoever waits for an answer from it hears so.
+/// Returns whether it was one.
+pub fn lender_left(conn: http.ConnId) -> bool needs { sql.Db, PiRpc } fails { RoamError } {
+    let at = [sql.int(conn.slot.to_i64()), sql.int(conn.gen.to_i64())]
+    let open = sql.query_as<OpenCallRow>("SELECT c.call_id, c.session_id FROM model_calls c JOIN lenders l ON l.person_id = c.person_id WHERE l.slot = ? AND l.gen = ?", at) catch { err => fail map_sql_err(err) }
+    let _ = sql.exec("DELETE FROM model_calls WHERE person_id IN (SELECT person_id FROM lenders WHERE slot = ? AND gen = ?)", at) catch { err => fail map_sql_err(err) }
+    let gone = sql.exec("UPDATE lenders SET slot = 0, gen = 0 WHERE slot = ? AND gen = ?", at) catch { err => fail map_sql_err(err) }
+    for call in open {
+        PiRpc.send_command(call.session_id, away(call.call_id)) catch {
+            // An engine that ended meanwhile has nothing to hear.
+            RoamError.BadRequest { .. } | RoamError.Storage { .. } => continue
+            err => fail err
+        }
+    }
+    gone > 0
+}

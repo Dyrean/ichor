@@ -21,6 +21,7 @@ import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-searc
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { createCrew } from "./crew.mjs";
 import * as git from "./git.mjs";
+import { chooseModel, createLent, lenderOf } from "./lent.mjs";
 import { liveEvents, settledEvent } from "./live.mjs";
 import { createPermissions, MODES } from "./permissions.mjs";
 import { createPiHost } from "./pi-host.mjs";
@@ -31,7 +32,7 @@ import { createScouts } from "./scouts.mjs";
 import { createUndo } from "./undo.mjs";
 
 const { values: args } = parseArgs({
-  options: { session: { type: "string" }, dir: { type: "string" }, cwd: { type: "string" }, after: { type: "string", default: "0" }, model: { type: "string" }, context: { type: "string", default: "" }, legacy: { type: "string" }, extension: { type: "string" }, plugins: { type: "string", default: "[]" }, import: { type: "string", default: "" }, role: { type: "string", default: "" }, name: { type: "string", default: "" }, mode: { type: "string", default: "edit" } },
+  options: { session: { type: "string" }, dir: { type: "string" }, cwd: { type: "string" }, after: { type: "string", default: "0" }, model: { type: "string" }, context: { type: "string", default: "" }, legacy: { type: "string" }, extension: { type: "string" }, plugins: { type: "string", default: "[]" }, lent: { type: "string", default: "[]" }, import: { type: "string", default: "" }, role: { type: "string", default: "" }, name: { type: "string", default: "" }, mode: { type: "string", default: "edit" } },
 });
 const emit = (record) => process.stdout.write(`${JSON.stringify(record)}\n`);
 
@@ -46,6 +47,11 @@ lock.exec("BEGIN EXCLUSIVE");
 
 const isNew = !existsSync(file);
 const models = await pi.ModelRuntime.create({});
+const hosted = await models.getAvailable();
+const lent = createLent({ models, emit });
+lent.update(JSON.parse(args.lent));
+/** Every model there is: this server's own, and what people lend from their computers. */
+const available = () => [...hosted, ...lent.models()];
 const registry = createRegistry();
 const builtins = [
   CodingTools,
@@ -72,14 +78,13 @@ const savePrefs = (change) => {
   writeFileSync(`${prefsFile}.${process.pid}`, JSON.stringify({ ...readPrefs(), ...change }));
   renameSync(`${prefsFile}.${process.pid}`, prefsFile);
 };
-const available = await models.getAvailable();
-const usable = (ref) => ref && available.find((m) => m.provider === ref.provider && (m.id === ref.modelId || m.id === ref.id));
+const usable = (ref) => ref && available().find((m) => m.provider === ref.provider && (m.id === ref.modelId || m.id === ref.id));
 async function defaultModel() {
   if (args.model) {
-    const found = available.find((m) => `${m.provider}/${m.id}` === args.model || m.id === args.model);
+    const found = hosted.find((m) => `${m.provider}/${m.id}` === args.model || m.id === args.model);
     if (found) return found;
   }
-  const saved = usable(readPrefs().model);
+  const saved = readPrefs().model && hosted.find((m) => m.provider === readPrefs().model.provider && m.id === readPrefs().model.modelId);
   if (saved) return saved;
   const { session } = await pi.createAgentSession({ cwd: args.cwd, modelRuntime: models, sessionManager: pi.SessionManager.inMemory(args.cwd), noTools: "all" });
   return session.model;
@@ -154,6 +159,7 @@ const plugins = loadPlugins(JSON.parse(args.plugins));
 if (plugins.refused.length) emit({ type: "held_back", titles: plugins.refused });
 const roles = loadRoles(args.cwd, undefined, plugins.roleDirs);
 const crew = createCrew({
+  guest: () => permissions.guest(),
   roles,
   session: args.session, cwd: args.cwd, root: join(dirname(args.dir), "worktrees"),
   choice: () => ({ model: agent.model ? `${agent.model.provider}/${agent.model.modelId}` : "", thinking: agent.thinkingLevel }),
@@ -164,7 +170,7 @@ const scouting = createScouts({
   cwd: args.cwd, harness: () => harness, context, roles, crew: [crew.extension, documents], emit,
   lookTools: CodingTools.tools.filter((t) => t.name === "read" || t.name === "bash"),
   own: () => ({ model: agent.model, thinkingLevel: agent.thinkingLevel }),
-  modelFor: (name) => { const m = available.find((x) => `${x.provider}/${x.id}` === name || x.id === name); return m && ref(m); },
+  modelFor: (name) => { const m = available().find((x) => `${x.provider}/${x.id}` === name || x.id === name); return m && ref(m); },
   keep: (kind, data, requestId) => root.submit({ type: "write", entry: { kind, data }, requestId }, context),
 });
 registry.install(scouting.scouts);
@@ -184,7 +190,7 @@ const setModel = async (m) => {
   const levels = getSupportedThinkingLevels(m);
   const level = levels.includes(agent.thinkingLevel) ? agent.thinkingLevel : levels.includes("medium") ? "medium" : levels.at(-1);
   await configure({ model: ref(m), thinkingLevel: level });
-  remember({ model: ref(m) });
+  if (lenderOf(m) === undefined) remember({ model: ref(m) });
 };
 const setThinking = async (level) => { await configure({ thinkingLevel: level }); remember({ thinking: level }); };
 const host = await createPiHost({
@@ -237,6 +243,12 @@ function trackUndo(entry) {
 }
 const undoEvent = () => { const { entry, ...event } = lastUndo; return event; };
 const remembered = async () => undo.take().catch((err) => { console.error(`files not remembered: ${err.message}`); });
+/** Noted in the conversation, so work that goes on after a restart is still a guest's. */
+async function setGuest(on) {
+  if (on === permissions.guest()) return;
+  permissions.setGuest(on);
+  await note("bloodroam.guest", { on });
+}
 const note = (kind, data) => root.submit({ type: "write", entry: { kind, data } }, context);
 
 const SAID = new Set(["pi.user", "pi.assistant", "pi.tool-result", "bloodroam.injected", "bloodroam.message"]);
@@ -294,6 +306,7 @@ let settling = Promise.resolve();
 for await (const entry of entriesAfter(0)) {
   host.replay(entry);
   trackUndo(entry);
+  if (entry.kind === "bloodroam.guest") permissions.setGuest(entry.data.on);
   if (entry.kind === "bloodroam.allowed") permissions.allow(entry.data.rules);
   if (entry.kind === "bloodroam.review") lastReview = entry.data;
   if (entry.id > reported) reportEntry(entry);
@@ -362,7 +375,7 @@ harness.resume();
 
 // `resumed` marks a prompt the server sends again after a restart, because its run hadn't ended. Durable knows it by
 // its `requestId`, so it is never submitted twice.
-async function prompt({ message, images = [], prefix = "", model: choice, thinking, requestId, resumed }) {
+async function prompt({ message, images = [], prefix = "", model: choice, thinking, requestId, resumed, sender = 0, guest = false }) {
   requestId ||= undefined;
   const earlier = requestId && (await harness.commit((tx) => tx.submissionByRequest(root.id, requestId), context));
   // Sent again after a restart, and already part of a run that is still going.
@@ -373,9 +386,17 @@ async function prompt({ message, images = [], prefix = "", model: choice, thinki
   }
   if (earlier) return { disposition: "started" };
   await importPiSession();
-  const chosen = choice && available.find((m) => `${m.provider}/${m.id}` === choice);
-  if (chosen) await setModel(chosen);
-  if (thinking) await setThinking(thinking);
+  // What a guest adds to work that is going on makes all of it a guest's, but its model stays: whoever started it pays.
+  await setGuest(guest || (live.run !== undefined && permissions.guest()));
+  if (!live.run) {
+    const before = model();
+    const chosen = chooseModel({
+      wanted: choice && available().find((m) => `${m.provider}/${m.id}` === choice), current: before, sender, ownOnly: guest,
+      own: lent.models().filter((m) => lenderOf(m) === sender), fallback: lenderOf(before) === undefined ? before : await defaultModel(),
+    });
+    if (chosen && (chosen.provider !== before?.provider || chosen.id !== before?.id)) await setModel(chosen);
+    if (thinking && getSupportedThinkingLevels(model()).includes(thinking)) await setThinking(thinking);
+  }
   if (host.isCommand(message)) {
     // A command may have done half its work, so it is not run a second time.
     if (resumed) return live.run ? { disposition: "started" } : { disposition: "finished", error: "Bloodroam restarted while this command was running." };
@@ -423,10 +444,10 @@ const commands = {
   git_changes: () => git.changes(args.cwd),
   git_diff: ({ path }) => git.diff(args.cwd, path),
   git_commit: ({ message, paths }) => git.commit(args.cwd, message, paths),
-  get_available_models: () => ({ models: available.map((m) => ({ provider: m.provider, id: m.id, name: m.name, levels: getSupportedThinkingLevels(m) })) }),
+  get_available_models: () => ({ models: available().map((m) => ({ provider: m.provider, id: m.id, name: m.name, levels: getSupportedThinkingLevels(m), ...(lenderOf(m) !== undefined && { lentBy: lenderOf(m), lender: lent.nameOf(lenderOf(m)) }) })) }),
   get_commands: () => ({ commands: host.commands() }),
   async set_model({ provider, modelId }) {
-    const found = available.find((m) => m.provider === provider && m.id === modelId);
+    const found = available().find((m) => m.provider === provider && m.id === modelId);
     if (!found) throw new Error(`Model not available: ${provider}/${modelId}`);
     await setModel(found);
     return { provider, id: modelId, name: found.name };
@@ -435,7 +456,13 @@ const commands = {
   async get_session_stats() {
     const usage = await harness.snapshot(UsageDoc, root.id, context);
     const cost = Object.values(usage?.models ?? {}).concat(Object.values(usage?.tools ?? {})).reduce((sum, u) => sum + (u.cost?.total ?? 0), 0);
-    return { contextUsage: contextUsage(), cost };
+    // What each lender's own account paid, by name.
+    const lenders = {};
+    for (const [key, u] of Object.entries(usage?.models ?? {})) {
+      const by = lenderOf({ provider: key.split("/")[0] });
+      if (by !== undefined) lenders[lent.nameOf(by) ?? "Someone"] = (lenders[lent.nameOf(by) ?? "Someone"] ?? 0) + (u.cost?.total ?? 0);
+    }
+    return { contextUsage: contextUsage(), cost, lenders };
   },
 };
 
@@ -446,6 +473,9 @@ async function handle(line) {
     questions.delete(command.id);
     return;
   }
+  // From the server itself; it waits for no answer.
+  if (command.type === "model_events") return lent.receive(command);
+  if (command.type === "lent") { lent.update(command.people); return emit({ type: "models_changed" }); }
   const reply = { type: "response", id: command.id, command: command.type };
   try {
     if (!Object.hasOwn(commands, command.type)) throw new Error(`Unknown command: ${command.type}`);

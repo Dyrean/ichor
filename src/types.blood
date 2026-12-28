@@ -5,6 +5,8 @@ namespace bloodroam
 pub enum Role {
     Owner
     Editor
+    /// Uses Pi, but only with models of their own, and never decides for others.
+    Guest
     Viewer
 }
 
@@ -12,6 +14,7 @@ pub fn Role.as_str(role: Role) -> str {
     match role {
         .Owner => "owner"
         .Editor => "editor"
+        .Guest => "guest"
         .Viewer => "viewer"
     }
 }
@@ -23,6 +26,9 @@ pub fn Role.parse(raw: str) -> Option<Role> {
     if raw == "editor" {
         return .Some(.Editor)
     }
+    if raw == "guest" {
+        return .Some(.Guest)
+    }
     if raw == "viewer" {
         return .Some(.Viewer)
     }
@@ -33,6 +39,7 @@ pub fn Role.can_write(role: Role) -> bool {
     match role {
         .Owner => true
         .Editor => true
+        .Guest => true
         .Viewer => false
     }
 }
@@ -41,6 +48,17 @@ pub fn Role.can_admin(role: Role) -> bool {
     match role {
         .Owner => true
         .Editor => false
+        .Guest => false
+        .Viewer => false
+    }
+}
+
+/// Whether the role may allow what Pi asks about, change what it may do, and spend this server's models.
+pub fn Role.can_decide(role: Role) -> bool {
+    match role {
+        .Owner => true
+        .Editor => true
+        .Guest => false
         .Viewer => false
     }
 }
@@ -204,6 +222,8 @@ pub struct StartHelperBody {
     pub copy: str = ""
     pub model: str = ""
     pub thinking: str = ""
+    /// A guest asked the lead for this work.
+    pub guest: bool = false
 }
 
 @derive(std.Json, Eq, Show)
@@ -214,6 +234,8 @@ pub struct PostMessageBody {
     pub model: str = ""
     /// Thinking level to switch to first; empty keeps it.
     pub thinking: str = ""
+    /// Set by a lead's agent when a guest asked for the work.
+    pub guest: bool = false
     /// Names of pictures uploaded for this session.
     pub images: Vec<str> = []
     /// Wait until the session's current work is done instead of joining it.

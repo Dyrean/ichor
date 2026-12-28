@@ -62,6 +62,12 @@ pub struct AgentTurnRequest {
     pub name: str = ""
     /// What the agent may do without asking: `ask`, `edit` or `full`.
     pub mode: str = "edit"
+    /// Who wrote it, as their number; 0 for Bloodroam itself, such as a lead's task for a helper.
+    pub sender: i64 = 0
+    /// Asked for by a guest: only their own models, and Pi asks before it does more than look.
+    pub guest: bool = false
+    /// Models people lend, as JSON for the engine.
+    pub lent: str = "[]"
     /// The prompt goes into the run that is already going, so `run_id` only identifies the message.
     pub joins_run: bool = false
 }
@@ -179,6 +185,8 @@ priv struct RpcPromptCmd {
     thinking: str
     requestId: str
     resumed: bool
+    sender: i64
+    guest: bool
 }
 
 @derive(std.Json, Eq, Show)
@@ -194,6 +202,8 @@ pub service PiRpc default PiRpc.Disabled {
     fn send_prompt(req: AgentTurnRequest) fails { RoamError }
     /// Writes one JSON command to a running session's agent.
     fn send_command(session_id: str, cmd_json: str) fails { RoamError }
+    /// Writes one JSON command to every running agent.
+    fn tell_all(cmd_json: str)
     fn abort(session_id: str) fails { RoamError }
     /// Stops the session's agent process, if any. Unfinished work stays in Pi Durable.
     fn stop(session_id: str)
@@ -218,6 +228,7 @@ pub layer PiRpc.Disabled: PiRpc {
     fn send_command(_session_id: str, _cmd_json: str) fails { RoamError } {
         fail .BadRequest { message: "pi rpc engine is not configured" }
     }
+    fn tell_all(_cmd_json: str) { () }
     fn abort(_session_id: str) fails { RoamError } {
         fail .BadRequest { message: "pi rpc engine is not configured" }
     }
@@ -313,6 +324,8 @@ priv fn spawn_agent(config: PiConfig, req: AgentTurnRequest) -> std.sys.IoChild 
         req.mode.clone()
         "--extension"
         config.extension_path.clone()
+        "--lent"
+        req.lent.clone()
         "--plugins"
         req.plugins.clone()
         "--context"
@@ -555,6 +568,8 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
                 thinking: req.choice.thinking.clone()
                 requestId: req.run_id.clone()
                 resumed: req.resumed
+                sender: req.sender
+                guest: req.guest
             }
             write_line(mut pool.procs[i], std.json.encode(cmd))?
             if !req.run_id.is_empty() && !req.joins_run {
@@ -570,6 +585,17 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
             match find_proc(pool, session_id) {
                 .Some(i) => write_line(mut pool.procs[i], cmd_json)?
                 .None => fail .BadRequest { message: "pi is not running for this session" }
+            }
+        }
+    }
+
+    fn tell_all(cmd_json: str) {
+        mu.with { mut pool =>
+            for i in 0..pool.procs.len() {
+                write_line(mut pool.procs[i], cmd_json) catch {
+                    // One that is ending learns it when it starts again.
+                    err => std.sys.Stdio.eprintln("an agent was not told: ${err.format()}")
+                }
             }
         }
     }
@@ -667,6 +693,23 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
             total += p.lines.len()
             for line in p.lines {
                 let event = parse_pi_event(line)
+                if event.event_type == "model_call" || event.event_type == "model_cancel" {
+                    // These hold the whole conversation and are for one lender, never for browsers.
+                    let answer: Option<str> = if event.event_type == "model_call" {
+                        pass_call(p.session_id, line) catch { err => { std.sys.Stdio.eprintln("could not pass on a model call: ${err.format()}"); .None } }
+                    } else {
+                        cancel_call(line) catch { err => std.sys.Stdio.eprintln("could not cancel a model call: ${err.format()}") }
+                        .None
+                    }
+                    if answer is .Some(text) {
+                        mu.with { mut pool =>
+                            if find_proc(pool, p.session_id) is .Some(i) {
+                                write_line(mut pool.procs[i], text) catch { err => std.sys.Stdio.eprintln("could not answer a model call: ${err.format()}") }
+                            }
+                        }
+                    }
+                    continue
+                }
                 let ends_run = event.event_type == "agent_settled"
                     || (event.command == "prompt" && (!event.success || event.disposition == "handled" || event.disposition == "finished"))
 

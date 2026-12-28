@@ -235,7 +235,7 @@ pub fn remove_device(actor: Participant, id: str) needs { sql.Db, http.SseHub } 
 }
 
 /// Ends a person's access, along with their devices and the messages they left waiting.
-pub fn remove_person(actor: Participant, id: i64) needs { sql.Db, http.SseHub } fails { RoamError } {
+pub fn remove_person(actor: Participant, id: i64) needs { sql.Db, http.SseHub, PiRpc } fails { RoamError } {
     if !participant_role(actor).can_admin() {
         fail .Forbidden { message: "only owners can remove people" }
     }
@@ -250,6 +250,7 @@ pub fn remove_person(actor: Participant, id: i64) needs { sql.Db, http.SseHub } 
         let _ = sql.exec(statement, [sql.text(person.value)]) catch { err => fail map_sql_err(err) }
     }
     cut_off(actor.workspace_id, "person = ?", person.value)?
+    forget_lender(id)?
 }
 
 /// Stops the open event streams of someone who may no longer listen, and tells them.

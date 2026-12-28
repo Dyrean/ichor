@@ -8,6 +8,7 @@ priv layer FakePiRpc(busy: Vec<str>): PiRpc {
     fn stop(_session_id: str) { () }
     fn forget(_session_id: str) { () }
     fn refresh() { () }
+    fn tell_all(_cmd_json: str) { () }
     fn run_script(_args: Vec<str>) fails { RoamError } { () }
     fn busy_sessions() -> Vec<str> { busy.clone() }
     fn poll_events() -> u64 { 0 }
@@ -459,7 +460,7 @@ test "RoamExchange routes compile with SSE and RPC endpoints" {
         let b = http.RouterBuilder.new()
         http.Exchange.routes(mut b)?
         let router = b.compile()?
-        assert router.len() == 56
+        assert router.len() == 61
     }
 }
 
@@ -650,5 +651,57 @@ test "a session that can't go on holds up nobody else" {
         assert list_queue(owner, fine.id)?.is_empty()
         assert list_messages(gone.id)?[1].author_kind == "error"
         assert list_messages(fine.id)?.len() == 1
+    }
+}
+
+test "guests use Pi without deciding for others" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
+        init_schema()?
+        let owner = ensure_owner()?
+        let guest = create_invite(owner, "Ali", "guest")?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.make_dir_all("/secret")?
+        let shared = create_session(owner, "Shared", "/work")?
+        assert create_session(guest, "Mine", "/work")?.cwd == "/work"
+        assert (try create_session(guest, "Else", "/secret")) is .Err(.Forbidden { .. })
+        assert (try create_session(guest, "Here", "")) is .Err(.Forbidden { .. })
+        assert (try set_mode(guest, shared.id, "full")) is .Err(.Forbidden { .. })
+        assert (try delete_session(guest, shared.id)) is .Err(.Forbidden { .. })
+        assert (try start_helper(guest, shared.id, StartHelperBody { id: "${shared.id}_h1", name: "x", task: "y", cwd: "/work" })) is .Err(.Forbidden { .. })
+        assert (try message_helper(guest, shared.id, "x")) is .Err(.Forbidden { .. })
+        // What the engine runs with is the workspace's, not the guest's.
+        assert turn_request(guest, shared.id)?.actor_token == owner.token
+    }
+}
+
+test "a model call reaches only its lender, and goes away with them" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, http.SseHub.Memory(http.SseHubConfig {}), FakePiRpc([]) } {
+        init_schema()?
+        let owner = ensure_owner()?
+        let ali = create_invite(owner, "Ali", "guest")?
+        let eve = create_invite(owner, "Eve", "viewer")?
+        let id = person_id(ali)?
+        let line = "{\"type\":\"model_call\",\"callId\":\"c1\",\"person\":$id,\"context\":{}}"
+        assert pass_call("sess_welcome", line)? is .Some(_)
+
+        let conn = http.ConnId { slot: 3, gen: 9 }
+        assert (try lender_came(eve, conn)) is .Err(.Forbidden { .. })
+        lender_came(ali, conn)?
+        offer_models(ali, std.bytes.of_str("[{\"id\":\"x/one\"}]"))?
+        assert (try offer_models(ali, std.bytes.of_str("{}"))) is .Err(_)
+        assert lent_models()? == "[{\"id\":$id,\"name\":\"Ali\",\"models\":[{\"id\":\"x/one\"}]}]"
+        assert lenders_here()?.contains(id)
+
+        assert pass_call("sess_welcome", line)? is .None
+        assert read_call(ali, "c1")? == line
+        assert (try read_call(owner, "c1")) is .Err(.NotFound { .. })
+        assert (try answer_call(owner, "c1", std.bytes.of_str("{\"events\":[]}"))) is .Err(.NotFound { .. })
+        answer_call(ali, "c1", std.bytes.of_str("{\"events\":[],\"last\":true}"))?
+        assert (try read_call(ali, "c1")) is .Err(.NotFound { .. })
+
+        assert pass_call("sess_welcome", line)? is .None
+        assert lender_left(conn)?
+        assert (try read_call(ali, "c1")) is .Err(.NotFound { .. })
+        assert lenders_here()?.is_empty()
     }
 }

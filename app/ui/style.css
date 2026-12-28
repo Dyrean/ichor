@@ -21,4 +21,5 @@ li{display:flex;gap:6px;border-bottom:1px solid var(--line)}
 li button{border:0;border-radius:8px;background:none}
 li .go{flex:1;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
 li .no{color:var(--muted)}
+li label{margin:0;font-size:14px;white-space:nowrap}
 #trouble{background:var(--panel);border:1px solid var(--accent);border-radius:10px;padding:11px 14px;margin:0 0 28px;overflow-wrap:anywhere}

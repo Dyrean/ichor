@@ -15,6 +15,8 @@ mkdir -p target && blood build -o target/bloodroam
 The first time, open the link it prints: it signs in one browser, once. `./target/bloodroam link` prints
 another. To run it on a server and use it from anywhere, see [docs/server.md](docs/server.md).
 
+After an update, run `./tools/update.sh`: it builds, ends the running server and renews the app.
+
 ## What it does
 
 - **Sessions.** Each session has its own agent and its own project folder, so several can work at
@@ -74,7 +76,11 @@ another. To run it on a server and use it from anywhere, see [docs/server.md](do
   device*. Removing a device or a person there signs them out at once.
 - **App.** `./app/install.sh` adds Bloodroam to your programs on Linux: a window of its own, the system's
   notifications, and a list of servers, on this computer or elsewhere.
-- **Sharing.** Owners create invite links that let someone watch or use Pi.
+- **Sharing.** Owners create invite links that let someone watch, use Pi with their own models, or use Pi with
+  yours.
+- **Everyone's own models.** In a shared session each message runs on the model of whoever sent it. A guest's
+  computer answers with their own Pi login, which never leaves it: in the app they turn on *My models* next to
+  your server, elsewhere they run `node engine/lend.mjs`. The conversation does pass through that computer.
 
 ## Security
 
@@ -82,7 +88,11 @@ another. To run it on a server and use it from anywhere, see [docs/server.md](do
   can do anything you can. `engine/permissions.mjs` lists what counts as harmless.
 - Undo covers files in the repository, not what commands did elsewhere: commits, databases, ignored
   files and new files over 2 MB stay as they are.
-- Anyone who can use Pi can run commands on this computer as you. Give those links only to people
+- Guests with their own models can't spend yours, change what Pi may do, or approve anything. What they ask
+  for only looks inside the project; Pi asks you about everything else, whatever the session's mode. That is a
+  careful gate, not a wall: read what you approve.
+- Whoever lends models to a server trusts it with their usage: the server decides what is asked.
+- Everyone else who can use Pi can run commands on this computer as you. Give those links only to people
   you trust that much. People who can only watch still see everything in the conversations.
 - The server listens on `127.0.0.1` only. [docs/server.md](docs/server.md) explains how to reach it
   through a private network. Don't put it on the open internet.
@@ -119,12 +129,14 @@ copy. A ref under `refs/bloodroam/` in your repository remembers where each one 
 | `src/store.blood` | SQLite: sessions, messages, runs, invites, shared objects, apps |
 | `src/plugins.blood`, `engine/plugins.mjs` | Finding, installing and loading plugins |
 | `src/documents.blood`, `engine/documents.mjs` | Documents of panels, such as boards, and Pi's tools for them |
+| `src/lending.blood`, `engine/lent.mjs`, `engine/lend.mjs`, `engine/wire.mjs` | Models people lend: passing calls on, the engine's side, the lender's program |
 | `src/queue.blood`, `src/search.blood`, `src/images.blood`, `src/themes.blood` | Waiting messages, search, attached images, themes |
 | `engine/scouts.mjs`, `engine/roles/` | Scouts, the reviewer and the built-in roles |
 | `src/crew.blood` | Captains, helpers and their reports |
 | `src/pi_sessions.blood` | Finding, reading and copying Pi's own sessions |
 | `src/files.blood` | Listing and reading project files |
 | `web/vscode-theme.js` | Turns VS Code themes into Bloodroam's |
+| `web/picker.js` | The menus of the message bar |
 | `web/faces.js` | Draws the faces |
 | `web/` | The interface, plain HTML, CSS and JavaScript, read from disk on each load |
 | `app/` | The desktop app: a small Rust program around the system's web view ([Tauri](https://tauri.app)) |
