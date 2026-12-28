@@ -1,7 +1,7 @@
 namespace bloodroam
 
 /// Live agent processes kept at once. The least recently used idle one is stopped past this.
-priv const MAX_LIVE_PI: u64 = 6
+priv const MAX_LIVE_PI: u64 = 8
 
 /// Reads drained from one agent process per reactor tick before yielding to HTTP work.
 priv const MAX_READS_PER_TICK: u64 = 32
@@ -50,6 +50,12 @@ pub struct AgentTurnRequest {
     pub after_entry: i64 = 0
     /// Pi session file to copy into Pi Durable before the first message, or empty.
     pub import_path: str = ""
+    /// `captain`, `helper` or empty.
+    pub role: str = ""
+    /// What a helper is called.
+    pub name: str = ""
+    /// The prompt goes into the run that is already going, so `run_id` only identifies the message.
+    pub joins_run: bool = false
 }
 
 /// Durable agent run record stored in SQLite (`agent_runs`).
@@ -263,6 +269,9 @@ priv fn spawn_agent(config: PiConfig, req: AgentTurnRequest) -> std.sys.IoChild 
         config.legacy_dir.clone()
         "--import"
         req.import_path.clone()
+        "--role"
+        req.role.clone()
+        "--name=${req.name}"
         "--extension"
         config.extension_path.clone()
         "--context"
@@ -475,7 +484,7 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Fs, std.sys.Proces
                 resumed: req.resumed
             }
             write_line(mut pool.procs[i], std.json.encode(cmd))?
-            if !req.run_id.is_empty() {
+            if !req.run_id.is_empty() && !req.joins_run {
                 pool.procs[i].run_id = req.run_id.clone()
                 pool.procs[i].last_error = ""
                 pool.procs[i].busy = true

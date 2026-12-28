@@ -6,15 +6,18 @@ import { join } from "node:path";
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const MAX_DIFF = 400_000;
 
-function git(cwd, args, { ok = [0], timeout = 15_000 } = {}) {
+/** Runs git in `cwd` and returns what it prints. `input` goes to its stdin; `buffer` returns bytes. */
+export function git(cwd, args, { ok = [0], timeout = 15_000, env: extra, input, buffer = false } = {}) {
   // Nothing here may wait for a person, and a path is always a path, never a pattern.
-  const env = { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_EDITOR: "true", GIT_LITERAL_PATHSPECS: "1", GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" };
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_EDITOR: "true", GIT_LITERAL_PATHSPECS: "1", GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C", ...extra };
   return new Promise((resolve, reject) => {
-    execFile("git", ["-c", "core.fsmonitor=false", "-c", "core.quotePath=false", ...args], { cwd, env, timeout, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+    const child = execFile("git", ["-c", "core.fsmonitor=false", "-c", "core.quotePath=false", ...args], { cwd, env, timeout, maxBuffer: 256 * 1024 * 1024, encoding: buffer ? "buffer" : "utf8" }, (err, stdout, stderr) => {
       if (!err || ok.includes(err.code)) resolve(stdout);
       else if (err.killed) reject(new Error("Git took too long and was stopped."));
-      else reject(new Error(stderr.trim() || stdout.trim() || err.message));
-    }).stdin?.end();
+      else reject(new Error(String(stderr).trim() || String(stdout).trim() || err.message));
+    });
+    // Git can finish without reading everything; its exit code is what counts.
+    child.stdin?.on("error", () => {}).end(input);
   });
 }
 

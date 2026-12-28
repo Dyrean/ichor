@@ -110,6 +110,19 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
         session_id TEXT PRIMARY KEY,
         path TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS captains (
+        session_id TEXT PRIMARY KEY
+    );
+    CREATE TABLE IF NOT EXISTS crew (
+        session_id TEXT PRIMARY KEY,
+        captain_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        copy TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS crew_reports (
+        run_id TEXT PRIMARY KEY
+    );
+    CREATE INDEX IF NOT EXISTS runs_by_session ON agent_runs(session_id, created_at);
     CREATE INDEX IF NOT EXISTS messages_by_session ON messages(session_id, id);
     """
     sql.exec_script(ddl) catch { err => fail map_sql_err(err) }
@@ -251,11 +264,13 @@ pub fn list_sessions(actor: Participant) -> Vec<Session> needs { sql.Db } fails 
         """
         SELECT s.id, s.workspace_id, s.title, s.created_by, s.created_at, COALESCE(d.cwd, '') AS cwd,
                COALESCE((SELECT m.created_at FROM messages m WHERE m.session_id = s.id ORDER BY m.id DESC LIMIT 1), s.created_at) AS active_at,
-               '' AS source, 0 AS folder_gone
-        FROM sessions s LEFT JOIN session_dirs d ON d.session_id = s.id
+               '' AS source, 0 AS folder_gone, COALESCE(c.captain_id, '') AS captain_id,
+               EXISTS (SELECT 1 FROM captains k WHERE k.session_id = s.id) AS is_captain,
+               COALESCE((SELECT r.status FROM agent_runs r WHERE r.session_id = s.id ORDER BY r.created_at DESC LIMIT 1), '') AS run_status
+        FROM sessions s LEFT JOIN session_dirs d ON d.session_id = s.id LEFT JOIN crew c ON c.session_id = s.id
         WHERE s.workspace_id = ?
         UNION ALL
-        SELECT i.id, ?, i.title, 'Pi', i.created_at, i.cwd, i.active_at, 'pi', 0
+        SELECT i.id, ?, i.title, 'Pi', i.created_at, i.cwd, i.active_at, 'pi', 0, '', 0, ''
         FROM pi_index i
         WHERE ? = 1 AND i.id <> '' AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = i.id)
         ORDER BY active_at DESC
@@ -309,12 +324,15 @@ pub fn create_session(actor: Participant, title: str, cwd: str = "") -> Session 
         active_at: now
         source: ""
         folder_gone: 0
+        captain_id: ""
+        is_captain: 0
+        run_status: ""
     }
 }
 
 /// Deletes a session with its messages, runs and Pi Durable file. A session that came from Pi goes
 /// back to being the untouched original in Pi's own files.
-pub fn delete_session(actor: Participant, session_id: str) needs { sql.Db, std.sys.Clock, PiRpc } fails { RoamError } {
+pub fn delete_session(actor: Participant, session_id: str) needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } fails { RoamError } {
     if !participant_role(actor).can_write() {
         fail .Forbidden { message: "viewers cannot delete sessions" }
     }
@@ -322,6 +340,7 @@ pub fn delete_session(actor: Participant, session_id: str) needs { sql.Db, std.s
         fail .BadRequest { message: "this session belongs to Pi; delete it there" }
     }
     PiRpc.forget(session_id)
+    disband(actor, session_id)?
     let _ = sql.exec("DELETE FROM messages WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     let _ = sql.exec("DELETE FROM agent_runs WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     let _ = sql.exec("DELETE FROM session_entries WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
@@ -650,15 +669,18 @@ pub fn resume_runs() -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } f
 }
 
 priv fn resume_run(run: AgentRun) needs { sql.Db, std.sys.Fs, PiRpc } fails { RoamError } {
-    // The run belongs to the workspace, so an owner's access stands in for whoever started it.
-    for person in list_participants(run.workspace_id)? {
+    let req = turn_request(workspace_owner(run.workspace_id)?, run.session_id)?
+    req.run_id = run.id.clone()
+    req.prompt = run.prompt.clone()
+    req.resumed = true
+    PiRpc.send_prompt(req)?
+}
+
+/// Whose access work the server continues by itself runs with, since it belongs to the workspace.
+priv fn workspace_owner(workspace_id: str) -> Participant needs { sql.Db } fails { RoamError } {
+    for person in list_participants(workspace_id)? {
         if person.role == "owner" {
-            let req = turn_request(person, run.session_id)?
-            req.run_id = run.id.clone()
-            req.prompt = run.prompt.clone()
-            req.resumed = true
-            PiRpc.send_prompt(req)?
-            return
+            return person.clone()
         }
     }
     fail .NotFound { message: "this workspace has no owner" }
@@ -704,6 +726,8 @@ pub fn turn_request(actor: Participant, session_id: str) -> AgentTurnRequest nee
         cwd: session_root(session)?
         after_entry: last_entry(session_id)?
         import_path: pi_source(session)?
+        role: crew_role(session)
+        name: session.title.clone()
     }
 }
 

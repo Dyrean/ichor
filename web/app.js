@@ -1,5 +1,5 @@
 import { face } from "/faces.js";
-import { esc, markdown } from "/markdown.js";
+import { esc, markdown, useHighlighter } from "/markdown.js";
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, props = {}, ...kids) => {
@@ -49,6 +49,42 @@ const guard = (fn) => async (...args) => {
   try { return await fn(...args); } catch (err) { toast(err.message); }
 };
 
+// ---- Syntax highlighting -----------------------------------------------------------------------
+
+let shiki = null;
+let shikiLoad = null;
+const MAX_HIGHLIGHT = 200_000;
+const highlighted = new Map();
+function loadShiki() {
+  shikiLoad ??= import("/vendor/highlighter.js").then((m) => {
+    shiki = m;
+    rendered = new WeakMap(); doneParts = new WeakMap();
+    if (view.kind === "chat") { paint(); if (panel === "changes") drawChanges(); if (!$("file-view").hidden) openFile($("file-name").textContent).catch(() => {}); }
+  }).catch(() => {}); // plain text is fine without it
+}
+/** The lines of `code` as HTML, coloured when `lang` (or the language of the file `path`) is known. */
+function codeLines(code, { lang, path }) {
+  const plain = () => code.split("\n").map(esc);
+  if (code.length > MAX_HIGHLIGHT) return plain();
+  if (!shiki) { loadShiki(); return plain(); }
+  const name = lang ?? shiki.languageOf(path ?? "");
+  const key = `${name}\n${code}`;
+  let lines = highlighted.get(key);
+  if (!lines) {
+    lines = (name && shiki.highlightLines(code, name)) || plain();
+    if (highlighted.size > 300) highlighted.clear();
+    highlighted.set(key, lines);
+  }
+  return lines;
+}
+const codeHtml = (code, of) => codeLines(code, of).join("\n");
+useHighlighter((code, lang) => codeHtml(code, { lang }));
+/** Diff lines as HTML. `mark` is how many characters come before the code on each line. */
+function diffLines(lines, path, mark = 1) {
+  const code = codeLines(lines.map((l) => (l[0] === "@" ? "" : l.slice(mark))).join("\n"), { path });
+  return lines.map((l, n) => (l[0] === "@" ? `<div class="h">${esc(l)}</div>` : `<div class="hl ${l[0] === "+" ? "a" : l[0] === "-" ? "d" : ""}">${esc(l.slice(0, mark))}${code[n] || " "}</div>`)).join("");
+}
+
 // ---- State ----------------------------------------------------------------------------------
 
 let me = null;
@@ -71,13 +107,16 @@ function mood(id) {
   const s = store.get(id);
   if (s?.question) return "asking";
   if (busy.has(id)) return "working";
-  if (["failed", "interrupted"].includes(s?.run?.status)) return "failed";
+  if (["failed", "interrupted"].includes(meta(id)?.run_status)) return "failed";
   return view.kind === "chat" && view.id === id ? "awake" : "asleep";
 }
 const faceOf = (id) => { const t = document.createElement("template"); t.innerHTML = face(id, mood(id)); return t.content.firstChild; };
 const titleOf = (s) => s.title || "New session";
 const folderName = (cwd) => (cwd ? cwd.split("/").filter(Boolean).pop() ?? "/" : "Bloodroam");
 // A session that exists only in Pi's files: shown from there, and copied here by the first message.
+const helpersOf = (id) => sessions.filter((s) => s.captain_id === id);
+const workingHelpers = (id) => helpersOf(id).filter((h) => busy.has(h.id));
+const ownCopy = (id) => /\/\.bloodroam\/worktrees\/[^/]+/.test(meta(id)?.cwd ?? "");
 const inPi = (id) => meta(id)?.source === "pi";
 const readOnly = (id) => !canWrite() || Boolean(meta(id)?.folder_gone);
 const expanded = new Set();
@@ -87,6 +126,7 @@ async function loadSessions() {
   sessions = await api("/api/sessions");
   drawSide();
   drawHeader();
+  if (view.kind === "chat") draw(view.id); // helper cards show how their sessions went
 }
 async function loadApps() {
   apps = await api("/api/plugins");
@@ -200,6 +240,8 @@ const textOf = (result) => (result?.content ?? []).filter((c) => c.type === "tex
 
 async function onPi(id, ev) {
   const s = session(id);
+  // A Captain's cards show what its helpers are doing.
+  if (meta(id)?.captain_id === view.id) queueMicrotask(() => draw(view.id));
   switch (ev.type) {
     case "response": {
       const w = waiting.get(ev.id);
@@ -292,18 +334,20 @@ const TOOLS = {
   read: ["Read", (a) => a.path], write: ["Wrote", (a) => a.path], edit: ["Edited", (a) => a.path],
   bash: ["Ran", (a) => a.command], grep: ["Searched", (a) => a.pattern], find: ["Found files", (a) => a.pattern], ls: ["Listed", (a) => a.path ?? "."],
   codemode: ["Ran script", (a) => a.code],
+  start_helper: ["Started", (a) => a.name], review_helper: ["Reviewed", (a) => a.helper], bring_in_helper: ["Brought in", (a) => a.helper],
+  message_helper: ["Messaged", (a) => a.helper], stop_helper: ["Stopped", (a) => a.helper], list_helpers: ["Checked on helpers", () => ""],
 };
-const NOW = { Read: "Reading", Wrote: "Writing", Edited: "Editing", Ran: "Running", Searched: "Searching", "Found files": "Finding files", Listed: "Listing", "Ran script": "Running script" };
+const NOW = { Read: "Reading", Wrote: "Writing", Edited: "Editing", Ran: "Running", Searched: "Searching", "Found files": "Finding files", Listed: "Listing", "Ran script": "Running script", Started: "Starting", Reviewed: "Reviewing", "Brought in": "Bringing in", Messaged: "Messaging", Stopped: "Stopping", "Checked on helpers": "Checking on helpers" };
 
 // A finished step never changes, so long sessions don't rebuild it on every streamed word.
-const doneParts = new WeakMap();
+let doneParts = new WeakMap();
 function toolParts(call, s, live) {
   const result = s.results.get(call.id);
   if (!result) return buildToolParts(call, s, live);
   if (!doneParts.has(result)) doneParts.set(result, buildToolParts(call, s, live));
   return doneParts.get(result);
 }
-const rendered = new WeakMap();
+let rendered = new WeakMap();
 function blockHtml(block, text) {
   const old = rendered.get(block);
   if (old?.text === text) return old.html;
@@ -336,13 +380,15 @@ function buildToolParts(call, s, live) {
 
   let body = "";
   if (diff && !result.isError) {
-    body = `<pre class="diff">${diff.split("\n").map((l) => `<div class="${l[0] === "+" ? "a" : l[0] === "-" ? "d" : ""}">${esc(l) || " "}</div>`).join("")}</pre>`;
+    // Pi's own diffs put a line number, as wide as the longest one, after the mark.
+    const width = Math.max(1, ...diff.split("\n").map((l) => /^[ +-]\s*\d+ /.exec(l)?.[0].length ?? 0));
+    body = `<pre class="diff">${diffLines(diff.split("\n"), args.path, width)}</pre>`;
   } else {
-    if (call.name === "bash" && arg !== args.command) body += `<pre>${esc(args.command)}</pre>`;
-    else if (call.name === "write" && args.content) body += `<pre>${esc(args.content)}</pre>`;
+    if (call.name === "bash" && args.command && arg !== args.command) body += `<pre>${codeHtml(args.command, { lang: "bash" })}</pre>`;
+    else if (call.name === "write" && args.content) body += `<pre>${codeHtml(args.content, { path: args.path })}</pre>`;
     else if (!known && Object.keys(args).length) body += `<pre>${esc(JSON.stringify(args, null, 2))}</pre>`;
-    else if (call.name === "codemode" && args.code) body += `<pre>${esc(args.code)}</pre>`;
-    if (out && !(call.name === "write" && result && !result.isError)) body += `<pre>${esc(out)}</pre>`;
+    else if (call.name === "codemode" && args.code) body += `<pre>${codeHtml(args.code, { lang: "js" })}</pre>`;
+    if (out && !(call.name === "write" && result && !result.isError)) body += `<pre>${call.name === "read" && !result?.isError ? codeHtml(out, { path: args.path ?? "" }) : esc(out)}</pre>`;
   }
   return {
     did: { tool: call.name, name: /^mcp__(.+?)__/.exec(call.name)?.[1] ?? verb, path: args.path, add, del, failed: result?.isError === true },
@@ -358,7 +404,7 @@ function sumUp(steps) {
   const kinds = new Map();
   for (const { did } of steps) {
     if (!did) continue;
-    const kind = ["read", "edit", "write", "bash", "codemode"].includes(did.tool) ? did.tool : ["grep", "find", "ls"].includes(did.tool) ? "look" : "other";
+    const kind = ["read", "edit", "write", "bash", "codemode"].includes(did.tool) ? did.tool : ["grep", "find", "ls"].includes(did.tool) ? "look" : /_helpers?$/.test(did.tool) ? "crew" : "other";
     if (!kinds.has(kind)) kinds.set(kind, []);
     kinds.get(kind).push(did);
   }
@@ -366,7 +412,7 @@ function sumUp(steps) {
   const say = {
     read: (l) => `read ${files(l)}`, edit: (l) => `edited ${files(l)}`, write: (l) => `wrote ${files(l)}`,
     bash: (l) => `ran ${count(l.length, ["a", "command"], "commands")}`, codemode: (l) => `ran ${count(l.length, ["a", "script"], "scripts")}`,
-    look: () => "looked through files",
+    look: () => "looked through files", crew: () => "worked with helpers",
     other: (l) => (new Set(l.map((d) => d.name)).size === 1 ? `used ${l[0].name}` : `used ${l.length} other tools`),
   };
   const text = [...kinds].map(([kind, list]) => say[kind](list)).join(", ") || "thought";
@@ -402,6 +448,20 @@ function fold(list, live) {
   return out;
 }
 
+const ENDED = { completed: "Done", aborted: "Stopped", failed: "Failed", interrupted: "Failed" };
+function helperCard(id, name) {
+  const h = meta(id);
+  if (!h) return `<a><span></span><b>${esc(name)}</b><small>This helper was deleted.</small></a>`;
+  const s = store.get(id);
+  const now = s?.question ? "Needs you" : busy.has(id) ? s?.doing || "Thinking" : "";
+  return `<a href="#/s/${id}">${face(id, mood(id))}<b>${esc(titleOf(h))}</b><i class="${["failed", "interrupted"].includes(h.run_status) || s?.question ? "bad" : ""}">${now ? "Working" : ENDED[h.run_status] ?? ""}</i><small>${esc(now || (ownCopy(id) ? "In its own copy of the project" : "Only looking"))}</small></a>`;
+}
+function reportPart(key, row) {
+  const r = JSON.parse(row.body);
+  const how = { completed: "reported back", aborted: "was stopped" }[r.status] ?? "failed";
+  return { key, step: true, alone: true, cls: "step report", summary: `${face(r.helper, r.status === "completed" ? "awake" : "failed")}<span class="verb">${esc(r.name)} ${how}</span>`, body: `<div class="md">${markdown(r.text || "It said nothing.")}</div>` };
+}
+
 // What a slash command printed. Lines like "name: state" line up as a table, and a "run /command" hint
 // becomes a button that runs it.
 function commandOutput(text) {
@@ -431,7 +491,10 @@ function parts(id) {
     if (c.type === "text" && c.text.trim()) out.push({ key: `${key}.${n}`, cls: "md", html: blockHtml(c, c.text) });
     else if (c.type === "thinking" && c.thinking?.trim()) {
       out.push({ key: `${key}.${n}`, step: true, cls: `step${streaming && n === content.length - 1 ? " run" : ""}`, summary: `<span class="verb">${streaming && n === content.length - 1 ? "Thinking" : "Thought"}</span>`, body: `<div class="thought md">${blockHtml(c, c.thinking)}</div>` });
-    } else if (c.type === "toolCall") out.push({ key: `tool.${c.id}`, step: true, ...toolParts(c, s, live) });
+    } else if (c.type === "toolCall") {
+      const started = c.name === "start_helper" && s.results.get(c.id)?.details?.helper;
+      out.push(started ? { key: `helper.${c.id}`, cls: "helper-card", html: helperCard(started, c.arguments.name) } : { key: `tool.${c.id}`, step: true, ...toolParts(c, s, live) });
+    }
   });
   for (const { row, msg } of s.items) {
     const key = `m${row.id}`;
@@ -448,13 +511,17 @@ function parts(id) {
     } else if (row.author_kind === "output") {
       out.push({ key, cls: "output", html: commandOutput(row.body) });
     } else if (row.author_kind === "human") {
-      out.push({ key, cls: "you", html: `${people.size > 1 ? `<div class="who">${esc(row.author)}</div>` : ""}${esc(row.body)}` });
+      out.push({ key, cls: "you", html: `${people.size > 1 || row.author === "Captain" ? `<div class="who">${esc(row.author)}</div>` : ""}${esc(row.body)}` });
+    } else if (row.author_kind === "report") {
+      out.push(reportPart(key, row));
     } else if (row.author_kind === "error") out.push({ key, cls: "note err", html: esc(row.body) });
     else out.push({ key, cls: "md", html: markdown(row.body) });
   }
   if (s.partial) blocks(s.partial, `p${s.lastId}`, true);
   if (s.status) out.push({ key: "status", cls: "working", html: `${face(id, "working")}<span>${esc(s.status)}</span>` });
   else if (live && !s.tools.size && !s.partial?.some(Boolean)) out.push({ key: "working", cls: "working", html: `${face(id, "working")}<span>Working…</span>` });
+  const helping = live ? [] : workingHelpers(id);
+  if (helping.length) out.push({ key: "helping", cls: "working", html: `${face(id, "awake")}<span>Waiting for ${esc(helping.map((h) => titleOf(h)).join(", "))}</span>` });
   if (!live && s.run && ["interrupted", "failed", "aborted"].includes(s.run.status)) {
     const why = { interrupted: "This run could not be continued after a restart.", failed: "This run didn't finish.", aborted: "Stopped." }[s.run.status];
     out.push({ key: `run.${s.run.id}`, cls: "note", html: `<span>${why}</span>${canWrite() ? `<button data-retry="${esc(s.run.id)}">Run again</button>` : ""}` });
@@ -557,13 +624,14 @@ function drawSide() {
   document.querySelector(".new").hidden = !canWrite();
   $("apps").replaceChildren(...(apps.length ? [el("div", { className: "group", textContent: "Apps" })] : []),
     ...apps.map((p) => link(`#/app/${encodeURIComponent(p.id)}`, p.title, view.kind === "app" && view.id === p.id)));
-  const groups = Map.groupBy ? Map.groupBy(sessions, (s) => s.cwd) : sessions.reduce((m, s) => m.set(s.cwd, [...(m.get(s.cwd) ?? []), s]), new Map());
+  const own = sessions.filter((s) => !s.captain_id);
+  const groups = Map.groupBy ? Map.groupBy(own, (s) => s.cwd) : own.reduce((m, s) => m.set(s.cwd, [...(m.get(s.cwd) ?? []), s]), new Map());
   $("sessions").replaceChildren(...[...groups].flatMap(([cwd, list]) => [
     el("div", { className: "group", textContent: folderName(cwd), title: cwd }),
-    ...list.filter((s, n) => n < SHOWN || expanded.has(cwd) || busy.has(s.id) || (view.kind === "chat" && view.id === s.id)).map((s) => {
+    ...list.filter((s, n) => n < SHOWN || expanded.has(cwd) || busy.has(s.id) || (view.kind === "chat" && (view.id === s.id || meta(view.id)?.captain_id === s.id)) || workingHelpers(s.id).length).flatMap((s) => {
       const a = link(`#/s/${s.id}`, titleOf(s), view.kind === "chat" && view.id === s.id, faceOf(s.id));
       if (s.folder_gone) { a.classList.add("old"); a.title = "Its folder no longer exists"; }
-      return a;
+      return [a, ...helpersOf(s.id).toReversed().map((h) => { const b = link(`#/s/${h.id}`, titleOf(h), view.kind === "chat" && view.id === h.id, faceOf(h.id)); b.classList.add("helper"); return b; })];
     }),
     ...(list.length > SHOWN ? [el("button", { className: "more", textContent: expanded.has(cwd) ? "Show fewer" : `Show all ${list.length}`, onclick: () => { expanded.has(cwd) ? expanded.delete(cwd) : expanded.add(cwd); drawSide(); } })] : []),
   ]));
@@ -581,7 +649,7 @@ function since(iso) {
   return new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
 }
 function drawHome() {
-  const folders = [...new Set(sessions.filter((s) => !s.folder_gone).map((s) => s.cwd))];
+  const folders = [...new Set(sessions.filter((s) => !s.folder_gone && !s.captain_id).map((s) => s.cwd))];
   const saved = localStorage.getItem("bloodroam_folder");
   const pick = $("folder-pick");
   const value = pick.value || (folders.includes(saved) ? saved : folders[0]) || "";
@@ -592,7 +660,7 @@ function drawHome() {
     [OTHER, "Other folder…"],
   ], value);
   pick.title = value === OTHER ? "" : value;
-  const recent = sessions.slice(0, 6);
+  const recent = sessions.filter((s) => !s.captain_id).slice(0, 6);
   $("recent").replaceChildren(...(recent.length ? [el("h3", { textContent: "Continue" }), ...recent.map((s) => el("a", { href: `#/s/${s.id}` }, faceOf(s.id),
     el("span", { textContent: titleOf(s) }), el("span", { textContent: folderName(s.cwd), title: s.cwd }), el("time", { dateTime: s.active_at, textContent: since(s.active_at) })))] : []));
 }
@@ -611,6 +679,7 @@ function drawHeader() {
   document.title = title && title !== "Home" ? `${title} · Bloodroam` : "Bloodroam";
   $("folder").textContent = s?.cwd ? folderName(s.cwd) : "";
   $("folder").title = s ? s.cwd : "";
+  if (s?.captain_id && meta(s.captain_id)) $("folder").replaceChildren("helper of ", el("a", { href: `#/s/${s.captain_id}`, textContent: titleOf(meta(s.captain_id)) }));
   $("files-toggle").hidden = !s || readOnly(view.id);
   const changed = s ? session(view.id).changes : null;
   $("changes-toggle").hidden = $("files-toggle").hidden || !changed?.repo;
@@ -626,7 +695,10 @@ function options(select, list, value) {
 function drawBar() {
   const s = view.kind === "chat" ? session(view.id) : null;
   const working = s && busy.has(view.id);
-  $("stop").hidden = !working;
+  $("stop").hidden = !working && !(s && workingHelpers(view.id).length);
+  const m = s && meta(view.id);
+  $("captain").hidden = !canWrite() || Boolean(s && (!m || m.captain_id || readOnly(view.id) || inPi(view.id)));
+  $("captain").setAttribute("aria-pressed", s ? m?.is_captain === 1 : newCaptain);
   $("send").textContent = working ? "Steer" : "Send";
   $("send").disabled = !$("input").value.trim();
   $("input").placeholder = !canWrite() ? "You can watch this session" : s && readOnly(view.id) ? "This session can only be read" : working ? "Steer Pi while it works" : s ? "Ask Pi anything. @ for files, / for commands" : "Ask Pi anything";
@@ -645,6 +717,14 @@ function drawBar() {
   $("usage").textContent = [pct != null && `${Math.round(pct)}% context`, p.cost && `$${p.cost.toFixed(2)}`].filter(Boolean).join(" · ");
   $("usage").hidden = pct == null;
 }
+let newCaptain = false;
+$("captain").onclick = guard(async () => {
+  if (view.kind === "home") { newCaptain = !newCaptain; return drawBar(); }
+  const m = meta(view.id);
+  await api(`/api/sessions/${view.id}/captain`, { method: "POST", body: { on: m.is_captain !== 1 } });
+  await loadSessions();
+  drawBar();
+});
 /** What a new session will use: the models last seen, starting from the ones last used. */
 let newChoice = null;
 function fresh() {
@@ -753,8 +833,9 @@ $("composer").onsubmit = guard(async (e) => {
       const other = $("folder-pick").value === OTHER;
       const cwd = other ? $("cwd").value.trim() : $("folder-pick").value;
       if (other && !cwd) { $("cwd").focus(); throw new Error("Enter the folder Pi should work in."); }
-      const made = await api("/api/sessions", { method: "POST", body: { cwd } });
+      const made = await api("/api/sessions", { method: "POST", body: { cwd, captain: newCaptain } });
       id = made.id;
+      newCaptain = false;
       localStorage.setItem("bloodroam_folder", made.cwd);
       const p = fresh();
       if (p) { body.model = `${p.model.provider}/${p.model.id}`; body.thinking = p.level ?? ""; }
@@ -811,17 +892,18 @@ function touchedBy(id) {
   for (const { msg } of session(id).items) {
     if (msg?.role !== "assistant") continue;
     for (const c of msg.content ?? []) {
+      if (c.type === "toolCall" && c.name === "bring_in_helper") for (const f of session(id).results.get(c.id)?.details?.files ?? []) paths.add(f);
       if (c.type === "toolCall" && ["edit", "write"].includes(c.name) && typeof c.arguments?.path === "string") paths.add(c.arguments.path.replace(/^@/, "").replace(root, "").replace(/^\.\//, ""));
     }
   }
   return paths;
 }
 const statOf = (f) => (f.status === "conflict" ? "conflict" : f.add === null ? f.status : `<i>+${f.add}</i> <s>−${f.del}</s>`);
-function diffHtml(text) {
+function diffHtml(text, path) {
   const lines = text.replace(/\n$/, "").split("\n");
   const start = lines.findIndex((l) => l.startsWith("@@"));
   if (start < 0) return `<div class="h">${esc(lines.find((l) => /^Binary|^old mode|^deleted/.test(l)) ?? "No text changes")}</div>`;
-  return lines.slice(start).map((l) => `<div class="${l[0] === "+" ? "a" : l[0] === "-" ? "d" : l[0] === "@" ? "h" : ""}">${esc(l) || " "}</div>`).join("");
+  return diffLines(lines.slice(start), path);
 }
 function drawChanges() {
   const id = view.id;
@@ -851,12 +933,18 @@ function drawChanges() {
   $("change-list").replaceChildren(...part("Edited by Pi here", mine), ...part(mine.length ? "Other changes in this folder" : "Changes in this folder", rest),
     ...(files.length ? [] : [el("p", { className: "empty", textContent: "Everything is committed." })]));
   for (const node of $("change-list").querySelectorAll(".change")) if (open.includes(node.dataset.path)) guard(() => toggleDiff(node, files.find((f) => f.path === node.dataset.path)))();
-  $("commit").hidden = !files.length;
+  const copy = meta(id)?.captain_id && ownCopy(id);
+  $("changes").classList.toggle("copy", Boolean(copy));
+  if (copy) $("branch").textContent = "Its own copy";
+  $("bring").hidden = !copy || !files.length;
+  $("commit").hidden = copy || !files.length;
   if (!$("commit-message").value) $("commit-message").value = titleOf(meta(id));
   drawCommit();
 }
 const chosen = () => { const s = session(view.id); const touched = touchedBy(view.id); return s.changes.files.filter((f) => f.status !== "conflict" && (s.picked.get(f.path) ?? touched.has(f.path))).map((f) => f.path); };
 function drawCommit() {
+  $("bring-go").textContent = busy.has(view.id) ? "Still working" : `Bring into ${folderName(meta(meta(view.id)?.captain_id)?.cwd)}`;
+  $("bring-go").disabled = busy.has(view.id);
   const n = chosen().length;
   $("commit-go").textContent = busy.has(view.id) ? "Pi is still working" : n ? `Commit ${n} ${n === 1 ? "file" : "files"}` : "Choose files to commit";
   $("commit-go").disabled = !n || busy.has(view.id);
@@ -866,7 +954,7 @@ async function toggleDiff(node, f) {
   node.dataset.open = "1";
   const { diff, cut } = await pi(view.id, "git_diff", { path: f.path });
   if (!node.dataset.open || node.children.length > 1) return;
-  node.append(el("pre", { className: "diff", innerHTML: diffHtml(diff) + (cut ? `<div class="h">The rest is too long to show.</div>` : "") }),
+  node.append(el("pre", { className: "diff", innerHTML: diffHtml(diff, f.path) + (cut ? `<div class="h">The rest is too long to show.</div>` : "") }),
     el("button", { type: "button", className: "ask", textContent: "Ask Pi about this file", onclick: () => mention(f.path) }));
 }
 function mention(path) {
@@ -882,6 +970,17 @@ $("changes-toggle").onclick = guard(async () => {
   await loadChanges(view.id);
 });
 $("changes-close").onclick = () => showPanel(null);
+$("bring-go").onclick = guard(async () => {
+  const id = view.id;
+  const captain = meta(id).captain_id;
+  $("bring-go").disabled = true;
+  try {
+    const { files } = await pi(captain, "crew_bring_in", { helper: id }, 60000);
+    for (const f of files) session(captain).picked.set(f, true);
+    toast(files.length ? `Brought in ${files.length} ${files.length === 1 ? "file" : "files"}. Commit them from ${titleOf(meta(captain))}.` : "Nothing new to bring in.");
+    await loadChanges(id);
+  } finally { if (view.id === id && panel === "changes") drawCommit(); }
+});
 $("commit").onsubmit = guard(async (e) => {
   e.preventDefault();
   const id = view.id;
@@ -918,7 +1017,10 @@ async function openFile(path) {
   const isMarkdown = /\.(md|markdown)$/i.test(path);
   $("file-text").hidden = isMarkdown;
   $("file-md").hidden = !isMarkdown;
-  $("file-text").textContent = isMarkdown ? "" : text;
+  const lines = isMarkdown ? [] : codeLines(text.replace(/\n$/, ""), { path });
+  $("file-text").className = lines.length < 5000 ? "lines" : "";
+  if (lines.length < 5000) $("file-text").innerHTML = lines.map((l) => `<span>${l}\n</span>`).join("");
+  else $("file-text").textContent = text;
   $("file-md").innerHTML = isMarkdown ? markdown(text.replace(/^---\n[\s\S]*?\n---\n/, "")) : "";
   $("file-name").textContent = path;
   $("file-view").hidden = false;
@@ -995,11 +1097,12 @@ $("share").onclick = guard(async () => {
 });
 $("delete").onclick = guard(async () => {
   const { id } = view;
-  const yes = await dialog((form) => form.append(el("h3", { textContent: `Delete “${titleOf(meta(id))}”?` }), el("p", { textContent: "Its messages are removed for everyone. Files Pi changed stay as they are." }), row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Delete" }))));
+  const captain = meta(id).captain_id;
+  const yes = await dialog((form) => form.append(el("h3", { textContent: `Delete “${titleOf(meta(id))}”?` }), el("p", { textContent: helpersOf(id).length ? "Its helpers and their copies of the project are deleted too, including work that was not brought in. Files in your project stay as they are." : ownCopy(id) ? "Its copy of the project is deleted too, including work that was not brought in. Files in your project stay as they are." : "Its messages are removed for everyone. Files Pi changed stay as they are." }), row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Delete" }))));
   if (!yes) return;
   await api(`/api/sessions/${id}`, { method: "DELETE" });
   store.delete(id);
-  location.hash = "#/";
+  location.hash = captain ? `#/s/${captain}` : "#/";
 });
 
 // ---- Apps -----------------------------------------------------------------------------------

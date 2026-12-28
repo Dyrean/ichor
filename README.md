@@ -37,6 +37,13 @@ Open the link it prints. The link contains your sign-in token.
 - **Changes.** In a git repository you can read what changed next to the chat and commit it. Files
   Pi edited in that session are chosen for you; anything else in the folder is left alone unless you
   tick it. Your git hooks run as usual.
+- **Captain.** Turn on *Captain* for a session and it can split work between up to 4 helpers. Each
+  helper is a session of its own that you can open, steer or stop. Helpers work in their own copy of
+  the project, made from everything in it right now, so they can't overwrite each other or you. The
+  Captain reads their changes and brings good work into your folder, uncommitted, for you to check.
+  Helpers use your model limits like any session does. This needs a git repository; in other folders
+  helpers can only look.
+- **Code** is highlighted in chats, diffs and files.
 - **Apps.** An app is a folder, `plugins/<id>/`, with `plugin.json` and `index.html`. Ask Pi to build
   one and it appears for everyone. `plugins/kanban` is an example.
 - **Sharing.** Owners create invite links that let someone watch or use Pi.
@@ -58,6 +65,9 @@ Pi Durable and your Pi extensions, and stores the conversation in `.bloodroam/du
 JSON lines. The server remembers the newest entry it saved, so neither side loses or repeats a
 message when the other one stops.
 
+Helpers' copies are git worktrees in `.bloodroam/worktrees/`, on no branch. Deleting a helper deletes its
+copy. A ref under `refs/bloodroam/` in your repository remembers where each one started.
+
 ## Layout
 
 | Path | Contents |
@@ -67,10 +77,12 @@ message when the other one stops.
 | `src/agent.blood` | The engine processes |
 | `engine/` | The agent: Pi Durable, plus your Pi extensions, MCP servers and skills |
 | `src/store.blood` | SQLite: sessions, messages, runs, invites, shared objects, apps |
+| `src/crew.blood` | Captains, helpers and their reports |
 | `src/pi_sessions.blood` | Finding, reading and copying Pi's own sessions |
 | `src/files.blood` | Listing and reading project files |
 | `web/faces.js` | Draws the faces |
 | `web/` | The interface, plain HTML, CSS and JavaScript, read from disk on each load |
+| `tools/highlighter/` | Builds `web/vendor/highlighter.js` from [Shiki](https://shiki.style) |
 | `extensions/bloodroam-control.ts` | Tools Pi gets for apps, shared objects and invites |
 
 Check changes with `blood test`, `blood check`, `blood lint` and `npm test --prefix engine`.

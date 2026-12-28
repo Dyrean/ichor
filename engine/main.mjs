@@ -1,12 +1,12 @@
 // One Bloodroam session's agent, on Pi Durable. Speaks JSON lines: commands on stdin, records on stdout.
 //
-//   node main.mjs --session ID --dir DIR --cwd DIR --after ENTRY [--model PROVIDER/ID] [--context TEXT] [--legacy DIR] [--extension FILE] [--import FILE]
+//   node main.mjs --session ID --dir DIR --cwd DIR --after ENTRY [--model PROVIDER/ID] [--context TEXT] [--legacy DIR] [--extension FILE] [--import FILE] [--role captain|helper --name NAME]
 //
 // `--import` names a session file of Pi's terminal app to copy in before the first message; the file is only read.
 // Everything is committed to DIR/ID.sqlite before it is reported. `--after` is the newest transcript entry the server
 // already saved, so entries committed while it was down are reported again and nothing is lost between the two.
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
@@ -19,12 +19,13 @@ import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
+import { createCrew } from "./crew.mjs";
 import * as git from "./git.mjs";
 import { liveEvents, settledEvent } from "./live.mjs";
 import { createPiHost } from "./pi-host.mjs";
 
 const { values: args } = parseArgs({
-  options: { session: { type: "string" }, dir: { type: "string" }, cwd: { type: "string" }, after: { type: "string", default: "0" }, model: { type: "string" }, context: { type: "string", default: "" }, legacy: { type: "string" }, extension: { type: "string" }, import: { type: "string", default: "" } },
+  options: { session: { type: "string" }, dir: { type: "string" }, cwd: { type: "string" }, after: { type: "string", default: "0" }, model: { type: "string" }, context: { type: "string", default: "" }, legacy: { type: "string" }, extension: { type: "string" }, import: { type: "string", default: "" }, role: { type: "string", default: "" }, name: { type: "string", default: "" } },
 });
 const emit = (record) => process.stdout.write(`${JSON.stringify(record)}\n`);
 
@@ -137,15 +138,29 @@ async function compact(instructions) {
   if (outcome.status !== "completed") throw new Error(outcome.error?.message ?? "Couldn't summarise the conversation.");
   if (outcome.result.submissionId === undefined && outcome.result.entryId === undefined) throw new Error("There is nothing to summarise yet.");
 }
+// ---- Captain and helpers ----
+
+const crew = createCrew({
+  session: args.session, cwd: args.cwd, root: join(dirname(args.dir), "worktrees"),
+  choice: () => ({ model: agent.model ? `${agent.model.provider}/${agent.model.modelId}` : "", thinking: agent.thinkingLevel }),
+});
+if (args.role === "captain") registry.install(crew.extension);
+const HELPER = `You are ${args.name}, a helper doing one part of a larger job for a Captain.
+- Do exactly the task you were given. If something outside it needs changing, say so in your report instead.
+- Your folder may be your own copy of the project: work only inside it, and don't commit, push or switch branches. Ignored files such as .env aren't in a copy.
+- End with a short report: what you changed, what you checked and how it went, and anything left open. The Captain sees only that report and your changes.`;
+
+// A helper's model is its Captain's choice, not the person's new favourite.
+const remember = (change) => { if (args.role !== "helper") savePrefs(change); };
 const setModel = async (m) => {
   const levels = getSupportedThinkingLevels(m);
   const level = levels.includes(agent.thinkingLevel) ? agent.thinkingLevel : levels.includes("medium") ? "medium" : levels.at(-1);
   await configure({ model: ref(m), thinkingLevel: level });
-  savePrefs({ model: ref(m) });
+  remember({ model: ref(m) });
 };
-const setThinking = async (level) => { await configure({ thinkingLevel: level }); savePrefs({ thinking: level }); };
+const setThinking = async (level) => { await configure({ thinkingLevel: level }); remember({ thinking: level }); };
 const host = await createPiHost({
-  cwd: args.cwd, models, registry, builtinTools: builtins.flatMap((e) => e.tools), workspaceContext: args.context, extension: args.extension,
+  cwd: args.cwd, models, registry, builtinTools: builtins.flatMap((e) => e.tools), workspaceContext: args.role === "helper" ? HELPER : args.context, extension: args.extension,
   host: {
     emit,
     ask: (request) => new Promise((resolve) => {
@@ -230,6 +245,8 @@ harness.resume();
 async function prompt({ message, prefix = "", model: choice, thinking, requestId, resumed }) {
   requestId ||= undefined;
   const earlier = requestId && (await harness.commit((tx) => tx.submissionByRequest(root.id, requestId), context));
+  // Sent again after a restart, and already part of a run that is still going.
+  if (earlier && live.run) return { disposition: "started" };
   if (earlier?.status === "done" || earlier?.status === "unanswered") {
     const { aborted, error } = settledEvent(earlier.status === "done" ? undefined : live);
     return { disposition: "finished", aborted, error };
@@ -259,6 +276,8 @@ const commands = {
   abort: () => root.abort(context).then(() => undefined),
   compact: ({ customInstructions }) => compact(customInstructions),
   get_state: () => ({ model: model(), thinkingLevel: agent.thinkingLevel, questions: [...questions.values()].map((q) => q.request) }),
+  set_captain({ on }) { on ? registry.install(crew.extension) : registry.uninstall(crew.extension); },
+  crew_bring_in: async ({ helper }) => ({ files: (await crew.bring(helper)).files }),
   git_changes: () => git.changes(args.cwd),
   git_diff: ({ path }) => git.diff(args.cwd, path),
   git_commit: ({ message, paths }) => git.commit(args.cwd, message, paths),

@@ -1,0 +1,12 @@
+{
+  "name": "bloodroam-highlighter",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "esbuild": "0.28.2",
+    "shiki": "4.8.2"
+  }
+}

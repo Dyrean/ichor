@@ -49,6 +49,28 @@ body.sizing{cursor:col-resize;user-select:none}
 @keyframes look{0%,100%{transform:none}30%{transform:translateX(-1px)}65%{transform:translateX(1px)}}
 @keyframes drip{0%,45%{opacity:0;transform:none}55%{opacity:1}100%{opacity:0;transform:translateY(3px)}}
 @keyframes hop{50%{transform:translateY(-2px)}}
+[style*="--l:"]{color:var(--l)}
+@media (prefers-color-scheme:dark){[style*="--l:"]{color:var(--d)}}
+.diff .hl{color:var(--fg)}
+.lines{counter-reset:n}
+.lines>span{display:block;counter-increment:n;min-height:1.55em}
+.lines>span::before{content:counter(n);display:inline-block;width:3.2em;margin-right:1.4em;text-align:right;color:var(--muted);opacity:.7;user-select:none}
+#captain[aria-pressed=true]{color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent)}
+.link.helper{margin-left:20px;color:var(--muted)}
+.helper-card{margin:8px 0}
+.helper-card a{display:grid;grid-template-columns:36px 1fr auto;gap:0 12px;align-items:center;border:1px solid var(--line);border-radius:10px;padding:9px 13px;color:var(--fg);text-decoration:none;line-height:1.4}
+.helper-card a:hover{border-color:var(--muted)}
+.helper-card .face{width:36px;height:36px;border-radius:8px;grid-row:span 2}
+.helper-card b{font-weight:600}
+.helper-card small{color:var(--muted);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;grid-column:2}
+.helper-card i{font-style:normal;font-size:13px;color:var(--muted);grid-row:1/3;grid-column:3}
+.helper-card .bad{color:var(--accent)}
+details.step.report>summary{align-items:center}
+details.report .face{width:22px;height:22px}
+details.report .md{border-left:2px solid var(--line);padding:2px 0 2px 14px;margin:4px 0 12px 3px}
+#folder a{color:inherit}
+#bring{border-top:1px solid var(--line);padding:12px 14px;display:grid}
+#changes.copy .change input,#changes.copy h3 button{display:none}
 .now{display:grid;grid-template-columns:36px 1fr auto;gap:0 10px;align-items:center;padding:6px 8px;border-radius:8px;color:var(--fg);text-decoration:none;font-size:14px;line-height:1.35}
 .now:hover{background:color-mix(in srgb,var(--fg) 6%,transparent)}
 .now .face{width:36px;height:36px;border-radius:8px;grid-row:span 2}

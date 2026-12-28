@@ -173,6 +173,67 @@ test "Pi sessions are the owner's until continued, and the original stays" {
     }
 }
 
+test "a Captain's helper reports once, and is deleted with it" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
+        init_schema()?
+        let owner = bootstrap_default("owner-tok")?
+        std.sys.Fs.make_dir_all("/home/.bloodroam/worktrees/sess_welcome_h1/src")?
+        let body = StartHelperBody {
+            id: "sess_welcome_h1"
+            name: "Fixer"
+            task: "Fix the login"
+            cwd: "/home/.bloodroam/worktrees/sess_welcome_h1"
+            copy: "/home/.bloodroam/worktrees/sess_welcome_h1"
+        }
+        let refused = match try start_helper(owner, "sess_welcome", body) {
+            .Err(RoamError.Forbidden { .. }) => true
+            _ => false
+        }
+        assert refused
+
+        set_captain(owner, "sess_welcome", true)?
+        start_helper(owner, "sess_welcome", body)?
+        start_helper(owner, "sess_welcome", body)?
+        assert list_messages("sess_welcome_h1")?.len() == 1
+        assert list_runs(owner.workspace_id)?.len() == 1
+        assert get_session(owner, "sess_welcome_h1")?.captain_id == "sess_welcome"
+        assert crew_role(get_session(owner, "sess_welcome")?) == "captain"
+        assert deliver_reports()?.is_empty()
+
+        let run = list_runs(owner.workspace_id)?[0].clone()
+        record_pi_message("sess_welcome_h1", 5, "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Login fixed.\"}]}}")?
+        finalize_durable_run(FinalizeRunSpec { workspace_id: owner.workspace_id.clone(), session_id: "sess_welcome_h1", run_id: run.id.clone() })?
+        assert deliver_reports()?.len() == 1
+        assert deliver_reports()?.is_empty()
+        let told = list_messages("sess_welcome")?
+        assert told[told.len() - 1].author_kind == "report"
+        assert told[told.len() - 1].body.contains("Login fixed.")
+        assert get_session(owner, "sess_welcome")?.run_status == "running"
+        assert list_helpers(owner, "sess_welcome")?[0].report == "Login fixed."
+
+        delete_session(owner, "sess_welcome")?
+        assert list_sessions(owner)?.is_empty()
+        assert !std.sys.Fs.exists("/home/.bloodroam/worktrees/sess_welcome_h1")?
+        assert std.sys.Fs.exists("/home/.bloodroam/worktrees")?
+    }
+}
+
+test "only a helper's own folder counts as its copy" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
+        init_schema()?
+        let owner = bootstrap_default("owner-tok")?
+        set_captain(owner, "sess_welcome", true)?
+        let bad: Vec<str> = ["/home/me", "/x/.bloodroam/worktrees/other", "/x/../.bloodroam/worktrees/sess_welcome_h1", ".bloodroam/worktrees/sess_welcome_h1"]
+        for copy in bad {
+            let refused = match try start_helper(owner, "sess_welcome", StartHelperBody { id: "sess_welcome_h1", name: "A", task: "t", cwd: "/", copy: copy.clone() }) {
+                .Err(RoamError.BadRequest { .. }) => true
+                _ => false
+            }
+            assert refused
+        }
+    }
+}
+
 test "take_lines keeps a partial record for the next read" {
     let buf = std.bytes.Bytes.new()
     buf.push_bytes(std.bytes.of_str("{\"a\":1}\r\n\n{\"b\":2}\n{\"c\""))
@@ -267,6 +328,6 @@ test "RoamExchange routes compile with SSE and RPC endpoints" {
         let b = http.RouterBuilder.new()
         http.Exchange.routes(mut b)?
         let router = b.compile()?
-        assert router.len() == 26
+        assert router.len() == 31
     }
 }

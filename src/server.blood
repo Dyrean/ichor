@@ -26,6 +26,11 @@ priv const ROUTE_STYLE: u32 = 23
 priv const ROUTE_APP_JS: u32 = 24
 priv const ROUTE_MARKDOWN_JS: u32 = 25
 priv const ROUTE_FACES_JS: u32 = 26
+priv const ROUTE_HIGHLIGHTER_JS: u32 = 27
+priv const ROUTE_CAPTAIN: u32 = 28
+priv const ROUTE_HELPERS_LIST: u32 = 29
+priv const ROUTE_HELPERS_START: u32 = 30
+priv const ROUTE_HELPER_MESSAGE: u32 = 31
 
 priv fn query_param(req: http.Request, key: str) -> Option<str> {
     let raw = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => return .None }
@@ -87,6 +92,7 @@ priv fn is_allowed_command(raw: str) -> bool {
         "git_changes"
         "git_diff"
         "git_commit"
+        "crew_bring_in"
     ]
     allowed.contains(parse_pi_event(raw).event_type)
 }
@@ -112,6 +118,9 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     if rid == ROUTE_APP_JS {
         return .Reply(web_asset("app.js", "text/javascript; charset=utf-8")?)
     }
+    if rid == ROUTE_HIGHLIGHTER_JS {
+        return .Reply(web_asset("vendor/highlighter.js", "text/javascript; charset=utf-8")?)
+    }
     if rid == ROUTE_FACES_JS {
         return .Reply(web_asset("faces.js", "text/javascript; charset=utf-8")?)
     }
@@ -121,7 +130,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     if rid == ROUTE_HEALTH {
         return .Reply(http.Response.json(200, HealthResponse {
             status: "ok"
-            version: "0.5.0"
+            version: "0.6.0"
             engine: "blood-0.0.25+pi-durable-1.12.0"
         }))
     }
@@ -167,6 +176,9 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     if rid == ROUTE_SESSIONS_CREATE {
         let body = decode_json_body<CreateSessionBody>(req)?
         let created = create_session(actor, body.title, body.cwd)?
+        if body.captain {
+            set_captain(actor, created.id, true)?
+        }
         publish_sync(actor.workspace_id, "session.created")
         return .Reply(http.Response.json(201, created))
     }
@@ -199,8 +211,30 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         require_write(actor)?
         let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
         let _ = get_session(actor, session_id)?
-        PiRpc.abort(session_id)?
+        stop_session(session_id)?
         return .Reply(http.Response.json(202, "ok"))
+    }
+    if rid == ROUTE_CAPTAIN {
+        let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
+        set_captain(actor, session_id, decode_json_body<SetCaptainBody>(req)?.on)?
+        publish_sync(actor.workspace_id, "session.updated")
+        return .Reply(http.Response.json(200, "ok"))
+    }
+    if rid == ROUTE_HELPERS_LIST {
+        let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
+        return .Reply(http.Response.json(200, list_helpers(actor, session_id)?))
+    }
+    if rid == ROUTE_HELPERS_START {
+        let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
+        start_helper(actor, session_id, decode_json_body<StartHelperBody>(req)?)?
+        publish_sync(actor.workspace_id, "session.created")
+        return .Reply(http.Response.json(201, "ok"))
+    }
+    if rid == ROUTE_HELPER_MESSAGE {
+        let helper_id = req.param(0) ?? fail .BadRequest { message: "missing helper id" }
+        message_helper(actor, helper_id, decode_json_body<PostMessageBody>(req)?.body)?
+        publish_sync(actor.workspace_id, "message.created")
+        return .Reply(http.Response.json(201, "ok"))
     }
     if rid == ROUTE_RPC_COMMAND {
         require_write(actor)?
@@ -280,6 +314,11 @@ pub layer RoamExchange: http.Exchange needs { sql.Db, std.sys.Fs, std.sys.Clock,
         b.add(.Get, "/app.js", ROUTE_APP_JS)?
         b.add(.Get, "/markdown.js", ROUTE_MARKDOWN_JS)?
         b.add(.Get, "/faces.js", ROUTE_FACES_JS)?
+        b.add(.Get, "/vendor/highlighter.js", ROUTE_HIGHLIGHTER_JS)?
+        b.add(.Post, "/api/sessions/{id}/captain", ROUTE_CAPTAIN)?
+        b.add(.Get, "/api/sessions/{id}/helpers", ROUTE_HELPERS_LIST)?
+        b.add(.Post, "/api/sessions/{id}/helpers", ROUTE_HELPERS_START)?
+        b.add(.Post, "/api/helpers/{id}/messages", ROUTE_HELPER_MESSAGE)?
         b.add(.Get, "/api/health", ROUTE_HEALTH)?
         b.add(.Get, "/api/stream", ROUTE_SSE_STREAM)?
         b.add(.Get, "/api/me", ROUTE_ME)?
@@ -316,10 +355,26 @@ pub layer RoamExchange: http.Exchange needs { sql.Db, std.sys.Fs, std.sys.Clock,
     }
 }
 
+/// Passes finished helpers' reports on to their Captains and tells browsers about it.
+pub fn send_reports() needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, http.SseHub, PiRpc } {
+    let news = deliver_reports() catch {
+        err => {
+            std.sys.Stdio.eprintln("could not deliver a helper's report: ${err.format()}")
+            return
+        }
+    }
+    for workspace_id in news {
+        publish_sync(workspace_id, "message.created")
+    }
+}
+
 /// Reactor ticker polling agent output every 20ms and fanning events out via SSE.
-pub layer RoamTicker: http.Ticker needs { sql.Db, std.sys.Clock, http.SseHub, PiRpc } {
+pub layer RoamTicker: http.Ticker needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, http.SseHub, PiRpc } {
     fn on_tick(_now_ms: u64) -> http.TickAction {
-        let _ = PiRpc.poll_events()
+        // Only an agent's output can end a run, and so make a report due.
+        if PiRpc.poll_events() > 0 {
+            send_reports()
+        }
         .Continue
     }
 }

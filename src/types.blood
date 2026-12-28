@@ -108,9 +108,16 @@ pub struct Session {
     pub source: str
     /// 1 when `cwd` no longer exists, so the session can only be read.
     pub folder_gone: i64
+    /// The session this one is a helper of, or empty.
+    pub captain_id: str
+    /// 1 when this session may start helpers.
+    pub is_captain: i64
+    /// How its latest run went: `running`, `completed`, `failed`, `aborted`, `interrupted`, or empty.
+    pub run_status: str
 }
 
-/// A single durable message in a session. `author_kind` is `human`, `agent` (plain text), `error`, or
+/// A single durable message in a session. `author_kind` is `human`, `agent` (plain text), `error`, `output` (of a
+/// slash command), `report` (a helper's, as `HelperReport` JSON), or
 /// `pi`, whose `body` is Pi's raw `message_end` record.
 @derive(std.Json, sql.Row, Eq, Show)
 pub struct Message {
@@ -174,6 +181,24 @@ pub struct CreateInviteBody {
 pub struct CreateSessionBody {
     pub title: str = ""
     pub cwd: str = ""
+    pub captain: bool = false
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct SetCaptainBody {
+    pub on: bool
+}
+
+/// Sent by a Captain's `start_helper` tool.
+@derive(std.Json, Eq, Show)
+pub struct StartHelperBody {
+    pub id: str
+    pub name: str
+    pub task: str
+    pub cwd: str
+    pub copy: str = ""
+    pub model: str = ""
+    pub thinking: str = ""
 }
 
 @derive(std.Json, Eq, Show)

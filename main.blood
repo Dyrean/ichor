@@ -26,7 +26,7 @@ pub fn main() -> u8 {
                 return write_out_line(usage_text())
             }
             if cmd == "version" || cmd == "--version" || cmd == "-V" {
-                return write_out_line("bloodroam 0.5.0\n")
+                return write_out_line("bloodroam 0.6.0\n")
             }
         }
 
@@ -124,7 +124,9 @@ pub fn main() -> u8 {
                         return 1
                     }
                 }
-                let banner = "bloodroam v0.5 listening on http://127.0.0.1:$port/?token=${owner.token}\nresumed runs: $resumed\n"
+                // Reports that were due when the server stopped.
+                send_reports()
+                let banner = "bloodroam v0.6 listening on http://127.0.0.1:$port/?token=${owner.token}\nresumed runs: $resumed\n"
                 let _ = write_out_line(banner)
                 http.serve_exchange(port, http.ServeOptions { tick_ms: .Some(20) }) catch {
                     std.sys.IoError { .. } => {

@@ -18,6 +18,9 @@ function inline(src) {
 }
 
 const ITEM = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
+// Set by the page: turns (code, language) into highlighted HTML, or undefined to show it plain.
+let highlight = () => undefined;
+export const useHighlighter = (fn) => { highlight = fn; };
 const cells = (row) => row.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
 
 function list(lines) {
@@ -45,12 +48,14 @@ function blocks(lines) {
     const line = lines[i];
     if (!line.trim()) { i++; continue; }
 
-    const fence = /^\s*(`{3,}|~{3,})/.exec(line);
+    const fence = /^\s*(`{3,}|~{3,})\s*([\w+#.-]*)/.exec(line);
     if (fence) {
       const body = [];
       for (i++; i < lines.length && !lines[i].trim().startsWith(fence[1]); i++) body.push(lines[i]);
+      // A block still being written is highlighted once it is complete.
+      const coloured = i < lines.length && fence[2] ? highlight(body.join("\n"), fence[2]) : undefined;
       i++;
-      out += `<div class="code"><pre><code>${esc(body.join("\n"))}</code></pre><button type="button" data-copy>Copy</button></div>`;
+      out += `<div class="code"><pre><code>${coloured ?? esc(body.join("\n"))}</code></pre><button type="button" data-copy>Copy</button></div>`;
       continue;
     }
     const heading = /^(#{1,6})\s+(.*?)\s*#*$/.exec(line);
