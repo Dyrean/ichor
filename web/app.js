@@ -1262,7 +1262,7 @@ function drawChecks(id) {
   host.replaceChildren(...pills, ...(runningNote ? [runningNote] : []), el("span", { className: "grow" }), ...(rerun ? [rerun] : []), ...(closeBtn ? [closeBtn] : []));
 }
 
-/** Opens the Project Harness dialog: Checks before done, Project memory, Model routing & Budget. */
+/** Opens the Project Harness dialog with clean tabs: Checks, Memory, Models & Budget. */
 const openProjectSettings = guard(async (id) => {
   const s = session(id);
   const cfg = await pi(id, "get_project_settings");
@@ -1271,24 +1271,25 @@ const openProjectSettings = guard(async (id) => {
   const models = s.pi?.models ?? [];
 
   const answer = await dialog((form) => {
-    form.className = "project-dialog";
-    const head = el("h3", { textContent: `Project · ${folderName(meta(id)?.cwd)}` });
-    const sub = el("p", { textContent: meta(id)?.cwd ?? "" });
+    form.className = "tabbed-dialog project-dialog";
+    const head = el("div", { className: "dlg-head" },
+      el("div", {}, el("h3", { textContent: folderName(meta(id)?.cwd) }), el("p", { className: "dlg-sub", textContent: meta(id)?.cwd ?? "" })),
+      el("button", { type: "button", className: "dlg-x", textContent: "×", ariaLabel: "Close", onclick: () => $("dialog").close("") }),
+    );
 
-    // 1. Checks before done
+    // 1. Checks pane
     const checksWrap = el("div", { className: "proj-checks" });
     const renderChecks = () => {
       checksWrap.replaceChildren(
         ...checks.map((c, idx) => {
           const nameIn = el("input", { value: c.name, placeholder: "Name (e.g. Tests)", oninput: () => { checks[idx].name = nameIn.value; } });
-          const cmdIn = el("input", { value: c.command, placeholder: "Command (e.g. npm test)", className: "mono", oninput: () => { checks[idx].command = cmdIn.value; } });
-          const rm = el("button", { type: "button", className: "quiet", textContent: "×", title: "Remove check", onclick: () => { checks.splice(idx, 1); renderChecks(); } });
+          const cmdIn = el("input", { value: c.command, placeholder: "Command (e.g. blood test)", className: "mono", oninput: () => { checks[idx].command = cmdIn.value; } });
+          const rm = el("button", { type: "button", className: "quiet", textContent: "×", title: "Remove check", onclick: () => { checks.splice(idx, 1); renderChecks(); renderPresets(); } });
           return el("div", { className: "proj-check-row" }, nameIn, cmdIn, rm);
         }),
-        ...(checks.length ? [] : [el("p", { className: "proj-empty", textContent: "No checks yet. Add a test or build command and Bloodroam will run it automatically before Pi says it's done." })]),
+        ...(checks.length ? [] : [el("p", { className: "proj-empty", textContent: "No checks configured. Add a test or build command and Ichor will run it before Pi finishes a turn." })]),
       );
     };
-    renderChecks();
     const presetsWrap = el("div", { className: "proj-presets" });
     const renderPresets = () => {
       const remaining = (cfg.suggestedChecks ?? []).filter((p) => !checks.some((c) => c.command === p.command));
@@ -1304,6 +1305,7 @@ const openProjectSettings = guard(async (id) => {
         })),
       );
     };
+    renderChecks();
     renderPresets();
     const addCheck = el("button", { type: "button", textContent: "+ Add check", onclick: () => { checks.push({ name: "", command: "" }); renderChecks(); } });
     const runNow = el("button", { type: "button", className: "quiet", textContent: "Run now", onclick: guard(async () => {
@@ -1312,11 +1314,16 @@ const openProjectSettings = guard(async (id) => {
       $("dialog").close("");
       await pi(id, "run_checks");
     }) });
+    const paneChecks = el("div", { className: "dlg-pane" }, checksWrap, presetsWrap, el("div", { className: "proj-inline" }, addCheck, runNow));
 
-    // 2. Project memory
-    const memArea = el("textarea", { rows: 5, value: cfg.memory ?? "", placeholder: "Short notes Pi should remember for this project (e.g. how tests run, environment quirks, conventions)…" });
+    // 2. Memory pane
+    const memArea = el("textarea", { rows: 8, value: cfg.memory ?? "", placeholder: "Short notes Pi should remember for this project (how tests run, environment quirks, conventions)…" });
+    const paneMemory = el("div", { className: "dlg-pane", hidden: true },
+      el("p", { className: "dlg-hint", textContent: "Injected into every session in this folder. Pi can also append notes with save_project_memory." }),
+      memArea,
+    );
 
-    // 3. Model routing & spending budget
+    // 3. Models & Budget pane
     const modelSelect = (current) => {
       const sel = el("select");
       sel.append(el("option", { value: "", textContent: "Same as session" }));
@@ -1330,23 +1337,27 @@ const openProjectSettings = guard(async (id) => {
     const scoutSel = modelSelect(cfg.scoutModel ?? "");
     const reviewSel = modelSelect(cfg.reviewModel ?? "");
     const budgetIn = el("input", { type: "number", min: "0", step: "0.25", value: cfg.budgetUsd ? String(cfg.budgetUsd) : "", placeholder: "0 (no limit)" });
-
-    form.append(
-      head, sub,
-      el("h4", { textContent: "Checks before “done”" }),
-      checksWrap,
-      presetsWrap,
-      el("div", { className: "proj-inline" }, addCheck, runNow),
-      el("h4", { textContent: "Project memory" }),
-      memArea,
-      el("h4", { textContent: "Model routing & session budget" }),
+    const paneModels = el("div", { className: "dlg-pane", hidden: true },
       el("div", { className: "proj-grid" },
         el("label", {}, "Scout model", scoutSel),
         el("label", {}, "Reviewer model", reviewSel),
         el("label", {}, "Spending limit ($ / session)", budgetIn),
       ),
-      row(cancel(), el("button", { value: "save", className: "primary", textContent: "Save" })),
     );
+
+    const panes = [["Checks", paneChecks], ["Memory", paneMemory], ["Models & budget", paneModels]];
+    const tabs = el("div", { className: "dlg-tabs", role: "tablist" });
+    const pickTab = (idx) => {
+      panes.forEach(([, p], i) => { p.hidden = i !== idx; });
+      [...tabs.children].forEach((b, i) => b.setAttribute("aria-selected", i === idx));
+    };
+    panes.forEach(([label], i) => {
+      const b = el("button", { type: "button", role: "tab", textContent: label, onclick: () => pickTab(i) });
+      b.setAttribute("aria-selected", i === 0);
+      tabs.append(b);
+    });
+
+    form.append(head, tabs, paneChecks, paneMemory, paneModels, row(cancel(), el("button", { value: "save", className: "primary", textContent: "Save" })));
     form._getValues = () => ({
       checks: checks.filter((c) => c.command.trim()).map((c) => ({ name: c.name.trim() || c.command.trim(), command: c.command.trim() })),
       memory: memArea.value,
@@ -2152,6 +2163,13 @@ addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && !e.shiftKey
 $("settings").onclick = guard(async () => {
   const themes = [null, ...(await api("/api/themes"))];
   await dialog((form) => {
+    form.className = "tabbed-dialog settings-dialog";
+    const head = el("div", { className: "dlg-head" },
+      el("h3", { textContent: "Settings" }),
+      el("button", { type: "button", className: "dlg-x", textContent: "×", ariaLabel: "Close", onclick: () => $("dialog").close("") }),
+    );
+
+    // 1. Appearance tab
     const grid = el("div", { className: "swatches" });
     const draw = () => grid.replaceChildren(...themes.map((t) => {
       const b = swatch(t, () => { useTheme(t); draw(); });
@@ -2166,30 +2184,52 @@ $("settings").onclick = guard(async () => {
     draw();
     const bell = el("input", { type: "checkbox", checked: wantsNotes(), disabled: !canNotify() });
     bell.onchange = guard(async () => {
-      if (bell.checked && (await Notification.requestPermission()) !== "granted") { bell.checked = false; throw new Error("Your browser blocks notifications from Bloodroam. Allow them in its site settings."); }
+      if (bell.checked && (await Notification.requestPermission()) !== "granted") { bell.checked = false; throw new Error("Your browser blocks notifications from Ichor. Allow them in site settings."); }
       localStorage.setItem("bloodroam_notify", bell.checked ? "on" : "off");
     });
-    const access = el("div");
-    const extras = el("div");
-    if (me.role === "owner") { drawAccess(access).catch((err) => toast(err.message)); drawPlugins(extras).catch((err) => toast(err.message)); }
-    form.append(el("h3", { textContent: "Settings" }), el("p", { textContent: "Theme" }), grid,
-      ...(canWrite() ? [el("button", { type: "button", textContent: "Import from VS Code", onclick: () => { $("dialog").close(""); importTheme(); } })] : []),
-      el("label", { className: "tick" }, bell, "Notify me when Pi is done or needs me"),
-      ...(canNotify() ? [] : [el("p", { textContent: "Notifications need a secure address: this computer's own, or https." })]),
-      extras, access,
-      ...(native ? [el("button", { type: "button", textContent: "Change server", onclick: guard(() => native.home()) })] : []),
-      row(el("button", { value: "ok", className: "primary", textContent: "Done" })));
+    const paneAppearance = el("div", { className: "dlg-pane" },
+      el("div", { className: "dlg-sec-head" },
+        el("span", { textContent: "Theme" }),
+        ...(canWrite() ? [el("button", { type: "button", className: "quiet", textContent: "Import from VS Code", onclick: () => { $("dialog").close(""); importTheme(); } })] : []),
+      ),
+      grid,
+      el("label", { className: "tick" }, bell, "Notify when Pi finishes or needs approval"),
+      ...(canNotify() ? [] : [el("p", { className: "dlg-hint", textContent: "Notifications require localhost or HTTPS." })]),
+    );
+
+    // 2. Plugins tab
+    const panePlugins = el("div", { className: "dlg-pane", hidden: true });
+    if (me.role === "owner") drawPlugins(panePlugins).catch((err) => toast(err.message));
+
+    // 3. Devices & Tailscale tab
+    const paneDevices = el("div", { className: "dlg-pane", hidden: true });
+    if (me.role === "owner") drawAccess(paneDevices).catch((err) => toast(err.message));
+
+    const panes = [["Appearance", paneAppearance], ...(me.role === "owner" ? [["Plugins", panePlugins], ["Devices", paneDevices]] : [])];
+    const tabs = el("div", { className: "dlg-tabs", role: "tablist" });
+    const pickTab = (idx) => {
+      panes.forEach(([, p], i) => { p.hidden = i !== idx; });
+      [...tabs.children].forEach((b, i) => b.setAttribute("aria-selected", i === idx));
+    };
+    panes.forEach(([label], i) => {
+      const b = el("button", { type: "button", role: "tab", textContent: label, onclick: () => pickTab(i) });
+      b.setAttribute("aria-selected", i === 0);
+      tabs.append(b);
+    });
+
+    form.append(head, tabs, ...panes.map(([, p]) => p),
+      row(...(native ? [el("button", { type: "button", className: "quiet", textContent: "Switch server", onclick: guard(() => native.home()) })] : []), el("button", { value: "ok", className: "primary", textContent: "Done" })));
   });
 });
 
 /** A theme's button: its main colours above its name. */
 function swatch(t, onclick) {
-  const c = t?.theme.colors ?? { bg: "light-dark(#fdfdfd,#141414)", accent: "light-dark(#a81c26,#e4505a)", text: "light-dark(#171717,#e9e9e9)", panel: "light-dark(#f4f4f4,#1d1d1d)" };
+  const c = t?.theme.colors ?? { bg: "light-dark(#fdfdfd,#121212)", accent: "light-dark(#a81c26,#e4505a)", text: "light-dark(#171717,#eaeaea)", panel: "light-dark(#f4f4f4,#171717)" };
   const b = el("button", { type: "button", onclick });
   const strip = el("span");
   if (!t || isColor(c.bg)) strip.style.background = c.bg;
   for (const k of ["accent", "text", "panel"]) { const dot = el("i"); if (!t || isColor(c[k])) dot.style.background = c[k]; strip.append(dot); }
-  b.append(strip, el("b", { textContent: t ? String(t.theme.name ?? t.id) : "Blood" }));
+  b.append(strip, el("b", { textContent: t ? String(t.theme.name ?? t.id) : "Ichor" }));
   b.setAttribute("aria-pressed", (t?.id ?? null) === (themeNow()?.id ?? null));
   return b;
 }
@@ -2253,10 +2293,9 @@ function importTheme() {
   });
 }
 
-/** Which devices and people can sign in, with a way to end that. */
+/** Which of your own devices can sign in, with Tailscale instructions. */
 async function drawAccess(box) {
-  const { devices, people } = await api("/api/access");
-  // The first press asks, the second does it: a second dialog would close this one.
+  const { devices } = await api("/api/access");
   const remove = (path, sure) => {
     const b = el("button", { type: "button", className: "quiet", textContent: "Remove" });
     b.onclick = guard(async () => {
@@ -2266,19 +2305,21 @@ async function drawAccess(box) {
     });
     return b;
   };
-  const list = (rows) => el("ul", { className: "access" }, ...rows);
   box.replaceChildren(
-    el("p", { textContent: "Your devices" }),
-    list(devices.map((d) => el("li", {}, el("span", { textContent: d.name, title: d.name }), el("small", { textContent: d.here ? "this one" : d.online ? "connected" : `used ${since(d.seen_at)}` }), remove(`/api/devices/${d.id}`, d.here ? "Sign out here?" : "Sure?")))),
-    el("button", { type: "button", textContent: "Add a device", onclick: () => { $("dialog").close(""); addDevice(); } }),
-    ...(people.length ? [el("p", { textContent: "People with a link" }), list(people.map((p) => el("li", {}, el("span", { textContent: p.name }), el("small", { textContent: { owner: "full access", editor: "can use Pi", guest: "own models", viewer: "can watch" }[p.role] ?? p.role }), remove(`/api/people/${p.id}`, "Sure?"))))] : []),
+    el("div", { className: "dlg-sec-head" },
+      el("span", { textContent: "Signed-in devices" }),
+      el("button", { type: "button", className: "quiet", textContent: "+ Add device", onclick: () => { $("dialog").close(""); addDevice(); } }),
+    ),
+    el("ul", { className: "access" }, ...devices.map((d) => el("li", {}, el("span", { textContent: d.name, title: d.name }), el("small", { textContent: d.here ? "this device" : d.online ? "online" : `used ${shortAgo(d.seen_at)}` }), remove(`/api/devices/${d.id}`, d.here ? "Sign out?" : "Sure?")))),
+    el("p", { className: "dlg-hint", textContent: "To reach Ichor from your phone or another computer over Tailscale, run:" }),
+    el("pre", { className: "copy", textContent: "tailscale serve 7777" }),
   );
 }
 const addDevice = guard(async () => {
   const answer = await dialog((form) => form.append(el("h3", { textContent: "Add a device" }),
-    el("p", { textContent: "Open Bloodroam on the new device and enter the code it shows. It gets full access: it can run commands on this computer through Pi." }),
+    el("p", { textContent: "Open Ichor on the new device and enter the code it shows." }),
     el("input", { id: "code", name: "code", autocomplete: "off", spellcheck: false, maxLength: 9, placeholder: "ABCD-2345", ariaLabel: "Code" }),
-    row(cancel(), el("button", { value: "link", textContent: "Make a link instead" }), el("button", { value: "ok", className: "primary", textContent: "Let it in" }))));
+    row(cancel(), el("button", { value: "link", textContent: "Make a link instead" }), el("button", { value: "ok", className: "primary", textContent: "Approve" }))));
   if (!answer) return;
   if (answer.value === "ok") {
     const name = await api("/api/devices/approve", { method: "POST", body: { code: answer.form.elements.code.value } });
@@ -2302,6 +2343,7 @@ function dialog(build) {
     build(form);
     d.replaceChildren(form);
     d.returnValue = "";
+    d.onclick = (e) => { if (e.target === d) d.close(""); };
     d.onclose = () => resolve(d.returnValue ? { value: d.returnValue, form } : null);
     d.showModal();
   });
