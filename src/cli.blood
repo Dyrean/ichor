@@ -1,0 +1,242 @@
+namespace ichor
+
+// What `ichor status` and `ichor threads` print. The launcher (`tools/ichor`) says whether the server answers
+// and whether colours are welcome, since it knows the terminal.
+
+/// This version of Ichor. The desktop app replaces a running server whose version isn't the built one's.
+pub const VERSION: str = "0.20.0"
+
+/// Text for a terminal, plain when colours aren't wanted.
+pub struct Paint {
+    pub on: bool
+}
+
+priv fn Paint.code(p: Paint, code: str, text: str) -> str {
+    if p.on { "\u{1b}[${code}m$text\u{1b}[0m" } else { text.clone() }
+}
+priv fn Paint.bold(p: Paint, text: str) -> str { p.code("1", text) }
+priv fn Paint.dim(p: Paint, text: str) -> str { p.code("2", text) }
+priv fn Paint.blood(p: Paint, text: str) -> str { p.code("38;5;167", text) }
+priv fn Paint.good(p: Paint, text: str) -> str { p.code("32", text) }
+priv fn Paint.warn(p: Paint, text: str) -> str { p.code("33", text) }
+
+/// `text` cut or filled to `width` columns.
+priv fn cell(text: str, width: u64) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c == '\n' || c == '\t' {
+            out.push(" ")
+        } else if c >= 32u32 && (c < 127u32 || c > 159u32) {
+            // Anything else could steer the terminal: titles come from messages.
+            out.push_char(c)
+        }
+        if out.str_width() > width {
+            break
+        }
+    }
+    if out.str_width() > width {
+        let short = ""
+        for c in out.chars() {
+            let next = short.clone()
+            next.push_char(c)
+            if next.str_width() + 1 > width {
+                break
+            }
+            short = next
+        }
+        out = "$short…"
+    }
+    while out.str_width() < width {
+        out.push(" ")
+    }
+    out
+}
+
+/// How long ago, in the fewest letters.
+pub fn ago(seconds: i64) -> str {
+    if seconds < 60 { return "now" }
+    if seconds < 3600 { return "${seconds / 60}m" }
+    if seconds < 86400 { return "${seconds / 3600}h" }
+    "${seconds / 86400}d"
+}
+
+priv fn folder_label(path: str) -> str {
+    let name = ""
+    for part in path.split("/") {
+        if !part.is_empty() {
+            name = part.clone()
+        }
+    }
+    if name.is_empty() { "-" } else { name }
+}
+
+/// What the launcher found out.
+@derive(Eq, Show)
+pub struct Launcher {
+    /// The version of the server that answers, or empty.
+    pub running: str = ""
+    pub url: str = ""
+    pub folder: str = ""
+    pub color: bool = false
+    pub now_ns: i64 = 0
+}
+
+priv fn row(p: Paint, name: str, value: str) -> str { "  ${p.dim(cell(name, 9))} $value\n" }
+
+pub fn status_text(l: Launcher, threads: Vec<Session>, agents: Vec<HarnessInfo>) -> str {
+    let p = Paint { on: l.color }
+    let total: u64 = 0
+    let working: u64 = 0
+    let failed: u64 = 0
+    for t in threads {
+        if t.archived == 0 {
+            total += 1
+            if t.run_status == "running" { working += 1 }
+            if t.run_status == "failed" || t.run_status == "interrupted" { failed += 1 }
+        }
+    }
+    let out = "\n  ${p.blood("●")} ${p.bold("Ichor")} ${p.dim(VERSION)}\n\n"
+    let server = if l.running.is_empty() {
+        "${p.warn("stopped")}  ${p.dim("start it with: ichor start")}"
+    } else if l.running != VERSION {
+        "${p.warn("running ${l.running}")}  ${p.dim("$VERSION is built; switch with: ichor restart")}"
+    } else {
+        "${p.good("running")}  ${l.url}"
+    }
+    out.push(row(p, "Server", server))
+    let count = "$total"
+    if working > 0 { count.push("  ${p.blood("$working working")}") }
+    if failed > 0 { count.push("  ${p.warn("$failed didn't finish")}") }
+    out.push(row(p, "Threads", count))
+    let names: Vec<str> = []
+    for a in agents {
+        names.push(if a.available { "${p.good("✓")} ${a.name}" } else { p.dim("– ${a.name}") })
+    }
+    out.push(row(p, "Agents", std.text.join(names, "  ")))
+    out.push(row(p, "Folder", p.dim(l.folder)))
+    out.push("\n")
+    out
+}
+
+pub fn threads_text(l: Launcher, threads: Vec<Session>, most: u64) -> str {
+    let p = Paint { on: l.color }
+    let out = "\n"
+    let shown: u64 = 0
+    let total: u64 = 0
+    for t in threads {
+        if t.archived != 0 {
+            continue
+        }
+        total += 1
+        if shown == most {
+            continue
+        }
+        shown += 1
+        let mark = if t.run_status == "running" { p.blood("●") } else if t.run_status == "failed" || t.run_status == "interrupted" { p.warn("!") } else { " " }
+        let when = match try std.time.parse_rfc3339(t.active_at) {
+            .Ok(at) => ago((l.now_ns - at.ns) / 1000000000)
+            .Err(_) => ""
+        }
+        let title = if t.title.is_empty() { "New thread" } else { t.title }
+        out.push("  $mark ${cell(title, 42)}  ${p.dim(cell(folder_label(t.cwd), 16))}  ${p.dim(cell(harness_display_name(t.harness), 12))} ${p.dim(when)}\n")
+    }
+    if total == 0 {
+        out.push("  No threads yet. Start one here with: ichor .\n")
+    } else if total > shown {
+        out.push("\n  ${p.dim("$shown of $total. See more with: ichor threads $total")}\n")
+    }
+    out.push("\n")
+    out
+}
+
+/// A tube `width` columns long with `left` percent of its blood in it.
+priv fn tube(p: Paint, left: i64, width: i64) -> str {
+    let full = (left * width + 50) / 100
+    if full == 0 && left > 0 {
+        full = 1
+    }
+    let blood = ""
+    let glass = ""
+    for i in 0..width {
+        if i < full { blood.push("█") } else { glass.push("░") }
+    }
+    "${p.blood(blood)}${p.dim(glass)}"
+}
+
+/// How long `seconds` are, in the fewest letters.
+priv fn in_time(seconds: i64) -> str {
+    if seconds < 3600 { return "${seconds / 60 + 1}m" }
+    if seconds < 172800 { return "${(seconds + 1800) / 3600}h" }
+    "${(seconds + 43200) / 86400}d"
+}
+
+/// What is left of each plan, and what the threads used in all.
+pub fn plans_text(l: Launcher, plans: Vec<PlanLimits>, all: ThreadUsage) -> str {
+    let p = Paint { on: l.color }
+    let out = "\n"
+    let known = false
+    for plan in plans {
+        if plan.limits.is_empty() {
+            continue
+        }
+        known = true
+        out.push("  ${p.bold(plan.name)}\n")
+        let group = ""
+        for limit in plan.limits {
+            if limit.group != group {
+                group = limit.group.clone()
+                out.push("  ${p.dim(cell(group, 40))}\n")
+            }
+            let wait = match try std.time.parse_rfc3339(limit.resets) {
+                .Ok(at) => (at.ns - l.now_ns) / 1000000000
+                .Err(_) => 0
+            }
+            // A window that ended since is full again.
+            let left = if !limit.resets.is_empty() && wait <= 0 { 100 } else { 100 - limit.used }
+            let says = cell("$left% left", 10)
+            let back = if left < 100 && wait > 0 { p.dim("back in ${in_time(wait)}") } else { "" }
+            out.push("    ${cell(limit.name, 9)} ${tube(p, left, 24)}  ${if left <= 10 { p.blood(says) } else { says }} $back\n")
+        }
+        out.push("\n")
+    }
+    if !known {
+        out.push("  Nothing is known about your plans yet. Open Ichor once, and it asks your agents.\n\n")
+    }
+    if all.total > 0 {
+        let cost = if all.cost_micros < 0 { "" } else { "  ${money(all.cost_micros)} ${p.dim(if all.cost_partial { "at API prices, without agents that don't say" } else { "at API prices" })}" }
+        out.push("  ${p.dim("All threads")}  ${short_count(all.total)} tokens$cost\n\n")
+    }
+    out
+}
+
+test "usage in the terminal" {
+    let l = Launcher { now_ns: 0 }
+    let plans: Vec<PlanLimits> = [PlanLimits { id: "a", name: "Agent", limits: [Limit { name: "5 hours", used: 95, resets: "1970-01-01T02:00:00Z" }, Limit { name: "Week", used: 50, resets: "1969-01-01T00:00:00Z" }] }]
+    let said = plans_text(l, plans, ThreadUsage { total: 17000, cost_micros: 420000 })
+    assert said.contains("5% left") && said.contains("back in 2h") && said.contains("17K tokens  $$0.42")
+    assert said.contains("100% left")
+    assert plans_text(l, [], ThreadUsage {}).contains("Nothing is known")
+}
+
+test "status says what to do when the server is stopped or old" {
+    let l = Launcher { url: "http://here", folder: "/x" }
+    let agents: Vec<HarnessInfo> = [HarnessInfo { id: "pi", name: "Pi", protocol: "", available: true, binary: "", description: "", install_hint: "" }]
+    let one = Session { id: "a", workspace_id: "", title: "One", created_by: "", created_at: "", cwd: "/x/site", active_at: "2026-01-01T00:00:00Z", source: "", folder_gone: 0, captain_id: "", is_captain: 0, run_status: "running", mode: "edit" }
+    let stopped = status_text(l, [one.clone()], agents)
+    assert stopped.contains("ichor start") && stopped.contains("1 working") && !stopped.contains("\u{1b}")
+    l.running = "0.1.0"
+    assert status_text(l, [], agents).contains("ichor restart")
+    l.running = VERSION
+    assert status_text(l, [], agents).contains("running  http://here")
+
+    one.title = "A title\nthat is much longer than the room there is for it here"
+    let list = threads_text(l, [one.clone(), one.clone()], 1)
+    assert list.contains("A title that is") && list.contains("…") && list.contains("1 of 2") && list.contains("site")
+    one.title = "red \u{1b}[31m"
+    assert !threads_text(l, [one], 5).contains("\u{1b}")
+}
+
+test "ages and cells" {
+    assert ago(5) == "now" && ago(120) == "2m" && ago(7200) == "2h" && ago(200000) == "2d"
+    assert cell("ab", 4) == "ab  " && cell("abcdef", 4) == "abc…"
+}
