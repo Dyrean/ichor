@@ -136,7 +136,7 @@ pub fn write_note(session_id: str, raw_name: str, text: str) -> str needs { sql.
 
 /// What an agent has to know about its place before it goes on, or empty when it was told already. The second
 /// value is what `note_told` keeps, once the prompt with it was sent.
-pub fn standing_text(session: Session) -> (str, str) needs { sql.Db } fails { RoamError } {
+pub fn standing_text(session: Session) -> (str, str) needs { sql.Db, std.sys.Fs } fails { RoamError } {
     let about = captain_about(session.id)?
     let text = if about is .Some(purpose) {
         let rules = note_text(session.id, "AGENTS.md")?
@@ -157,6 +157,12 @@ pub fn standing_text(session: Session) -> (str, str) needs { sql.Db } fails { Ro
         "[Another thread started you for one part of its work, and gets your last message as your report. End with what you did, how you checked it and what is still open. If you need a decision, end your turn with the question.$copy${if rules.is_empty() { "" } else { "\nRules for every thread of this crew:\n$rules" }}]"
     } else {
         ""
+    }
+    if session.harness != "pi" {
+        // Pi's engine gives Pi these by itself.
+        let root: Option<str> = try session_root(session)
+        let notes = memory_text(root ?? "")
+        text = if text.is_empty() { notes } else if notes.is_empty() { text } else { "$text\n\n$notes" }
     }
     if text.is_empty() {
         return ("", "")

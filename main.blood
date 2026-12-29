@@ -113,6 +113,18 @@ priv fn let_in(ask: LetIn) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Rand
     }
 }
 
+/// The first line of what is written to this program, which may stay open after it.
+priv fn first_line() -> str needs { std.sys.Stdio } {
+    let got = std.bytes.Bytes.new()
+    while std.bytes.find_byte_opt(got.view_of(), 10u8).is_none() {
+        let n = std.sys.Stdio.read_in(mut got) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 {
+            break
+        }
+    }
+    std.text.from_utf8_lossy(got.view_of()).split("\n")[0].clone()
+}
+
 /// The commands that are for people, and not the server itself.
 priv fn run_command(args: Vec<str>) -> u8 needs { std.sys.Host } {
     let p = place_here()
@@ -147,7 +159,14 @@ pub fn main() -> u8 {
             if cmd == "help" || cmd == "--help" || cmd == "-h" {
                 return write_out_line(help_text(place_here().color))
             }
-            // Work that would hold up the server, in a process of its own.
+            // Work that would hold up the server, in processes of its own. What to do comes as a line of JSON.
+            if cmd == "job-files" {
+                return write_out_line("${std.json.encode(answer_files(first_line()))}\n")
+            }
+            if cmd == "job-checks" {
+                let _ = answer_checks(first_line())
+                return 0
+            }
             if cmd == "job-plugin" && args.len() == 3 {
                 run_plugin_job(args[1], args[2])
                 return 0

@@ -53,6 +53,12 @@ The static Blood server stores session history in **Blood SQLite**. Use it from 
 - **Automations and timers:** Prompts that start by themselves on a schedule, by webhook, or when you press play, while Ichor runs. Those an agent makes are off until you switch them on. An agent can also set a timer to look at something later.
 - **Mentions:** Type `#` to mention another thread, and the agent can read it. Right-click a thread to pin, rename, fork or mention it, or to put it in a crew.
 
+### Your project, with any agent
+- **Checks before "done":** Commands that run when an agent finishes a turn that changed files, found for you in `package.blood`, `package.json`, `Cargo.toml`, `go.mod` and `pyproject.toml`. Failures go back to the agent, up to 3 times.
+- **Undo and redo:** Take back messages and the file edits that came with them, in a Git repository. Other agents than Pi can't forget what was said, so Ichor tells them with your next message.
+- **Project notes and shortcuts:** Notes for each project, which agents can add to, and your own `/commands`.
+- **Spending limit:** A limit in dollars for a thread, for agents that report what they cost.
+
 ### Usage and settings
 - **Home:** What needs you, what works now and what is left of each plan, under the message box.
 - **Usage:** What each agent used, by hour or day and by model, at API prices. Ichor counts it from the logs that Claude Code, Codex, Antigravity, Pi and OpenCode keep on this computer, also of work outside Ichor, such as in T3 Code. Only the counts are stored, and they stay when an agent deletes its logs.
@@ -61,15 +67,13 @@ The static Blood server stores session history in **Blood SQLite**. Use it from 
 
 ### Pi's engine
 - **Durable, with Code Mode:** SQLite-backed journals resume cleanly after crashes and restarts, with `@earendil-works/pi-codemode` (a QuickJS sandbox that takes `codemode.inlineBudget` from your Pi settings).
-- **Checks before "done":** Commands that run when Pi finishes a turn that changed files, found for you in `package.blood`, `package.json`, `Cargo.toml`, `go.mod` and `pyproject.toml`. Failures go back to Pi, up to 3 times.
 - **Plan mode:** Pi proposes steps you can edit, waits for your approval, and ticks them off as it works.
-- **Project memory and shortcuts:** Notes for each project, which Pi can add to, and your own `/commands`.
-- **Scouts, Reviewer and a spending limit:** Give each its own model, and set a limit in dollars for a session.
+- **Scouts and Reviewer:** Give each its own model.
 
 ### Workspace
 - **Live artifacts:** Dashboards, diagrams and reports, shown in a sealed frame beside the chat.
 - **Changes:** Browse diffs, leave notes on lines, commit chosen files, and with Pi have them reviewed or a commit message drafted.
-- **Undo, redo and fork:** With Pi, take back messages and file edits. Fork any message into a new thread.
+- **Fork:** Go on from any message in a new thread.
 - **Plugins and themes:** Sealed plugin panels, including offline Excalidraw drawing, and themes from VS Code (`open-vsx.org`, `.json` or `.vsix`).
 
 ### Solo + Your Own Devices over Tailscale

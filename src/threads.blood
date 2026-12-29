@@ -685,6 +685,7 @@ pub fn set_pinned(actor: Participant, session_id: str, on: bool) needs { sql.Db 
 pub fn forget_ties(session_id: str) needs { sql.Db, std.sys.Fs } fails { RoamError } {
     delete_copy(session_id)?
     keep_spent(session_id)?
+    forget_files(session_id)?
     for statement in [
         "DELETE FROM captain_threads WHERE session_id = ?1"
         "DELETE FROM captain_notes WHERE session_id = ?1"

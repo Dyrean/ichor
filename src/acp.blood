@@ -94,6 +94,13 @@ pub struct AcpSession {
     pub commands: Vec<AcpCommandInfo> = []
     pub pending_prompts: Vec<AcpPendingPrompt> = []
     pub pending_permissions: Vec<AcpPendingPermission> = []
+    /// Prompts wait until the files are remembered as they are before this run.
+    pub holding: bool = false
+    /// What `get_state` says that this file can't know: see `own_command` in `agent.blood`.
+    pub can_redo: bool = false
+    pub project_json: str = "null"
+    pub checks_json: str = "null"
+    pub budget_usd: f64 = 0.0
     /// Accumulated assistant blocks for the current turn, flushed as `message_end` on completion or exit.
     pub turn_started: bool = false
     pub next_block_idx: i64 = 0
@@ -255,11 +262,23 @@ priv fn acp_dispatch_prompt(mut s: AcpSession, text: str, model: str, level: str
 /// Never overwrites an in-flight prompt or drops queued prompts during handshake.
 pub fn acp_send_prompt(mut s: AcpSession, text: str, model: str, request_id: str, images: Vec<AcpImage> = [], level: str = "") -> AcpStep {
     let step = AcpStep {}
-    if s.external_session_id.is_empty() || s.prompt_rpc_id.is_some() {
+    if s.external_session_id.is_empty() || s.prompt_rpc_id.is_some() || s.holding {
         s.pending_prompts.push(AcpPendingPrompt { text: text.clone(), model: model.clone(), request_id: request_id.clone(), images: images.clone(), level: level.clone() })
         return step
     }
     acp_dispatch_prompt(mut s, text, model, level, images, mut step)
+    step
+}
+
+/// Lets a prompt go that waited for the files.
+pub fn acp_release(mut s: AcpSession) -> AcpStep {
+    let step = AcpStep {}
+    s.holding = false
+    if !s.external_session_id.is_empty() && s.prompt_rpc_id.is_none() {
+        if pop_front_prompt(mut s.pending_prompts) is .Some(p) {
+            acp_dispatch_prompt(mut s, p.text, p.model, p.level, p.images, mut step)
+        }
+    }
     step
 }
 
@@ -287,7 +306,8 @@ pub fn acp_abort(mut s: AcpSession) -> AcpStep {
         step.outgoing.push(permission_response_json(p.rpc_id_raw, .None))
         step.events.push("{\"type\":\"permission_done\",\"id\":${p.id}}")
     }
-    if s.external_session_id.is_empty() {
+    if s.external_session_id.is_empty() || (s.holding && s.prompt_rpc_id.is_none()) {
+        s.holding = false
         if had_queued {
             step.events.push("{\"type\":\"agent_settled\",\"aborted\":true,\"error\":\"\"}")
         }
@@ -929,8 +949,10 @@ pub fn acp_handle_line(mut s: AcpSession, line: str) -> AcpStep {
             step.events.push("{\"type\":\"models_changed\"}")
         }
         ask_limits(mut s, mut step)
-        if pop_front_prompt(mut s.pending_prompts) is .Some(p) {
-            acp_dispatch_prompt(mut s, p.text, p.model, p.level, p.images, mut step)
+        if !s.holding {
+            if pop_front_prompt(mut s.pending_prompts) is .Some(p) {
+                acp_dispatch_prompt(mut s, p.text, p.model, p.level, p.images, mut step)
+            }
         }
         return step
     }
@@ -1031,7 +1053,7 @@ pub fn acp_handle_command(mut s: AcpSession, cmd_json: str) -> AcpStep needs { s
             let ps = (try get_session_plan(s.session_id)).ok() ?? SessionPlanState {}
             std.json.encode(ps)
         }
-        let data = "{\"model\":$model_json,\"thinkingLevel\":${json_quote(s.current_level)},\"questions\":[],\"permissions\":$perms_json,\"canRedo\":false,\"review\":null,\"reviewing\":false,\"plan\":$plan_json,\"checks\":null,\"artifacts\":$arts_json,\"capabilities\":{\"harness\":$h,\"protocol\":\"acp\",\"undo\":false,\"compact\":false,\"costTracking\":false,\"mcp\":${s.http_mcp_supported}}}"
+        let data = "{\"model\":$model_json,\"thinkingLevel\":${json_quote(s.current_level)},\"questions\":[],\"permissions\":$perms_json,\"canRedo\":${s.can_redo},\"review\":null,\"reviewing\":false,\"plan\":$plan_json,\"checks\":${s.checks_json},\"project\":${s.project_json},\"artifacts\":$arts_json,\"capabilities\":{\"harness\":$h,\"protocol\":\"acp\",\"undo\":true,\"compact\":false,\"costTracking\":false,\"mcp\":${s.http_mcp_supported}}}"
         step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":$data}")
         return step
     }
@@ -1144,7 +1166,7 @@ pub fn acp_handle_command(mut s: AcpSession, cmd_json: str) -> AcpStep needs { s
         return step
     }
     if cmd_type == "get_session_stats" {
-        step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":{\"contextUsage\":null,\"cost\":0,\"budgetUsd\":0}}")
+        step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":{\"contextUsage\":null,\"cost\":0,\"budgetUsd\":${s.budget_usd}}}")
         return step
     }
     if cmd_type == "set_mode" {

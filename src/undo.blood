@@ -1,0 +1,434 @@
+namespace ichor
+
+// Remembers how a project's files looked before and after each run, so a run's changes can be taken back. The copies
+// live in Ichor's own folder, not in the project's git repository, and nothing in the repository changes. Pi's engine
+// does the same for Pi (`engine/undo.mjs`); this is for every other agent.
+//
+// Git can take seconds in a large project, so all of it runs as `ichor files`, in a process of its own.
+
+priv const MAX_NEW_FILE: u64 = 2097152
+priv const FILES_NS: u64 = 20000000000
+
+/// How the files were before a run and after it, as trees of git. `after` is empty for one that never ended well.
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct RunFiles {
+    pub before: str
+    pub after: str
+}
+
+/// A file to put back to how it is in `tree`.
+@derive(std.Json, Eq, Show)
+pub struct BackFile {
+    pub path: str
+    pub tree: str
+    /// It changed again after the agent was done.
+    pub edited: bool = false
+}
+
+/// What `ichor files` is asked, as a line of JSON.
+@derive(std.Json, Eq, Show)
+pub struct FilesAsk {
+    /// `take` remembers the files as they are, `plan` says what taking runs back means, `back` does it, and `put`
+    /// puts `files` to how they are in their trees.
+    pub what: str
+    pub cwd: str
+    /// The folder for this thread's copies.
+    pub store: str
+    pub runs: Vec<RunFiles> = []
+    pub files: Vec<BackFile> = []
+}
+
+/// And what it answers.
+@derive(std.Json, Eq, Show)
+pub struct FilesSaid {
+    pub r#type: str = "files"
+    /// The files as they are now, or empty when that can't be kept, as without a git repository.
+    pub now: str = ""
+    pub files: Vec<BackFile> = []
+    pub error: str = ""
+}
+
+priv struct Shelf {
+    top: str
+    store: str
+    env: Vec<str>
+}
+
+priv fn shelf(cwd: str, store: str) -> Option<Shelf> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { RoamError } {
+    let .Some(repo) = repo_of(cwd) else { return .None }
+    let objects = std.path.join(store, "objects")
+    std.sys.Fs.make_dir_all(objects) catch { std.sys.IoError { .. } => fail .Storage { message: "could not create $objects" } }
+    let theirs = run_git_str(repo.top, ["rev-parse", "--path-format=absolute", "--git-path", "objects"])?.trim().clone()
+    // New copies go to our folder; what the repository already has is read from there.
+    .Some(Shelf { top: repo.top, store: store.clone(), env: ["GIT_OBJECT_DIRECTORY=$objects", "GIT_ALTERNATE_OBJECT_DIRECTORIES=$theirs"] })
+}
+
+/// The settings of git for an index of our own, which `drop_index` removes.
+priv fn own_index(s: Shelf) -> (str, Vec<str>) needs { std.sys.Clock } {
+    let index = std.path.join(s.store, "index-${std.sys.Clock.wall().ns}")
+    let env = s.env.clone()
+    env.push("GIT_INDEX_FILE=$index")
+    (index, env)
+}
+
+/// The files as they are now.
+priv fn take_files(s: Shelf) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { RoamError } {
+    let (index, env) = own_index(s)
+    let list = "$index.paths"
+    let made = try {
+        copy_index(s.top, index)?
+        let _ = git_env(s.top, ["add", "-u", "--", "."], env, FILES_NS)?
+        let added = ""
+        for path in split_nul(git_env(s.top, ["ls-files", "-o", "--exclude-standard", "-z"], env, FILES_NS)?) {
+            let info = std.sys.Fs.lstat(std.path.join(s.top, path)) catch { std.sys.IoError { .. } => continue }
+            if info.kind != .Dir && info.len <= MAX_NEW_FILE {
+                added.push("$path\0")
+            }
+        }
+        if !added.is_empty() {
+            std.sys.write_text(list, added) catch { std.sys.IoError { .. } => fail .Storage { message: "could not write $list" } }
+            // One file that can't be read must not keep the others from being remembered.
+            let _ = try git_env(s.top, ["add", "--ignore-errors", "--pathspec-from-file=$list", "--pathspec-file-nul"], env, FILES_NS)
+        }
+        git_env(s.top, ["write-tree"], env)?.trim().clone()
+    }
+    let _ = try std.sys.Fs.remove(index)
+    let _ = try std.sys.Fs.remove(list)
+    made?
+}
+
+priv fn changed_between(s: Shelf, a: str, b: str) -> Vec<str> needs { std.sys.Process, std.sys.Env } fails { RoamError } {
+    if a == b {
+        return []
+    }
+    split_nul(git_env(s.top, ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", a.clone(), b.clone()], s.env)?)
+}
+
+/// What taking runs back means for files. Each goes back to how it was before the first of them that changed it.
+priv fn plan_back(s: Shelf, runs: Vec<RunFiles>, now: str) -> Vec<BackFile> needs { std.sys.Process, std.sys.Env } fails { RoamError } {
+    let back: std.Map<str, str> = std.Map.new<str, str>()
+    let last: std.Map<str, str> = std.Map.new<str, str>()
+    for run in runs {
+        let after = if run.after.is_empty() { now.clone() } else { run.after.clone() }
+        for path in changed_between(s, run.before, after)? {
+            if !back.contains(path) {
+                back.insert(path.clone(), run.before.clone())
+            }
+            last.insert(path.clone(), after.clone())
+        }
+    }
+    // Differences with each tree are looked up once.
+    let differs: std.Map<str, bool> = std.Map.new<str, bool>()
+    let known: std.Map<str, bool> = std.Map.new<str, bool>()
+    let trees: Vec<str> = []
+    for (_, tree) in back.entries() {
+        trees.push(tree.clone())
+    }
+    for (_, tree) in last.entries() {
+        trees.push(tree.clone())
+    }
+    for tree in trees {
+        if known.contains(tree) {
+            continue
+        }
+        known.insert(tree.clone(), true)
+        for path in changed_between(s, tree, now)? {
+            differs.insert("$tree $path", true)
+        }
+    }
+    let out: Vec<BackFile> = []
+    for (path, tree) in back.entries() {
+        // Files that already are as they were need nothing.
+        if differs.contains("$tree $path") {
+            out.push(BackFile { path: path.clone(), tree: tree.clone(), edited: differs.contains("${last.lookup(path) ?? ""} $path") })
+        }
+    }
+    out.sort_by({ a, b => std.Ord.cmp(a.path, b.path) })
+    out
+}
+
+/// Puts files back: each to how it is in its tree, or away when it isn't there.
+priv fn put_files(s: Shelf, files: Vec<BackFile>) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { RoamError } {
+    let done: Vec<str> = []
+    for first in files {
+        if done.contains(first.tree) {
+            continue
+        }
+        done.push(first.tree.clone())
+        let (index, env) = own_index(s)
+        let put = try {
+            let _ = git_env(s.top, ["read-tree", first.tree.clone()], env)?
+            let there: std.Map<str, bool> = std.Map.new<str, bool>()
+            for path in split_nul(git_env(s.top, ["ls-files", "-z"], env, FILES_NS)?) {
+                there.insert(path.clone(), true)
+            }
+            let write: Vec<str> = []
+            for f in files {
+                if f.tree != first.tree {
+                    continue
+                }
+                if there.contains(f.path) {
+                    write.push(f.path.clone())
+                } else {
+                    take_away(s.top, f.path)?
+                }
+            }
+            // Not all at once: a command can only be so long.
+            let at: u64 = 0
+            while at < write.len() {
+                let args: Vec<str> = ["checkout-index", "-f", "--"]
+                while at < write.len() && args.len() < 200 {
+                    args.push(write[at].clone())
+                    at += 1
+                }
+                let _ = git_env(s.top, args, env, FILES_NS)?
+            }
+        }
+        let _ = try std.sys.Fs.remove(index)
+        put?
+    }
+}
+
+priv fn take_away(top: str, path: str) needs { std.sys.Fs } fails { RoamError } {
+    let whole = std.path.join(top, path)
+    if (try std.sys.Fs.lstat(whole)).is_err() {
+        return
+    }
+    std.sys.Fs.remove(whole) catch { std.sys.IoError { .. } => fail .Storage { message: "could not remove $path" } }
+    // Folders that only held this file go too.
+    let parts = path.split("/")
+    let n = parts.len() - 1
+    while n > 0 {
+        let dir = top.clone()
+        for i in 0..n {
+            dir = std.path.join(dir, parts[i])
+        }
+        let inside = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+        if !inside.is_empty() {
+            return
+        }
+        let _ = try std.sys.Fs.remove_tree(dir)
+        n -= 1
+    }
+}
+
+/// `ichor files`: does what one line of JSON asks.
+pub fn answer_files(line: str) -> FilesSaid needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let ask = std.json.decode<FilesAsk>(line) catch { std.json.Bad { .. } => return FilesSaid { error: "not a question about files" } }
+    do_files(ask) catch {
+        err => FilesSaid { error: err.plain() }
+    }
+}
+
+priv fn do_files(ask: FilesAsk) -> FilesSaid needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { RoamError } {
+    let said = FilesSaid {}
+    let .Some(s) = shelf(ask.cwd, ask.store)? else { return said }
+    if ask.what == "put" {
+        put_files(s, ask.files)?
+        return said
+    }
+    said.now = take_files(s)?
+    if ask.what == "plan" || ask.what == "back" {
+        said.files = plan_back(s, ask.runs, said.now)?
+    }
+    if ask.what == "back" {
+        put_files(s, said.files)?
+    }
+    said
+}
+
+// ---- What the server remembers of it ----
+
+@derive(sql.Row, Eq, Show)
+pub struct UndoRow {
+    pub id: i64
+    pub run_id: str
+    pub now_tree: str
+    pub paths_json: str
+}
+
+/// Undo numbers of Pi's engine are entries of its journal. These are kept apart from them.
+priv const FIRST_UNDO: i64 = 1000000000
+
+pub fn note_before(session_id: str, run_id: str, tree: str) needs { sql.Db } fails { RoamError } {
+    let _ = sql.exec("INSERT OR REPLACE INTO file_trees(run_id, session_id, before_tree, after_tree, undone) VALUES(?, ?, ?, '', 0)", [sql.text(run_id), sql.text(session_id), sql.text(tree)]) catch { err => fail map_sql_err(err) }
+}
+
+/// Keeps how files are after a run. Returns whether it changed any, or None when that isn't known.
+pub fn note_after(run_id: str, tree: str) -> Option<bool> needs { sql.Db } fails { RoamError } {
+    let _ = sql.exec("UPDATE file_trees SET after_tree = ? WHERE run_id = ?", [sql.text(tree), sql.text(run_id)]) catch { err => fail map_sql_err(err) }
+    let row = sql.query_opt<RunFiles>("SELECT before_tree AS before, after_tree AS after FROM file_trees WHERE run_id = ?", [sql.text(run_id)]) catch { err => fail map_sql_err(err) }
+    match row {
+        .Some(r) => if r.before.is_empty() || r.after.is_empty() { .None } else { .Some(r.before != r.after) }
+        .None => .None
+    }
+}
+
+/// The files of a run and all that came after it, except what was taken back already.
+pub fn runs_since(session_id: str, run_id: str) -> Vec<RunFiles> needs { sql.Db } fails { RoamError } {
+    sql.query_as<RunFiles>(
+        "SELECT before_tree AS before, after_tree AS after FROM file_trees WHERE session_id = ?1 AND undone = 0 AND before_tree <> '' AND rowid >= (SELECT rowid FROM file_trees WHERE run_id = ?2 AND session_id = ?1) ORDER BY rowid",
+        [sql.text(session_id), sql.text(run_id)],
+    ) catch { err => fail map_sql_err(err) }
+}
+
+/// Notes that a message and what followed were taken back. Returns the event that hides them.
+pub fn note_undone(session_id: str, run_id: str, now: str, files: Vec<BackFile>) -> str needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    let paths: Vec<str> = []
+    for f in files {
+        paths.push(f.path.clone())
+    }
+    let at = now_iso()
+    let _ = sql.exec("UPDATE file_trees SET undone = 1 WHERE session_id = ?1 AND undone = 0 AND rowid >= (SELECT rowid FROM file_trees WHERE run_id = ?2 AND session_id = ?1)", [sql.text(session_id), sql.text(run_id)]) catch { err => fail map_sql_err(err) }
+    // Only the newest can be put back.
+    let _ = sql.exec("UPDATE undos SET state = 'told' WHERE session_id = ? AND state = 'undone'", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    let _ = sql.exec("INSERT INTO undos(session_id, run_id, now_tree, paths_json, state) VALUES(?, ?, ?, ?, 'undone')", [sql.text(session_id), sql.text(run_id), sql.text(now), sql.text(std.json.encode(paths))]) catch { err => fail map_sql_err(err) }
+    let id = (last_undone(session_id)? ?? fail .Storage { message: "the undo was not kept" }).id
+    "{\"type\":\"undone\",\"undoId\":${FIRST_UNDO + id},\"requestId\":${std.json.encode(run_id)},\"at\":\"$at\"}"
+}
+
+/// The undo that can still be put back.
+pub fn last_undone(session_id: str) -> Option<UndoRow> needs { sql.Db } fails { RoamError } {
+    sql.query_opt<UndoRow>("SELECT id, run_id, now_tree, paths_json FROM undos WHERE session_id = ? AND state = 'undone' ORDER BY id DESC LIMIT 1", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+}
+
+/// Notes that an undo was put back. Returns the event that shows its messages again.
+pub fn note_redone(session_id: str, u: UndoRow) -> str needs { sql.Db } fails { RoamError } {
+    let _ = sql.exec("UPDATE undos SET state = 'redone' WHERE id = ?", [sql.int(u.id)]) catch { err => fail map_sql_err(err) }
+    let _ = sql.exec("UPDATE file_trees SET undone = 0 WHERE session_id = ?1 AND rowid >= (SELECT rowid FROM file_trees WHERE run_id = ?2 AND session_id = ?1)", [sql.text(session_id), sql.text(u.run_id)]) catch { err => fail map_sql_err(err) }
+    "{\"type\":\"redone\",\"undoId\":${FIRST_UNDO + u.id}}"
+}
+
+@derive(sql.Row)
+priv struct TakenBack {
+    prompt: str
+}
+
+/// What an agent has to hear with the next message after an undo, since it still remembers what was taken back.
+pub fn undo_note(session_id: str) -> str needs { sql.Db } fails { RoamError } {
+    let u = last_undone(session_id)? ?? return ""
+    let _ = sql.exec("UPDATE undos SET state = 'told' WHERE session_id = ? AND state = 'undone'", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    let row = sql.query_opt<TakenBack>("SELECT prompt FROM agent_runs WHERE id = ?", [sql.text(u.run_id)]) catch { err => fail map_sql_err(err) }
+    let what = match row { .Some(r) => r.prompt.clone(), .None => "" }
+    if what.len() > 200 {
+        what = "${what[0..what.floor_char_boundary(200)]}…"
+    }
+    "[The person took back their message \"${what.replace("\n", " ")}\" and everything after it${if u.paths_json == "[]" { "" } else { ", and the files that changed since are as they were before it" }}. Go on as if none of it had been said or done.]\n\n"
+}
+
+/// Forgets what was kept of a deleted thread. Its copies of files are deleted with the folder they are in.
+pub fn forget_files(session_id: str) needs { sql.Db } fails { RoamError } {
+    for table in ["file_trees", "undos"] {
+        let _ = sql.exec("DELETE FROM $table WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    }
+}
+
+priv fn asked(what: str, dir: str, runs: Vec<RunFiles> = [], files: Vec<BackFile> = []) -> FilesSaid needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { RoamError } {
+    let said = answer_files(std.json.encode(FilesAsk { what: what.clone(), cwd: std.path.join(dir, "project"), store: std.path.join(dir, "store"), runs: runs.clone(), files: files.clone() }))
+    if !said.error.is_empty() {
+        fail .Storage { message: said.error.clone() }
+    }
+    said
+}
+
+test "files go back to how they were before a run, and forth again" {
+    provide { std.sys.Host } {
+        let dir = std.path.join(std.sys.temp_dir(), "ichor-undo-test-${std.sys.Clock.wall().ns}")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let p = std.path.join(dir, "project")
+        std.sys.Fs.make_dir_all(std.path.join(p, "sub"))?
+        // Without a repository nothing is kept, and nothing goes wrong.
+        assert asked("take", dir)?.now.is_empty()
+        let _ = run_git_str(p, ["init", "-q"])?
+        let _ = run_git_str(p, ["config", "user.email", "a@b.c"])?
+        let _ = run_git_str(p, ["config", "user.name", "A"])?
+        std.sys.write_text(std.path.join(p, "a.txt"), "one\n")?
+        std.sys.write_text(std.path.join(p, "sub/keep.txt"), "kept\n")?
+        std.sys.write_text(std.path.join(p, ".gitignore"), "secret\n")?
+        let _ = run_git_str(p, ["add", "-A"])?
+        let _ = run_git_str(p, ["commit", "-qm", "x"])?
+        std.sys.write_text(std.path.join(p, "a.txt"), "two\n")?
+        let status = run_git_str(p, ["status", "--porcelain"])?
+
+        let before = asked("take", dir)?.now
+        assert !before.is_empty() && run_git_str(p, ["status", "--porcelain"])? == status
+        std.sys.write_text(std.path.join(p, "a.txt"), "three\n")?
+        std.sys.Fs.make_dir_all(std.path.join(p, "new/deep"))?
+        std.sys.write_text(std.path.join(p, "new/deep/b c.txt"), "b\n")?
+        std.sys.Fs.remove(std.path.join(p, "sub/keep.txt"))?
+        std.sys.write_text(std.path.join(p, "secret"), "s")?
+        let after = asked("take", dir)?.now
+        let run = RunFiles { before, after }
+        // Changed by the person since.
+        std.sys.write_text(std.path.join(p, "a.txt"), "four\n")?
+
+        let plan = asked("plan", dir, [run.clone()])?
+        assert plan.files.len() == 3 && plan.files[0].path == "a.txt" && plan.files[0].edited && plan.files[1].path == "new/deep/b c.txt" && !plan.files[1].edited
+        assert std.sys.Fs.read_text(std.path.join(p, "a.txt"))? == "four\n"
+
+        let back = asked("back", dir, [run.clone()])?
+        assert std.sys.Fs.read_text(std.path.join(p, "a.txt"))? == "two\n" && std.sys.Fs.read_text(std.path.join(p, "sub/keep.txt"))? == "kept\n"
+        assert !std.sys.Fs.exists(std.path.join(p, "new"))? && std.sys.Fs.exists(std.path.join(p, "secret"))?
+        assert run_git_str(p, ["status", "--porcelain"])? == status
+        assert asked("plan", dir, [run])?.files.is_empty()
+
+        let again: Vec<BackFile> = []
+        for f in back.files {
+            again.push(BackFile { path: f.path.clone(), tree: back.now.clone() })
+        }
+        let _ = asked("put", dir, [], again)?
+        assert std.sys.Fs.read_text(std.path.join(p, "a.txt"))? == "four\n" && std.sys.Fs.read_text(std.path.join(p, "new/deep/b c.txt"))? == "b\n"
+        assert !std.sys.Fs.exists(std.path.join(p, "sub/keep.txt"))?
+        assert answer_files("nonsense").error.contains("not a question")
+    }
+}
+
+/// Gives a file a time long ago.
+priv fn old_time(path: str) needs { std.sys.Process } {
+    let touch = std.sys.command("touch")
+    for a in ["-t", "202001010000", path.clone()] {
+        touch.args.push(a.clone())
+    }
+    let _ = try std.sys.Process.run_status(touch)
+}
+
+test "an edit in the same second as git add is seen" {
+    provide { std.sys.Host } {
+        let dir = std.path.join(std.sys.temp_dir(), "ichor-undo-second-${std.sys.Clock.wall().ns}")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let p = std.path.join(dir, "project")
+        let file = std.path.join(p, "a.txt")
+        std.sys.Fs.make_dir_all(p)?
+        let _ = run_git_str(p, ["init", "-q"])?
+        let _ = run_git_str(p, ["config", "core.trustctime", "false"])?
+        let _ = run_git_str(p, ["config", "core.checkStat", "minimal"])?
+        std.sys.write_text(file, "one\n")?
+        old_time(file)
+        let _ = run_git_str(p, ["add", "-A"])?
+        let before = asked("take", dir)?.now
+        std.sys.write_text(file, "two\n")?
+        old_time(file)
+        old_time(std.path.join(p, ".git/index"))
+        assert !before.is_empty() && asked("take", dir)?.now != before
+    }
+}
+
+test "what was taken back is remembered, and told once" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_schema()?
+        note_before("s", "r1", "t1")?
+        assert note_after("r1", "t2")? == .Some(true) && note_after("nobody", "t")? is .None
+        note_before("s", "r2", "t2")?
+        assert note_after("r2", "t2")? == .Some(false)
+        assert runs_since("s", "r1")?.len() == 2 && runs_since("s", "r2")?.len() == 1 && runs_since("other", "r1")?.is_empty()
+
+        let event = note_undone("s", "r2", "t2", [])?
+        assert event.contains("\"undoId\":1000000001") && event.contains("\"r2\"")
+        assert runs_since("s", "r2")?.is_empty() && runs_since("s", "r1")?.len() == 1
+        let u = last_undone("s")? ?? UndoRow { id: 0, run_id: "", now_tree: "", paths_json: "" }
+        assert note_redone("s", u)?.contains("redone") && last_undone("s")?.is_none() && runs_since("s", "r1")?.len() == 2
+
+        let _ = note_undone("s", "r1", "t2", [BackFile { path: "a", tree: "t1" }])?
+        assert undo_note("s")?.contains("files that changed") && undo_note("s")?.is_empty() && last_undone("s")?.is_none()
+    }
+}

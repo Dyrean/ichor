@@ -284,6 +284,26 @@ priv enum Scan {
     History
     /// Which version of a harness is installed.
     Version
+    /// Something with the files of a project: see `undo.blood`.
+    Files(FilesJob)
+    /// The checks of a project, for whoever asked or, without `qid`, for a turn that ended.
+    Checks(Asker)
+}
+
+/// Who gets the answer: a session, and the command of a browser when `qid` is set.
+@derive(Eq, Show)
+priv struct Asker {
+    session_id: str
+    workspace_id: str
+    qid: str = ""
+}
+
+@derive(Eq, Show)
+priv struct FilesJob {
+    asker: Asker
+    /// `before` and `after` remember the files around a run; `undo_preview`, `undo` and `redo` are commands.
+    what: str
+    run_id: str = ""
 }
 
 /// A name for each, as there is never a second one of the same.
@@ -294,6 +314,8 @@ priv fn scan_id(scan: Scan, harness: str) -> str {
         .Pull(session_id) => "scan-pull-$session_id"
         .History => "scan-history"
         .Version => "scan-version-$harness"
+        .Files(job) => "scan-files-${job.asker.session_id}-${job.what}"
+        .Checks(asker) => "scan-checks-${asker.session_id}"
     }
 }
 
@@ -310,6 +332,15 @@ priv struct PiProc {
     /// Of a scan: what it is for, and whether that arrived. One for models may still have limits to tell then.
     scan: Scan = .Models
     listed: bool = false
+    /// The end of a turn that nobody has heard of yet, while its files are looked at and the project's checks run.
+    held: str = ""
+    /// That end goes out now.
+    settling: bool = false
+    /// Whether this run used tools, and how often checks sent its agent back.
+    used_tools: bool = false
+    tries: u64 = 0
+    /// How the project's checks did last.
+    checks_json: str = "null"
     run_id: str = ""
     busy: bool = false
     /// It loaded plugins that have changed since.
@@ -836,52 +867,72 @@ priv fn start_agy_limits(mu: std.sync.Mutex<PiPool>, config: PiConfig) needs { s
 }
 
 priv fn add_scan(mu: std.sync.Mutex<PiPool>, config: PiConfig, scan: Scan, harness: str, launch: Result<HarnessLaunch, RoamError>, move acp: Option<AcpSession>, first: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let slot = move acp
+    mu.with { mut pool =>
+        let _ = start_scan_in(mut pool, config, scan, harness, launch, std.mem.replace(mut slot, .None), first)
+    }
+}
+
+/// Starts it unless the same one runs already or it can't be started; then it returns false.
+priv fn start_scan_in(mut pool: PiPool, config: PiConfig, scan: Scan, harness: str, launch: Result<HarnessLaunch, RoamError>, move acp: Option<AcpSession>, first: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let session_id = scan_id(scan, harness)
     let for_models = scan == .Models
-    let acp_slot = move acp
-    mu.with { mut pool =>
-        for i in 0..pool.scans.len() {
-            if pool.scans[i].session_id == session_id {
-                return
-            }
+    for i in 0..pool.scans.len() {
+        if pool.scans[i].session_id == session_id {
+            return false
         }
-        if for_models {
-            let _ = pool.scan_errors.remove(harness)
+    }
+    if for_models {
+        let _ = pool.scan_errors.remove(harness)
+    }
+    let started = try {
+        let how = match launch {
+            .Ok(l) => l.clone()
+            .Err(err) => fail err.clone()
         }
-        let started = try {
-            let how = match launch {
-                .Ok(l) => l.clone()
-                .Err(err) => fail err.clone()
-            }
-            spawn_acp_agent(config, AgentTurnRequest {
+        spawn_acp_agent(config, AgentTurnRequest {
+            session_id: session_id.clone()
+            workspace_id: ""
+            actor_token: ""
+            system_context: ""
+            cwd: config.durable_dir.clone()
+            harness: harness.clone()
+        }, how)?
+    }
+    match move started {
+        .Ok(child) => {
+            let proc = PiProc {
+                child: .Some(move child)
                 session_id: session_id.clone()
                 workspace_id: ""
-                actor_token: ""
-                system_context: ""
-                cwd: config.durable_dir.clone()
                 harness: harness.clone()
-            }, how)?
-        }
-        match move started {
-            .Ok(child) => {
-                let proc = PiProc {
-                    child: .Some(move child)
-                    session_id: session_id.clone()
-                    workspace_id: ""
-                    harness: harness.clone()
-                    acp: std.mem.replace(mut acp_slot, .None)
-                    scan: scan.clone()
-                    // The first time there can be gigabytes of logs to read.
-                    last_used: std.sys.Clock.now() + (if scan == .History { SCAN_NS * 10 } else { SCAN_NS })
-                }
-                // One that ended already is seen as exited on the next tick.
-                if !first.is_empty() {
-                    let _ = try write_line(mut proc, first)
-                }
-                pool.scans.push_linear(move proc)
+                acp: move acp
+                scan: scan.clone()
+                last_used: std.sys.Clock.now() + scan_time(scan)
             }
-            .Err(err) => if for_models { pool.scan_errors.insert(harness.clone(), err.format()) }
+            // One that ended already is seen as exited on the next tick.
+            if !first.is_empty() {
+                let _ = try write_line(mut proc, first)
+            }
+            pool.scans.push_linear(move proc)
+            true
         }
+        .Err(err) => {
+            if for_models {
+                pool.scan_errors.insert(harness.clone(), err.format())
+            }
+            false
+        }
+    }
+}
+
+/// How long one may take.
+priv fn scan_time(scan: Scan) -> u64 {
+    match scan {
+        // The first time there can be gigabytes of logs to read.
+        .History => SCAN_NS * 10
+        .Checks(_) => (CHECK_SECONDS + 5) * MAX_CHECKS * 1000000000
+        _ => SCAN_NS
     }
 }
 
@@ -949,8 +1000,282 @@ priv struct LimitsEvent {
     limits: Vec<Limit> = []
 }
 
+// ---- What Ichor does around the turns of agents that speak ACP; Pi's engine does it for Pi ----
+
+/// Starts one of Ichor's own jobs with a line that says what to do.
+priv fn start_job(mut pool: PiPool, config: PiConfig, scan: Scan, command: str, line: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if config.program.is_empty() {
+        return false
+    }
+    start_scan_in(mut pool, config, scan, "", .Ok(HarnessLaunch { bin: config.program.clone(), args: [command.clone()] }), .None, line)
+}
+
+priv fn ask_files(mut pool: PiPool, config: PiConfig, job: FilesJob, cwd: str, runs: Vec<RunFiles>, files: Vec<BackFile>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let what = match job.what { "before" | "after" => "take", "undo_preview" => "plan", "undo" => "back", _ => "put" }
+    let ask = FilesAsk { what, cwd: cwd.clone(), store: std.path.join(config.undo_dir, job.asker.session_id), runs: runs.clone(), files: files.clone() }
+    start_job(mut pool, config, .Files(job.clone()), "job-files", std.json.encode(ask))
+}
+
+priv fn cwd_of(pool: PiPool, i: u64) -> str {
+    match pool.procs[i].acp {
+        .Some(acp) => acp.cwd.clone()
+        .None => ""
+    }
+}
+
+/// Writes what a step of an agent's session came to.
+priv fn take_step(mut proc: PiProc, step: AcpStep) needs { std.sys.Process, std.sys.Stdio } {
+    for o in step.outgoing {
+        write_line(mut proc, o) catch {
+            err => std.sys.Stdio.eprintln("an agent was not told: ${err.format()}")
+        }
+    }
+    for ev in step.events {
+        proc.queued_events.push(ev.clone())
+    }
+}
+
+/// Answers a browser's command.
+priv fn reply(to: Asker, command: str, answer: Result<str, str>) needs { http.SseHub } {
+    let head = "{\"type\":\"response\",\"id\":${to.qid},\"command\":${std.json.encode(command)}"
+    let record = match answer {
+        .Ok(data) => "$head,\"success\":true,\"data\":$data}"
+        .Err(why) => "$head,\"success\":false,\"error\":${std.json.encode(why)}}"
+    }
+    publish_to("answers:${to.workspace_id}", to.session_id, record)
+}
+
+/// Lets everyone know that a turn ended.
+priv fn let_go(mut proc: PiProc) {
+    let line = std.mem.replace(mut proc.held, "")
+    if !line.is_empty() {
+        proc.settling = true
+        proc.queued_events.push(line)
+    }
+}
+
+/// Keeps the end of a turn back until its files are remembered and the project's checks are done. Returns whether it is.
+priv fn hold_end(mu: std.sync.Mutex<PiPool>, config: PiConfig, session_id: str, line: str, ended_well: bool) -> bool needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    mu.with { mut pool =>
+        let .Some(i) = find_proc(pool, session_id) else { return false }
+        if pool.procs[i].settling || pool.procs[i].run_id.is_empty() {
+            pool.procs[i].settling = false
+            return false
+        }
+        let job = FilesJob { asker: Asker { session_id: session_id.clone(), workspace_id: pool.procs[i].workspace_id.clone() }, what: "after", run_id: pool.procs[i].run_id.clone() }
+        let cwd = cwd_of(pool, i)
+        let started = ask_files(mut pool, config, job, cwd, [], [])
+        if !ended_well {
+            return false
+        }
+        pool.procs[i].held = line.clone()
+        if !started {
+            check_turn(mut pool, config, session_id, .None)
+        }
+        true
+    }
+}
+
+/// Runs the project's checks after a turn that changed files, or lets its end go. `changed` is None when nobody knows.
+priv fn check_turn(mut pool: PiPool, config: PiConfig, session_id: str, changed: Option<bool>) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let .Some(i) = find_proc(pool, session_id) else { return }
+    if pool.procs[i].held.is_empty() {
+        return
+    }
+    let cwd = cwd_of(pool, i)
+    let checks = project_settings(cwd).checks
+    // A plan that waits for approval changed nothing yet.
+    let plan: Option<SessionPlanState> = try get_session_plan(session_id)
+    let waits = match plan {
+        .Some(state) => match state.plan { .Some(p) => p.status == "draft", .None => false }
+        .None => false
+    }
+    // Once they failed they run until they pass, also when the fix was to put everything back.
+    let due = pool.procs[i].tries > 0 || (changed ?? pool.procs[i].used_tools)
+    if due && !checks.is_empty() && !waits {
+        let asker = Asker { session_id: session_id.clone(), workspace_id: pool.procs[i].workspace_id.clone() }
+        if start_job(mut pool, config, .Checks(asker), "job-checks", std.json.encode(ChecksAsk { cwd, checks })) {
+            return
+        }
+    }
+    let_go(mut pool.procs[i])
+}
+
+/// How a project's checks are doing, or, at the end, what follows from it.
+priv fn take_checks(mut pool: PiPool, to: Asker, line: str) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Stdio, http.SseHub } {
+    let state = std.json.decode<ChecksState>(line) catch { std.json.Bad { .. } => ChecksState { status: "failed" } }
+    publish_pi(to.workspace_id, to.session_id, line)
+    let at = find_proc(pool, to.session_id)
+    if at is .Some(i) {
+        pool.procs[i].checks_json = line.clone()
+    }
+    if state.status == "running" {
+        return
+    }
+    if !to.qid.is_empty() {
+        reply(to, "run_checks", .Ok("{\"ok\":${state.status == "passed"},\"results\":${std.json.encode(state.results)}}"))
+        return
+    }
+    let .Some(i) = at else { return }
+    if pool.procs[i].held.is_empty() {
+        return
+    }
+    let failed = false
+    for one in state.results {
+        failed = failed || !one.ok
+    }
+    let cwd = cwd_of(pool, i)
+    let over: Option<bool> = try over_budget(to.session_id, pool.procs[i].harness, project_settings(cwd))
+    if !failed || pool.procs[i].tries >= MAX_CHECK_TRIES || (over ?? false) {
+        let_go(mut pool.procs[i])
+        return
+    }
+    pool.procs[i].tries += 1
+    pool.procs[i].held = ""
+    let taken = std.mem.replace(mut pool.procs[i].acp, .None)
+    match move taken {
+        .Some(acp) => {
+            let step = acp_send_prompt(mut acp, failed_text(state, pool.procs[i].tries), "", "")
+            pool.procs[i].acp = .Some(move acp)
+            take_step(mut pool.procs[i], step)
+        }
+        .None => ()
+    }
+}
+
+/// Whether a thread used what its project allows for one.
+priv fn over_budget(session_id: str, harness: str, s: ProjectSettings) -> bool needs { sql.Db } fails { RoamError } {
+    s.budgetUsd > 0.0 && thread_usage(session_id, harness)?.cost_micros.to_f64() >= s.budgetUsd * 1000000.0
+}
+
+/// Ends the checks of a session, whose result nobody waits for any more.
+priv fn stop_checks(mut pool: PiPool, session_id: str) needs { std.sys.Process } {
+    for i in 0..pool.scans.len() {
+        if pool.scans[i].session_id == "scan-checks-$session_id" {
+            let taken = try pool.scans.swap_remove(i)
+            match move taken {
+                .Ok(p) => drop_proc(move p)
+                .Err(_) => ()
+            }
+            return
+        }
+    }
+}
+
+/// Takes in what `ichor job-files` found or did.
+priv fn take_files_answer(mut pool: PiPool, config: PiConfig, job: FilesJob, line: str) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, http.SseHub } {
+    let said = std.json.decode<FilesSaid>(line) catch { std.json.Bad { .. } => FilesSaid { error: "the files could not be looked at" } }
+    let id = job.asker.session_id.clone()
+    if job.what == "before" || job.what == "after" {
+        let changed: Option<bool> = .None
+        let kept = try {
+            // Without copies the work goes on all the same; only undo won't know its files.
+            if !said.now.is_empty() {
+                if job.what == "before" { note_before(id, job.run_id, said.now)? } else { changed = note_after(job.run_id, said.now)? }
+            }
+        }
+        if kept.is_err() || !said.error.is_empty() {
+            std.sys.Stdio.eprintln("files not remembered: ${said.error}")
+        }
+        if job.what == "after" {
+            check_turn(mut pool, config, id, changed)
+            return
+        }
+        if find_proc(pool, id) is .Some(i) {
+            let taken = std.mem.replace(mut pool.procs[i].acp, .None)
+            match move taken {
+                .Some(acp) => {
+                    let step = acp_release(mut acp)
+                    pool.procs[i].acp = .Some(move acp)
+                    take_step(mut pool.procs[i], step)
+                    drop_told_history(mut pool.procs[i])
+                }
+                .None => ()
+            }
+        }
+        return
+    }
+    if !said.error.is_empty() {
+        reply(job.asker, job.what, .Err(said.error))
+        return
+    }
+    if job.what == "undo_preview" {
+        let files: Vec<str> = []
+        for f in said.files {
+            files.push("{\"path\":${std.json.encode(f.path)},\"edited\":${f.edited}}")
+        }
+        reply(job.asker, job.what, .Ok("{\"known\":${!said.now.is_empty()},\"files\":[${std.text.join(files, ",")}]}"))
+        return
+    }
+    let noted = try {
+        if job.what == "undo" {
+            note_undone(id, job.run_id, said.now, said.files)?
+        } else {
+            note_redone(id, last_undone(id)? ?? fail RoamError.NotFound { message: "There is nothing to put back." })?
+        }
+    }
+    match noted {
+        .Ok(event) => {
+            if find_proc(pool, id) is .Some(i) {
+                pool.procs[i].queued_events.push(event.clone())
+            }
+            reply(job.asker, job.what, .Ok("{}"))
+        }
+        .Err(err) => reply(job.asker, job.what, .Err(err.plain()))
+    }
+}
+
+/// Carries out a command that is about the project and not the agent, and answers `to`. Returns false for any other.
+priv fn own_command(mut pool: PiPool, config: PiConfig, i: u64, cmd_type: str, to: Asker, cur: std.json.Cursor) -> bool needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, http.SseHub } fails { RoamError } {
+    let id = to.session_id.clone()
+    let cwd = cwd_of(pool, i)
+    match cmd_type {
+        "get_project_settings" => reply(to, cmd_type, .Ok(project_json(cwd)))
+        "set_project_settings" => {
+            let change = cur.decode<ProjectChange>() catch { std.json.Bad { .. } => fail .BadRequest { message: "those are no settings" } }
+            let next = std.json.encode(change_project(cwd, change)?)
+            publish_pi(to.workspace_id, id, "{\"type\":\"project_settings\",\"settings\":$next}")
+            reply(to, cmd_type, .Ok(next))
+        }
+        "run_checks" => {
+            let checks = project_settings(cwd).checks
+            if checks.is_empty() {
+                fail .BadRequest { message: "This project has no checks yet." }
+            }
+            if !start_job(mut pool, config, .Checks(to.clone()), "job-checks", std.json.encode(ChecksAsk { cwd, checks })) {
+                fail .Conflict { message: "The checks are running already." }
+            }
+        }
+        "undo_preview" | "undo" | "redo" => {
+            if pool.procs[i].busy {
+                fail .Conflict { message: "The agent is still working. Stop it first." }
+            }
+            let run_id = json_str(cur, "requestId")
+            let job = FilesJob { asker: to.clone(), what: cmd_type.clone(), run_id: run_id.clone() }
+            let runs: Vec<RunFiles> = []
+            let files: Vec<BackFile> = []
+            if cmd_type == "redo" {
+                let u = last_undone(id)? ?? fail .NotFound { message: "There is nothing to put back." }
+                for path in std.json.decode<Vec<str>>(u.paths_json) catch { std.json.Bad { .. } => [] } {
+                    files.push(BackFile { path: path.clone(), tree: u.now_tree.clone() })
+                }
+            } else if cmd_type == "undo_preview" || json_bool(cur, "files", false) {
+                runs = runs_since(id, run_id)?
+            }
+            if runs.is_empty() && files.is_empty() {
+                // Nothing to do with files, so it is done at once.
+                take_files_answer(mut pool, config, job, std.json.encode(FilesSaid {}))
+            } else if !ask_files(mut pool, config, job, cwd, runs, files) {
+                fail .Conflict { message: "That is being done already." }
+            }
+        }
+        _ => return false
+    }
+    true
+}
+
 /// Saves what each scan found out, and ends those that said all or never will.
-priv fn poll_scans(mu: std.sync.Mutex<PiPool>, config: PiConfig) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, sql.Db, http.SseHub } {
+priv fn poll_scans(mu: std.sync.Mutex<PiPool>, config: PiConfig) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, sql.Db, http.SseHub } {
     mu.with { mut pool =>
         let i = pool.scans.len()
         while i > 0 {
@@ -967,6 +1292,14 @@ priv fn poll_scans(mu: std.sync.Mutex<PiPool>, config: PiConfig) needs { std.sys
                         keep_pull(session_id, line)
                     }
                     .History => keep_history(kind, line)
+                    .Files(job) => if kind == "files" {
+                        pool.scans[i].listed = true
+                        take_files_answer(mut pool, config, job, line)
+                    }
+                    .Checks(asker) => if kind == "checks_state" {
+                        pool.scans[i].listed = !line.contains("\"status\":\"running\"")
+                        take_checks(mut pool, asker, line)
+                    }
                     .Version => {
                         let version = version_in(line)
                         if !version.is_empty() && !pool.scans[i].listed {
@@ -990,6 +1323,14 @@ priv fn poll_scans(mu: std.sync.Mutex<PiPool>, config: PiConfig) needs { std.sys
             }
             if done && scan == .History {
                 publish_all("history.changed")
+            }
+            if done && !pool.scans[i].listed {
+                // It ended without an answer, and someone may wait for one.
+                match scan {
+                    .Files(job) => take_files_answer(mut pool, config, job, "")
+                    .Checks(asker) => take_checks(mut pool, asker, "{\"type\":\"checks_state\",\"status\":\"failed\"}")
+                    _ => ()
+                }
             }
             if done && !pool.scans[i].listed && scan is .Pull(session_id) {
                 let why = if p.exited { last_log_line(config, p.session_id) } else { "GitHub took too long to answer." }
@@ -1048,12 +1389,30 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
     fn send_prompt(req: AgentTurnRequest) fails { RoamError } {
         mu.with { mut pool =>
             let i = ensure_proc(mut pool, config, req)?
+            let starts = !req.run_id.is_empty() && !req.joins_run
+            let text = "${req.prefix}${req.prompt}"
+            if pool.procs[i].harness != "pi" {
+                let settings = project_settings(req.cwd)
+                if starts && over_budget(req.session_id, pool.procs[i].harness, settings)? {
+                    fail .Conflict { message: "This thread used what the project's settings allow for one. Raise the limit there to go on." }
+                }
+                let taken_back = if starts { undo_note(req.session_id)? } else { "" }
+                text = "${req.prefix}$taken_back${expand_shortcut(settings, req.prompt)}"
+                // Whoever writes now doesn't wait for the checks of what was there before.
+                stop_checks(mut pool, req.session_id)
+                pool.procs[i].held = ""
+            }
             let acp_taken = std.mem.replace(mut pool.procs[i].acp, .None)
             match move acp_taken {
                 .Some(acp) => {
-                    let full_text = if req.prefix.is_empty() { req.prompt.clone() } else { "${req.prefix}${req.prompt}" }
                     let imgs = load_acp_images(req.images)
-                    let step = acp_send_prompt(mut acp, full_text, req.choice.model.clone(), req.run_id.clone(), imgs, req.choice.thinking.clone())
+                    if starts {
+                        pool.procs[i].tries = 0
+                        pool.procs[i].used_tools = false
+                        let job = FilesJob { asker: Asker { session_id: req.session_id.clone(), workspace_id: req.workspace_id.clone() }, what: "before", run_id: req.run_id.clone() }
+                        acp.holding = ask_files(mut pool, config, job, req.cwd, [], [])
+                    }
+                    let step = acp_send_prompt(mut acp, text, req.choice.model.clone(), req.run_id.clone(), imgs, req.choice.thinking.clone())
                     pool.procs[i].acp = .Some(move acp)
                     for o in step.outgoing {
                         write_line(mut pool.procs[i], o)?
@@ -1090,21 +1449,26 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
         let git_req: Option<AcpGitRequest> = mu.with { mut pool =>
             match find_proc(pool, session_id) {
                 .Some(i) => {
+                    let cur = std.json.Cursor.new(std.bytes.of_str(cmd_json))
+                    let cmd_type = json_str(cur, "type")
+                    let qid = match field(cur, "id") { .Some(idf) => raw_str(idf), .None => "" }
+                    if qid.is_empty() {
+                        qid = "\"\""
+                    }
+                    if pool.procs[i].harness != "pi" {
+                        let to = Asker { session_id: session_id.clone(), workspace_id: pool.procs[i].workspace_id.clone(), qid: qid.clone() }
+                        match try own_command(mut pool, config, i, cmd_type, to, cur) {
+                            .Ok(done) => if done { return .None }
+                            .Err(err) => {
+                                reply(to, cmd_type, .Err(err.plain()))
+                                return .None
+                            }
+                        }
+                    }
                     let acp_taken = std.mem.replace(mut pool.procs[i].acp, .None)
                     match move acp_taken {
                         .Some(acp) => {
-                            let cur = std.json.Cursor.new(std.bytes.of_str(cmd_json))
-                            let cmd_type = json_str(cur, "type")
                             if cmd_type == "git_changes" || cmd_type == "git_diff" || cmd_type == "git_commit" {
-                                let id_field = cur.opt_field("id") catch { std.json.Bad { .. } => .None }
-                                let qid = match id_field {
-                                    .Some(idf) => {
-                                        let raw = idf.raw() catch { std.json.Bad { .. } => [] }
-                                        let r = (try std.text.from_utf8_slice(raw)).ok() ?? ""
-                                        if r.is_empty() { "\"\"" } else { r }
-                                    }
-                                    .None => "\"\""
-                                }
                                 let gr = AcpGitRequest {
                                     workspace_id: pool.procs[i].workspace_id.clone()
                                     cwd: acp.cwd.clone()
@@ -1114,6 +1478,13 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
                                 pool.procs[i].acp = .Some(move acp)
                                 .Some(gr)
                             } else {
+                                if cmd_type == "get_state" || cmd_type == "get_session_stats" {
+                                    let settings = project_settings(acp.cwd)
+                                    acp.budget_usd = settings.budgetUsd
+                                    acp.project_json = std.json.encode(settings)
+                                    acp.checks_json = pool.procs[i].checks_json.clone()
+                                    acp.can_redo = last_undone(session_id)?.is_some()
+                                }
                                 let step = acp_handle_command(mut acp, cmd_json)
                                 pool.procs[i].acp = .Some(move acp)
                                 for o in step.outgoing {
@@ -1155,6 +1526,13 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
     fn abort(session_id: str) fails { RoamError } {
         mu.with { mut pool =>
             if find_proc(pool, session_id) is .Some(i) {
+                if !pool.procs[i].held.is_empty() {
+                    // The agent is done; only the project's checks still run.
+                    stop_checks(mut pool, session_id)
+                    pool.procs[i].held = "{\"type\":\"agent_settled\",\"aborted\":true,\"error\":\"\"}"
+                    let_go(mut pool.procs[i])
+                    return
+                }
                 let acp_taken = std.mem.replace(mut pool.procs[i].acp, .None)
                 match move acp_taken {
                     .Some(acp) => {
@@ -1175,6 +1553,7 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
 
     fn stop(session_id: str) {
         mu.with { mut pool =>
+            stop_checks(mut pool, session_id)
             if find_proc(pool, session_id) is .Some(i) {
                 remove_proc(mut pool, i)
             }
@@ -1211,9 +1590,13 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
 
     fn forget(session_id: str) {
         mu.with { mut pool =>
+            stop_checks(mut pool, session_id)
             if find_proc(pool, session_id) is .Some(i) {
                 remove_proc(mut pool, i)
             }
+        }
+        for job in ["checks-$session_id", "files-$session_id-before", "files-$session_id-after", "files-$session_id-undo_preview", "files-$session_id-undo", "files-$session_id-redo"] {
+            let _ = try std.sys.Fs.remove(stderr_path(config, "scan-$job"))
         }
         revoke_mcp_tokens(session_id)
         let kept = std.path.join(config.undo_dir, session_id)
@@ -1368,6 +1751,12 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
                 let ends_run = event.event_type == "agent_settled"
                     || (event.command == "prompt" && (!event.success || event.disposition == "handled" || event.disposition == "finished"))
 
+                if event.event_type == "agent_settled" && p.harness != "pi" {
+                    if hold_end(mu, config, p.session_id, line, !event.aborted && event.error.is_empty()) {
+                        continue
+                    }
+                }
+
                 // Commit before showing: a browser never sees a step that a crash could lose.
                 if event.event_type == "message_end" && event.entry_id > 0 {
                     record_pi_message(p.session_id, event.entry_id, line) catch {
@@ -1405,6 +1794,9 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
                             note_live(mut pool.procs[i].live, line)
                             if event.event_type == "agent_start" {
                                 pool.procs[i].busy = true
+                            }
+                            if event.event_type == "tool_execution_start" {
+                                pool.procs[i].used_tools = true
                             }
                             if event.event_type == "message_end" && event.role == "assistant" {
                                 pool.procs[i].last_error = if event.stop_reason == "error" { event.error.clone() } else { "" }

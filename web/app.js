@@ -764,19 +764,21 @@ async function answerPermission(box, answer) {
     await pi(box.dataset.session, "answer_permission", { permissionId: Number(box.dataset.permission), allow: answer !== "no", always: answer === "always", message: answer === "no" ? input.value : "" });
   } catch (err) { for (const b of box.querySelectorAll("button")) b.disabled = false; throw err; }
 }
+const agentName = (id) => harnessInfo(meta(id)?.harness).name;
+const isPi = (id) => (meta(id)?.harness || "pi") === "pi";
 async function undoMessage(rowId) {
   const id = view.id;
   const { row: message } = session(id).items.find((i) => i.row.id === rowId);
   if (!session(id).pi) await loadPi(id);
   const { known, files } = await pi(id, "undo_preview", { requestId: message.run_id });
   const answer = await dialog((form) => {
-    form.append(el("h3", { textContent: "Undo this message?" }), el("p", { textContent: "It and everything after it leave the conversation, and your text goes back into the message box. You can put it all back until you send something new." }));
+    form.append(el("h3", { textContent: "Undo this message?" }), el("p", { textContent: `It and everything after it leave the conversation, and your text goes back into the message box. You can put it all back until you send something new.${isPi(id) ? "" : ` ${agentName(id)} is told with your next message.`}` }));
     if (files.length) {
       const some = files.filter((f) => f.edited).length;
-      form.append(el("label", { className: "tick" }, el("input", { type: "checkbox", name: "files", checked: true }), `Also put back ${files.length} ${files.length === 1 ? "file" : "files"} Pi changed`),
+      form.append(el("label", { className: "tick" }, el("input", { type: "checkbox", name: "files", checked: true }), `Also put back ${files.length} ${files.length === 1 ? "file" : "files"} ${agentName(id)} changed`),
         el("ul", { className: "files" }, ...files.map((f) => el("li", {}, f.path, ...(f.edited ? [el("i", { textContent: "changed again since" })] : [])))));
       if (some) form.append(el("p", { textContent: "Files marked “changed again since” lose those later changes too." }));
-    } else form.append(el("p", { textContent: known ? "Pi changed no files that still need putting back." : "Files stay as they are: this folder has no git repository, or the message is from before Ichor could undo files." }));
+    } else form.append(el("p", { textContent: known ? `${agentName(id)} changed no files that still need putting back.` : "Files stay as they are: this folder has no git repository, or the message is from before Ichor could undo files." }));
     form.append(row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Undo" })));
   });
   if (!answer) return;
@@ -858,7 +860,7 @@ function parts(id) {
     } else if (row.author_kind === "human") {
       const { text, files, threads } = splitFiles(row.body);
       const sender = /^(Thread|Automation): (.+)$/s.exec(row.author);
-      const canUndo = row.run_id && row.id > switched && (meta(id)?.harness || "pi") === "pi";
+      const canUndo = row.run_id && row.id > switched;
       const msgActs = !live && canWrite() ? `<span class="you-acts"><button type="button" class="fork" data-fork="${row.id}" title="Fork a new session from this message">Fork</button>${canUndo ? `<button type="button" class="undo" data-undo="${row.id}">Undo</button>` : ""}</span>` : "";
       out.push({ key, cls: "you", html: `${sender ? `<div class="who">${sender[1] === "Thread" ? "From the thread" : "From the automation"} ${esc(sender[2])}</div>` : people.size > 1 || row.author === "Captain" ? `<div class="who">${row.author === "Captain" ? "From the lead" : `${esc(row.author)}${answeredBy(s.items, n)}`}</div>` : ""}${esc(text)}${files.length ? `<div class="pics">${files.map((f) => fileChip(f).outerHTML).join("")}</div>` : ""}${threads.length ? `<div class="pics">${threads.map((t) => `<a class="t-chip" href="#/s/${esc(t.id)}">${picker.SIGNS.hash}${esc(meta(t.id) ? titleOf(meta(t.id)) : t.title)}</a>`).join("")}</div>` : ""}${row.images ? `<div class="pics">${row.images.split(",").map((n) => `<img data-image="${esc(n)}" alt="Attached image">`).join("")}</div>` : ""}${msgActs}` });
     } else if (row.author_kind === "switch") {
@@ -1744,11 +1746,10 @@ function drawHeader() {
   $("dock-artifacts").classList.toggle("has-dot", arts.length > 0);
   $("dock-files").hidden = !s || readOnly(view.id);
   const proj = s ? session(view.id).project : null;
-  const isPiSession = !s || (s.harness || "pi") === "pi";
   drawPull(s || null);
   $("captain-btn").hidden = !s || !s.is_lead || !canWrite();
   $("captain-btn").onclick = () => editCaptain(view.id);
-  $("project-btn").hidden = !s || !isPiSession || readOnly(view.id) || Boolean(s.captain_id);
+  $("project-btn").hidden = !s || readOnly(view.id) || Boolean(s.captain_id);
   $("project-btn").textContent = proj?.checks?.length ? `Project (${proj.checks.length})` : "Project";
   $("project-btn").onclick = () => openProjectSettings(view.id);
   $("delete").hidden = !s || !canWrite() || inPi(view.id);
@@ -1823,7 +1824,7 @@ function drawChecks(id) {
           el("h3", { textContent: `${r.name} (${r.ok ? "passed" : `exit ${r.code}`})` }),
           el("p", { textContent: r.command }),
           el("pre", { className: "copy", textContent: r.output || "(no output)" }),
-          row(el("button", { value: "close", textContent: "Close" }), ...(!r.ok ? [el("button", { value: "fix", className: "primary", textContent: "Send to Pi to fix" })] : [])),
+          row(el("button", { value: "close", textContent: "Close" }), ...(!r.ok ? [el("button", { value: "fix", className: "primary", textContent: `Send to ${agentName(id)} to fix` })] : [])),
         ));
         if (ans?.value === "fix") {
           input.value = `Check "${r.name}" (\`${r.command}\`) failed with exit code ${r.code}. Please fix it:\n\n\`\`\`\n${r.output || "(no output)"}\n\`\`\``;
@@ -1866,7 +1867,7 @@ const openProjectSettings = guard(async (id) => {
           const rm = el("button", { type: "button", className: "quiet", textContent: "×", title: "Remove check", onclick: () => { checks.splice(idx, 1); renderChecks(); renderPresets(); } });
           return el("div", { className: "proj-check-row" }, nameIn, cmdIn, rm);
         }),
-        ...(checks.length ? [] : [el("p", { className: "proj-empty", textContent: "No checks configured. Add a test or build command and Ichor will run it before Pi finishes a turn." })]),
+        ...(checks.length ? [] : [el("p", { className: "proj-empty", textContent: "No checks yet. Add a test or build command, and Ichor runs it when an agent changed files and says it is done." })]),
       );
     };
     const presetsWrap = el("div", { className: "proj-presets" });
@@ -1896,9 +1897,9 @@ const openProjectSettings = guard(async (id) => {
     const paneChecks = el("div", { className: "dlg-pane" }, checksWrap, presetsWrap, el("div", { className: "proj-inline" }, addCheck, runNow));
 
     // 2. Memory pane
-    const memArea = el("textarea", { rows: 8, value: cfg.memory ?? "", placeholder: "Short notes Pi should remember for this project (how tests run, environment quirks, conventions)…" });
+    const memArea = el("textarea", { rows: 8, value: cfg.memory ?? "", placeholder: "Short notes agents should know about this project (how tests run, quirks, conventions)…" });
     const paneMemory = el("div", { className: "dlg-pane", hidden: true },
-      el("p", { className: "dlg-hint", textContent: "Injected into every session in this folder. Pi can also append notes with save_project_memory." }),
+      el("p", { className: "dlg-hint", textContent: "Every agent that works in this folder gets these, and can add to them." }),
       memArea,
     );
 
@@ -1935,13 +1936,13 @@ const openProjectSettings = guard(async (id) => {
     const budgetIn = el("input", { type: "number", min: "0", step: "0.25", value: cfg.budgetUsd ? String(cfg.budgetUsd) : "", placeholder: "0 (no limit)" });
     const paneModels = el("div", { className: "dlg-pane", hidden: true },
       el("div", { className: "proj-grid" },
-        el("label", {}, "Scout model", scoutSel),
-        el("label", {}, "Reviewer model", reviewSel),
+        // Only Pi has scouts and a reviewer.
+        ...(isPi(id) ? [el("label", {}, "Scout model", scoutSel), el("label", {}, "Reviewer model", reviewSel)] : []),
         el("label", {}, "Spending limit ($ / session)", budgetIn),
       ),
     );
 
-    const panes = [["Checks", paneChecks], ["Memory", paneMemory], ["Shortcuts", paneShortcuts], ["Models & budget", paneModels]];
+    const panes = [["Checks", paneChecks], ["Memory", paneMemory], ["Shortcuts", paneShortcuts], [isPi(id) ? "Models & budget" : "Budget", paneModels]];
     const tabs = el("div", { className: "dlg-tabs", role: "tablist" });
     const pickTab = (idx) => {
       panes.forEach(([, p], i) => { p.hidden = i !== idx; });
@@ -1958,8 +1959,7 @@ const openProjectSettings = guard(async (id) => {
       checks: checks.filter((c) => c.command.trim()).map((c) => ({ name: c.name.trim() || c.command.trim(), command: c.command.trim() })),
       memory: memArea.value,
       shortcuts: shortcuts.filter((x) => x.name.trim() && x.prompt.trim()).map((x) => ({ name: x.name.trim().replace(/^\/+/, ""), prompt: x.prompt.trim() })),
-      scoutModel: scoutSel.value,
-      reviewModel: reviewSel.value,
+      ...(isPi(id) && { scoutModel: scoutSel.value, reviewModel: reviewSel.value }),
       budgetUsd: Number(budgetIn.value) || 0,
     });
   });

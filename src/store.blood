@@ -219,6 +219,8 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
         env_json TEXT NOT NULL,
         notes TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS file_trees (run_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, before_tree TEXT NOT NULL, after_tree TEXT NOT NULL, undone INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS undos (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, run_id TEXT NOT NULL, now_tree TEXT NOT NULL, paths_json TEXT NOT NULL, state TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS harness_versions (harness TEXT PRIMARY KEY, version TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS history_logs (log TEXT PRIMARY KEY, mark TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS history (
@@ -1262,7 +1264,7 @@ pub fn start_lead_turn(lead: Participant, session_id: str, prompt: str, choice: 
     start_turn(lead, mut req)?
 }
 
-priv fn start_turn(actor: Participant, mut req: AgentTurnRequest) -> Option<AgentRun> needs { sql.Db, std.sys.Clock, PiRpc } fails { RoamError } {
+priv fn start_turn(actor: Participant, mut req: AgentTurnRequest) -> Option<AgentRun> needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } fails { RoamError } {
     if PiRpc.busy_sessions().contains(req.session_id) {
         PiRpc.send_prompt(req)?
         return .None

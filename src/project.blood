@@ -1,0 +1,347 @@
+namespace ichor
+
+// What the owner keeps for each project: checks that run when an agent says it is done, notes every agent reads, and
+// `/shortcuts`. It is in `.ichor/projects.json`, never in the project. Pi's engine (`engine/project.mjs`) reads and
+// writes the same file, so all agents share it.
+
+priv const PROJECTS_FILE: str = ".ichor/projects.json"
+priv const MAX_MEMORY: u64 = 16000
+priv const MAX_CHECK_OUTPUT: u64 = 8000
+/// Seconds that one check may take.
+pub const CHECK_SECONDS: u64 = 90
+pub const MAX_CHECKS: u64 = 12
+/// How often an agent is sent back to fix what a check found.
+pub const MAX_CHECK_TRIES: u64 = 3
+
+@derive(std.Json, Eq, Show)
+pub struct Check {
+    pub name: str = ""
+    pub command: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Shortcut {
+    pub name: str = ""
+    pub prompt: str = ""
+}
+
+/// Named as in the file.
+@derive(std.Json, Eq, Show)
+pub struct ProjectSettings {
+    pub checks: Vec<Check> = []
+    pub memory: str = ""
+    pub shortcuts: Vec<Shortcut> = []
+    pub scoutModel: str = ""
+    pub reviewModel: str = ""
+    pub budgetUsd: f64 = 0.0
+}
+
+/// Changes to them; what is left out stays.
+@derive(std.Json, Eq, Show)
+pub struct ProjectChange {
+    pub checks: Option<Vec<Check>> = .None
+    pub memory: Option<str> = .None
+    pub shortcuts: Option<Vec<Shortcut>> = .None
+    pub scoutModel: Option<str> = .None
+    pub reviewModel: Option<str> = .None
+    pub budgetUsd: Option<f64> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CheckResult {
+    pub name: str
+    pub command: str
+    pub ok: bool
+    pub code: i64
+    pub durationMs: i64
+    pub output: str
+}
+
+/// How checks are doing: `running`, `passed` or `failed`.
+@derive(std.Json, Eq, Show)
+pub struct ChecksState {
+    pub r#type: str = "checks_state"
+    pub status: str
+    pub current: str = ""
+    pub results: Vec<CheckResult> = []
+}
+
+/// Settings within their limits, whoever wrote them.
+priv fn tidy(raw: ProjectSettings) -> ProjectSettings {
+    let out = ProjectSettings { memory: if raw.memory.len() > MAX_MEMORY { raw.memory[0..raw.memory.floor_char_boundary(MAX_MEMORY)].clone() } else { raw.memory.clone() }, scoutModel: cut(raw.scoutModel, 120), reviewModel: cut(raw.reviewModel, 120) }
+    for c in raw.checks {
+        if !c.command.trim().is_empty() && out.checks.len() < MAX_CHECKS {
+            out.checks.push(Check { name: cut(if c.name.trim().is_empty() { c.command } else { c.name }, 80), command: cut(c.command, 500) })
+        }
+    }
+    for s in raw.shortcuts {
+        let name = s.name.trim().clone()
+        while name.starts_with("/") {
+            name = name[1..name.len()].clone()
+        }
+        let words: Vec<str> = []
+        for w in name.replace("\t", " ").replace("\n", " ").split(" ") {
+            if !w.is_empty() {
+                words.push(w.clone())
+            }
+        }
+        let clean = cut(std.text.join(words, "-"), 40)
+        if !clean.is_empty() && !s.prompt.trim().is_empty() && out.shortcuts.len() < 24 {
+            out.shortcuts.push(Shortcut { name: clean, prompt: cut(s.prompt, 4000) })
+        }
+    }
+    if raw.budgetUsd > 0.0 && raw.budgetUsd < 1000000.0 {
+        out.budgetUsd = (raw.budgetUsd * 100.0 + 0.5).to_i64().to_f64() / 100.0
+    }
+    out
+}
+
+pub fn project_settings(cwd: str) -> ProjectSettings needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(PROJECTS_FILE) catch { std.sys.IoError { .. } | std.Malformed { .. } => return ProjectSettings {} }
+    let all = std.json.Cursor.new(std.bytes.of_str(text))
+    let .Some(mine) = field(all, cwd) else { return ProjectSettings {} }
+    tidy(mine.decode<ProjectSettings>() catch { std.json.Bad { .. } => return ProjectSettings {} })
+}
+
+/// Changes a project's settings and returns them all.
+pub fn change_project(cwd: str, change: ProjectChange) -> ProjectSettings needs { std.sys.Fs } fails { RoamError } {
+    let now = project_settings(cwd)
+    if change.checks is .Some(x) { now.checks = x.clone() }
+    if change.memory is .Some(x) { now.memory = x.clone() }
+    if change.shortcuts is .Some(x) { now.shortcuts = x.clone() }
+    if change.scoutModel is .Some(x) { now.scoutModel = x.clone() }
+    if change.reviewModel is .Some(x) { now.reviewModel = x.clone() }
+    if change.budgetUsd is .Some(x) { now.budgetUsd = x }
+    let next = tidy(now)
+    // Other projects stay exactly as they are written.
+    let entries: Vec<str> = []
+    let text = std.sys.Fs.read_text(PROJECTS_FILE) catch { std.sys.IoError { .. } | std.Malformed { .. } => "{}" }
+    let all = std.json.Cursor.new(std.bytes.of_str(text))
+    while true {
+        let more = all.next_field() catch { std.json.Bad { .. } => .None }
+        let .Some(f) = more else { break }
+        let name = std.json.decode<str>("\"${std.text.from_utf8_lossy(f.key_raw)}\"") catch { std.json.Bad { .. } => continue }
+        if name != cwd {
+            entries.push("${std.json.encode(name)}:${raw_str(f.value)}")
+        }
+    }
+    entries.push("${std.json.encode(cwd)}:${std.json.encode(next)}")
+    std.sys.Fs.make_dir_all(".ichor") catch { std.sys.IoError { .. } => fail .Storage { message: "could not create .ichor" } }
+    std.sys.Fs.write_atomic(PROJECTS_FILE, std.bytes.of_str("{${std.text.join(entries, ",\n")}}")) catch { std.sys.IoError { .. } => fail .Storage { message: "could not save the project's settings" } }
+    next
+}
+
+/// The settings with checks that fit what is in the folder, for the settings page.
+pub fn project_json(cwd: str) -> str needs { std.sys.Fs } {
+    let s = std.json.encode(project_settings(cwd))
+    "${s[0..s.len() - 1]},\"suggestedChecks\":${std.json.encode(suggested_checks(cwd))}}"
+}
+
+/// Checks that a project like this one usually has.
+pub fn suggested_checks(cwd: str) -> Vec<Check> needs { std.sys.Fs } {
+    let out: Vec<Check> = []
+    if has_file(cwd, "package.blood") {
+        out.push(Check { name: "Blood check", command: "blood check" })
+        out.push(Check { name: "Blood tests", command: "blood test" })
+    }
+    if has_file(cwd, "package.json") {
+        let text = std.sys.Fs.read_text(std.path.join(cwd, "package.json")) catch { std.sys.IoError { .. } | std.Malformed { .. } => "{}" }
+        if field(std.json.Cursor.new(std.bytes.of_str(text)), "scripts") is .Some(scripts) {
+            for (key, label) in [("typecheck", "Typecheck"), ("lint", "Lint"), ("test", "Tests"), ("build", "Build")] {
+                if !json_str(scripts, key).trim().is_empty() {
+                    out.push(Check { name: label.clone(), command: "npm run $key" })
+                }
+            }
+        }
+    }
+    if has_file(cwd, "Cargo.toml") {
+        out.push(Check { name: "Cargo check", command: "cargo check" })
+        out.push(Check { name: "Cargo test", command: "cargo test" })
+    }
+    if has_file(cwd, "go.mod") {
+        out.push(Check { name: "Go test", command: "go test ./..." })
+    }
+    if has_file(cwd, "pyproject.toml") || has_file(cwd, "pytest.ini") {
+        out.push(Check { name: "Pytest", command: "pytest" })
+    }
+    out
+}
+
+/// What `/name more words` stands for, when the project has such a shortcut.
+pub fn expand_shortcut(s: ProjectSettings, message: str) -> str {
+    let said = message.trim()
+    if !said.starts_with("/") {
+        return message.clone()
+    }
+    let first = said.split("\n")[0].split(" ")[0].clone()
+    for c in s.shortcuts {
+        if "/${c.name.lower()}" == first.lower() {
+            let more = said[first.len()..said.len()].trim()
+            return if more.is_empty() { c.prompt.clone() } else { "${c.prompt}\n\n$more" }
+        }
+    }
+    message.clone()
+}
+
+/// The project's notes, as an agent gets them. Empty when there are none.
+pub fn memory_text(cwd: str) -> str needs { std.sys.Fs } {
+    let notes = project_settings(cwd).memory.trim().clone()
+    if notes.is_empty() { "" } else { "[Notes kept for this project. Keep them current with save_project_memory when you learn something lasting:\n$notes]" }
+}
+
+/// Adds a note, or writes them all anew.
+pub fn save_memory(cwd: str, note: str, replace: bool) needs { std.sys.Fs } fails { RoamError } {
+    let clean = note.trim().clone()
+    if clean.is_empty() {
+        fail .BadRequest { message: "the note is empty" }
+    }
+    let old = project_settings(cwd).memory.trim().clone()
+    if clean.starts_with("- ") || clean.starts_with("* ") {
+        clean = clean[2..clean.len()].trim().clone()
+    }
+    let next = if replace { note.trim().clone() } else if old.is_empty() { "- $clean" } else { "$old\n- $clean" }
+    if next.len() > MAX_MEMORY {
+        fail .BadRequest { message: "the notes would be too long. Write them anew, shorter, with mode replace" }
+    }
+    let _ = change_project(cwd, ProjectChange { memory: .Some(next) })?
+}
+
+// ---- Running checks ----
+
+/// What `ichor checks` is asked, as a line of JSON.
+@derive(std.Json, Eq, Show)
+pub struct ChecksAsk {
+    pub cwd: str
+    pub checks: Vec<Check>
+}
+
+/// Runs one check, with what it says in `log`. The second value says that it took too long.
+priv fn run_check(cwd: str, check: Check, log: str, seconds: u64) -> (CheckResult, bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let started = std.sys.Clock.wall().ns
+    let cmd = std.sys.command("/bin/sh")
+    cmd.cwd = cwd.clone()
+    // A check is a command line its owner wrote, so a shell runs it. Where its output goes is not part of it.
+    cmd.args = ["-c", r#"CI=true; export CI; exec /bin/sh -lc "$1" >"$2" 2>&1 </dev/null"#, "sh", check.command.clone(), log.clone()]
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true }
+    let code: i64 = 1
+    let slow = false
+    let ended = try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        let done = try child.wait_within(seconds * 1000000000)
+        child.abort()
+        let exit = done?
+        slow = exit.is_none()
+        if exit is .Some(.Code { code: c }) {
+            code = c.to_i64()
+        }
+    }
+    let said = match try std.sys.Fs.read(log) { .Ok(bytes) => std.text.from_utf8_lossy(bytes).trim().clone(), .Err(_) => "" }
+    let _ = try std.sys.Fs.remove(log)
+    if said.len() > MAX_CHECK_OUTPUT {
+        // Whatever went wrong is at the end.
+        said = "…[truncated]\n${said[said.floor_char_boundary(said.len() - MAX_CHECK_OUTPUT)..said.len()]}"
+    }
+    if ended.is_err() {
+        said = "It could not be started."
+    }
+    if slow {
+        said = "$said\n[timed out after ${seconds}s]".trim().clone()
+    }
+    (CheckResult { name: check.name.clone(), command: check.command.clone(), ok: !slow && ended.is_ok() && code == 0, code, durationMs: (std.sys.Clock.wall().ns - started) / 1000000, output: said }, slow)
+}
+
+/// `ichor checks`: runs checks one after the other and prints how they are doing.
+pub fn answer_checks(line: str, seconds: u64 = CHECK_SECONDS) -> ChecksState needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let ask = std.json.decode<ChecksAsk>(line) catch { std.json.Bad { .. } => return ChecksState { status: "failed" } }
+    let state = ChecksState { status: "running" }
+    let ok = true
+    let any_slow = false
+    let log = std.path.join(std.sys.temp_dir(), "ichor-check-${std.sys.Clock.wall().ns}")
+    for check in ask.checks {
+        state.current = check.name.clone()
+        let _ = try std.sys.Stdio.write_out("${std.json.encode(state)}\n")
+        let (result, slow) = run_check(ask.cwd, check, log, seconds)
+        ok = ok && result.ok
+        any_slow = any_slow || slow
+        state.results.push(result)
+    }
+    state.current = ""
+    state.status = if ok { "passed" } else { "failed" }
+    let _ = try std.sys.Stdio.write_out("${std.json.encode(state)}\n")
+    if any_slow {
+        end_leftovers()
+    }
+    state
+}
+
+/// Ends what checks that took too long left running. All of it is in this process's group, and so is this process.
+priv fn end_leftovers() needs { std.sys.Process, std.sys.Env } {
+    if std.sys.Env.var_non_empty("ICHOR_LOG").is_some() {
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", "kill -KILL 0"]
+        let _ = try std.sys.Process.run_status(cmd)
+    }
+}
+
+/// What an agent is told when checks failed.
+pub fn failed_text(state: ChecksState, attempt: u64) -> str {
+    let parts: Vec<str> = []
+    for r in state.results {
+        if !r.ok {
+            parts.push("Check \"${r.name}\" (`${r.command}`) failed with exit code ${r.code}:\n```\n${if r.output.is_empty() { "(no output)" } else { r.output }}\n```")
+        }
+    }
+    "Project checks failed (attempt $attempt/$MAX_CHECK_TRIES). Fix the issues so all checks pass:\n\n${std.text.join(parts, "\n\n")}"
+}
+
+test "settings of a project are kept beside those of others" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".ichor")?
+        std.sys.write_text(PROJECTS_FILE, "{\"/other \\\"x\\\"\": {\"memory\": \"theirs\", \"new\": [1, 2]}, \"/p\": {\"checks\": [{\"name\": \"\", \"command\": \" make test \"}, {\"name\": \"none\"}], \"budgetUsd\": 1.239}}")?
+        let s = project_settings("/p")
+        assert s.checks == [Check { name: "make test", command: "make test" }] && s.budgetUsd == 1.24
+        let next = change_project("/p", ProjectChange { shortcuts: .Some([Shortcut { name: "/do  it", prompt: "Do it well." }, Shortcut { name: "x" }]) })?
+        assert next.checks.len() == 1 && next.shortcuts == [Shortcut { name: "do-it", prompt: "Do it well." }]
+        assert std.sys.Fs.read_text(PROJECTS_FILE)?.contains("\"new\": [1, 2]") && project_settings("/other \"x\"").memory == "theirs"
+
+        assert expand_shortcut(next, "/Do-It now, please") == "Do it well.\n\nnow, please" && expand_shortcut(next, "/do-it") == "Do it well."
+        assert expand_shortcut(next, "/other x") == "/other x" && expand_shortcut(next, "do-it") == "do-it"
+
+        assert memory_text("/p").is_empty()
+        save_memory("/p", "- Tests need Node", false)?
+        save_memory("/p", "Use tabs", false)?
+        assert memory_text("/p").contains("- Tests need Node\n- Use tabs")
+        save_memory("/p", "Only this", true)?
+        assert project_settings("/p").memory == "Only this" && project_settings("/p").checks.len() == 1
+        let empty = try save_memory("/p", "  ", false)
+        assert empty.is_err()
+    }
+}
+
+test "checks that fit a project" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        assert suggested_checks("/p").is_empty()
+        std.sys.write_text("/p/package.json", "{\"scripts\":{\"test\":\"vitest\",\"build\":\"\",\"lint\":\"eslint\"}}")?
+        std.sys.write_text("/p/go.mod", "module x")?
+        let names: Vec<str> = []
+        for c in suggested_checks("/p") {
+            names.push(c.command.clone())
+        }
+        assert names == ["npm run lint", "npm run test", "go test ./..."]
+        assert project_json("/p").ends_with("]}")
+    }
+}
+
+test "checks run in the project, one after the other" {
+    provide { std.sys.Host } {
+        let ask = ChecksAsk { cwd: "/usr", checks: [Check { name: "where", command: "pwd; echo err >&2; echo $$CI" }, Check { name: "bad", command: "echo 'it is \"broken\"'; exit 3" }, Check { name: "slow", command: "echo begun; sleep 5" }] }
+        let state = answer_checks(std.json.encode(ask), 1)
+        assert state.status == "failed" && state.results.len() == 3
+        assert state.results[0].ok && state.results[0].output == "/usr\nerr\ntrue"
+        assert !state.results[1].ok && state.results[1].code == 3
+        assert !state.results[2].ok && state.results[2].output == "begun\n[timed out after 1s]"
+        let told = failed_text(state, 2)
+        assert told.contains("attempt 2/3") && told.contains("it is \"broken\"") && !told.contains("\"where\"")
+    }
+}
