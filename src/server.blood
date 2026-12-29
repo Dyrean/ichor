@@ -90,6 +90,7 @@ priv const ROUTE_HISTORY_READ: u32 = 103
 priv const ROUTE_PROVIDERS: u32 = 104
 priv const ROUTE_PROVIDER_SAVE: u32 = 105
 priv const ROUTE_PROVIDER_REMOVE: u32 = 106
+priv const ROUTE_ICON: u32 = 107
 
 priv fn query_param(req: http.Request, key: str) -> Option<str> {
     let raw = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => return .None }
@@ -421,6 +422,14 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
         adopt_pi_session(actor, get_session(actor, session_id)?)?
         return .Reply(http.Response.json(201, save_file(session_id, query_param(req, "name") ?? "", req.body_bytes())?))
+    }
+    if rid == ROUTE_ICON {
+        // Most projects have none, and that is no error.
+        let root: Option<str> = try session_root(get_session(actor, req.param(0) ?? "")?)
+        return .Reply(match project_icon(root ?? "/nowhere") {
+            .Some(icon) => http.Response.bytes(200, icon.bytes.clone()).with_content_type(icon.content_type).with_header("X-Content-Type-Options", "nosniff").with_header("Content-Security-Policy", "sandbox; default-src 'none'")
+            .None => http.Response.no_content()
+        })
     }
     if rid == ROUTE_IMAGE {
         let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
@@ -756,6 +765,7 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Post, "/api/sessions/{id}/images", ROUTE_IMAGE_SAVE)?
         b.add(.Post, "/api/sessions/{id}/attachments", ROUTE_ATTACH)?
         b.add(.Get, "/api/sessions/{id}/images/{name}", ROUTE_IMAGE)?
+        b.add(.Get, "/api/sessions/{id}/icon", ROUTE_ICON)?
         b.add(.Get, "/api/sessions/{id}/queue", ROUTE_QUEUE)?
         b.add(.Post, "/api/queue/{id}/send", ROUTE_QUEUE_SEND)?
         b.add(.Delete, "/api/queue/{id}", ROUTE_QUEUE_DROP)?

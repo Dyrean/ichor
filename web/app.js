@@ -167,7 +167,6 @@ function mood(id) {
   if (["failed", "interrupted"].includes(meta(id)?.run_status)) return "failed";
   return view.kind === "chat" && view.id === id ? "awake" : "asleep";
 }
-const faceOf = (id) => { const t = document.createElement("template"); t.innerHTML = face(id, mood(id)); return t.content.firstChild; };
 const titleOf = (s) => s.title || "New session";
 const folderName = (cwd) => (cwd ? cwd.split("/").filter(Boolean).pop() ?? "/" : "Ichor");
 // A session that exists only in Pi's files: shown from there, and copied here by the first message.
@@ -203,6 +202,7 @@ async function loadSessions() {
 /** Another agent took over a session, here or in another browser: what is known of the last one is out of date. */
 function meetAgent(id) {
   const s = session(id);
+  for (const [frame, of] of frames) if (of.session === id) frame.contentWindow?.postMessage({ ichor: "agent", name: agentName(id) }, "*");
   Object.assign(s, { choice: null, canRedo: false, pi: s.want ? { models: [], commands: [], context: null, cost: 0, budgetUsd: 0 } : null });
   showWanted(s);
   reread(id);
@@ -761,7 +761,7 @@ function permissionPart(id, p, who) {
     : `<pre>${codeHtml(JSON.stringify(a, null, 2), { lang: "json" })}</pre>`;
   const always = p.rules?.map((r) => r.replace(/^tool mcp__(ichor__)?/, "").replace(/^tool /, "").replace(/__/g, " ")).join(" and ");
   const acts = canWrite() ? `<div class="acts" data-permission="${p.id}" data-session="${id}"><button class="primary" data-answer="yes">Allow</button>${always ? `<button data-answer="always">Always allow ${esc(always)} here</button>` : ""}<button data-answer="no">Don't allow</button><input placeholder="Or say what to do instead" aria-label="What to do instead"></div>` : "";
-  return { key: `permission.${id}.${p.id}`, cls: "permission", html: `<h3>${face(id, "asking")}<span>${esc(who ?? "Pi")} wants to ${esc(what)}</span></h3>${shown}<p>It asks because this ${esc(p.why)}.</p>${acts}` };
+  return { key: `permission.${id}.${p.id}`, cls: "permission", html: `<h3>${face(id, "asking")}<span>${esc(who ?? agentName(id))} wants to ${esc(what)}</span></h3>${shown}<p>It asks because this ${esc(p.why)}.</p>${acts}` };
 }
 async function answerPermission(box, answer) {
   const input = box.querySelector("input");
@@ -1078,20 +1078,40 @@ function harnessInfo(id) {
   const key = id || "pi";
   return harnesses.find((h) => h.id === key) ?? { id: key, name: key === "pi" ? "Pi" : key, protocol: key === "pi" ? "rpc" : "acp", available: key === "pi", description: "", install_hint: "" };
 }
-/** Two letters and a colour that stand for a project. */
-function projectTag(cwd) {
+const icons = new Map(); // folder => its icon as a data: address, "" for none, or the promise of either
+/** The icon among a project's files. As data: it stays apart from this page, whatever an SVG has in it. */
+async function projectIcon(id) {
+  const res = await fetch(`/api/sessions/${id}/icon`, { headers: { Authorization: `Bearer ${token}` } });
+  if (res.status !== 200) return "";
+  const blob = await res.blob();
+  return new Promise((done) => { const r = new FileReader(); r.onload = () => done(r.result); r.onerror = () => done(""); r.readAsDataURL(blob); });
+}
+/** A project's icon, or else two letters and a colour that stand for it. `id` is a thread in it. */
+function projectTag(cwd, id) {
   const name = folderName(cwd);
   const words = name.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
   const tag = el("i", { className: "s-tag", textContent: (words.length > 1 ? words[0][0] + words[1][0] : name.slice(0, 2)).toUpperCase() });
   tag.style.setProperty("--hue", [...name].reduce((h, c) => (h * 31 + c.codePointAt(0)) % 360, 7));
+  const show = (icon) => {
+    if (!icon) return;
+    const img = el("img", { src: icon, alt: "" });
+    img.onerror = () => { icons.set(cwd, ""); img.replaceWith(letters); tag.classList.remove("pic"); };
+    const letters = tag.textContent;
+    tag.replaceChildren(img);
+    tag.classList.add("pic");
+  };
+  if (!icons.has(cwd)) icons.set(cwd, projectIcon(id).catch(() => "").then((icon) => { icons.set(cwd, icon); return icon; }));
+  const known = icons.get(cwd);
+  if (typeof known === "string") show(known); else known.then(show);
   return tag;
 }
+const tagOf = (s) => projectTag(projectOf(s), s.id);
 function timeOf(s) {
   const since = busy.has(s.id) && session(s.id).since;
   return el("time", { className: "s-time", textContent: since ? `${Math.max(1, Math.floor((Date.now() - since) / 60000))}m` : shortAgo(s.active_at) });
 }
 /** Under a session's title: what it needs or does, or else where it is and who works in it. */
-function subLine(s) {
+function subLine(s, tagged = false) {
   const need = needs(s.id);
   if (need) return el("span", { className: "s-sub need", textContent: `Needs you: ${need}` });
   if (busy.has(s.id)) return el("span", { className: "s-sub busy", textContent: session(s.id).doing || "Thinking" });
@@ -1107,7 +1127,7 @@ function subLine(s) {
   if (where) { who.setAttribute("role", "img"); who.setAttribute("aria-label", who.title); } else who.append(agent.name);
   const news = [...(mood(s.id) === "failed" ? [el("span", { className: "s-bad", textContent: "didn't finish" })] : []), ...(s.pull_url ? [html(pullTag(s))] : [])];
   return el("span", { className: "s-sub" }, ...(where
-    ? [projectTag(projectOf(s)), el("span", { className: "s-where", textContent: `${folderName(projectOf(s))}${ownCopy(s.id) ? " (copy)" : ""}`, title: s.cwd }), ...news, who]
+    ? [...(tagged ? [] : [tagOf(s)]), el("span", { className: "s-where", textContent: `${folderName(projectOf(s))}${ownCopy(s.id) ? " (copy)" : ""}`, title: s.cwd }), ...news, who]
     : [who, el("span", { className: "s-where", textContent: ownCopy(s.id) ? "own copy" : "" }), ...news]));
 }
 // ---- GitHub: the pull request a thread watches ----
@@ -1160,8 +1180,8 @@ $("open-pr").onclick = guard(async () => {
   if (view.id === id) await sync(id);
 });
 
-function sessionRow(s, { archived = false, withFace = false } = {}) {
-  const a = el("a", { href: `#/s/${s.id}`, className: `s-row${s.folder_gone ? " old" : ""}${withFace ? " faced" : ""}` });
+function sessionRow(s, { archived = false, withIcon = false } = {}) {
+  const a = el("a", { href: `#/s/${s.id}`, className: `s-row${s.folder_gone ? " old" : ""}${withIcon ? " faced" : ""}` });
   a.dataset.session = s.id;
   if (view.kind === "chat" && view.id === s.id) a.setAttribute("aria-current", "page");
   if (s.folder_gone) a.title = "Its folder no longer exists";
@@ -1183,7 +1203,7 @@ function sessionRow(s, { archived = false, withFace = false } = {}) {
     if (e.buttons) addEventListener("pointerup", () => setTimeout(show), { once: true }); else show();
   };
   const grid = helperGrid(s.id);
-  a.append(...(withFace ? [faceOf(s.id)] : []), el("span", { className: "s-title", textContent: titleOf(s) }), ...(grid ? [grid] : []), s.pinned ? el("span", { className: "s-pin", title: "Pinned", innerHTML: picker.SIGNS.pin }) : "", timeOf(s), ...(put ? [put] : []), subLine(s));
+  a.append(...(withIcon ? [tagOf(s)] : []), el("span", { className: "s-title", textContent: titleOf(s) }), ...(grid ? [grid] : []), s.pinned ? el("span", { className: "s-pin", title: "Pinned", innerHTML: picker.SIGNS.pin }) : "", timeOf(s), ...(put ? [put] : []), subLine(s, withIcon));
   return a;
 }
 let sideBy = localStorage.getItem("ichor_side_by") ?? "recent";
@@ -1233,17 +1253,17 @@ function drawSide() {
   $("go-usage").hidden = !canWrite();
   $("go-usage").toggleAttribute("aria-current", view.kind === "usage");
   $("settings").toggleAttribute("aria-current", view.kind === "settings");
-  const invite = canWrite() && !teams.length && el("button", { type: "button", className: "s-row faced", onclick: () => newCaptain(), innerHTML: `${face("ichor-team", "awake")}<span class="s-title">New Captain</span><span class="s-sub about">Runs a crew of threads</span>` });
+  const invite = canWrite() && !teams.length && el("button", { type: "button", className: "s-row faced", onclick: () => newCaptain(), innerHTML: `<i class="s-tag">${picker.SIGNS.crown}</i><span class="s-title">New Captain</span><span class="s-sub about">Runs a crew of threads</span>` });
   const row = (s) => [sessionRow(s), ...someOf(`crew ${s.id}`, under(s), SHOWN, (c) => [nested(c)])];
   const scroll = $("sessions").parentElement.scrollTop;
   $("sessions").replaceChildren(
     ...(teams.length || invite ? [sideHead("Captains", invite ? null : ["New Captain", () => newCaptain()]), ...(invite ? [invite] : someOf("teams", teams, SHOWN, (s) => [
-      sessionRow(s, { withFace: true }),
+      sessionRow(s, { withIcon: true }),
       ...someOf(`crew ${s.id}`, under(s), SHOWN, (c) => [nested(c)]),
     ]))] : []),
     sideHead("Threads", ["New thread", startThread], threadMenu),
     ...(sideBy === "project"
-      ? [...Map.groupBy(threads, (s) => s.cwd)].flatMap(([cwd, list]) => { const head = el("div", { className: "group", title: cwd }, projectTag(cwd)); head.append(folderName(cwd)); return [head, ...someOf(cwd, list, SHOWN, row)]; })
+      ? [...Map.groupBy(threads, (s) => s.cwd)].flatMap(([cwd, list]) => { const head = el("div", { className: "group", title: cwd }, projectTag(cwd, list[0].id)); head.append(folderName(cwd)); return [head, ...someOf(cwd, list, SHOWN, row)]; })
       : someOf("threads", threads, SHOWN_RECENT, row)),
     ...(threads.length ? [] : [el("p", { className: "s-none", textContent: "No threads yet." })]),
   );
@@ -1573,7 +1593,7 @@ function drawNow() {
   const asking = open.filter(waits).slice(0, 6);
   const working = open.filter((s) => busy.has(s.id) && !asking.includes(s)).slice(0, 8);
   const rest = open.filter((s) => !s.parent_id && !asking.includes(s) && !working.includes(s)).slice(0, Math.max(3, 6 - asking.length - working.length));
-  const row = (s) => el("a", { href: `#/s/${s.id}`, oncontextmenu: (e) => { e.preventDefault(); const show = () => picker.openAt(e.target.closest("a") ?? document.body, e.clientX, e.clientY, threadActions(s.id)); if (e.buttons) addEventListener("pointerup", () => setTimeout(show), { once: true }); else show(); } }, faceOf(s.id),
+  const row = (s) => el("a", { href: `#/s/${s.id}`, oncontextmenu: (e) => { e.preventDefault(); const show = () => picker.openAt(e.target.closest("a") ?? document.body, e.clientX, e.clientY, threadActions(s.id)); if (e.buttons) addEventListener("pointerup", () => setTimeout(show), { once: true }); else show(); } }, tagOf(s),
     el("span", { className: "n-what" }, el("b", { textContent: titleOf(s) }), el("small", { textContent: said(s) }), ...(s.goal && s.goal_share >= 0 ? [html(picker.vial(s.goal_share))] : [])), el("span", { className: "where-pill", textContent: folderName(projectOf(s)), title: s.cwd }), el("time", { dateTime: s.active_at, textContent: timeOf(s).textContent }));
   const part = (title, list, kind) => (list.length ? [el("section", { className: kind }, el("h3", { textContent: title }), ...list.map(row))] : []);
   $("recent").replaceChildren(...part("Needs you", asking, "asks"), ...part("Working now", working, "works"), ...part("Continue", rest, "rest"));
@@ -1716,7 +1736,7 @@ function drawHeader() {
   const settingsPart = view.kind === "settings" ? (SETTINGS.find(([id]) => id === view.id) ?? SETTINGS[0])?.[1] : "";
   const title = s ? titleOf(s) : app ? app.title : view.kind === "home" ? "Home" : view.kind === "settings" ? (settingsPart ? `Settings / ${settingsPart}` : "Settings") : { automations: "Automations", usage: "Usage" }[view.kind] ?? "";
   $("title").textContent = title;
-  $("face").replaceChildren(...(s ? [faceOf(s.id)] : []));
+  $("project-icon").replaceChildren(...(s ? [tagOf(s)] : []));
   document.title = title && title !== "Home" ? `${title} · Ichor` : "Ichor";
   $("folder").textContent = s?.cwd ? folderName(s.cwd) : "";
   $("folder").title = s ? s.cwd : "";
@@ -3094,7 +3114,8 @@ let hitAt = 0;
 let asked = 0;
 const marked = (text, q) => { const at = text.toLowerCase().indexOf(q.toLowerCase()); return at < 0 || !q ? esc(text) : `${esc(text.slice(0, at))}<mark>${esc(text.slice(at, at + q.length))}</mark>${esc(text.slice(at + q.length))}`; };
 function drawHits(q, looking) {
-  $("hits").innerHTML = hits.map((h, n) => `<a href="${h.href}" role="option" aria-selected="${n === hitAt}">${h.id ? face(h.id, mood(h.id)) : "<span></span>"}<span>${marked(h.title, q)}</span><i>${esc(h.where)}</i>${h.text ? `<small>${marked(h.text, q)}</small>` : ""}</a>`).join("") || `<p>${looking ? "Searching…" : "Nothing found."}</p>`;
+  $("hits").innerHTML = hits.map((h, n) => `<a href="${h.href}" role="option" aria-selected="${n === hitAt}"><span class="hit-icon"></span><span>${marked(h.title, q)}</span><i>${esc(h.where)}</i>${h.text ? `<small>${marked(h.text, q)}</small>` : ""}</a>`).join("") || `<p>${looking ? "Searching…" : "Nothing found."}</p>`;
+  hits.forEach((h, n) => { const s = h.id && meta(h.id); if (s) $("hits").children[n].firstChild.replaceWith(tagOf(s)); });
   $("hits").children[hitAt]?.scrollIntoView?.({ block: "nearest" });
 }
 const lookUp = guard(async () => {
@@ -3460,24 +3481,25 @@ const deleteThread = guard(async (id) => {
 
 // Apps and panels are written by agents and strangers, so they run in frames of no origin with no network. The only
 // way out is this bridge, which is why they never see this device's key.
-const BRIDGE = `(()=>{let n=0;const wait=new Map(),subs=[],docs=[];
+const BRIDGE = `(()=>{let n=0;const wait=new Map(),subs=[],docs=[],agents=[];
 const call=(op,...args)=>new Promise((ok,no)=>{wait.set(++n,{ok,no});parent.postMessage({ichor:"call",n,op,args},"*")});
 addEventListener("message",(e)=>{if(e.source!==parent)return;const m=e.data||{};
 if(m.ichor==="change")subs.forEach((f)=>f());
+else if(m.ichor==="agent"){ichor.agent=m.name;agents.forEach((f)=>f(m.name))}
 else if(m.ichor==="document")docs.forEach((f)=>f({name:m.name,version:m.version}));
 else if(m.ichor==="reply"){const w=wait.get(m.n);wait.delete(m.n);if(w)m.error?w.no(new Error(m.error)):w.ok(m.value)}});
 const off=(l,f)=>(l.push(f),()=>{const at=l.indexOf(f);if(at>=0)l.splice(at,1)});
-window.ichor={...FACTS,list:(kind)=>call("list",kind),save:(o)=>call("save",o),remove:(id)=>call("remove",id),onChange:(f)=>off(subs,f),
+window.ichor={...FACTS,list:(kind)=>call("list",kind),save:(o)=>call("save",o),remove:(id)=>call("remove",id),onChange:(f)=>off(subs,f),onAgent:(f)=>off(agents,f),
 docs:{list:()=>call("docs.list"),read:(name)=>call("docs.read",name),write:(name,text,more)=>call("docs.write",name,text,more),remove:(name)=>call("docs.remove",name),onChange:(f)=>off(docs,f)},
 files:{list:()=>call("files.list"),read:(path)=>call("files.read",path)},
 attach:(image,text)=>call("attach",image,text),saveToProject:(name,text)=>call("saveToProject",name,text)};})()`;
 /** A whole page around a plugin's HTML: sealed, in this theme's colours, with the bridge. */
-function sealed(html) {
+function sealed(html, agent = "your agent") {
   const css = getComputedStyle(document.documentElement);
   const vars = ["bg", "fg", "muted", "line", "panel", "accent", "on-accent"].map((v) => `--${v}:${css.getPropertyValue(`--${v}`)}`).join(";");
   const scheme = document.documentElement.style.colorScheme;
   const theme = scheme || (matchMedia("(prefers-color-scheme:dark)").matches ? "dark" : "light");
-  const facts = JSON.stringify({ theme, canWrite: canWrite() });
+  const facts = JSON.stringify({ theme, canWrite: canWrite(), agent });
   return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline';img-src data: blob:;font-src data:;media-src data: blob:;form-action 'none'"><style>:root{color-scheme:${scheme || "light dark"};${vars}}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}</style><script>${BRIDGE.replace("FACTS", () => facts)}<\/script>${html}`;
 }
 const frames = new Map(); // frame -> { plugin, session }: what it is, and so what it may ask for
@@ -3502,7 +3524,7 @@ async function openPanel(p) {
   const frame = el("iframe", { title: p.title });
   frame.setAttribute("sandbox", "allow-scripts");
   frames.set(frame, { plugin: p, session: id });
-  frame.srcdoc = sealed(html);
+  frame.srcdoc = sealed(html, agentName(id));
   $("plugin-frame").replaceChildren(frame);
 }
 $("plugin-close").onclick = () => { showPanel(null); drawHeader(); };
@@ -3571,7 +3593,7 @@ const CAN = { "read-files": "Reads files in the session's folder" };
 function contents(p) {
   const some = (l, one, many) => (l?.length ? [`${l.length} ${l.length === 1 ? one : many}: ${l.join(", ")}`] : []);
   return [
-    ...(p.app ? ["An app in the sidebar"] : []), ...(p.panel ? ["A panel beside each session"] : []), ...(p.guide ? ["Instructions for Pi"] : []),
+    ...(p.app ? ["An app in the sidebar"] : []), ...(p.panel ? ["A panel beside each session"] : []), ...(p.guide ? ["Instructions for agents"] : []),
     ...some(p.roles, "role for threads", "roles for threads"), ...some(p.themes, "theme", "themes"), ...p.needs.map((n) => CAN[n] ?? n),
   ];
 }

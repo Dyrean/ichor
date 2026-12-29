@@ -162,3 +162,52 @@ pub fn list_folders(actor: Participant, asked: str) -> FolderListing needs { std
     }
     FolderListing { path: resolved, parent, home, entries }
 }
+
+/// Where projects keep their icon, the most telling first. Each may be an SVG, PNG or ICO.
+priv const ICON_PLACES: str = "favicon public/favicon static/favicon web/favicon www/favicon app/favicon src/favicon src/app/favicon src/assets/favicon assets/favicon icon public/icon static/icon web/icon app/icon src/icon src/app/icon assets/icon resources/icon build/icon src-tauri/icons/icon .idea/icon logo public/logo static/logo web/logo app/logo src/logo src/assets/logo assets/logo docs/logo"
+priv const MAX_ICON: u64 = 262144
+
+pub struct ProjectIcon {
+    pub content_type: str
+    pub bytes: Vec<u8>
+}
+
+/// The icon a project has among its files, if any. Links that lead out of it are not followed.
+pub fn project_icon(root: str) -> Option<ProjectIcon> needs { std.sys.Fs } {
+    let home = std.sys.Fs.resolve(root) catch { std.sys.IoError { .. } => return .None }
+    for place in ICON_PLACES.split(" ") {
+        for (ending, content_type) in [("svg", "image/svg+xml"), ("png", "image/png"), ("ico", "image/x-icon")] {
+            let full = std.sys.Fs.resolve(std.path.join(home, "$place.$ending")) catch { std.sys.IoError { .. } => continue }
+            if !full.starts_with("$home/") {
+                continue
+            }
+            let info = std.sys.Fs.stat(full) catch { std.sys.IoError { .. } => continue }
+            if info.kind != .File || info.len == 0 || info.len > MAX_ICON {
+                continue
+            }
+            let bytes = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => continue }
+            return .Some(ProjectIcon { content_type: content_type.clone(), bytes })
+        }
+    }
+    .None
+}
+
+test "a project's icon is found, and only inside of it" {
+    provide { std.sys.Host } {
+        let base = std.path.join(std.sys.temp_dir(), "ichor-icon-test-${std.sys.Clock.wall().ns}")
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let root = std.path.join(base, "p")
+        std.sys.Fs.make_dir_all(std.path.join(root, "public"))?
+        assert project_icon(root).is_none() && project_icon("$base/nowhere").is_none()
+        std.sys.write_text(std.path.join(root, "logo.svg"), "<svg/>")?
+        std.sys.write_text(std.path.join(base, "secret"), "x")?
+        let ln = std.sys.command("ln")
+        ln.args = ["-s", std.path.join(base, "secret"), std.path.join(root, "favicon.png")]
+        let _ = std.sys.Process.run(ln)?
+        assert icon_type(root) == "image/svg+xml"
+        std.sys.write_text(std.path.join(root, "public/favicon.ico"), "i")?
+        assert icon_type(root) == "image/x-icon"
+    }
+}
+
+priv fn icon_type(root: str) -> str needs { std.sys.Fs } { match project_icon(root) { .Some(icon) => icon.content_type.clone(), .None => "" } }

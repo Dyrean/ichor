@@ -37,6 +37,7 @@ cookies, no localStorage and no access to the page around it. It gets this:
 ```js
 ichor.theme      // "light" or "dark"
 ichor.canWrite   // false for read-only views
+ichor.agent      // in a panel, the name of the session's agent; ichor.onAgent(fn) tells when another takes over
 
 // Shared data, for apps and panels
 ichor.list(kind)                         // [{ id, kind, title, data }]

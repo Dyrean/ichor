@@ -72,6 +72,7 @@ class Link {
 }
 
 function Boards() {
+  const [agent, setAgent] = useState(ichor.agent);
   const [names, setNames] = useState(null);
   const [name, setName] = useState("");
   const [naming, setNaming] = useState(false);
@@ -86,10 +87,11 @@ function Boards() {
     setNames(found);
     setName((now) => (want && found.includes(want) ? want : found.includes(now) ? now : found.at(-1) ?? ""));
   }, []);
+  useEffect(() => ichor.onAgent(setAgent), []);
   useEffect(() => { refresh().catch((err) => setTrouble(err.message)); }, [refresh]);
   useEffect(() => docs.onChange(({ name: which, version }) => {
     if (link.current?.name === which && version) link.current.arrived(version);
-    // A board Pi just made is what the person wants to see.
+    // A board the agent just made is what the person wants to see.
     else refresh(version === 1 ? which : undefined).catch((err) => setTrouble(err.message));
   }), [refresh]);
   useEffect(() => {
@@ -121,7 +123,7 @@ function Boards() {
         <i />
         {trouble && <span className="no" title={trouble}>{trouble.slice(0, 60)}</span>}
         {name && canWrite && <>
-          <button title="Put a picture of this board in your next message" onClick={act(async () => { await link.current.queue(() => link.current.save()); const picture = await pictureOf(alive(link.current.scene())); if (!picture) throw new Error("The board is empty."); await ichor.attach(`data:image/png;base64,${picture}`, `Look at the board "${name}". `); })}>Ask Pi</button>
+          <button title="Put a picture of this board in your next message" onClick={act(async () => { await link.current.queue(() => link.current.save()); const picture = await pictureOf(alive(link.current.scene())); if (!picture) throw new Error("The board is empty."); await ichor.attach(`data:image/png;base64,${picture}`, `Look at the board "${name}". `); })}>Ask {agent}</button>
           <button title="Save as a file in the project" onClick={act(() => ichor.saveToProject(`${name.replace(/[^\p{L}\p{N} _-]/gu, "")}.excalidraw`, JSON.stringify({ type: "excalidraw", version: 2, source: "ichor", elements: alive(link.current.scene()), appState: { viewBackgroundColor: "#ffffff" }, files: {} }, null, 2)))}>Save to project</button>
           <button onClick={act(async () => { if (!sure) return setSure(true); setSure(false); link.current.closed = true; await docs.remove(name); await refresh(); })}>{sure ? "Sure?" : "Delete"}</button>
         </>}
@@ -133,7 +135,7 @@ function Boards() {
             <MainMenu><MainMenu.DefaultItems.ClearCanvas /><MainMenu.DefaultItems.ChangeCanvasBackground /><MainMenu.DefaultItems.Help /></MainMenu>
           </Excalidraw>
         </div>
-      ) : <div className="empty">Sketch something here and Pi can see it. Ask Pi for a diagram and it draws it here.{canWrite && <><br /><button onClick={act(() => create(fresh()))}>New board</button></>}</div>}
+      ) : <div className="empty">Sketch something here and {agent} can see it. Ask {agent} for a diagram and it draws it here.{canWrite && <><br /><button onClick={act(() => create(fresh()))}>New board</button></>}</div>}
     </>
   );
 }
