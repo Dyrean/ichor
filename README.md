@@ -1,5 +1,8 @@
 # Ichor
 
+> [!WARNING]
+> **Ichor is in early development.** Expect bugs and breaking changes between releases. Agents can edit files and run commands on your machine. Commit or back up your work before starting a session, and review changes before merging them.
+
 ![Ichor — Written in Blood, Powered by Pi](docs/ichor-trailer-still.png)
 
 **A local-first, durable Pi coding harness written in [Blood](https://blood-lang.org) — backed by Blood SQLite, reachable from your own devices over Tailscale.**
