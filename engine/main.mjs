@@ -27,6 +27,7 @@ import { createPiHost } from "./pi-host.mjs";
 import { createDocuments } from "./documents.mjs";
 import { createArtifacts } from "./artifacts.mjs";
 import { createPlanner } from "./plan.mjs";
+import { createWidgets } from "./widgets.mjs";
 import { loadPlugins } from "./plugins.mjs";
 import { createProjectStore, detectSuggestedChecks, runChecks } from "./project.mjs";
 import { loadRoles } from "./roles.mjs";
@@ -165,10 +166,11 @@ const crew = createCrew({
 if (args.role === "captain") registry.install(crew.extension);
 const documents = createDocuments({ session: args.session, helper: args.role === "helper", panels: plugins.panels, guides: plugins.guides });
 const artifacts = createArtifacts({ emit, keep: (data) => note("ichor.artifact", data) });
+const widgets = createWidgets();
 const project = createProjectStore({ rootDir: dirname(args.dir), cwd: args.cwd, emit });
 const planner = createPlanner({ emit, keep: (data) => note("ichor.plan", data) });
 const scouting = createScouts({
-  cwd: args.cwd, harness: () => harness, context, roles, crew: [crew.extension, documents, artifacts.extension, planner.extension], emit,
+  cwd: args.cwd, harness: () => harness, context, roles, crew: [crew.extension, documents, artifacts.extension, widgets, planner.extension], emit,
   lookTools: CodingTools.tools.filter((t) => t.name === "read" || t.name === "bash"),
   own: () => ({ model: agent.model, thinkingLevel: agent.thinkingLevel }),
   modelFor: (name) => { const m = available().find((x) => `${x.provider}/${x.id}` === name || x.id === name); return m && ref(m); },
@@ -178,6 +180,7 @@ const scouting = createScouts({
 registry.install(scouting.scouts);
 registry.install(documents);
 registry.install(artifacts.extension);
+registry.install(widgets);
 registry.install(project.memoryExtension);
 if (args.role !== "helper") registry.install(planner.extension);
 registry.install(scouting.reviewer);
@@ -187,7 +190,7 @@ let lastReview;
 let lastChecks = null;
 let checkAttempts = 0;
 let turnTouched = false;
-const READ_ONLY_TOOLS = new Set(["read", "ls", "grep", "find", "tool_search", "scout", "list_helpers", "review_helper", "list_documents", "read_document", "propose_plan", "update_plan_step"]);
+const READ_ONLY_TOOLS = new Set(["read", "ls", "grep", "find", "tool_search", "scout", "list_helpers", "review_helper", "list_documents", "read_document", "propose_plan", "update_plan_step", "render_widget"]);
 const MAX_CHECK_RETRIES = 3;
 async function sessionCost() {
   const usage = await harness.snapshot(UsageDoc, root.id, context);
@@ -524,6 +527,7 @@ const commands = {
   },
   set_plan_mode: ({ on }) => planner.setMode(on),
   update_plan: ({ plan }) => planner.setPlan(plan),
+  delete_artifact: ({ id }) => artifacts.remove(id),
   async approve_plan({ plan }) {
     const next = await planner.approve(plan);
     if (!live.run) {

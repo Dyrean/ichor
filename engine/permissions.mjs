@@ -231,7 +231,7 @@ export function judgeCommand(command, cwd, root = cwd) {
 
 const LOOKING_TOOLS = words("read ls grep find tool_search list_helpers review_helper list_mcp_resources list_mcp_resource_templates read_mcp_resource ichor_plugin_list ichor_object_list list_documents read_document");
 // What a script calls is asked about by itself. Documents belong to the session and touch no files.
-const FREE_TOOLS = words("codemode stop_helper scout report_findings write_document edit_document propose_plan update_plan_step save_project_memory create_artifact update_artifact");
+const FREE_TOOLS = words("codemode stop_helper scout report_findings write_document edit_document propose_plan update_plan_step save_project_memory create_artifact update_artifact render_widget");
 
 /** Whether a tool call may run in `mode`: undefined, or why it needs approval and which rules would allow it. */
 export function needsPerson({ mode, name, args, cwd, readOnly = false, allowed = new Set() }) {

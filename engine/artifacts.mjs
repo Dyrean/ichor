@@ -44,6 +44,15 @@ export function createArtifacts({ emit, keep }) {
     return art;
   }
 
+  async function remove(id) {
+    const clean = String(id || "").trim();
+    if (!clean || !map.has(clean)) return false;
+    map.delete(clean);
+    await keep({ id: clean, deleted: true });
+    emit({ type: "artifact_removed", id: clean });
+    return true;
+  }
+
   const extension = defineExtension({
     name: "artifacts",
     sections: [
@@ -91,5 +100,5 @@ export function createArtifacts({ emit, keep }) {
     ],
   });
 
-  return { list, replay, upsert, extension };
+  return { list, replay, upsert, remove, extension };
 }

@@ -1,6 +1,6 @@
 Package {
     name: "ichor"
-    version: "0.18.0"
+    version: "0.19.0"
     entry: "ichor.main"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

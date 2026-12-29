@@ -522,6 +522,14 @@ async function onPi(id, ev) {
         }
       }
       return;
+    case "artifact_removed":
+      s.artifacts = s.artifacts.filter((a) => a.id !== ev.id);
+      if (s.activeArtifact === ev.id) s.activeArtifact = s.artifacts.at(-1)?.id ?? null;
+      if (view.kind === "chat" && view.id === id) {
+        drawHeader();
+        if (panel === "artifacts") drawArtifacts(id);
+      }
+      return;
     case "pi_exited":
       s.pi = null;
       if (busy.has(id)) await settled(id, true);
@@ -765,8 +773,12 @@ function parts(id) {
     else if (c.type === "thinking" && c.thinking?.trim()) {
       out.push({ key: `${key}.${n}`, step: true, cls: `step${streaming && n === content.length - 1 ? " run" : ""}`, summary: `<span class="verb">${streaming && n === content.length - 1 ? "Thinking" : "Thought"}</span>`, body: `<div class="thought md">${blockHtml(c, c.thinking)}</div>` });
     } else if (c.type === "toolCall") {
-      const started = c.name === "start_helper" && s.results.get(c.id)?.details?.helper;
-      out.push(started ? { key: `helper.${c.id}`, cls: "helper-card", html: helperCard(started, c.arguments.name) } : { key: `tool.${c.id}`, step: true, ...toolParts(c, s, live) });
+      const res = s.results.get(c.id);
+      const started = c.name === "start_helper" && res?.details?.helper;
+      const widget = c.name === "render_widget" && res?.details?.widget;
+      if (started) out.push({ key: `helper.${c.id}`, cls: "helper-card", html: helperCard(started, c.arguments.name) });
+      else if (widget) out.push({ key: `widget.${c.id}`, cls: "widget-card", html: widgetCard(widget, c.id) });
+      else out.push({ key: `tool.${c.id}`, step: true, ...toolParts(c, s, live) });
     }
   });
   for (const [n, { row, msg }] of s.items.entries()) {
@@ -892,7 +904,73 @@ $("log").onclick = guard(async (e) => {
   if (e.target.closest("[data-redo]")) { const id = view.id; if (!session(id).pi) await loadPi(id); await pi(id, "redo", {}, 60000); await loadChanges(id); }
   const retry = e.target.closest("[data-retry]");
   if (retry) { retry.disabled = true; await api(`/api/runs/${retry.dataset.retry}/retry`, { method: "POST" }); }
+  const pickChoice = e.target.closest("[data-widget-reply]");
+  if (pickChoice && canWrite()) {
+    input.value = pickChoice.dataset.widgetReply;
+    fit();
+    $("composer").requestSubmit();
+  }
+  const popArt = e.target.closest("[data-widget-expand]");
+  if (popArt && view.kind === "chat") {
+    const s = session(view.id);
+    const w = widgetRegistry.get(popArt.dataset.widgetExpand);
+    if (w) {
+      const art = { id: `w-${popArt.dataset.widgetExpand}`, title: w.title || "Widget", kind: w.kind === "svg" ? "svg" : "html", content: w.data.html };
+      const idx = s.artifacts.findIndex((a) => a.id === art.id);
+      if (idx >= 0) s.artifacts[idx] = art; else s.artifacts.push(art);
+      s.activeArtifact = art.id;
+      drawHeader();
+      showPanel("artifacts");
+      drawArtifacts(view.id);
+    }
+  }
 });
+
+const widgetRegistry = new Map();
+function widgetCard(w, callId) {
+  widgetRegistry.set(callId, w);
+  const head = `<div class="w-head"><b>${esc(w.title || "Widget")}</b>${(w.kind === "html" || w.kind === "svg") ? `<button type="button" class="quiet w-pop" data-widget-expand="${esc(callId)}">Open in Artifacts</button>` : ""}</div>`;
+  if (w.kind === "metrics") {
+    const cards = (w.data.items ?? []).map((it) => `<div class="w-metric ${esc(it.tone || "neutral")}"><span>${esc(it.label)}</span><strong>${esc(it.value)}</strong>${it.sub ? `<small>${esc(it.sub)}</small>` : ""}</div>`).join("");
+    return `${head}<div class="w-metrics">${cards}</div>`;
+  }
+  if (w.kind === "chart") {
+    const items = w.data.items ?? [];
+    const max = Math.max(1, ...items.map((i) => Math.abs(i.value)));
+    const unit = w.data.unit ? ` ${w.data.unit}` : "";
+    if (w.data.type === "line" && items.length > 1) {
+      const W = 560, H = 170, padX = 28, padY = 22;
+      const step = (W - padX * 2) / (items.length - 1);
+      const pts = items.map((it, idx) => {
+        const x = padX + idx * step;
+        const y = H - padY - (Math.max(0, it.value) / max) * (H - padY * 2);
+        return { x, y, ...it };
+      });
+      const poly = pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+      const dots = pts.map((p) => `<g><circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="3.5"><title>${esc(p.label)}: ${p.value}${esc(unit)}</title></circle><text x="${p.x.toFixed(1)}" y="${H - 5}" text-anchor="middle">${esc(p.label.slice(0, 10))}</text><text x="${p.x.toFixed(1)}" y="${Math.max(12, p.y - 8).toFixed(1)}" text-anchor="middle" class="val">${p.value}${esc(unit)}</text></g>`).join("");
+      return `${head}<svg class="w-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(w.title)}"><polyline fill="none" points="${poly}"/>${dots}</svg>`;
+    }
+    const rows = items.map((it) => {
+      const pct = Math.max(2, Math.round((Math.max(0, it.value) / max) * 100));
+      return `<div class="w-bar-row"><span class="w-bar-lbl" title="${esc(it.label)}">${esc(it.label)}</span><div class="w-bar-track"><div class="w-bar-fill" style="width:${pct}%"></div></div><span class="w-bar-val">${it.value}${esc(unit)}</span></div>`;
+    }).join("");
+    return `${head}<div class="w-bars">${rows}</div>`;
+  }
+  if (w.kind === "table") {
+    const th = (w.data.columns ?? []).map((c) => `<th>${esc(c)}</th>`).join("");
+    const tr = (w.data.rows ?? []).map((r) => `<tr>${r.map((c) => `<td>${esc(c)}</td>`).join("")}</tr>`).join("");
+    return `${head}<div class="w-table-wrap"><table class="w-table"><thead><tr>${th}</tr></thead><tbody>${tr}</tbody></table></div>`;
+  }
+  if (w.kind === "choices") {
+    const prompt = w.data.prompt ? `<p class="w-prompt">${esc(w.data.prompt)}</p>` : "";
+    const opts = (w.data.options ?? []).map((o) => `<button type="button" class="w-choice" data-widget-reply="${esc(o.reply)}"><b>${esc(o.label)}</b>${o.description ? `<small>${esc(o.description)}</small>` : ""}</button>`).join("");
+    return `${head}${prompt}<div class="w-choices">${opts}</div>`;
+  }
+  const html = w.kind === "svg"
+    ? `<div style="display:grid;place-items:center;min-height:100%;padding:12px">${w.data.html}</div>`
+    : w.data.html;
+  return `${head}<iframe class="w-frame" title="${esc(w.title)}" sandbox="allow-scripts allow-forms" style="height:${w.data.height || 260}px" srcdoc="${esc(sealed(html))}"></iframe>`;
+}
 
 // ---- Chrome ---------------------------------------------------------------------------------
 
@@ -1807,6 +1885,7 @@ function drawArtifacts(id) {
   s.activeArtifact = active?.id ?? null;
   $("artifact-title").textContent = active ? active.title : "Artifacts";
   $("artifact-save").hidden = !active;
+  $("artifact-delete").hidden = !active || !canWrite();
   $("artifact-tabs").replaceChildren(...arts.map((a) => el("button", {
     type: "button",
     className: `art-tab${a.id === active?.id ? " on" : ""}`,
@@ -1842,6 +1921,14 @@ function drawArtifacts(id) {
     if (!ans) return;
     await api(`/api/sessions/${id}/file`, { method: "POST", body: { path: ans.form.elements.path.value.trim(), text: active.content, replace: true } });
     toast(`Saved ${ans.form.elements.path.value.trim()}`);
+  });
+  $("artifact-delete").onclick = guard(async () => {
+    const doomed = active.id;
+    s.artifacts = s.artifacts.filter((a) => a.id !== doomed);
+    if (s.activeArtifact === doomed) s.activeArtifact = s.artifacts.at(-1)?.id ?? null;
+    drawHeader();
+    drawArtifacts(id);
+    if (!doomed.startsWith("w-")) await pi(id, "delete_artifact", { id: doomed });
   });
 }
 
