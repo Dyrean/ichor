@@ -2,7 +2,7 @@ import { face } from "/faces.js";
 import { esc, markdown, useHighlighter } from "/markdown.js";
 import * as picker from "/picker.js";
 import { count as tokens, dollars as money, usagePage } from "/usage.js";
-import { themeId, themeInFile, themesInVsix } from "/vscode-theme.js";
+import { codeColors, KINDS_OF_CODE, themeId, themeInFile, themesInVsix } from "/vscode-theme.js";
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, props = {}, ...kids) => {
@@ -65,13 +65,14 @@ function applyTheme(theme) {
     if (isColor(value)) root.style.setProperty(`--${css}`, value); else root.style.removeProperty(`--${css}`);
   }
   root.style.colorScheme = ["light", "dark"].includes(theme?.scheme) ? theme.scheme : "";
+  const code = codeColors(theme);
+  for (const kind of KINDS_OF_CODE) if (code[kind]) root.style.setProperty(`--c-${kind}`, code[kind]); else root.style.removeProperty(`--c-${kind}`);
 }
 const themeNow = () => { try { return JSON.parse(localStorage.getItem("ichor_theme")); } catch { return null; } };
 applyTheme(themeNow()?.theme);
 function useTheme(one) {
   if (one) localStorage.setItem("ichor_theme", JSON.stringify(one)); else localStorage.removeItem("ichor_theme");
   applyTheme(one?.theme);
-  if (shiki) recolor();
   if (view.kind === "app") openApp();
 }
 
@@ -89,37 +90,46 @@ function tell(id, title, text) {
 
 // ---- Syntax highlighting -----------------------------------------------------------------------
 
-let shiki = null;
-let shikiLoad = null;
+// The server does it (`src/highlight.blood`), and says only which kind each stretch of the text is.
 const MAX_HIGHLIGHT = 200_000;
-const highlighted = new Map();
-function loadShiki() {
-  shikiLoad ??= import("/vendor/highlighter.js").then((m) => {
-    shiki = m;
-    recolor();
-  }).catch(() => {}); // plain text is fine without it
-}
-/** Draws all code again, in the colours of the theme in use. */
+const KINDS = ["", "kw", "str", "com", "num", "type", "fn", "key", "sign", "add", "del", "hunk"];
+const highlighted = new Map(); // what was asked => lines of HTML
+let toColour = new Map();
+/** Draws all code again, once more of it has colours. */
 function recolor() {
-  shiki.useCodeTheme(themeNow()?.theme);
-  highlighted.clear();
   rendered = new WeakMap(); doneParts = new WeakMap();
   if (view.kind === "chat") { paint(); if (panel === "changes") drawChanges(); if (!$("file-view").hidden) openFile($("file-name").textContent).catch(() => {}); }
 }
-/** The lines of `code` as HTML, coloured when `lang` (or the language of the file `path`) is known. */
-function codeLines(code, { lang, path }) {
-  const plain = () => code.split("\n").map(esc);
-  if (code.length > MAX_HIGHLIGHT) return plain();
-  if (!shiki) { loadShiki(); return plain(); }
-  const name = lang ?? shiki.languageOf(path ?? "");
-  const key = `${name}\n${code}`;
-  let lines = highlighted.get(key);
-  if (!lines) {
-    lines = (name && shiki.highlightLines(code, name)) || plain();
-    if (highlighted.size > 300) highlighted.clear();
-    highlighted.set(key, lines);
+/** Asks for the colours of everything that was drawn since the last time. */
+async function colour() {
+  const asked = [...toColour];
+  toColour = new Map();
+  for (let i = 0; i < asked.length; i += 100) {
+    const some = asked.slice(i, i + 100);
+    const runs = await api("/api/highlight", { method: "POST", body: { items: some.map(([, item]) => item) } }).catch(() => []);
+    some.forEach(([key, { code }], n) => highlighted.set(key, inColour(code, runs[n])));
   }
-  return lines;
+  for (const key of highlighted.keys()) { if (highlighted.size <= 5000) break; highlighted.delete(key); }
+  recolor();
+}
+function inColour(code, runs) {
+  if (!runs) return code.split("\n").map(esc);
+  let html = "", at = 0;
+  for (let i = 0; i < runs.length; i += 2) {
+    const text = esc(code.slice(at, at += runs[i + 1])), kind = KINDS[runs[i]];
+    html += kind ? `<span class="c-${kind}">${text}</span>` : text;
+  }
+  return html.split("\n");
+}
+/** The lines of `code` as HTML, coloured when `lang` (or the language of the file `path`) is known. */
+function codeLines(code, { lang = "", path = "" }) {
+  if (code.length > MAX_HIGHLIGHT || !(lang || path) || !code.trim()) return code.split("\n").map(esc);
+  const key = `${lang || path.split("/").pop()}\n${code}`;
+  const lines = highlighted.get(key);
+  if (lines) return lines;
+  if (!toColour.size) setTimeout(colour, 15);
+  toColour.set(key, { code, lang, path });
+  return code.split("\n").map(esc);
 }
 const codeHtml = (code, of) => codeLines(code, of).join("\n");
 useHighlighter((code, lang) => codeHtml(code, { lang }));

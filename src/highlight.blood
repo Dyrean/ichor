@@ -1,6 +1,6 @@
 namespace ichor
 
-// Colours for code, for clients that can't work them out themselves. It goes through the text once and knows of each
+// Colours for code, for every client of Ichor. It goes through the text once and knows of each
 // language only what the eye looks for: comments, strings, numbers, words that belong to the language, and names.
 
 /// A few letters of a line that look the same. `k` is what they are: `kw`, `str`, `com`, `num`, `type`, `fn`, `key`,
@@ -56,7 +56,7 @@ priv fn langs() -> Vec<Lang> {
             letters: true
         }
         Lang {
-            names: ["typescript", "ts", "tsx", "javascript", "js", "jsx", "mjs", "cjs", "vue", "svelte"]
+            names: ["typescript", "ts", "tsx", "javascript", "js", "jsx", "mjs", "cjs", "mts", "cts"]
             keywords: "abstract any as asserts async await boolean break case catch class const continue debugger declare default delete do else enum export extends false finally for from function get if implements import in infer instanceof interface is keyof let namespace never new null number object of private protected public readonly return satisfies set static string super switch symbol this throw true try type typeof undefined unknown var void while with yield"
             line_comments: ["//"]
             block_open: "/*"
@@ -65,7 +65,7 @@ priv fn langs() -> Vec<Lang> {
             long_quotes: ["`"]
         }
         Lang {
-            names: ["python", "py", "python3"]
+            names: ["python", "py", "pyi", "python3"]
             keywords: "False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda match case nonlocal not or pass raise return try while with yield self"
             line_comments: ["#"]
             quotes: "\"'"
@@ -81,14 +81,14 @@ priv fn langs() -> Vec<Lang> {
             long_quotes: ["`"]
         }
         Lang {
-            names: ["c", "h", "cpp", "c++", "cc", "cxx", "hpp", "java", "csharp", "cs", "kotlin", "swift"]
-            keywords: c_words
+            names: ["c", "h", "cpp", "c++", "cc", "cxx", "hpp", "java", "csharp", "cs", "kotlin", "kt", "kts", "swift", "dart", "gdshader", "glsl", "wgsl"]
+            keywords: "$c_words fun val when let func var guard protocol extension struct mut self init late required mixin with uniform varying vec2 vec3 vec4 mat4 sampler2D shader_type"
             line_comments: ["//"]
             block_open: "/*"
             block_close: "*/"
             quotes: "\"'"
         }
-        Lang { names: ["json", "jsonc", "json5"], keywords: "true false null", line_comments: ["//"], keys: true, types: false }
+        Lang { names: ["json", "jsonc", "json5", "jsonl", "webmanifest"], keywords: "true false null", line_comments: ["//"], keys: true, types: false }
         Lang {
             names: ["css", "scss", "less"]
             keywords: "important inherit initial unset none auto from to and not only"
@@ -117,7 +117,66 @@ priv fn langs() -> Vec<Lang> {
             any_case: true
             types: false
         }
-        Lang { names: ["toml", "yaml", "yml", "ini", "conf"], keywords: "true false null yes no on off", line_comments: ["#"], quotes: "\"'", long_quotes: ["\"\"\"", "'''"], keys: true, types: false }
+        Lang {
+            names: ["ruby", "rb", "elixir", "ex", "exs"]
+            keywords: "alias and begin break case class def defined do else elsif end ensure false for if in module next nil not or redo rescue retry return self super then true undef unless until when while yield require attr_accessor defmodule defp fn use import with cond receive after"
+            line_comments: ["#"]
+            quotes: "\"'"
+            long_quotes: ["\"\"\"", "\""]
+        }
+        Lang {
+            names: ["php"]
+            keywords: "abstract and array as break callable case catch class clone const continue declare default do echo else elseif empty enum extends false final finally fn for foreach function global if implements include instanceof interface isset list match namespace new null or print private protected public readonly require require_once return static string int bool float void switch throw trait true try unset use var while yield"
+            line_comments: ["//", "#"]
+            block_open: "/*"
+            block_close: "*/"
+            quotes: "\"'"
+            long_quotes: ["\"", "'"]
+            dollars: true
+        }
+        Lang {
+            names: ["lua"]
+            keywords: "and break do else elseif end false for function goto if in local nil not or repeat return then true until while self"
+            block_open: "--[["
+            block_close: "]]"
+            line_comments: ["--"]
+            quotes: "\"'"
+        }
+        Lang {
+            names: ["zig"]
+            keywords: "align allowzero and anyframe anytype asm async await break catch comptime const continue defer else enum errdefer error export extern false fn for if inline linksection noalias null opaque or orelse packed pub resume return struct suspend switch test threadlocal true try undefined union unreachable usingnamespace var void volatile while u8 u16 u32 u64 usize i8 i16 i32 i64 isize bool f32 f64"
+            line_comments: ["//"]
+            quotes: "\"'"
+        }
+        Lang {
+            names: ["gdscript", "gd"]
+            keywords: "and as assert await break breakpoint class class_name const continue elif else enum extends false for func if in is match not null or pass preload return self setget signal static super true var void while yield export onready int float bool String"
+            line_comments: ["#"]
+            quotes: "\"'"
+            long_quotes: ["\"\"\"", "'''"]
+        }
+        Lang {
+            names: ["nix"]
+            keywords: "assert else false if in inherit let null or rec then true with import"
+            line_comments: ["#"]
+            block_open: "/*"
+            block_close: "*/"
+            long_quotes: ["''", "\""]
+            keys: true
+            types: false
+        }
+        Lang {
+            names: ["dockerfile", "docker", "containerfile"]
+            keywords: "from as run cmd label maintainer expose env add copy entrypoint volume user workdir arg onbuild stopsignal healthcheck shell"
+            line_comments: ["#"]
+            quotes: "\"'"
+            any_case: true
+            types: false
+            dollars: true
+        }
+        Lang { names: ["makefile", "make", "mk"], keywords: "include ifeq ifneq ifdef ifndef else endif define endef export override .PHONY", line_comments: ["#"], quotes: "\"'", keys: true, types: false, dollars: true }
+        Lang { names: ["graphql", "gql", "prisma"], keywords: "query mutation subscription fragment on type input enum interface union scalar schema extend implements directive true false null model datasource generator", line_comments: ["#", "//"], long_quotes: ["\"\"\""] }
+        Lang { names: ["toml", "yaml", "yml", "ini", "conf", "env", "desktop", "service", "godot", "tscn", "tres", "properties", "editorconfig", "gitconfig"], keywords: "true false null yes no on off", line_comments: ["#"], quotes: "\"'", long_quotes: ["\"\"\"", "'''"], keys: true, types: false }
     ]
 }
 
@@ -187,13 +246,98 @@ priv fn string_end(code: [u8], from: u64, open: u64, close: str, long: bool, esc
     code.len()
 }
 
+/// Written as tags. What is inside of `<script>` stays plain.
+priv const MARKUP: str = " html htm xml svg csproj plist vue svelte astro "
+
+/// The language of a file by its name, or empty when it isn't known.
+pub fn language_of(path: str) -> str {
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1].lower()
+    let ends = name.split(".")
+    let ending = ends[ends.len() - 1].clone()
+    let known = match name {
+        "cargo.lock" | "package.blood" => if name == "cargo.lock" { "toml" } else { "blood" }
+        "package-lock.json" => "json"
+        ".bashrc" | ".zshrc" | ".profile" => "bash"
+        _ => ending
+    }
+    if known == "diff" || known == "patch" || MARKUP.contains(" $known ") || lang_of(known).is_some() { known } else { "" }
+}
+
+/// What a client asks to have coloured. Without a language that of the file `path` counts.
+@derive(std.Json, Eq, Show)
+pub struct CodeItem {
+    pub code: str
+    pub lang: str = ""
+    pub path: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CodeBody {
+    pub items: Vec<CodeItem>
+}
+
+priv const KINDS: str = "kw str com num type fn key sign add del hunk"
+/// Longer code stays plain, and so does what is asked beyond this at once: everyone shares this thread.
+priv const MAX_CODE: u64 = 200000
+priv const MAX_ALL_CODE: u64 = 1000000
+
+/// The number a kind has for browsers: its place in `KINDS`, from 1, and 0 for plain text.
+priv fn kind_number(kind: str) -> u64 {
+    let n: u64 = 1
+    for k in KINDS.split(" ") {
+        if k == kind {
+            return n
+        }
+        n += 1
+    }
+    0
+}
+
+/// How long a text is for JavaScript.
+priv fn utf16_len(text: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(text) {
+        n += if b >= 240u8 { 2 } else if b >= 128u8 && b < 192u8 { 0 } else { 1 }
+    }
+    n
+}
+
+/// For each item null, or `[kind, length, kind, length, …]` over all of its text. A browser has the text already, so it
+/// gets no more than that.
+pub fn highlight_json(items: Vec<CodeItem>) -> str {
+    let out: Vec<str> = []
+    let all: u64 = 0
+    for item in items {
+        all += item.code.len()
+        let lines: Option<Vec<Vec<Piece>>> = if item.code.len() > MAX_CODE || all > MAX_ALL_CODE { .None } else { highlight(item.code, if item.lang.is_empty() { language_of(item.path) } else { item.lang }) }
+        let .Some(found) = lines else {
+            out.push("null")
+            continue
+        }
+        let runs: Vec<str> = []
+        let first = true
+        for line in found {
+            if !first {
+                runs.push("0,1")
+            }
+            first = false
+            for p in line {
+                runs.push("${kind_number(p.k)},${utf16_len(p.t)}")
+            }
+        }
+        out.push("[${std.text.join(runs, ",")}]")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
 /// The lines of `text` in pieces, or None for a language that isn't known.
 pub fn highlight(text: str, language: str) -> Option<Vec<Vec<Piece>>> {
     let name = language.trim().lower()
     if name == "diff" || name == "patch" {
         return .Some(diff_lines(text))
     }
-    if name == "html" || name == "xml" || name == "svg" {
+    if MARKUP.contains(" $name ") && !name.is_empty() {
         return .Some(markup_lines(text))
     }
     let l = lang_of(name) ?? return .None
@@ -210,16 +354,17 @@ pub fn highlight(text: str, language: str) -> Option<Vec<Vec<Piece>>> {
         let end = i
         let kind = ""
         let before: u8 = if i > 0 { code[i - 1] } else { 10u8 }
+        // Before those of a line: in Lua both begin the same.
+        if at(code, i, l.block_open) {
+            end = string_end(code, i, l.block_open.len(), l.block_close, true, false)
+            kind = "com"
+        }
         for mark in l.line_comments {
             // In a shell, `#` within a word is part of it.
             if end == i && at(code, i, mark) && (mark != "#" || before <= 32u8 || before == 59u8) {
                 end = std.bytes.find_byte(code, i, code.len(), 10u8)
                 kind = "com"
             }
-        }
-        if end == i && at(code, i, l.block_open) {
-            end = string_end(code, i, l.block_open.len(), l.block_close, true, false)
-            kind = "com"
         }
         if end == i && l.raw && b == 114u8 && !is_word(before) {
             let hashes: u64 = 0
@@ -398,7 +543,7 @@ test "code in pieces" {
 }
 
 test "every letter comes back, whatever the code is" {
-    for name in ["blood", "rust", "ts", "python", "go", "c", "json", "css", "bash", "sql", "toml", "html", "diff"] {
+    for name in ["blood", "rust", "ts", "python", "go", "c", "json", "css", "bash", "sql", "toml", "html", "diff", "ruby", "php", "lua", "zig", "gd", "nix", "dockerfile", "make", "graphql"] {
         for text in ["", "\n\n", "\"open", "'", "r#\"", "/* open", "a\\", "<a \"", "ü 'é' \"ß\nx", "$${", "`\n\\"] {
             let back: Vec<str> = []
             for line in highlight(text, name) ?? [] {
@@ -411,4 +556,10 @@ test "every letter comes back, whatever the code is" {
             assert std.text.join(back, "\n") == text
         }
     }
+}
+
+test "a browser gets only kinds and lengths" {
+    assert highlight_json([CodeItem { code: "let é = 1\n// 😀", path: "/a/B.RS" }, CodeItem { code: "x", lang: "klingon" }]) == "[[1,3,0,3,8,1,0,1,4,1,0,1,3,5],null]"
+    assert language_of("src/x.blood") == "blood" && language_of("Dockerfile") == "dockerfile" && language_of("a/Makefile") == "makefile" && language_of("x.patch") == "patch" && language_of("notes.txt") == "" && language_of("LICENSE") == ""
+    assert seen("def go(x)\n  \"a\" # b", "rb") == "kw:def|fn:go\nstr:\"a\"|com:# b" && seen("FROM node AS b", "dockerfile") == "kw:FROM|kw:AS" && seen("--[[ a\nb ]] local x", "lua") == "com:--[[ a\ncom:b ]]|kw:local"
 }

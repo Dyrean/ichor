@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { deflateRawSync } from "node:zlib";
 import { test } from "node:test";
-import { contrast, convertTheme, parseJsonc, themeId, themeInFile, themesInVsix } from "../web/vscode-theme.js";
+import { codeColors, contrast, convertTheme, parseJsonc, themeId, themeInFile, themesInVsix } from "../web/vscode-theme.js";
 
 /** A zip with the given files. */
 function zip(files) {
@@ -76,4 +76,10 @@ test("explains files that aren't themes", async () => {
   assert.throws(() => themeInFile("{}", "x.json"), /isn't a VS Code theme/);
   await assert.rejects(themesInVsix(new ArrayBuffer(100)), /isn't a VS Code extension/);
   assert.equal(themeId("Dracula Theme (Soft)"), "vscode-dracula-theme-soft");
+});
+
+test("a theme's rules become the colours of kinds of code", () => {
+  const code = [{ scope: "string, comment", settings: { foreground: "#111111" } }, { scope: ["comment.line", "keyword.control.flow"], settings: { foreground: "#222222" } }, { scope: "storage", settings: { foreground: "#333333" } }, { scope: "constant", settings: { foreground: "red;} x" } }];
+  assert.deepEqual(codeColors({ code }), { kw: "#333333", str: "#111111", com: "#222222" });
+  assert.deepEqual(codeColors(null), {});
 });

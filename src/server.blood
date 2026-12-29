@@ -2,7 +2,7 @@ namespace ichor
 
 priv const ROUTE_INDEX: u32 = 1
 priv const ROUTE_ASSET: u32 = 23
-priv const ROUTE_VENDOR: u32 = 24
+priv const ROUTE_HIGHLIGHT: u32 = 24
 priv const ROUTE_HEALTH: u32 = 2
 priv const ROUTE_ME: u32 = 3
 priv const ROUTE_SESSIONS_LIST: u32 = 5
@@ -196,9 +196,8 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         // Frames hold plugins. Without this they could still open an address, and send away what they know.
         return .Reply(page_file("index.html")?.with_header("Content-Security-Policy", "frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'"))
     }
-    if rid == ROUTE_ASSET || rid == ROUTE_VENDOR {
-        let name = req.param(0) ?? ""
-        return .Reply(page_file(if rid == ROUTE_VENDOR { "vendor/$name" } else { name })?)
+    if rid == ROUTE_ASSET {
+        return .Reply(page_file(req.param(0) ?? "")?)
     }
     if rid == ROUTE_HEALTH {
         return .Reply(http.Response.json(200, HealthResponse {
@@ -567,6 +566,9 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         PiRpc.read_history()
         return .Reply(http.Response.json(202, "ok"))
     }
+    if rid == ROUTE_HIGHLIGHT {
+        return .Reply(http.Response.text(200, highlight_json(decode_json_body<CodeBody>(req)?.items)).with_content_type("application/json"))
+    }
     if rid == ROUTE_LIMITS {
         require_write(actor)?
         return .Reply(http.Response.json(200, plan_limits()?))
@@ -720,7 +722,7 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", ROUTE_INDEX)?
         b.add(.Get, "/{name}", ROUTE_ASSET)?
-        b.add(.Get, "/vendor/{name}", ROUTE_VENDOR)?
+        b.add(.Post, "/api/highlight", ROUTE_HIGHLIGHT)?
         b.add(.Post, "/api/sessions/{id}/mode", ROUTE_MODE)?
         b.add(.Post, "/api/sessions/{id}/harness", ROUTE_SWITCH)?
         b.add(.Get, "/api/sessions/{id}/view", ROUTE_VIEW)?

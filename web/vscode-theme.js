@@ -157,3 +157,21 @@ export function convertTheme(raw, label, uiTheme) {
 
 /** The file name of an imported theme. */
 export const themeId = (name) => `vscode-${name.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "theme"}`;
+
+// Which names VS Code themes use for each kind of code in `src/highlight.blood`, best first.
+const SCOPES = {
+  kw: ["keyword.control", "keyword", "storage.type", "storage"], str: ["string.quoted", "string"], com: ["comment.line", "comment"],
+  num: ["constant.numeric", "constant"], type: ["entity.name.type", "support.type", "entity.name.class", "support.class"], fn: ["entity.name.function", "support.function"],
+  key: ["support.type.property-name", "variable.other.property", "entity.other.attribute-name"], sign: ["punctuation", "keyword.operator"],
+};
+export const KINDS_OF_CODE = Object.keys(SCOPES);
+/** The colour of each kind of code in a theme, for those it has. Nothing but colours gets through, as they end up in the page. */
+export function codeColors(theme) {
+  const rules = (Array.isArray(theme?.code) ? theme.code : []).filter((r) => /^#[0-9a-f]{3,8}$/i.test(r?.settings?.foreground));
+  const found = {};
+  // A rule for "string" also holds for "string.quoted"; the longest one wins, and of equals the last.
+  const colour = (scope) => rules.flatMap((r) => (Array.isArray(r.scope) ? r.scope : String(r.scope ?? "").split(",")).map((s) => [String(s).trim(), r.settings.foreground]))
+    .filter(([s]) => s && (scope === s || scope.startsWith(`${s}.`))).reduce((best, one) => (one[0].length >= (best?.[0].length ?? 0) ? one : best), undefined)?.[1];
+  for (const [kind, scopes] of Object.entries(SCOPES)) for (const scope of scopes) { const c = colour(scope); if (c) { found[kind] = c; break; } }
+  return found;
+}
