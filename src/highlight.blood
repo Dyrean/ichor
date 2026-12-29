@@ -1,0 +1,414 @@
+namespace ichor
+
+// Colours for code, for clients that can't work them out themselves. It goes through the text once and knows of each
+// language only what the eye looks for: comments, strings, numbers, words that belong to the language, and names.
+
+/// A few letters of a line that look the same. `k` is what they are: `kw`, `str`, `com`, `num`, `type`, `fn`, `key`,
+/// `sign`, `add`, `del`, `hunk`, or empty for anything else.
+@derive(std.Json, Eq, Show)
+pub struct Piece {
+    pub k: str = ""
+    pub t: str
+}
+
+@derive(Eq, Show)
+priv struct Lang {
+    names: Vec<str>
+    keywords: str
+    line_comments: Vec<str> = []
+    block_open: str = ""
+    block_close: str = ""
+    /// What opens and closes a string. One that is in `long_quotes` as well may go on over lines.
+    quotes: str = "\""
+    long_quotes: Vec<str> = []
+    /// `r"…"` and `r#"…"#`.
+    raw: bool = false
+    /// `'` is a single letter, or part of a name such as a lifetime.
+    letters: bool = false
+    any_case: bool = false
+    /// Names that start large are types.
+    types: bool = true
+    /// Words before `:` or `=` are keys.
+    keys: bool = false
+    /// `$name` is a name.
+    dollars: bool = false
+}
+
+priv fn langs() -> Vec<Lang> {
+    let c_words = "auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while bool true false NULL nullptr class namespace template typename public private protected virtual override new delete this throw try catch using constexpr noexcept operator friend explicit final import package extends implements interface instanceof abstract synchronized boolean byte null var record foreach in is as async await string object"
+    [
+        Lang {
+            names: ["blood"]
+            keywords: "fn let mut pub priv struct enum match if else for in while return break continue fail fails needs try catch provide namespace const layer service trait impl test assert move true false defer errdefer extern type linear view from is not and or"
+            line_comments: ["//"]
+            long_quotes: ["\"\"\""]
+            raw: true
+            letters: true
+        }
+        Lang {
+            names: ["rust", "rs"]
+            keywords: "as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type union unsafe use where while"
+            line_comments: ["//"]
+            block_open: "/*"
+            block_close: "*/"
+            long_quotes: ["\""]
+            raw: true
+            letters: true
+        }
+        Lang {
+            names: ["typescript", "ts", "tsx", "javascript", "js", "jsx", "mjs", "cjs", "vue", "svelte"]
+            keywords: "abstract any as asserts async await boolean break case catch class const continue debugger declare default delete do else enum export extends false finally for from function get if implements import in infer instanceof interface is keyof let namespace never new null number object of private protected public readonly return satisfies set static string super switch symbol this throw true try type typeof undefined unknown var void while with yield"
+            line_comments: ["//"]
+            block_open: "/*"
+            block_close: "*/"
+            quotes: "\"'`"
+            long_quotes: ["`"]
+        }
+        Lang {
+            names: ["python", "py", "python3"]
+            keywords: "False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda match case nonlocal not or pass raise return try while with yield self"
+            line_comments: ["#"]
+            quotes: "\"'"
+            long_quotes: ["\"\"\"", "'''"]
+        }
+        Lang {
+            names: ["go", "golang"]
+            keywords: "break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var true false nil iota string int int64 uint uint64 byte rune bool error any float64"
+            line_comments: ["//"]
+            block_open: "/*"
+            block_close: "*/"
+            quotes: "\"'`"
+            long_quotes: ["`"]
+        }
+        Lang {
+            names: ["c", "h", "cpp", "c++", "cc", "cxx", "hpp", "java", "csharp", "cs", "kotlin", "swift"]
+            keywords: c_words
+            line_comments: ["//"]
+            block_open: "/*"
+            block_close: "*/"
+            quotes: "\"'"
+        }
+        Lang { names: ["json", "jsonc", "json5"], keywords: "true false null", line_comments: ["//"], keys: true, types: false }
+        Lang {
+            names: ["css", "scss", "less"]
+            keywords: "important inherit initial unset none auto from to and not only"
+            block_open: "/*"
+            block_close: "*/"
+            quotes: "\"'"
+            keys: true
+            types: false
+        }
+        Lang {
+            names: ["bash", "sh", "shell", "zsh", "console", "fish"]
+            keywords: "if then else elif fi for while until do done case esac in function return exit local export set unset shift trap exec eval source alias readonly declare break continue true false"
+            line_comments: ["#"]
+            quotes: "\"'"
+            long_quotes: ["\"", "'"]
+            types: false
+            dollars: true
+        }
+        Lang {
+            names: ["sql", "sqlite", "postgres", "mysql"]
+            keywords: "select from where and or not null insert into values update set delete create table index view drop alter add column primary key foreign references unique default check join left right inner outer full cross on as order by group having limit offset union all distinct case when then else end exists in is like between asc desc with recursive begin commit rollback transaction if replace returning integer text real blob varchar boolean timestamp cast count sum min max avg coalesce"
+            line_comments: ["--"]
+            block_open: "/*"
+            block_close: "*/"
+            quotes: "'\""
+            any_case: true
+            types: false
+        }
+        Lang { names: ["toml", "yaml", "yml", "ini", "conf"], keywords: "true false null yes no on off", line_comments: ["#"], quotes: "\"'", long_quotes: ["\"\"\"", "'''"], keys: true, types: false }
+    ]
+}
+
+priv fn lang_of(name: str) -> Option<Lang> {
+    let wanted = name.trim().lower()
+    for l in langs() {
+        if l.names.contains(wanted) {
+            return .Some(l.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_word(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b >= 128u8
+}
+
+priv fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+priv fn at(code: [u8], i: u64, what: str) -> bool {
+    let w = std.bytes.of_str(what)
+    !what.is_empty() && i + w.len() <= code.len() && std.bytes.starts_with(code[i..code.len()], w)
+}
+
+/// Lines of pieces while they are put together.
+priv struct Lines {
+    done: Vec<Vec<Piece>> = []
+    now: Vec<Piece> = []
+}
+
+/// Adds text of one kind, which may go over lines.
+priv fn put(mut out: Lines, kind: str, text: str) {
+    let first = true
+    for part in text.split("\n") {
+        if !first {
+            out.done.push(std.mem.replace(mut out.now, []))
+        }
+        first = false
+        if part.is_empty() {
+            continue
+        }
+        let n = out.now.len()
+        if n > 0 && out.now[n - 1].k == kind {
+            out.now[n - 1].t.push(part)
+        } else {
+            out.now.push(Piece { k: kind.clone(), t: part.clone() })
+        }
+    }
+}
+
+/// Where the string that starts at `from` ends. `open` is how long what opened it is.
+priv fn string_end(code: [u8], from: u64, open: u64, close: str, long: bool, escapes: bool) -> u64 {
+    let i = from + open
+    while i < code.len() {
+        if escapes && code[i] == 92u8 {
+            i += 2
+            continue
+        }
+        if at(code, i, close) {
+            return i + close.len()
+        }
+        if code[i] == 10u8 && !long {
+            return i
+        }
+        i += 1
+    }
+    code.len()
+}
+
+/// The lines of `text` in pieces, or None for a language that isn't known.
+pub fn highlight(text: str, language: str) -> Option<Vec<Vec<Piece>>> {
+    let name = language.trim().lower()
+    if name == "diff" || name == "patch" {
+        return .Some(diff_lines(text))
+    }
+    if name == "html" || name == "xml" || name == "svg" {
+        return .Some(markup_lines(text))
+    }
+    let l = lang_of(name) ?? return .None
+    let words: std.Map<str, bool> = std.Map.new<str, bool>()
+    for w in l.keywords.split(" ") {
+        words.insert(w.clone(), true)
+    }
+    let code = std.bytes.of_str(text)
+    let quotes = std.bytes.of_str(l.quotes)
+    let out = Lines {}
+    let i: u64 = 0
+    while i < code.len() {
+        let b = code[i]
+        let end = i
+        let kind = ""
+        let before: u8 = if i > 0 { code[i - 1] } else { 10u8 }
+        for mark in l.line_comments {
+            // In a shell, `#` within a word is part of it.
+            if end == i && at(code, i, mark) && (mark != "#" || before <= 32u8 || before == 59u8) {
+                end = std.bytes.find_byte(code, i, code.len(), 10u8)
+                kind = "com"
+            }
+        }
+        if end == i && at(code, i, l.block_open) {
+            end = string_end(code, i, l.block_open.len(), l.block_close, true, false)
+            kind = "com"
+        }
+        if end == i && l.raw && b == 114u8 && !is_word(before) {
+            let hashes: u64 = 0
+            while i + 1 + hashes < code.len() && code[i + 1 + hashes] == 35u8 {
+                hashes += 1
+            }
+            if i + 1 + hashes < code.len() && code[i + 1 + hashes] == 34u8 {
+                let close = "\""
+                for _ in 0..hashes {
+                    close.push("#")
+                }
+                end = string_end(code, i, hashes + 2, close, true, false)
+                kind = "str"
+            }
+        }
+        if end == i {
+            for q in l.long_quotes {
+                if end == i && at(code, i, q) {
+                    end = string_end(code, i, q.len(), q, true, true)
+                    kind = "str"
+                }
+            }
+        }
+        if end == i && l.letters && b == 39u8 {
+            // 'a' and '\n' are letters; 'a on its own is a name.
+            let to = string_end(code, i, 1, "'", false, true)
+            if to <= i + 12 && to > i + 2 && code[to - 1] == 39u8 && (code[i + 1] == 92u8 || to == i + 3 || code[i + 1] >= 128u8) {
+                end = to
+                kind = "str"
+            }
+        }
+        if end == i && std.bytes.find_byte_opt(quotes, b).is_some() {
+            end = string_end(code, i, 1, std.text.from_utf8_lossy([b]), false, true)
+            kind = "str"
+        }
+        if end == i && l.dollars && b == 36u8 && i + 1 < code.len() {
+            end = i + 1
+            if code[end] == 123u8 {
+                end = string_end(code, i, 2, "}", false, false)
+            } else {
+                while end < code.len() && is_word(code[end]) {
+                    end += 1
+                }
+            }
+            kind = "type"
+        }
+        if end == i && is_digit(b) {
+            while end < code.len() && (is_word(code[end]) || (code[end] == 46u8 && end + 1 < code.len() && is_digit(code[end + 1]))) {
+                end += 1
+            }
+            kind = "num"
+        }
+        if end == i && is_word(b) {
+            while end < code.len() && (is_word(code[end]) || (l.keys && code[end] == 45u8)) {
+                end += 1
+            }
+            let word = std.text.from_utf8_lossy(code[i..end])
+            let next: u8 = if end < code.len() { code[end] } else { 10u8 }
+            if words.contains(if l.any_case { word.lower() } else { word }) {
+                kind = "kw"
+            } else if next == 40u8 {
+                kind = "fn"
+            } else if l.types && b >= 65u8 && b <= 90u8 {
+                kind = "type"
+            }
+        }
+        if l.keys && end > i && kind != "com" && kind != "num" {
+            // A key is what a `:` or `=` follows on the same line.
+            let after = end
+            while after < code.len() && code[after] == 32u8 {
+                after += 1
+            }
+            if after < code.len() && (code[after] == 58u8 || code[after] == 61u8) {
+                kind = "key"
+            }
+        }
+        if end == i {
+            end = i + 1
+            kind = if b <= 32u8 { "" } else { "sign" }
+        }
+        if end > code.len() {
+            end = code.len()
+        }
+        put(mut out, kind, std.text.from_utf8_lossy(code[i..end]))
+        i = end
+    }
+    out.done.push(std.mem.replace(mut out.now, []))
+    .Some(out.done.clone())
+}
+
+priv fn diff_lines(text: str) -> Vec<Vec<Piece>> {
+    let out = Lines {}
+    let first = true
+    for line in text.split("\n") {
+        if !first {
+            put(mut out, "", "\n")
+        }
+        first = false
+        let kind = if line.starts_with("@@") || line.starts_with("diff ") || line.starts_with("+++") || line.starts_with("---") || line.starts_with("index ") { "hunk" } else if line.starts_with("+") { "add" } else if line.starts_with("-") { "del" } else { "" }
+        put(mut out, kind, line)
+    }
+    out.done.push(std.mem.replace(mut out.now, []))
+    out.done.clone()
+}
+
+/// HTML and its like: tags, their attributes, and what is between them.
+priv fn markup_lines(text: str) -> Vec<Vec<Piece>> {
+    let code = std.bytes.of_str(text)
+    let out = Lines {}
+    let i: u64 = 0
+    let in_tag = false
+    while i < code.len() {
+        let b = code[i]
+        let end = i + 1
+        let kind = ""
+        if at(code, i, "<!--") {
+            end = string_end(code, i, 4, "-->", true, false)
+            kind = "com"
+        } else if !in_tag && b == 60u8 && i + 1 < code.len() && (is_word(code[i + 1]) || code[i + 1] == 47u8 || code[i + 1] == 33u8) {
+            in_tag = true
+            while end < code.len() && (is_word(code[end]) || code[end] == 47u8 || code[end] == 33u8 || code[end] == 45u8 || code[end] == 58u8) {
+                end += 1
+            }
+            kind = "kw"
+        } else if in_tag && (b == 34u8 || b == 39u8) {
+            end = string_end(code, i, 1, std.text.from_utf8_lossy([b]), true, false)
+            kind = "str"
+        } else if in_tag && b == 62u8 {
+            in_tag = false
+            kind = "kw"
+        } else if in_tag && is_word(b) {
+            while end < code.len() && (is_word(code[end]) || code[end] == 45u8 || code[end] == 58u8) {
+                end += 1
+            }
+            kind = "key"
+        } else if !in_tag {
+            while end < code.len() && code[end] != 60u8 {
+                end += 1
+            }
+        }
+        put(mut out, kind, std.text.from_utf8_lossy(code[i..end]))
+        i = end
+    }
+    out.done.push(std.mem.replace(mut out.now, []))
+    out.done.clone()
+}
+
+/// The pieces as `kind:text`, for tests.
+priv fn seen(text: str, language: str) -> str {
+    let lines: Vec<str> = []
+    for line in highlight(text, language) ?? [] {
+        let parts: Vec<str> = []
+        for p in line {
+            if !p.k.is_empty() && p.k != "sign" {
+                parts.push("${p.k}:${p.t}")
+            }
+        }
+        lines.push(std.text.join(parts, "|"))
+    }
+    std.text.join(lines, "\n")
+}
+
+test "code in pieces" {
+    assert seen("let x: Foo = bar(1.5) // hi", "rust") == "kw:let|type:Foo|fn:bar|num:1.5|com:// hi"
+    assert seen("fn f<'a>(c: char) { '\\n' 'x' }", "rust") == "kw:fn|str:'\\n'|str:'x'"
+    assert seen("let s = r#\"a \"b\" // c\"# + \"d\\\"e\"", "blood") == "kw:let|str:r#\"a \"b\" // c\"#|str:\"d\\\"e\""
+    assert seen("const s = `a\nb`; /* x\ny */ 'z'", "ts") == "kw:const|str:`a\nstr:b`|com:/* x\ncom:y */|str:'z'"
+    assert seen("def f():\n  \"\"\"doc\n  # no\"\"\"\n  return None # yes", "python") == "kw:def|fn:f\nstr:\"\"\"doc\nstr:  # no\"\"\"\nkw:return|kw:None|com:# yes"
+    assert seen("{\"a\": \"b\", \"c\": 2, \"d\": null}", "json") == "key:\"a\"|str:\"b\"|key:\"c\"|num:2|key:\"d\"|kw:null"
+    assert seen("Select a#b from T -- x", "sql") == "kw:Select|kw:from|com:-- x"
+    assert seen("echo \"$$HOME\" $$x a#b # c", "bash") == "str:\"$$HOME\"|type:$$x|com:# c"
+    assert seen("name: yes # n\nsize-x = 3", "yaml") == "key:name|kw:yes|com:# n\nkey:size-x|num:3"
+    assert seen("@@ -1 +1 @@\n-a\n+b\n c", "diff") == "hunk:@@ -1 +1 @@\ndel:-a\nadd:+b\n"
+    assert seen("<a href=\"x\">hi</a><!-- c -->", "html") == "kw:<a|key:href|str:\"x\"|kw:>|kw:</a>|com:<!-- c -->"
+    assert highlight("x", "klingon").is_none() && highlight("x", "").is_none()
+}
+
+test "every letter comes back, whatever the code is" {
+    for name in ["blood", "rust", "ts", "python", "go", "c", "json", "css", "bash", "sql", "toml", "html", "diff"] {
+        for text in ["", "\n\n", "\"open", "'", "r#\"", "/* open", "a\\", "<a \"", "ü 'é' \"ß\nx", "$${", "`\n\\"] {
+            let back: Vec<str> = []
+            for line in highlight(text, name) ?? [] {
+                let whole = ""
+                for p in line {
+                    whole.push(p.t)
+                }
+                back.push(whole)
+            }
+            assert std.text.join(back, "\n") == text
+        }
+    }
+}

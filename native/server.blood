@@ -35,6 +35,14 @@ pub struct Block {
     pub text: str = ""
     pub mark: str = ""
     pub level: i64 = 0
+    pub lines: Vec<Vec<Piece>> = []
+}
+
+/// Letters of a line of code that have the same colour. See `src/highlight.blood`.
+@derive(std.Json, Eq, Show)
+pub struct Piece {
+    pub k: str = ""
+    pub t: str
 }
 
 @derive(std.Json, Eq, Show)

@@ -12,6 +12,8 @@ pub struct Block {
     pub mark: str = ""
     /// How deep an `item` is, or how big a `heading` is, from 1.
     pub level: i64 = 0
+    /// The lines of `code` in pieces to colour, when its language is known.
+    pub lines: Vec<Vec<Piece>> = []
 }
 
 /// Something the agent may only do once a person allows it.
@@ -211,7 +213,7 @@ pub fn markdown_blocks(text: str) -> Vec<Block> {
         let bare = line.trim()
         if in_code {
             if bare.starts_with("```") {
-                out.push(Block { kind: "code", mark: lang.clone(), text: std.text.join(lines, "\n") })
+                out.push(code_block(lang, std.text.join(lines, "\n")))
                 lines.clear()
                 in_code = false
             } else {
@@ -277,9 +279,19 @@ pub fn markdown_blocks(text: str) -> Vec<Block> {
     }
     end_paragraph(mut words, mut out)
     if in_code {
-        out.push(Block { kind: "code", mark: lang.clone(), text: std.text.join(lines, "\n") })
+        out.push(code_block(lang, std.text.join(lines, "\n")))
     }
     out
+}
+
+/// Longer code stays in one colour: its many pieces would slow a client down.
+priv const COLOURED: u64 = 30000
+
+priv fn code_block(lang: str, text: str) -> Block {
+    // What follows the language, such as a file's name, isn't part of it.
+    let name = lang.split(" ")[0].split("{")[0].split(":")[0].clone()
+    let lines = if text.len() > COLOURED { [] } else { highlight(text, name) ?? [] }
+    Block { kind: "code", mark: lang.clone(), text: text.clone(), lines }
 }
 
 /// Adds a step. Steps in a row are one block that names the newest; `level` counts them.
@@ -399,7 +411,9 @@ test "markdown becomes blocks, also while it is being written" {
     assert b[3].level == 2 && b[4].mark == "2."
     assert b[5].kind == "quote" && b[6].kind == "rule"
     assert b[7].text == "| a | b |\n| 1 | 2 |"
-    assert b[8] == Block { kind: "code", mark: "rust", text: "fn x() {}\n\n  y" }
+    assert b[8].kind == "code" && b[8].mark == "rust" && b[8].text == "fn x() {}\n\n  y"
+    assert b[8].lines.len() == 3 && b[8].lines[0][0] == Piece { k: "kw", t: "fn" } && b[8].lines[1].is_empty()
+    assert markdown_blocks("```\nplain")[0].lines.is_empty()
     assert markdown_blocks("a [b and (c)").len() == 1
     assert markdown_blocks("#hash 3.5 rocks")[0].kind == "text"
 }

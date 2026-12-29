@@ -225,6 +225,68 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
     }
 }
 
+/// Letters that fit in a line of code; the rest goes on below, as it does in other text. The sidebar and margins take
+/// their part of the window, and the thread is never wider than 740.
+fn code_width(window: f32) -> u64 {
+    let room = if window - 310.0 < 740.0 { window - 310.0 } else { 740.0 }
+    if room < 200.0 { 22 } else { ((room - 28.0) / 7.7).to_u64() }
+}
+
+fn code_lines(lines: Vec<Vec<Piece>>, mut v: ui.View<Msg>) {
+    let f = font(12.5, ui.FACE_MONO, 18.5)
+    let n: u64 = 0
+    for line in wrapped(lines, code_width(v.width())) {
+        v.row("l$n", ui.Box { h: .Fixed { pt: 18.5 } }) { mut v =>
+            let i: u64 = 0
+            for p in line {
+                let style = v.style(words(code_color(p.k), f))
+                v.text("p$i", p.t, style)
+                i += 1
+            }
+        }
+        n += 1
+    }
+}
+
+/// Cuts lines that are longer than `most`, and puts spaces for tabs.
+fn wrapped(lines: Vec<Vec<Piece>>, most: u64) -> Vec<Vec<Piece>> {
+    let out: Vec<Vec<Piece>> = []
+    for line in lines {
+        let now: Vec<Piece> = []
+        let used: u64 = 0
+        for p in line {
+            let part = ""
+            for c in p.t.chars() {
+                if used == most {
+                    if !part.is_empty() {
+                        now.push(Piece { k: p.k.clone(), t: std.mem.replace(mut part, "") })
+                    }
+                    out.push(std.mem.replace(mut now, []))
+                    used = 0
+                }
+                if c == '\t' {
+                    part.push("    ")
+                    used = if used + 4 > most { most } else { used + 4 }
+                } else {
+                    part.push_char(c)
+                    used += 1
+                }
+            }
+            if !part.is_empty() {
+                now.push(Piece { k: p.k.clone(), t: part })
+            }
+        }
+        out.push(now)
+    }
+    out
+}
+
+test "long lines of code go on below" {
+    assert code_width(1180.0) == 92 && code_width(700.0) == 47 && code_width(100.0) == 22
+    let lines: Vec<Vec<Piece>> = [[Piece { k: "kw", t: "abc" }, Piece { t: "defg" }], []]
+    assert wrapped(lines, 5) == [[Piece { k: "kw", t: "abc" }, Piece { t: "de" }], [Piece { t: "fg" }], []]
+}
+
 fn block(b: Block, i: u64, mut v: ui.View<Msg>) {
     let key = "b$i"
     if b.kind == "you" {
@@ -251,7 +313,11 @@ fn block(b: Block, i: u64, mut v: ui.View<Msg>) {
             if !b.mark.is_empty() && b.mark != "table" {
                 v.text("lang", b.mark, lang)
             }
-            v.text_box("t", b.text, .Fill, .Hug, code)
+            if b.lines.is_empty() {
+                v.text_box("t", b.text, .Fill, .Hug, code)
+            } else {
+                v.col("t", ui.Box {}) { mut v => code_lines(b.lines, mut v) }
+            }
         }
     } else if b.kind == "rule" {
         let line = v.style(ui.Style { bg: .Some(ink(LINE)) })

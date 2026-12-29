@@ -128,7 +128,7 @@ irm https://raw.githubusercontent.com/Dyrean/ichor/main/install.ps1 | iex
 
 ### Native client (early)
 
-`native/` is a desktop client written only in Blood: no browser engine and no JavaScript. It lists threads, shows answers as they arrive, sends messages, switches agents and models, and answers permission requests. Everything else is still in the browser version.
+`native/` is a desktop client written only in Blood: no browser engine and no JavaScript. It lists threads, shows answers as they arrive with their code in colour, sends messages, switches agents and models, and answers permission requests. Everything else is still in the browser version.
 
 ```sh
 blood build -o target/ichor

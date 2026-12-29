@@ -22,6 +22,22 @@ pub fn words(color: u32, f: ui.Font) -> ui.Style {
     ui.Style { color: .Some(ink(color)), font: f }
 }
 
+/// The colour of a piece of code.
+pub fn code_color(kind: str) -> u32 {
+    match kind {
+        "kw" | "del" => 0xf07178
+        "str" | "add" => 0x9ccc8f
+        "com" => 0x767676
+        "num" => 0xe5a86b
+        "type" => 0xe8c07d
+        "fn" => 0x8ab8f0
+        "key" => 0xd8a0c8
+        "hunk" => 0x8fc3cf
+        "sign" => 0x9a9a9a
+        _ => 0xd0d0d0
+    }
+}
+
 /// Widths of a drop of blood, row by row.
 priv const DROP: [f32; 13] = [2.0, 2.0, 4.0, 4.0, 6.0, 8.0, 8.0, 10.0, 10.0, 10.0, 8.0, 6.0, 2.0]
 
