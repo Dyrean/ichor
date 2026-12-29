@@ -455,7 +455,7 @@ test "RoamExchange routes compile with SSE and RPC endpoints" {
         let b = http.RouterBuilder.new()
         http.Exchange.routes(mut b)?
         let router = b.compile()?
-        assert router.len() == 91
+        assert router.len() == 94
     }
 }
 

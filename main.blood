@@ -74,6 +74,7 @@ priv fn look(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Cloc
         now_ns: std.sys.Clock.wall().ns
     }
     let threads: Vec<Session> = []
+    let agents = harnesses_with([])
     let plans: Vec<PlanLimits> = []
     let used = ThreadUsage {}
     if std.sys.Fs.exists(db_path) catch { std.sys.IoError { .. } => false } {
@@ -86,6 +87,7 @@ priv fn look(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Cloc
                         used = all_usage()?
                     } else {
                         threads = list_sessions(ensure_owner()?)?
+                        agents = list_harnesses()?
                     }
                 } catch {
                     err => {
@@ -101,7 +103,7 @@ priv fn look(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Cloc
             }
         }
     }
-    write_out_line(if args[0] == "status" { status_text(l, threads, list_harnesses()) } else if args[0] == "usage" { plans_text(l, plans, used) } else { threads_text(l, threads, most) })
+    write_out_line(if args[0] == "status" { status_text(l, threads, agents) } else if args[0] == "usage" { plans_text(l, plans, used) } else { threads_text(l, threads, most) })
 }
 
 /// `link` and `approve`: whoever can run them on the server's computer owns it already.

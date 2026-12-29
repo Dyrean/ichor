@@ -224,7 +224,7 @@ pub fn save_limits(harness: str, limits: Vec<Limit>) needs { sql.Db, std.sys.Clo
 pub fn plan_limits() -> Vec<PlanLimits> needs { sql.Db, std.sys.Env, std.sys.Fs } fails { RoamError } {
     let rows = sql.query_as<LimitsRow>("SELECT harness, limits_json, updated_at FROM harness_limits", []) catch { err => fail map_sql_err(err) }
     let out: Vec<PlanLimits> = []
-    for h in list_harnesses() {
+    for h in list_harnesses()? {
         if !h.available || h.id == "pi" {
             continue
         }

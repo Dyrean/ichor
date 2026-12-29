@@ -91,6 +91,9 @@ priv const ROUTE_GOAL_ACT: u32 = 100
 priv const ROUTE_CAPTAIN_LIMITS: u32 = 101
 priv const ROUTE_HISTORY: u32 = 102
 priv const ROUTE_HISTORY_READ: u32 = 103
+priv const ROUTE_PROVIDERS: u32 = 104
+priv const ROUTE_PROVIDER_SAVE: u32 = 105
+priv const ROUTE_PROVIDER_REMOVE: u32 = 106
 
 priv fn query_param(req: http.Request, key: str) -> Option<str> {
     let raw = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => return .None }
@@ -287,7 +290,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         return .Reply(http.Response.json(200, Me { id: 1, name: actor.name.clone(), role: actor.role.clone(), workspace_id: actor.workspace_id.clone() }))
     }
     if rid == ROUTE_HARNESSES {
-        let list = list_harnesses()
+        let list = list_harnesses()?
         if !(Role.parse(actor.role) ?? .Viewer).can_admin() {
             for h in mut list {
                 h.binary = ""
@@ -304,6 +307,19 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         let admin = (Role.parse(actor.role) ?? .Viewer).can_admin()
         refresh_catalog(query_param(req, "harness") ?? "")?
         return .Reply(http.Response.text(200, build_catalog_json(admin)?).with_content_type("application/json"))
+    }
+    if rid == ROUTE_PROVIDERS {
+        return .Reply(http.Response.json(200, list_providers(actor)?))
+    }
+    if rid == ROUTE_PROVIDER_SAVE {
+        let id = save_provider(actor, decode_json_body<ProviderBody>(req)?)?
+        publish_all("providers.changed")
+        return .Reply(http.Response.json(200, id))
+    }
+    if rid == ROUTE_PROVIDER_REMOVE {
+        remove_provider(actor, req.param(0) ?? "")?
+        publish_all("providers.changed")
+        return .Reply(http.Response.no_content())
     }
     if rid == ROUTE_FOLDERS {
         return .Reply(http.Response.json(200, list_folders(actor, query_param(req, "path") ?? "")?))
@@ -565,7 +581,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     }
     if rid == ROUTE_LIMITS_REFRESH {
         require_write(actor)?
-        for h in list_harnesses() {
+        for h in list_harnesses()? {
             if h.available && h.id != "pi" {
                 PiRpc.scan_limits(h.id)
             }
@@ -802,6 +818,9 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Get, "/api/harnesses", ROUTE_HARNESSES)?
         b.add(.Get, "/api/catalog", ROUTE_CATALOG)?
         b.add(.Post, "/api/catalog/refresh", ROUTE_CATALOG_REFRESH)?
+        b.add(.Get, "/api/providers", ROUTE_PROVIDERS)?
+        b.add(.Post, "/api/providers", ROUTE_PROVIDER_SAVE)?
+        b.add(.Delete, "/api/providers/{id}", ROUTE_PROVIDER_REMOVE)?
         b.add(.Get, "/api/folders", ROUTE_FOLDERS)?
         b.add(.Get, "/api/stream", ROUTE_SSE_STREAM)?
         b.add(.Get, "/api/me", ROUTE_ME)?

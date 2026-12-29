@@ -442,6 +442,8 @@ priv struct LogRow {
 /// The logs to look at in one go, and which of them to read.
 priv struct Logs {
     known: std.Map<str, str>
+    /// Agents whose logs the owner doesn't want read.
+    off: Vec<str>
     seen: std.Map<str, bool> = std.Map.new<str, bool>()
     unread: Vec<LogFile> = []
 }
@@ -478,6 +480,9 @@ priv fn base_name(path: str) -> str {
 }
 
 priv fn add_logs(mut logs: Logs, agent: str, paths: Vec<str>, prefix: str, sums: str) needs { std.sys.Fs } {
+    if logs.off.contains(agent) {
+        return
+    }
     for path in paths {
         let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
         // What was written lately may still be beside the database.
@@ -522,16 +527,27 @@ pub fn read_logs(db_path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
     sums = sums[0..12].clone()
 
     let known: std.Map<str, str> = std.Map.new<str, str>()
-    let _ = try {
+    let off: Vec<str> = []
+    let asked = try {
         provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+            for row in sql.query_as<LogRow>("SELECT id AS log, '' AS mark FROM provider_configs WHERE usage_access = 0", [])? {
+                off.push(row.log.clone())
+            }
             for row in sql.query_as<LogRow>("SELECT log, mark FROM history_logs", [])? {
                 known.insert(row.log.clone(), row.mark.clone())
             }
-            own_pi(prices, known, sums)?
+            if !off.contains("pi") {
+                own_pi(prices, known, sums)?
+            }
         }
     }
+    // Without knowing which logs may be read, none are.
+    if asked.is_err() {
+        std.sys.Stdio.eprintln("could not read $db_path")
+        return
+    }
 
-    let logs = Logs { known }
+    let logs = Logs { known, off }
     let claude = std.path.join(std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") ?? std.path.join(home, ".claude"), "projects")
     add_logs(mut logs, "claude", files_under(claude, ".jsonl", 4), claude, sums)
     let codex = std.sys.Env.var_non_empty("CODEX_HOME") ?? std.path.join(home, ".codex")

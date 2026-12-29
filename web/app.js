@@ -370,6 +370,7 @@ const heard = {
   sync: guard(async (e) => {
     const { kind } = JSON.parse(e.data);
     if (kind === "device.joined") { if (me.role === "owner") toast("A new device signed in. See Settings."); }
+    else if (kind === "providers.changed") await loadCatalog();
     else if (kind === "limits.changed") { await loadLimits(); if (view.kind === "usage") usage.limitsChanged(); }
     else if (kind === "history.changed") { if (view.kind === "usage") await usage.changed(); }
     else if (kind === "automations.changed") { if (view.kind === "automations") await loadAutomations(); }
@@ -2159,8 +2160,8 @@ const toggleFavorite = (key) => {
   localStorage.setItem("ichor_favorites", JSON.stringify([...favorites]));
   picker.refresh();
 };
-const harnessIcon = (id) => picker.BRANDS[id] ?? "";
-const VENDORS = [[/claude|anthropic/, "Anthropic", "claude"], [/gpt|codex|openai/, "OpenAI", "codex"], [/gemini|google|antigravity/, "Google", "gemini"]];
+const harnessIcon = (id) => picker.BRANDS[id] ?? (id ? picker.BRANDS.custom : "");
+const VENDORS = [[/claude|anthropic/, "Anthropic", "claude"], [/gpt|codex|openai/, "OpenAI", "codex"], [/gemini|google|antigravity/, "Google", "gemini"], [/grok|xai/, "xAI", "grok"], [/muse/, "Meta", "muse"]];
 /** Who made a model: its name, and its mark. */
 function vendorOf(e) {
   const text = `${e.harness === "pi" ? e.provider : `${e.id} ${e.name}`} ${e.harness}`.toLowerCase();
@@ -2172,6 +2173,8 @@ function formatContext(n) {
   if (!n || n <= 0) return "";
   return n >= 1000000 ? `${(n / 1000000).toFixed(n % 1000000 < 50000 ? 0 : 1)}M` : `${Math.round(n / 1000)}K`;
 }
+/** The agents that lists show: installed or added, and not switched off. One that this thread runs in always shows. */
+const shownHarnesses = (now = "") => harnesses.filter((h) => (h.added && h.enabled) || h.id === now);
 /** Every model to pick from: those of the open session, or on Home those of everything installed. */
 function modelEntries(p, activeHarness, inChat) {
   const entry = (h, m) => {
@@ -2185,24 +2188,42 @@ function modelEntries(p, activeHarness, inChat) {
   // The open session's agent knows best what it has, once it runs.
   const live = (h) => (inChat && h === activeHarness && p.models?.length ? p.models : null);
   return [
-    ...(live("pi") ?? fresh()?.models ?? []).map((m) => entry(harnessInfo("pi"), m)),
-    ...harnesses.filter((h) => h.id !== "pi").flatMap((h) => (live(h.id) ?? h.models)?.length
+    ...(shownHarnesses(activeHarness).some((h) => h.id === "pi") ? live("pi") ?? fresh()?.models ?? [] : []).map((m) => entry(harnessInfo("pi"), m)),
+    ...shownHarnesses(activeHarness).filter((h) => h.id !== "pi").flatMap((h) => (live(h.id) ?? h.models)?.length
       ? (live(h.id) ?? h.models).map((m) => entry(h, m))
       : [{ ...entry(h, { id: "", name: h.available ? "Default model" : "Not installed" }), isDefault: true, installHint: h.install_hint, scanning: h.scanning, error: h.error }]),
   ];
+}
+/** The agent for new threads is the one chosen last, unless it was switched off or removed since. */
+function keepHarness() {
+  if (!harnesses.length) return;
+  const chosen = localStorage.getItem("ichor_harness") ?? "pi";
+  newHarness = (harnesses.find((h) => h.id === chosen && h.available) ?? harnesses.find((h) => h.available))?.id ?? "pi";
+}
+let catalogAsked = 0, catalogShown = 0;
+/** Gets the agents and their models. An answer that comes after that of a later question is out of date. */
+async function loadCatalog(path = "/api/catalog", how) {
+  const turn = ++catalogAsked;
+  const res = await api(path, how);
+  if (turn < catalogShown) return;
+  catalogShown = turn;
+  if (Array.isArray(res?.harnesses)) harnesses = res.harnesses;
+  keepHarness();
+  drawBar();
+  picker.refresh();
+  redrawAgents();
 }
 const scanning = () => harnesses.some((h) => h.scanning);
 let scanWatch = null;
 /** Asks installed harnesses which models they have: the one named, or all of them. The server answers
     at once and reads them in the background, so this looks again until it is done. */
 async function scanModels(only = "") {
-  const take = (res) => { if (Array.isArray(res?.harnesses)) harnesses = res.harnesses; drawBar(); picker.refresh(); };
-  take(await api(`/api/catalog/refresh${only ? `?harness=${only}` : ""}`, { method: "POST" }));
+  await loadCatalog(`/api/catalog/refresh${only ? `?harness=${only}` : ""}`, { method: "POST" });
   scanWatch ??= (async () => {
     try {
       while (scanning()) {
         await new Promise((next) => setTimeout(next, 600));
-        take(await api("/api/catalog"));
+        await loadCatalog();
       }
     } finally {
       scanWatch = null;
@@ -2304,7 +2325,7 @@ function modelMenu(inChat) {
     modelQuery = "";
     if (inChat && mpFilter !== "favorites") mpFilter = "all";
     const filters = [["all", "All models", picker.SIGNS.all], ["favorites", "Favorites", picker.SIGNS.star],
-      ...(inChat && !canSwitch(view.id) ? [] : (harnesses.length ? harnesses : [harnessInfo("pi")]).map((h) => [h.id, h.available ? h.name : `${h.name} (not installed)`, harnessIcon(h.id), !h.available]))];
+      ...(inChat && !canSwitch(view.id) ? [] : (harnesses.length ? shownHarnesses(inChat ? meta(view.id)?.harness || "pi" : "") : [harnessInfo("pi")]).map((h) => [h.id, h.available ? h.name : `${h.name} (not installed)`, harnessIcon(h.id), !h.available]))];
     rail = el("div", { className: "mp-pane mp-rail" }, ...filters.map(([id, title, html, dim]) => {
       const b = button(`mp-rail-btn${dim ? " dim" : ""}`, title, html, () => { mpFilter = id; mpHoverKey = null; picker.refresh(); });
       b.dataset.filter = id;
@@ -3245,17 +3266,97 @@ async function drawLook(box) {
     el("div", { className: "dlg-sec-head" }, el("span", { textContent: "Theme" }), ...(canWrite() ? [el("button", { type: "button", className: "quiet", textContent: "Import from VS Code", onclick: () => importTheme().then(() => view.kind === "settings" && drawSettings()) })] : [])),
     grid);
 }
-function drawAgents(box) {
-  const state = (h) => (!h.available ? h.install_hint || "Not installed" : h.scanning ? "Asking which models it has…" : h.error ? h.error : h.id === "pi" ? "Comes with Ichor, and uses the models you signed in to with Pi." : h.models?.length ? `${h.models.length} ${h.models.length === 1 ? "model" : "models"}` : "Ready");
-  const draw = () => box.replaceChildren(
-    ...harnesses.map((h) => {
-      const mark = el("span", { className: "set-mark", innerHTML: harnessIcon(h.id) });
-      const rest = least(plans.find((p) => p.id === h.id)?.limits ?? []);
-      return el("div", { className: `set-agent${h.available ? "" : " off"}` }, mark, el("span", {}, el("b", { textContent: h.name }), el("small", { className: h.error ? "bad" : "", textContent: state(h) })),
-        ...(rest === null ? [] : [el("a", { href: "#/usage", title: "What is left of its plan", innerHTML: `${picker.vial(rest / 100)}<span>${rest}% left</span>` })]));
-    }),
-    el("p", {}, el("button", { type: "button", textContent: "Look for new models", disabled: scanning(), onclick: guard(async () => { const done = scanModels(); setTimeout(draw, 300); await done; if (box.isConnected) draw(); }) })),
-    el("p", { className: "dlg-hint", textContent: "Each agent uses its own sign-in. When one says it isn't signed in, start it once in a terminal." }));
+// The Agents page: every agent in a list, and what can be changed of the one that is open beside it.
+let agentOpen = "pi";
+let redrawAgents = () => {};
+async function drawAgents(box) {
+  const owner = me.role === "owner";
+  const list = el("div", { className: "ag-list" }), side = el("div", { className: "ag-side" });
+  box.replaceChildren(el("div", { className: "ag-panes" }, list, side), el("p", { className: "dlg-hint", textContent: "Each agent uses its own sign-in. When one says it isn't signed in, start it once in a terminal." }));
+  let configs = owner ? await api("/api/providers") : [];
+  const save = async (body) => { const id = await api("/api/providers", { method: "POST", body }); configs = await api("/api/providers"); await loadCatalog(); draw(); return id; };
+  const says = (h) => (!h.installed ? "Not installed" : !h.enabled ? "Switched off" : h.scanning ? "Asking for its models…" : h.error ? "Needs a look" : h.id === "pi" ? "Ready" : h.models.length ? `Ready · ${h.models.length} ${h.models.length === 1 ? "model" : "models"}` : "Ready");
+  const test = guard(async (h) => {
+    await scanModels(h.id);
+    draw();
+    const now = harnessInfo(h.id);
+    if (!now.error) toast(now.installed ? `${now.name} works.` : `${now.name} is not installed.`);
+  });
+  const text = (h, label, hint, value, placeholder, key) => {
+    const input = el("input", { value, placeholder, spellcheck: false, disabled: !owner, ariaLabel: label });
+    input.onchange = guard(async () => { try { await save({ id: h.id, [key]: input.value }); if (key === "bin") test(h); } catch (err) { input.value = value; throw err; } });
+    return setting(label, hint, input);
+  };
+  const lines = (h, label, hint, value, key) => {
+    const area = el("textarea", { rows: Math.max(2, value.length), value: value.join("\n"), spellcheck: false, ariaLabel: label });
+    area.onchange = guard(async () => { try { await save({ id: h.id, [key]: area.value.split("\n").filter((l) => l.trim()) }); test(h); } catch (err) { area.value = value.join("\n"); throw err; } });
+    return field(label, area, hint);
+  };
+  function draw() {
+    if (!box.isConnected) return;
+    // Someone is typing here: what changed elsewhere can wait.
+    const typing = side.contains(document.activeElement) && document.activeElement.matches("input:not([type=checkbox]),textarea");
+    const shown = harnesses.filter((h) => h.added);
+    if (!shown.some((h) => h.id === agentOpen)) agentOpen = shown[0]?.id ?? "pi";
+    list.replaceChildren(...shown.map((h) => {
+      const open = el("button", { type: "button", className: "ag-open", onclick: () => { agentOpen = h.id; draw(); }, innerHTML: `<span class="set-mark">${harnessIcon(h.id)}</span>` });
+      open.append(el("span", {}, el("b", { textContent: h.name }), el("code", { textContent: h.version ? `v${h.version}` : "" }), el("small", { className: h.error && h.enabled ? "bad" : "", textContent: says(h) })));
+      open.setAttribute("aria-current", h.id === agentOpen);
+      return el("div", { className: `ag-row${h.enabled ? "" : " off"}` }, open, onOff(`Use ${h.name}`, h.enabled, (on) => save({ id: h.id, enabled: on }), !owner));
+    }), ...(owner ? [el("button", { type: "button", className: "ag-add", innerHTML: `${picker.SIGNS.plus}<span>Add agent</span>`, onclick: () => add() })] : []));
+    if (!typing) drawDetails(harnessInfo(agentOpen), configs.find((c) => c.id === agentOpen) ?? { bin: "", args: [], env: [], notes: "", command: [], name: "" });
+  }
+  function drawDetails(h, c) {
+    const rest = least(plans.find((p) => p.id === h.id)?.limits ?? []);
+    const again = el("button", { type: "button", className: "u-again", title: "Test it, and look for new models", disabled: !h.available || h.scanning || !canWrite(), innerHTML: picker.SIGNS.refresh, onclick: () => test(h) });
+    again.setAttribute("aria-label", again.title);
+    again.classList.toggle("turning", Boolean(h.scanning));
+    const head = el("div", { className: "ag-head", innerHTML: `<span class="set-mark">${harnessIcon(h.id)}</span>` }, el("h3", { textContent: h.name }), el("code", { textContent: h.version ? `v${h.version}` : "" }), again);
+    const about = !h.installed ? h.install_hint : h.error && h.enabled ? h.error : h.id === "pi" ? "Comes with Ichor, and uses the models you signed in to with Pi." : `${says(h)}${rest === null ? "" : ` · ${rest}% of its plan left`}`;
+    side.replaceChildren(head,
+      el("div", { className: "ag-status" }, el("b", { textContent: "Status" }), el("small", { className: h.installed && h.error && h.enabled ? "bad" : "", textContent: about })),
+      ...(owner ? [text(h, "Name", "What Ichor calls it.", c.name || (h.custom ? h.name : ""), h.name, "name")] : []),
+      h.has_logs
+        ? setting("Usage access", "Ichor counts tokens from its logs for the Usage page. What was counted before stays.", onOff("Usage access", h.usage_access, (on) => save({ id: h.id, usage_access: on }), !owner))
+        : setting("Usage access", "Ichor can't read this agent's logs. It still counts what the agent reports in your threads.", el("span", {})),
+      ...(!owner ? [] : h.id === "pi" ? [setting("Program", "Pi runs in Ichor's own engine.", el("code", { textContent: "engine/main.mjs" }))] : [
+        text(h, "Program", h.custom ? "Its whole path, or a name in your PATH." : "Leave it empty for the one in your PATH.", c.bin, h.binary || "Not found", "bin"),
+        ...(h.custom ? [lines(h, "Arguments", "One on each line, exactly as the program gets them.", c.args, "args"), lines(h, "Environment", "NAME=value, one on each line. Values are never shown again.", c.env, "env"), lines(h, "Notes", "", c.notes ? c.notes.split("\n") : [], "notes")] : []),
+        ...(c.command.length ? [el("div", { className: "ag-status" }, el("b", { textContent: "Starts with" }), el("code", { textContent: c.command.join(" ") }))] : []),
+        ...(h.custom || (!h.installed && h.added) ? [el("p", {}, el("button", { type: "button", className: "quiet ag-gone", textContent: "Remove", onclick: guard(() => remove(h)) }))] : []),
+      ]));
+  }
+  async function remove(h) {
+    const yes = await dialog((form) => form.append(el("h3", { textContent: `Remove ${h.name}?` }), el("p", { textContent: "Its threads stay, and can go on with another agent." }), row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Remove" }))));
+    if (!yes) return;
+    await api(`/api/providers/${encodeURIComponent(h.id)}`, { method: "DELETE" });
+    configs = await api("/api/providers");
+    await loadCatalog();
+    draw();
+  }
+  const add = guard(async () => {
+    const known = harnesses.filter((h) => !h.added);
+    const pick = await dialog((form) => form.append(el("h3", { textContent: "Add an agent" }),
+      el("div", { className: "ag-known" }, ...known.map((h) => { const b = el("button", { value: h.id, innerHTML: `<span class="set-mark">${harnessIcon(h.id)}</span>` }); b.append(el("span", {}, el("b", { textContent: h.name }), el("small", { textContent: h.install_hint }))); return b; }),
+        (() => { const b = el("button", { value: "custom", innerHTML: `<span class="set-mark">${picker.BRANDS.custom}</span>` }); b.append(el("span", {}, el("b", { textContent: "Another agent" }), el("small", { textContent: "Any program that speaks the Agent Client Protocol" }))); return b; })()),
+      row(cancel())));
+    if (!pick) return;
+    if (pick.value !== "custom") { agentOpen = pick.value; await save({ id: pick.value, enabled: true }); return harnessInfo(pick.value).installed ? test(harnessInfo(pick.value)) : undefined; }
+    const name = el("input", { placeholder: "My agent", ariaLabel: "Name", required: true, maxLength: 60 });
+    const bin = el("input", { placeholder: "/usr/local/bin/my-agent", ariaLabel: "Program", required: true, spellcheck: false });
+    const args = el("textarea", { rows: 2, placeholder: "acp", ariaLabel: "Arguments", spellcheck: false });
+    const env = el("textarea", { rows: 2, placeholder: "NAME=value", ariaLabel: "Environment", spellcheck: false });
+    const notes = el("textarea", { rows: 2, ariaLabel: "Notes" });
+    const split = (area) => area.value.split("\n").filter((l) => l.trim());
+    const yes = await dialog((form) => form.append(el("h3", { textContent: "Add an agent" }), el("p", { textContent: "Ichor starts this program with all of your rights on this computer. Add only what you trust." }),
+      field("Name", name), field("Program", bin, "Its whole path, or a name in your PATH."), field("Arguments", args, "One on each line. Most agents want acp or --acp."), field("Environment", env, "NAME=value, one on each line. Optional."), field("Notes", notes, "Optional."),
+      row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Add" }))));
+    if (!yes) return;
+    agentOpen = await save({ name: name.value, bin: bin.value, args: split(args), env: split(env), notes: notes.value });
+    draw();
+    await test(harnessInfo(agentOpen));
+  });
+  redrawAgents = draw;
   draw();
 }
 
@@ -3759,7 +3860,7 @@ async function start() {
   let catalogRes = null;
   [sessions, apps, plugins, catalogRes] = await Promise.all([api("/api/sessions"), api("/api/plugins"), api("/api/plugins/all"), api("/api/catalog").catch(() => null)]);
   harnesses = Array.isArray(catalogRes?.harnesses) ? catalogRes.harnesses : await api("/api/harnesses").catch(() => []);
-  if (harnesses.length && !harnesses.some((h) => h.id === newHarness && h.available)) newHarness = "pi";
+  keepHarness();
   $("offline").dataset.first = "1"; // the stream's first "ready" loads the open session's Pi state
   await route();
   connect();

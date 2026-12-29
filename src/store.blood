@@ -209,6 +209,17 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
         ask_tokens INTEGER NOT NULL,
         ask_crew INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS provider_configs (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        enabled INTEGER NOT NULL,
+        usage_access INTEGER NOT NULL,
+        bin TEXT NOT NULL,
+        args_json TEXT NOT NULL,
+        env_json TEXT NOT NULL,
+        notes TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS harness_versions (harness TEXT PRIMARY KEY, version TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS history_logs (log TEXT PRIMARY KEY, mark TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS history (
         log TEXT NOT NULL,
@@ -513,6 +524,7 @@ pub fn create_session(actor: Participant, title: str, cwd: str = "", harness: st
         fail .Forbidden { message: "viewers cannot create sessions" }
     }
     let clean_harness = normalize_harness(harness)?
+    check_enabled(clean_harness)?
     let dir = cwd.trim().clone()
     if !dir.is_empty() {
         dir = std.sys.Fs.resolve(dir) catch { std.sys.IoError { .. } => fail .BadRequest { message: "folder not found: $dir" } }
@@ -665,6 +677,7 @@ pub fn switch_harness(actor: Participant, session_id: str, harness: str) needs {
         fail .Forbidden { message: "viewers cannot change sessions" }
     }
     let next = normalize_harness(harness)?
+    check_enabled(next)?
     let session = get_session(actor, session_id)?
     if session.harness == next {
         return
@@ -679,7 +692,7 @@ pub fn switch_harness(actor: Participant, session_id: str, harness: str) needs {
         fail .Conflict { message: "wait for ${harness_display_name(session.harness)} to finish first" }
     }
     let installed = false
-    for h in list_harnesses() {
+    for h in list_harnesses()? {
         installed = installed || (h.id == next && h.available)
     }
     if !installed {

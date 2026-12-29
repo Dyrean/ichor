@@ -282,6 +282,8 @@ priv enum Scan {
     Pull(str)
     /// What the logs of all agents say.
     History
+    /// Which version of a harness is installed.
+    Version
 }
 
 /// A name for each, as there is never a second one of the same.
@@ -291,6 +293,7 @@ priv fn scan_id(scan: Scan, harness: str) -> str {
         .AntigravityLimits => "scan-antigravity-limits"
         .Pull(session_id) => "scan-pull-$session_id"
         .History => "scan-history"
+        .Version => "scan-version-$harness"
     }
 }
 
@@ -366,11 +369,8 @@ priv fn spawn_acp_agent(config: PiConfig, req: AgentTurnRequest, launch: Harness
             }
         }
     }
-    // Use the Claude Code that is installed and signed in, not the copy bundled with the adapter.
-    if req.harness == "claude" && std.sys.Env.var_non_empty("CLAUDE_CODE_EXECUTABLE").is_none() {
-        if find_in_path("claude") is .Some(claude) {
-            env.push("CLAUDE_CODE_EXECUTABLE=$claude")
-        }
+    for e in launch.env {
+        env.push(e.clone())
     }
     cmd.env = .Some(env)
     let argv: Vec<str> = ["-c", r#"exec "$@" 2>"$ICHOR_LOG""#, "sh", launch.bin.clone()]
@@ -392,7 +392,7 @@ priv fn spawn_acp_agent(config: PiConfig, req: AgentTurnRequest, launch: Harness
     }
 }
 
-priv fn spawn_agent(config: PiConfig, req: AgentTurnRequest) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { RoamError } {
+priv fn spawn_agent(config: PiConfig, req: AgentTurnRequest) -> std.sys.IoChild needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Env } fails { RoamError } {
     if req.harness != "pi" && !req.harness.is_empty() {
         return spawn_acp_agent(config, req, resolve_acp_launch(req.harness)?)?
     }
@@ -817,16 +817,21 @@ priv fn run_acp_git_outside_lock(req: AcpGitRequest, session_id: str, cmd_json: 
 }
 
 /// Starts an agent only to ask what it has: its models, and what is left of its plan.
-priv fn start_scan(mu: std.sync.Mutex<PiPool>, config: PiConfig, harness: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+priv fn start_scan(mu: std.sync.Mutex<PiPool>, config: PiConfig, harness: str) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let (acp, init_req) = acp_new(harness.clone(), config.durable_dir.clone(), "ask", "", 0)
     let launch = try resolve_acp_launch(harness)
     add_scan(mu, config, .Models, harness, launch, .Some(move acp), init_req)
+    let version: Option<Option<HarnessLaunch>> = try version_launch(harness)
+    if version is .Some(.Some(l)) {
+        add_scan(mu, config, .Version, harness, .Ok(l.clone()), .None, "")
+    }
 }
 
 /// Antigravity says what is left through a command of its own.
-priv fn start_agy_limits(mu: std.sync.Mutex<PiPool>, config: PiConfig) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
-    if find_in_path("agy") is .Some(bin) {
-        add_scan(mu, config, .AntigravityLimits, "antigravity", .Ok(HarnessLaunch { bin, args: ["usage", "--json"] }), .None, "")
+priv fn start_agy_limits(mu: std.sync.Mutex<PiPool>, config: PiConfig) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let launch: Option<HarnessLaunch> = try resolve_acp_launch("antigravity")
+    if launch is .Some(l) {
+        add_scan(mu, config, .AntigravityLimits, "antigravity", .Ok(HarnessLaunch { bin: l.bin.clone(), args: ["usage", "--json"] }), .None, "")
     }
 }
 
@@ -962,6 +967,16 @@ priv fn poll_scans(mu: std.sync.Mutex<PiPool>, config: PiConfig) needs { std.sys
                         keep_pull(session_id, line)
                     }
                     .History => keep_history(kind, line)
+                    .Version => {
+                        let version = version_in(line)
+                        if !version.is_empty() && !pool.scans[i].listed {
+                            pool.scans[i].listed = true
+                            save_version(p.harness, version) catch {
+                                err => std.sys.Stdio.eprintln("could not note a version: ${err.format()}")
+                            }
+                            publish_all("providers.changed")
+                        }
+                    }
                     .AntigravityLimits => keep_limits(p.harness, agy_limits(line))
                     .Models => {
                         if kind == "limits" {

@@ -1,6 +1,6 @@
 # ![Ichor](docs/ichor-banner.svg)
 
-**Ichor is a local-first home for coding agents, written in [Blood](https://blood-lang.org).** Pi, Claude Code, Codex, Antigravity and OpenCode work in one place, on your machine and with your own sign-ins. Connect from your other devices over Tailscale.
+**Ichor is a local-first home for coding agents, written in [Blood](https://blood-lang.org).** Pi, Claude Code, Codex, Antigravity, OpenCode, Grok Build, Muse Code and any other agent that speaks ACP work in one place, on your machine and with your own sign-ins. Connect from your other devices over Tailscale.
 
 > [!WARNING]
 > **Ichor is in early development.** Expect bugs and breaking changes between releases. Agents can edit files and run commands on your machine. Commit or back up your work before starting a session, and review changes before merging them.
@@ -26,12 +26,12 @@ The static Blood server stores session history in **Blood SQLite**. Use it from 
                              ├── ichor.db: threads, messages, devices, automations, usage counts
                              ├── /api/sessions/{id}/mcp: Ichor's tools for every agent
                              ├── Pi: Pi Durable engine (Node.js, one per thread)
-                             ├── Claude Code · Codex · Antigravity · OpenCode: Agent Client Protocol
+                             ├── Every other agent: Agent Client Protocol (ACP)
                              ├── gh: pull requests that threads watch
                              └── ichor history: reads the agents' logs for the Usage page
 ```
 
-- **Two kinds of agents.** Pi runs in Ichor's own engine, with a journal that survives a crash. The others speak the [Agent Client Protocol](https://agentclientprotocol.com), and the client for it is written in Blood ([`src/acp.blood`](src/acp.blood)). Antigravity and OpenCode speak it themselves; Claude Code and Codex do through their adapters, which `npx` fetches. Each agent keeps its own sign-in and plan.
+- **Two kinds of agents.** Pi runs in Ichor's own engine, with a journal that survives a crash. The others speak the [Agent Client Protocol](https://agentclientprotocol.com), and the client for it is written in Blood ([`src/acp.blood`](src/acp.blood)). Antigravity, OpenCode, Grok Build and Muse Code speak it themselves; Claude Code and Codex do through their adapters, which `npx` fetches. Each agent keeps its own sign-in and plan.
 - **One set of tools.** Ichor serves its tools over local Streamable HTTP MCP, so any agent can start threads, read others, set timers, make artifacts and propose plans. Each thread has a key of its own.
 - **Nothing blocks the server.** Models, plan limits, pull requests and logs are read by processes in the background.
 
@@ -42,6 +42,7 @@ The static Blood server stores session history in **Blood SQLite**. Use it from 
 ### Agents
 - **Pick an agent and a model:** One picker lists every installed agent and its models, with favorites, search and how hard each one thinks. The lists come from the agents themselves.
 - **Switch in the middle of a thread:** Go on with another agent. It hears what was said so far, and Pi picks up where it left off when you return.
+- **Set up agents:** Under **Settings → Agents** you can switch each one on or off, choose which program it runs, and decide whether Ichor may count tokens from its logs. **Add agent** takes any program that speaks ACP, with its arguments and environment. Only the owner can, since that program runs with all of your rights.
 - **Permissions:** *Ask first*, *Edit freely* or *Full access*, for each thread.
 
 ### Threads that work together
@@ -85,7 +86,7 @@ The static Blood server stores session history in **Blood SQLite**. Use it from 
 
 ### One-Line Install
 
-Requires [Blood](https://blood-lang.org), Node.js 22+, `npm`, and `git`. Pi comes with Ichor. Install and sign in to any of Claude Code (`claude`), Codex (`codex`), Antigravity (`agy`) and OpenCode (`opencode`) to use them too.
+Requires [Blood](https://blood-lang.org), Node.js 22+, `npm`, and `git`. Pi comes with Ichor. Install and sign in to any of Claude Code (`claude`), Codex (`codex`), Antigravity (`agy`), OpenCode (`opencode`), Grok Build (`grok`) and Muse Code (`muse`) to use them too.
 
 **Linux & macOS:**
 ```sh

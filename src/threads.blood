@@ -200,7 +200,7 @@ priv struct Pick {
 priv fn all_models() -> Vec<Pick> needs { sql.Db, std.sys.Env, std.sys.Fs } fails { RoamError } {
     let cached = load_harness_catalog()?
     let out: Vec<Pick> = []
-    for h in list_harnesses() {
+    for h in list_harnesses()? {
         if !h.available {
             continue
         }
@@ -218,7 +218,7 @@ priv fn all_models() -> Vec<Pick> needs { sql.Db, std.sys.Env, std.sys.Fs } fail
 priv fn agents_text() -> str needs { sql.Db, std.sys.Env, std.sys.Fs } fails { RoamError } {
     let models = all_models()?
     let lines: Vec<str> = []
-    for h in list_harnesses() {
+    for h in list_harnesses()? {
         if !h.available {
             continue
         }
@@ -240,7 +240,7 @@ priv fn choose_model(own: str, agent: str, model: str) -> Pick needs { sql.Db, s
     let wanted = agent.trim().lower()
     let harness = ""
     if !wanted.is_empty() {
-        for h in list_harnesses() {
+        for h in list_harnesses()? {
             if h.id == wanted || h.name.lower() == wanted {
                 if !h.available {
                     fail .BadRequest { message: "${h.name} is not installed on this computer" }

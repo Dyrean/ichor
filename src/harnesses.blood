@@ -1,15 +1,29 @@
 namespace ichor
 
+// The agents Ichor can work with. Pi runs in Ichor's own engine. The others speak the Agent Client Protocol: those in
+// `presets`, with the commands their makers publish for it, and any the owner adds. What the owner chose for each is in
+// `provider_configs`; an agent without a row there is as it comes.
+
 /// Metadata for a supported coding-agent harness, returned by `GET /api/harnesses`.
 @derive(std.Json, Eq, Show)
 pub struct HarnessInfo {
     pub id: str
     pub name: str
     pub protocol: str
+    /// It is installed and switched on, so threads can use it.
     pub available: bool
     pub binary: str
     pub description: str
     pub install_hint: str
+    pub installed: bool = true
+    pub enabled: bool = true
+    /// It belongs in lists: it is installed, or the owner added it.
+    pub added: bool = true
+    pub custom: bool = false
+    pub version: str = ""
+    /// Whether Ichor can count what it used from its logs, and whether it may.
+    pub has_logs: bool = false
+    pub usage_access: bool = true
 }
 
 /// Resolved command and arguments to spawn an official harness subprocess.
@@ -17,35 +31,199 @@ pub struct HarnessInfo {
 pub struct HarnessLaunch {
     pub bin: str
     pub args: Vec<str>
+    /// More for its environment, as `NAME=value`.
+    pub env: Vec<str> = []
+}
+
+/// An agent that Ichor knows how to start.
+@derive(Eq, Show)
+priv struct Preset {
+    id: str
+    name: str
+    /// Its own command.
+    cli: str
+    /// What starts it as an ACP server: arguments for that command, or for one that needs an adapter, the names an
+    /// installed one can have, and the package `npx` gets it from otherwise.
+    args: Vec<str> = []
+    adapters: Vec<str> = []
+    package: str = ""
+    /// Tells the adapter which `cli` to use. Always with `prefers_own`, else only when the owner chose one.
+    path_env: str = ""
+    prefers_own: bool = false
+    env: Vec<str> = []
+    has_logs: bool = false
+    description: str
+    install_hint: str
+}
+
+priv const PI: str = "pi"
+priv const CUSTOM: str = "custom-"
+
+priv fn presets() -> Vec<Preset> {
+    [
+        Preset {
+            id: "antigravity"
+            name: "Antigravity"
+            cli: "agy"
+            args: ["acp"]
+            has_logs: true
+            description: "Google Antigravity via official native ACP server (agy acp)."
+            install_hint: "Install the Antigravity CLI ('agy') and sign in."
+        }
+        Preset {
+            id: "claude"
+            name: "Claude Code"
+            cli: "claude"
+            adapters: ["claude-agent-acp", "claude-code-acp"]
+            package: "@agentclientprotocol/claude-agent-acp"
+            path_env: "CLAUDE_CODE_EXECUTABLE"
+            // The one that is installed and signed in, not the copy that comes with the adapter.
+            prefers_own: true
+            has_logs: true
+            description: "Anthropic Claude Code via official ACP adapter (@agentclientprotocol/claude-agent-acp)."
+            install_hint: "Install Claude Code ('claude') or 'claude-agent-acp' and sign in."
+        }
+        Preset {
+            id: "codex"
+            name: "Codex"
+            cli: "codex"
+            adapters: ["codex-acp"]
+            package: "@agentclientprotocol/codex-acp"
+            path_env: "CODEX_PATH"
+            has_logs: true
+            description: "OpenAI Codex via official ACP adapter (codex-acp)."
+            install_hint: "Install Codex CLI ('codex') or 'codex-acp' and sign in."
+        }
+        Preset {
+            id: "opencode"
+            name: "OpenCode"
+            cli: "opencode"
+            args: ["acp"]
+            has_logs: true
+            description: "OpenCode via official native ACP server (opencode acp)."
+            install_hint: "Install OpenCode ('opencode') to enable."
+        }
+        Preset {
+            id: "grok"
+            name: "Grok Build"
+            cli: "grok"
+            args: ["agent", "stdio"]
+            description: "xAI Grok Build via official native ACP server (grok agent stdio)."
+            install_hint: "Install Grok Build ('grok', from x.ai/cli) and sign in."
+        }
+        Preset {
+            id: "muse"
+            name: "Muse Code"
+            cli: "muse"
+            args: ["acp"]
+            // Its maker still calls this experimental, and asks for this.
+            env: ["MUSE_EXPERIMENTAL_ACP=on"]
+            description: "Meta Muse Code via official native ACP server (muse acp)."
+            install_hint: "Install Muse Code ('muse', from dev.meta.ai/docs/muse-code) and sign in."
+        }
+    ]
+}
+
+priv fn preset(id: str) -> Option<Preset> {
+    for p in presets() {
+        if p.id == id {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+/// Display name for a harness ID, where nobody can look up what the owner calls it.
+pub fn harness_display_name(id: str) -> str {
+    if preset(id) is .Some(p) {
+        return p.name
+    }
+    if id.starts_with(CUSTOM) && id.len() > CUSTOM.len() {
+        let words = id[CUSTOM.len()..id.len()].clone().replace("-", " ")
+        return "${words[0..1].upper()}${words[1..words.len()]}"
+    }
+    "Pi"
+}
+
+// ---- What the owner chose ----
+
+@derive(sql.Row, Eq, Show)
+priv struct ProviderRow {
+    id: str
+    name: str
+    enabled: i64
+    usage_access: i64
+    bin: str
+    args_json: str
+    env_json: str
+    notes: str
+}
+
+/// A provider as the owner set it up. Values of its environment are never sent back: they may be keys.
+@derive(std.Json, Eq, Show)
+pub struct ProviderConfig {
+    pub id: str
+    pub name: str = ""
+    pub bin: str = ""
+    pub args: Vec<str> = []
+    pub env: Vec<str> = []
+    pub notes: str = ""
+    /// The command that starts it now, or empty.
+    pub command: Vec<str> = []
+}
+
+/// What to change of a provider; what is left out stays. Without an `id` it is a new one.
+@derive(std.Json, Eq, Show)
+pub struct ProviderBody {
+    pub id: str = ""
+    pub name: Option<str> = .None
+    pub enabled: Option<bool> = .None
+    pub usage_access: Option<bool> = .None
+    pub bin: Option<str> = .None
+    pub args: Option<Vec<str>> = .None
+    pub env: Option<Vec<str>> = .None
+    pub notes: Option<str> = .None
+}
+
+/// Stands for a value of the environment that is kept as it is.
+priv const HIDDEN: str = "••••••"
+
+priv fn provider_rows() -> Vec<ProviderRow> needs { sql.Db } fails { RoamError } {
+    sql.query_as<ProviderRow>("SELECT id, name, enabled, usage_access, bin, args_json, env_json, notes FROM provider_configs ORDER BY rowid", []) catch { err => fail map_sql_err(err) }
+}
+
+priv fn row_of(rows: Vec<ProviderRow>, id: str) -> Option<ProviderRow> {
+    for r in rows {
+        if r.id == id {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+priv fn words_in(json: str) -> Vec<str> {
+    std.json.decode<Vec<str>>(json) catch { std.json.Bad { .. } => [] }
 }
 
 /// Normalizes a requested harness ID, defaulting empty strings to `"pi"`.
-pub fn normalize_harness(raw: str) -> str fails { RoamError } {
-    let clean = raw.trim()
-    if clean.is_empty() || clean == "pi" {
+pub fn normalize_harness(raw: str) -> str needs { sql.Db } fails { RoamError } {
+    let clean = raw.trim().clone()
+    if clean.is_empty() || clean == PI {
         return "pi"
     }
-    if clean == "antigravity" || clean == "opencode" || clean == "claude" || clean == "codex" {
+    if preset(clean).is_some() || row_of(provider_rows()?, clean).is_some() {
         return clean
     }
-    fail .BadRequest { message: "unknown harness '$clean' (expected pi, antigravity, opencode, claude, or codex)" }
+    fail .BadRequest { message: "there is no agent '$clean' here" }
 }
 
-/// Display name for a harness ID.
-pub fn harness_display_name(id: str) -> str {
-    if id == "antigravity" {
-        return "Antigravity"
+/// Fails for an agent that the owner switched off.
+pub fn check_enabled(id: str) needs { sql.Db } fails { RoamError } {
+    if row_of(provider_rows()?, id) is .Some(r) {
+        if r.enabled == 0 {
+            fail .BadRequest { message: "${if r.name.is_empty() { harness_display_name(id) } else { r.name }} is switched off in Settings" }
+        }
     }
-    if id == "opencode" {
-        return "OpenCode"
-    }
-    if id == "claude" {
-        return "Claude Code"
-    }
-    if id == "codex" {
-        return "Codex"
-    }
-    "Pi"
 }
 
 priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
@@ -92,130 +270,373 @@ pub fn find_in_path(bin: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     .None
 }
 
-/// Resolves the official, ToS-compliant ACP launch command for a non-Pi harness.
-pub fn resolve_acp_launch(harness: str) -> HarnessLaunch needs { std.sys.Env, std.sys.Fs } fails { RoamError } {
-    if harness == "antigravity" {
-        let bin = find_in_path("agy") ?? fail .BadRequest { message: "Antigravity CLI ('agy') was not found in PATH" }
-        return HarnessLaunch { bin, args: ["acp"] }
-    }
-    if harness == "opencode" {
-        let bin = find_in_path("opencode") ?? fail .BadRequest { message: "OpenCode CLI ('opencode') was not found in PATH" }
-        return HarnessLaunch { bin, args: ["acp"] }
-    }
-    if harness == "claude" {
-        if find_in_path("claude-agent-acp") is .Some(bin) {
-            return HarnessLaunch { bin, args: [] }
-        }
-        if find_in_path("claude-code-acp") is .Some(bin) {
-            return HarnessLaunch { bin, args: [] }
-        }
-        if find_in_path("claude") is .Some(_) {
-            if find_in_path("npx") is .Some(npx) {
-                return HarnessLaunch { bin: npx, args: ["-y", "@agentclientprotocol/claude-agent-acp"] }
-            }
-        }
-        fail .BadRequest { message: "Claude Code ACP adapter ('claude-agent-acp' or 'claude' + 'npx') was not found in PATH" }
-    }
-    if harness == "codex" {
-        if find_in_path("codex-acp") is .Some(bin) {
-            return HarnessLaunch { bin, args: [] }
-        }
-        if find_in_path("codex") is .Some(_) {
-            if find_in_path("npx") is .Some(npx) {
-                return HarnessLaunch { bin: npx, args: ["-y", "@agentclientprotocol/codex-acp"] }
-            }
-        }
-        fail .BadRequest { message: "Codex ACP adapter ('codex-acp' or 'codex' + 'npx') was not found in PATH" }
-    }
-    fail .BadRequest { message: "harness '$harness' is not an ACP harness" }
+/// The last part of a path.
+priv fn command_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
 }
 
-/// Probes the host machine for all supported official harnesses and returns their availability.
-pub fn list_harnesses() -> Vec<HarnessInfo> needs { std.sys.Env, std.sys.Fs } {
-    let agy_bin = find_in_path("agy")
-    let opencode_bin = find_in_path("opencode")
-    let claude_acp = find_in_path("claude-agent-acp")
-    let claude_code_acp = find_in_path("claude-code-acp")
-    let claude_bin = find_in_path("claude")
-    let codex_acp = find_in_path("codex-acp")
-    let codex_bin = find_in_path("codex")
-    let npx_bin = find_in_path("npx")
-
-    let claude_resolved: Option<str> = match claude_acp {
-        .Some(b) => .Some(b)
-        .None => match claude_code_acp {
-            .Some(b) => .Some(b)
-            .None => if claude_bin.is_some() && npx_bin.is_some() { claude_bin } else { .None }
+/// How to start an agent that speaks ACP, or None when it isn't installed. `chosen` is a command the owner wants
+/// instead of the one in PATH: the agent's own, or an adapter of theirs.
+priv fn preset_launch(p: Preset, chosen: str) -> Option<HarnessLaunch> needs { std.sys.Env, std.sys.Fs } {
+    let own = find_in_path(if chosen.is_empty() { p.cli } else { chosen })
+    if own.is_none() && !chosen.is_empty() {
+        return .None
+    }
+    if p.package.is_empty() {
+        let bin = own ?? return .None
+        return .Some(HarnessLaunch { bin, args: p.args.clone(), env: p.env.clone() })
+    }
+    if command_name(chosen).contains("acp") {
+        return .Some(HarnessLaunch { bin: own ?? "", args: [] })
+    }
+    let env = p.env.clone()
+    if own is .Some(cli) {
+        // What someone set for the adapter themselves counts more than what is in PATH.
+        if !chosen.is_empty() || (p.prefers_own && std.sys.Env.var_non_empty(p.path_env).is_none()) {
+            env.push("${p.path_env}=$cli")
         }
     }
-    let codex_resolved: Option<str> = match codex_acp {
-        .Some(b) => .Some(b)
-        .None => if codex_bin.is_some() && npx_bin.is_some() { codex_bin } else { .None }
+    for name in p.adapters {
+        if find_in_path(name) is .Some(bin) {
+            return .Some(HarnessLaunch { bin, args: [], env })
+        }
     }
+    if own.is_none() {
+        return .None
+    }
+    let npx = find_in_path("npx") ?? return .None
+    .Some(HarnessLaunch { bin: npx, args: ["-y", p.package.clone()], env })
+}
 
-    [
-        HarnessInfo {
-            id: "pi"
-            name: "Pi"
-            protocol: "pi-durable"
-            available: true
-            binary: "node"
-            description: "Built-in Pi Durable harness with Code Mode, Undo, Plan Mode, Artifacts, and Team helpers."
-            install_hint: "Built in"
+priv fn custom_launch(r: ProviderRow) -> Option<HarnessLaunch> needs { std.sys.Env, std.sys.Fs } {
+    let bin = find_in_path(r.bin) ?? return .None
+    .Some(HarnessLaunch { bin, args: words_in(r.args_json), env: words_in(r.env_json) })
+}
+
+/// Resolves the ACP launch command for a non-Pi harness. Its parts are never put through a shell.
+pub fn resolve_acp_launch(harness: str) -> HarnessLaunch needs { sql.Db, std.sys.Env, std.sys.Fs } fails { RoamError } {
+    let row = row_of(provider_rows()?, harness)
+    if preset(harness) is .Some(p) {
+        let chosen = match row { .Some(r) => r.bin.clone(), .None => "" }
+        return preset_launch(p, chosen) ?? fail .BadRequest { message: if chosen.is_empty() { "${p.name} is not installed. ${p.install_hint}" } else { "${p.name} can't be started: there is no program at $chosen" } }
+    }
+    if harness != PI && row is .Some(r) {
+        return custom_launch(r) ?? fail .BadRequest { message: "${r.name} can't be started: there is no program at ${r.bin}" }
+    }
+    fail .BadRequest { message: "there is no agent '$harness' here that speaks ACP" }
+}
+
+/// The command that says which version of an agent is installed. None for those it isn't known of.
+pub fn version_launch(harness: str) -> Option<HarnessLaunch> needs { sql.Db, std.sys.Env, std.sys.Fs } fails { RoamError } {
+    let p = preset(harness) ?? return .None
+    let chosen = match row_of(provider_rows()?, harness) { .Some(r) => r.bin.clone(), .None => "" }
+    let bin = find_in_path(if chosen.is_empty() { p.cli } else { chosen }) ?? return .None
+    .Some(HarnessLaunch { bin, args: ["--version"] })
+}
+
+/// The version in what a program says about itself, such as "2.1.358 (Claude Code)" or "codex-cli 0.180.0".
+pub fn version_in(said: str) -> str {
+    for raw in said.split(" ") {
+        let word = raw.trim().clone()
+        if word.starts_with("v") {
+            word = word[1..word.len()].clone()
         }
-        HarnessInfo {
-            id: "antigravity"
-            name: "Antigravity"
+        if word.len() > 2 && word.len() < 40 && word.contains(".") && std.bytes.of_str(word)[0] >= 48u8 && std.bytes.of_str(word)[0] <= 57u8 {
+            return word
+        }
+    }
+    ""
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct VersionRow {
+    harness: str
+    version: str
+}
+
+pub fn save_version(harness: str, version: str) needs { sql.Db } fails { RoamError } {
+    let _ = sql.exec("INSERT OR REPLACE INTO harness_versions(harness, version) VALUES(?, ?)", [sql.text(harness), sql.text(version)]) catch { err => fail map_sql_err(err) }
+}
+
+/// Pi comes with Ichor, so its version is that of the package.
+priv fn pi_version() -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("engine/node_modules/@earendil-works/pi-coding-agent/package.json") catch { std.sys.IoError { .. } => return "", std.Malformed { .. } => return "" }
+    json_str(std.json.Cursor.new(std.bytes.of_str(text)), "version")
+}
+
+/// Every agent there is: Pi, the known ones, and those the owner added.
+pub fn list_harnesses() -> Vec<HarnessInfo> needs { sql.Db, std.sys.Env, std.sys.Fs } fails { RoamError } {
+    let versions = sql.query_as<VersionRow>("SELECT harness, version FROM harness_versions", []) catch { err => fail map_sql_err(err) }
+    let out = harnesses_with(provider_rows()?)
+    for h in mut out {
+        for v in versions {
+            if v.harness == h.id && h.installed {
+                h.version = v.version.clone()
+            }
+        }
+    }
+    out
+}
+
+/// The same for what the owner chose, without a database: nothing chosen is `[]`.
+pub fn harnesses_with(rows: Vec<ProviderRow>) -> Vec<HarnessInfo> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<HarnessInfo> = [HarnessInfo {
+        id: PI.clone()
+        name: "Pi"
+        protocol: "pi-durable"
+        available: true
+        binary: "node"
+        description: "Built-in Pi Durable harness with Code Mode, Undo, Plan Mode, Artifacts, and Team helpers."
+        install_hint: "Built in"
+        version: pi_version()
+        has_logs: true
+    }]
+    for p in presets() {
+        let chosen = match row_of(rows, p.id) { .Some(r) => r.bin.clone(), .None => "" }
+        let launch = preset_launch(p, chosen)
+        let own = find_in_path(if chosen.is_empty() { p.cli } else { chosen })
+        out.push(HarnessInfo {
+            id: p.id.clone()
+            name: p.name.clone()
             protocol: "acp"
-            available: agy_bin.is_some()
-            binary: agy_bin ?? ""
-            description: "Google Antigravity via official native ACP server (agy acp)."
-            install_hint: "Install the Antigravity CLI ('agy') and sign in."
+            available: launch.is_some()
+            binary: match launch { .Some(l) => own ?? l.bin.clone(), .None => "" }
+            description: p.description.clone()
+            install_hint: p.install_hint.clone()
+            installed: launch.is_some()
+            added: launch.is_some()
+            has_logs: p.has_logs
+        })
+    }
+    for r in rows {
+        if r.id.starts_with(CUSTOM) {
+            let bin = find_in_path(r.bin)
+            out.push(HarnessInfo {
+                id: r.id.clone()
+                name: r.name.clone()
+                protocol: "acp"
+                available: bin.is_some()
+                binary: match bin { .Some(b) => b.clone(), .None => "" }
+                description: if r.notes.is_empty() { "An agent of yours that speaks ACP." } else { r.notes.clone() }
+                install_hint: "There is no program at ${r.bin}."
+                installed: bin.is_some()
+                custom: true
+            })
         }
-        HarnessInfo {
-            id: "claude"
-            name: "Claude Code"
-            protocol: "acp"
-            available: claude_resolved.is_some()
-            binary: claude_resolved ?? ""
-            description: "Anthropic Claude Code via official ACP adapter (@agentclientprotocol/claude-agent-acp)."
-            install_hint: "Install Claude Code ('claude') or 'claude-agent-acp' and sign in."
+    }
+    for h in mut out {
+        if row_of(rows, h.id) is .Some(r) {
+            h.enabled = r.enabled != 0
+            h.usage_access = r.usage_access != 0
+            h.available = h.available && h.enabled
+            h.added = true
+            if !r.name.is_empty() {
+                h.name = r.name.clone()
+            }
         }
-        HarnessInfo {
-            id: "codex"
-            name: "Codex"
-            protocol: "acp"
-            available: codex_resolved.is_some()
-            binary: codex_resolved ?? ""
-            description: "OpenAI Codex via official ACP adapter (codex-acp)."
-            install_hint: "Install Codex CLI ('codex') or 'codex-acp' and sign in."
+    }
+    out
+}
+
+/// What the owner can change of every agent.
+pub fn list_providers(actor: Participant) -> Vec<ProviderConfig> needs { sql.Db, std.sys.Env, std.sys.Fs } fails { RoamError } {
+    require_owner(actor)?
+    let rows = provider_rows()?
+    let out: Vec<ProviderConfig> = []
+    for h in harnesses_with(rows) {
+        let c = ProviderConfig { id: h.id.clone() }
+        if row_of(rows, h.id) is .Some(r) {
+            c.name = r.name.clone()
+            c.bin = r.bin.clone()
+            c.notes = r.notes.clone()
+            c.args = words_in(r.args_json)
+            for e in words_in(r.env_json) {
+                c.env.push("${e.split("=")[0]}=$HIDDEN")
+            }
         }
-        HarnessInfo {
-            id: "opencode"
-            name: "OpenCode"
-            protocol: "acp"
-            available: opencode_bin.is_some()
-            binary: opencode_bin ?? ""
-            description: "OpenCode via official native ACP server (opencode acp)."
-            install_hint: "Install OpenCode ('opencode') to enable."
+        let launch: Option<HarnessLaunch> = try resolve_acp_launch(h.id)
+        if launch is .Some(l) {
+            c.command.push(l.bin.clone())
+            for a in l.args {
+                c.command.push(a.clone())
+            }
         }
-    ]
+        out.push(c)
+    }
+    out
+}
+
+priv fn require_owner(actor: Participant) fails { RoamError } {
+    // A provider names a program that runs with all of the owner's rights.
+    if !participant_role(actor).can_admin() {
+        fail .Forbidden { message: "only the owner can change agents" }
+    }
+}
+
+priv fn check_word(word: str, what: str) fails { RoamError } {
+    if word.len() > 4000 || word.contains("\n") || word.contains("\0") {
+        fail .BadRequest { message: "$what has to be one line of at most 4000 letters" }
+    }
+}
+
+/// A program is named by its whole path, or by a name to look for in PATH. A path from some folder would mean another
+/// file wherever Ichor starts it.
+priv fn check_program(bin: str) needs { std.sys.Env, std.sys.Fs } fails { RoamError } {
+    check_word(bin, "the program")?
+    if bin.contains("/") && !bin.starts_with("/") {
+        fail .BadRequest { message: "write the whole path of the program, starting with /" }
+    }
+    if find_in_path(bin).is_none() {
+        fail .BadRequest { message: "there is no program at $bin that can be run" }
+    }
+}
+
+/// Checks `NAME=value` lines, and puts back the values that were hidden.
+priv fn checked_env(lines: Vec<str>, old: Vec<str>) -> Vec<str> fails { RoamError } {
+    let out: Vec<str> = []
+    if lines.len() > 40 {
+        fail .BadRequest { message: "that are too many variables" }
+    }
+    for line in lines {
+        check_word(line, "a variable")?
+        let name = line.split("=")[0].clone()
+        let first = true
+        let plain = !name.is_empty()
+        for b in std.bytes.of_str(name) {
+            plain = plain && ((b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || (!first && b >= 48u8 && b <= 57u8))
+            first = false
+        }
+        if !plain || name.len() == line.len() || name.starts_with("ICHOR_") {
+            fail .BadRequest { message: "write variables as NAME=value, not \"$name\"" }
+        }
+        if line == "$name=$HIDDEN" {
+            let kept = false
+            for o in old {
+                if o.starts_with("$name=") {
+                    out.push(o.clone())
+                    kept = true
+                }
+            }
+            if !kept {
+                fail .BadRequest { message: "$name needs a value" }
+            }
+        } else {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+priv fn custom_id(name: str, rows: Vec<ProviderRow>) -> str {
+    let slug = ""
+    for b in std.bytes.of_str(name.lower()) {
+        if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            slug = "$slug${std.text.from_utf8_lossy([b])}"
+        } else if !slug.is_empty() && !slug.ends_with("-") {
+            slug = "$slug-"
+        }
+    }
+    let base = "$CUSTOM${if slug.is_empty() || slug == "-" { "agent" } else if slug.ends_with("-") { slug[0..slug.len() - 1] } else { slug }}"
+    let id = base.clone()
+    let n: u64 = 2
+    while row_of(rows, id).is_some() {
+        id = "$base-$n"
+        n += 1
+    }
+    id
+}
+
+/// Adds an agent, or changes one. Returns its ID.
+pub fn save_provider(actor: Participant, body: ProviderBody) -> str needs { sql.Db, std.sys.Env, std.sys.Fs } fails { RoamError } {
+    require_owner(actor)?
+    let rows = provider_rows()?
+    let known = preset(body.id)
+    let fresh = body.id.is_empty()
+    let r = ProviderRow { id: body.id.clone(), name: "", enabled: 1, usage_access: 1, bin: "", args_json: "[]", env_json: "[]", notes: "" }
+    if row_of(rows, body.id) is .Some(old) {
+        r = old
+    } else if !fresh && known.is_none() && body.id != PI {
+        fail .NotFound { message: "there is no agent '${body.id}' here" }
+    }
+    let custom = fresh || r.id.starts_with(CUSTOM)
+    if body.name is .Some(name) {
+        check_word(name, "the name")?
+        r.name = name.trim().clone()
+        if r.name.len() > 60 {
+            fail .BadRequest { message: "a name can have 60 letters" }
+        }
+    }
+    if custom && r.name.is_empty() {
+        fail .BadRequest { message: "the agent needs a name" }
+    }
+    if body.enabled is .Some(on) { r.enabled = if on { 1 } else { 0 } }
+    if body.usage_access is .Some(on) { r.usage_access = if on { 1 } else { 0 } }
+    if body.notes is .Some(notes) {
+        if notes.len() > 4000 {
+            fail .BadRequest { message: "those notes are too long" }
+        }
+        r.notes = notes.trim().clone()
+    }
+    if body.bin is .Some(bin) {
+        r.bin = bin.trim().clone()
+        if r.id == PI && !r.bin.is_empty() {
+            fail .BadRequest { message: "Pi runs in Ichor's own engine, which has no other program" }
+        }
+        if !r.bin.is_empty() {
+            check_program(r.bin)?
+        }
+    }
+    if custom && r.bin.is_empty() {
+        fail .BadRequest { message: "the agent needs a program to start" }
+    }
+    if !custom && (body.args.is_some() || body.env.is_some()) {
+        fail .BadRequest { message: "Ichor knows how to start this agent; add one of your own for other arguments" }
+    }
+    if body.args is .Some(args) {
+        if args.len() > 40 {
+            fail .BadRequest { message: "that are too many arguments" }
+        }
+        for a in args {
+            check_word(a, "an argument")?
+        }
+        r.args_json = std.json.encode(args)
+    }
+    if body.env is .Some(env) {
+        r.env_json = std.json.encode(checked_env(env, words_in(r.env_json))?)
+    }
+    if fresh {
+        r.id = custom_id(r.name, rows)
+    }
+    let _ = sql.exec(
+        "INSERT INTO provider_configs(id, name, enabled, usage_access, bin, args_json, env_json, notes) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(id) DO UPDATE SET name = ?2, enabled = ?3, usage_access = ?4, bin = ?5, args_json = ?6, env_json = ?7, notes = ?8",
+        [sql.text(r.id), sql.text(r.name), sql.int(r.enabled), sql.int(r.usage_access), sql.text(r.bin), sql.text(r.args_json), sql.text(r.env_json), sql.text(r.notes)],
+    ) catch { err => fail map_sql_err(err) }
+    r.id.clone()
+}
+
+/// Forgets what the owner chose for an agent. One of their own is gone then; its threads stay, and can go on with another.
+pub fn remove_provider(actor: Participant, id: str) needs { sql.Db } fails { RoamError } {
+    require_owner(actor)?
+    for table in ["harness_catalog", "harness_limits", "harness_versions"] {
+        let _ = sql.exec("DELETE FROM $table WHERE harness = ?", [sql.text(id)]) catch { err => fail map_sql_err(err) }
+    }
+    let _ = sql.exec("DELETE FROM provider_configs WHERE id = ?", [sql.text(id)]) catch { err => fail map_sql_err(err) }
 }
 
 /// Builds the unified `GET /api/catalog` JSON combining harness availability with cached models.
 pub fn build_catalog_json(can_admin: bool) -> str needs { sql.Db, std.sys.Env, std.sys.Fs, PiRpc } fails { RoamError } {
-    let harnesses = list_harnesses()
     let scans = PiRpc.model_scans()
     let cached = load_harness_catalog()?
     let entries: Vec<str> = []
-    for h in harnesses {
+    let harnesses = list_harnesses()?
+    for h in mut harnesses {
         let models_json = "[]"
         let updated_at = ""
         for row in cached {
             if row.harness == h.id {
                 models_json = row.models_json.clone()
                 updated_at = row.updated_at.clone()
-                break
             }
         }
         let scanning = false
@@ -226,38 +647,115 @@ pub fn build_catalog_json(can_admin: bool) -> str needs { sql.Db, std.sys.Env, s
                 error = scan.error.clone()
             }
         }
-        let bin = if can_admin { h.binary.clone() } else { "" }
-        entries.push("{\"id\":${std.json.encode(h.id)},\"name\":${std.json.encode(h.name)},\"protocol\":${std.json.encode(h.protocol)},\"available\":${h.available},\"binary\":${std.json.encode(bin)},\"description\":${std.json.encode(h.description)},\"install_hint\":${std.json.encode(h.install_hint)},\"models\":$models_json,\"updated_at\":${std.json.encode(updated_at)},\"scanning\":$scanning,\"error\":${std.json.encode(error)}}")
+        if !can_admin {
+            h.binary = ""
+        }
+        let info = std.json.encode(h)
+        entries.push("${info[0..info.len() - 1]},\"models\":$models_json,\"updated_at\":${std.json.encode(updated_at)},\"scanning\":$scanning,\"error\":${std.json.encode(error)}}")
     }
     "{\"harnesses\":[${std.text.join(entries, ",")}]}"
 }
 
 /// Starts reading the models of `only`, or of every installed ACP harness when it is empty.
-pub fn refresh_catalog(only: str) needs { std.sys.Env, std.sys.Fs, PiRpc } fails { RoamError } {
+pub fn refresh_catalog(only: str) needs { sql.Db, std.sys.Env, std.sys.Fs, PiRpc } fails { RoamError } {
     let wanted = if only.is_empty() { "" } else { normalize_harness(only)? }
-    for h in list_harnesses() {
+    for h in list_harnesses()? {
         if h.protocol == "acp" && h.available && (wanted.is_empty() || h.id == wanted) {
             PiRpc.scan_models(h.id)
         }
     }
 }
 
-test "normalize_harness accepts known harnesses and rejects unknown ones" {
-    assert normalize_harness("")? == "pi"
-    assert normalize_harness("  pi  ")? == "pi"
-    assert normalize_harness("antigravity")? == "antigravity"
-    assert normalize_harness("opencode")? == "opencode"
-    assert normalize_harness("claude")? == "claude"
-    assert normalize_harness("codex")? == "codex"
-    let bad = try normalize_harness("unsupported")
-    assert bad.is_err()
+priv fn info_of(id: str) -> HarnessInfo needs { sql.Db, std.sys.Env, std.sys.Fs } fails { RoamError } {
+    for h in list_harnesses()? {
+        if h.id == id {
+            return h.clone()
+        }
+    }
+    fail .NotFound { message: id.clone() }
 }
 
-test "list_harnesses follows symlinks for installed CLIs" {
-    provide { std.sys.Host } {
-        let hs = list_harnesses()
-        // At minimum Pi is always available; any symlinked CLI on this host resolves cleanly without crashing.
-        assert hs.len() == 5
-        assert hs[0].id == "pi" && hs[0].available
+test "agents can be switched off, and given another program" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        init_schema()?
+        let owner = ensure_owner()?
+        assert normalize_harness("")? == "pi" && normalize_harness("  pi  ")? == "pi" && normalize_harness("grok")? == "grok" && normalize_harness("muse")? == "muse"
+        let bad = try normalize_harness("unsupported")
+        assert bad.is_err()
+        let hs = list_harnesses()?
+        assert hs.len() == 7 && hs[0].id == "pi" && hs[0].available && hs[0].has_logs
+
+        // Pi is like any other.
+        assert save_provider(owner, ProviderBody { id: "pi", enabled: .Some(false), usage_access: .Some(false) })? == "pi"
+        let pi = info_of("pi")?
+        assert !pi.available && !pi.enabled && pi.installed && !pi.usage_access
+        let refused = try create_session(owner, "x")
+        assert refused is .Err(err) && err.format().contains("switched off")
+        let _ = save_provider(owner, ProviderBody { id: "pi", enabled: .Some(true) })?
+        assert info_of("pi")?.available && !info_of("pi")?.usage_access
+        let no_program = try save_provider(owner, ProviderBody { id: "pi", bin: .Some("/bin/sh") })
+        assert no_program.is_err()
+
+        // The makers' own commands, with another program in front.
+        let _ = save_provider(owner, ProviderBody { id: "grok", bin: .Some("/bin/sh"), name: .Some("My Grok") })?
+        let grok = info_of("grok")?
+        assert grok.available && grok.added && grok.name == "My Grok" && grok.binary == "/bin/sh"
+        assert resolve_acp_launch("grok")? == HarnessLaunch { bin: "/bin/sh", args: ["agent", "stdio"] }
+        let _ = save_provider(owner, ProviderBody { id: "muse", bin: .Some("/bin/sh") })?
+        assert resolve_acp_launch("muse")? == HarnessLaunch { bin: "/bin/sh", args: ["acp"], env: ["MUSE_EXPERIMENTAL_ACP=on"] }
+        for wrong in ["./grok", "bin/grok", "/no/such/program", "/bin/sh\n-c"] {
+            let r = try save_provider(owner, ProviderBody { id: "grok", bin: .Some(wrong.clone()) })
+            assert r.is_err()
+        }
+        let args = try save_provider(owner, ProviderBody { id: "grok", args: .Some(["--yolo"]) })
+        assert args.is_err()
+        let _ = save_provider(owner, ProviderBody { id: "grok", enabled: .Some(false) })?
+        assert !info_of("grok")?.available && list_providers(owner)?[5].bin == "/bin/sh"
+        remove_provider(owner, "grok")?
+        assert info_of("grok")?.enabled && info_of("grok")?.name == "Grok Build"
     }
+}
+
+test "agents of the owner's own" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        init_schema()?
+        let owner = ensure_owner()?
+        let body = ProviderBody { name: .Some("My Agent!"), bin: .Some("/bin/sh"), args: .Some(["--acp", "a b; $$(id)"]), env: .Some(["API_KEY=secret=1"]), notes: .Some("Local") }
+        let id = save_provider(owner, body)?
+        assert id == "custom-my-agent" && normalize_harness(id)? == id && harness_display_name(id) == "My agent"
+        // Whatever is in an argument, it stays one.
+        assert resolve_acp_launch(id)? == HarnessLaunch { bin: "/bin/sh", args: ["--acp", "a b; $$(id)"], env: ["API_KEY=secret=1"] }
+        let info = info_of(id)?
+        assert info.custom && info.available && info.name == "My Agent!" && !info.has_logs
+        assert save_provider(owner, body)? == "custom-my-agent-2"
+
+        let shown = list_providers(owner)?.filter { c => c.id == id }[0].clone()
+        assert shown.env == ["API_KEY=••••••"] && !std.json.encode(shown).contains("secret")
+        // What was hidden comes back as it was.
+        let _ = save_provider(owner, ProviderBody { id: id.clone(), env: .Some(["API_KEY=••••••", "MORE=1"]) })?
+        assert resolve_acp_launch(id)?.env == ["API_KEY=secret=1", "MORE=1"]
+        for wrong in ["NOVALUE", "1A=x", "A B=x", "ICHOR_TOKEN=x", "NEW=••••••"] {
+            let r = try save_provider(owner, ProviderBody { id: id.clone(), env: .Some([wrong.clone()]) })
+            assert r.is_err()
+        }
+        let nameless = try save_provider(owner, ProviderBody { bin: .Some("/bin/sh") })
+        let empty = try save_provider(owner, ProviderBody { name: .Some("x") })
+        let unknown = try save_provider(owner, ProviderBody { id: "custom-nobody", enabled: .Some(true) })
+        assert nameless.is_err() && empty.is_err() && unknown.is_err()
+
+        let guest = create_invite(owner, "Alice", "editor")?
+        let no_right = try save_provider(guest, body)
+        let no_look = try list_providers(guest)
+        let no_removal = try remove_provider(guest, id)
+        assert no_right.is_err() && no_look.is_err() && no_removal.is_err()
+
+        let s = create_session(owner, "With mine", "", id)?
+        remove_provider(owner, id)?
+        let gone = try resolve_acp_launch(id)
+        assert gone.is_err() && get_session(owner, s.id)?.harness == id
+    }
+}
+
+test "versions in what programs say" {
+    assert version_in("2.1.358 (Claude Code)") == "2.1.358" && version_in("codex-cli 0.180.0") == "0.180.0" && version_in("grok v1.0.122\n") == "1.0.122" && version_in("no version") == ""
 }
