@@ -1,7 +1,7 @@
 namespace ichor
 
 // Pure Blood implementation of the Agent Client Protocol (ACP, JSON-RPC 2.0 over stdio).
-// Drives official ToS-compliant ACP servers (`agy acp`, `opencode acp`, `claude-agent-acp`, `codex-acp`)
+// Drives official ToS-compliant ACP servers (`agy acp`, `opencode acp`, `grok agent stdio`, `muse acp`, and custom ACP agents)
 // directly from the Blood server and translates their stream into Ichor's canonical event format.
 
 @derive(std.Json, Eq, Show)

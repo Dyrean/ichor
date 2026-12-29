@@ -42,14 +42,8 @@ priv struct Preset {
     name: str
     /// Its own command.
     cli: str
-    /// What starts it as an ACP server: arguments for that command, or for one that needs an adapter, the names an
-    /// installed one can have, and the package `npx` gets it from otherwise.
+    /// Arguments that start it in its stdio protocol mode.
     args: Vec<str> = []
-    adapters: Vec<str> = []
-    package: str = ""
-    /// Tells the adapter which `cli` to use. Always with `prefers_own`, else only when the owner chose one.
-    path_env: str = ""
-    prefers_own: bool = false
     env: Vec<str> = []
     has_logs: bool = false
     description: str
@@ -299,43 +293,11 @@ pub fn find_in_path(bin: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     .None
 }
 
-/// The last part of a path.
-priv fn command_name(path: str) -> str {
-    let parts = path.split("/")
-    parts[parts.len() - 1].clone()
-}
-
-/// How to start an agent that speaks ACP, or None when it isn't installed. `chosen` is a command the owner wants
-/// instead of the one in PATH: the agent's own, or an adapter of theirs.
+/// How to start a built-in agent, or None when it isn't installed. `chosen` is a command the owner wants
+/// instead of the one in PATH.
 priv fn preset_launch(p: Preset, chosen: str) -> Option<HarnessLaunch> needs { std.sys.Env, std.sys.Fs } {
-    let own = find_in_path(if chosen.is_empty() { p.cli } else { chosen })
-    if own.is_none() && !chosen.is_empty() {
-        return .None
-    }
-    if p.package.is_empty() {
-        let bin = own ?? return .None
-        return .Some(HarnessLaunch { bin, args: p.args.clone(), env: p.env.clone() })
-    }
-    if command_name(chosen).contains("acp") {
-        return .Some(HarnessLaunch { bin: own ?? "", args: [] })
-    }
-    let env = p.env.clone()
-    if own is .Some(cli) {
-        // What someone set for the adapter themselves counts more than what is in PATH.
-        if !chosen.is_empty() || (p.prefers_own && std.sys.Env.var_non_empty(p.path_env).is_none()) {
-            env.push("${p.path_env}=$cli")
-        }
-    }
-    for name in p.adapters {
-        if find_in_path(name) is .Some(bin) {
-            return .Some(HarnessLaunch { bin, args: [], env })
-        }
-    }
-    if own.is_none() {
-        return .None
-    }
-    let npx = find_in_path("npx") ?? return .None
-    .Some(HarnessLaunch { bin: npx, args: ["-y", p.package.clone()], env })
+    let bin = find_in_path(if chosen.is_empty() { p.cli } else { chosen }) ?? return .None
+    .Some(HarnessLaunch { bin, args: p.args.clone(), env: p.env.clone() })
 }
 
 priv fn custom_launch(r: ProviderRow) -> Option<HarnessLaunch> needs { std.sys.Env, std.sys.Fs } {

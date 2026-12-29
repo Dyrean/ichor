@@ -6,7 +6,7 @@ priv const MAX_LIVE_PI: u64 = 8
 /// Reads drained from one agent process per reactor tick before yielding to HTTP work.
 priv const MAX_READS_PER_TICK: u64 = 32
 
-/// How long an ACP harness may take to list its models: `npx` downloads the adapter the first time.
+/// How long an agent harness may take to list its models.
 priv const SCAN_NS: u64 = 90000000000
 
 /// Where agents keep what they need, as whole paths: each works in its own project folder.
@@ -347,8 +347,7 @@ priv fn stderr_path(config: PiConfig, session_id: str) -> str {
     std.path.join(config.durable_dir, "$session_id.log")
 }
 
-/// Starts an agent. ACP ones get the project's path in `session/new`, and run in Ichor's own folder and not the project,
-/// so that `npx` can never load a poisoned package from its `node_modules`.
+/// Starts an agent. ACP ones get the project's path in `session/new`, and run in Ichor's own folder rather than the project.
 priv fn spawn_in(config: PiConfig, req: AgentTurnRequest, launch: HarnessLaunch, cwd: str) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { RoamError } {
     std.sys.Fs.make_dir_all(config.durable_dir) catch {
         std.sys.IoError { .. } => fail .Storage { message: "failed to create ${config.durable_dir}" }
