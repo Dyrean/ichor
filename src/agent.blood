@@ -6,6 +6,9 @@ priv const MAX_LIVE_PI: u64 = 8
 /// Reads drained from one agent process per reactor tick before yielding to HTTP work.
 priv const MAX_READS_PER_TICK: u64 = 32
 
+/// How long an ACP harness may take to list its models: `npx` downloads the adapter the first time.
+priv const SCAN_NS: u64 = 90000000000
+
 /// How to run the agent engine (`engine/main.mjs`), which runs one session on Pi Durable. Paths are
 /// absolute, because each session's agent works in its own project folder.
 @derive(Eq, Show)
@@ -21,6 +24,10 @@ pub struct PiConfig {
     pub extension_path: str
     pub server_url: str
     pub model: Option<str> = .None
+    /// The database, for `ichor history` to see which logs it read.
+    pub db_path: str = "ichor.db"
+    /// Ichor itself.
+    pub program: str = ""
 }
 
 /// A model and thinking level picked together. An empty field keeps what the session has.
@@ -66,6 +73,10 @@ pub struct AgentTurnRequest {
     pub sender: i64 = 0
     /// The prompt goes into the run that is already going, so `run_id` only identifies the message.
     pub joins_run: bool = false
+    /// Which harness runs this session: `pi`, `antigravity`, `opencode`, `claude`, or `codex`.
+    pub harness: str = "pi"
+    /// Native external session ID for resuming ACP sessions.
+    pub external_session_id: str = ""
 }
 
 /// Durable agent run record stored in SQLite (`agent_runs`).
@@ -210,8 +221,23 @@ pub service PiRpc default PiRpc.Disabled {
     fn run_script(args: Vec<str>) fails { RoamError }
     /// Sessions whose agent is working right now.
     fn busy_sessions() -> Vec<str>
+    /// What the session's agent is saying and doing now.
+    fn live(session_id: str) -> LiveTurn
     /// Moves pending agent output into SQLite and on to browsers. Never blocks.
     fn poll_events() -> u64
+    /// Starts asking an ACP harness which models it has. The answer goes to the catalog.
+    fn scan_models(harness: str)
+    /// Starts reading the logs of every agent. What is new goes to `keep_log`.
+    fn read_history()
+    /// The harnesses being asked now, and those whose last answer was an error.
+    fn model_scans() -> Vec<ModelScan>
+}
+
+@derive(Eq, Show)
+pub struct ModelScan {
+    pub harness: str
+    pub running: bool = false
+    pub error: str = ""
 }
 
 /// Fallback layer for unit tests that don't invoke live `pi`.
@@ -232,13 +258,26 @@ pub layer PiRpc.Disabled: PiRpc {
     fn refresh() { () }
     fn run_script(_args: Vec<str>) fails { RoamError } { () }
     fn busy_sessions() -> Vec<str> { [] }
+    fn live(_session_id: str) -> LiveTurn { LiveTurn {} }
     fn poll_events() -> u64 { 0 }
+    fn scan_models(_harness: str) { () }
+    fn read_pull(_read: PullRead) { () }
+    fn read_history() { () }
+    fn model_scans() -> Vec<ModelScan> { [] }
+}
 }
 
 priv struct PiProc {
     child: Option<std.sys.IoChild> = .None
     session_id: str
     workspace_id: str
+    harness: str = "pi"
+    acp: Option<AcpSession> = .None
+    /// The history file its first prompt still has to take along, or empty.
+    seed_path: str = ""
+    queued_events: Vec<str> = []
+    live: LiveTurn = LiveTurn {}
+    listed: bool = false
     run_id: str = ""
     busy: bool = false
     /// It loaded plugins that have changed since.
@@ -253,13 +292,19 @@ priv struct PiProc {
 priv struct PiPool {
     procs: Vec<PiProc> = Vec.new_linear<PiProc>()
     seq: u64 = 0
+    /// Agents started only to list their models. `session_id` is `scan-<harness>`, `last_used` when to give up.
+    scans: Vec<PiProc> = Vec.new_linear<PiProc>()
+    scan_errors: std.Map<str, str> = std.Map.new<str, str>()
 }
 
-/// Lines read from one session's `pi` during a tick, and whether the process has exited.
+/// Lines read from one session's agent during a tick, and whether the process has exited.
 priv struct PolledSession {
     session_id: str
     workspace_id: str
+    harness: str
     lines: Vec<str>
+    bound_external_id: str = ""
+    models_json: str = ""
     exited: bool
 }
 
@@ -272,7 +317,56 @@ priv fn stderr_path(config: PiConfig, session_id: str) -> str {
     std.path.join(config.durable_dir, "$session_id.log")
 }
 
+priv fn spawn_acp_agent(config: PiConfig, req: AgentTurnRequest, launch: HarnessLaunch) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { RoamError } {
+    std.sys.Fs.make_dir_all(config.durable_dir) catch {
+        std.sys.IoError { .. } => fail .Storage { message: "failed to create ${config.durable_dir}" }
+    }
+    let cmd = std.sys.command("sh")
+    // Run the adapter from Ichor's own directory (not the untrusted repo) so `npx` can never load
+    // a poisoned package from the repository's `node_modules`. The project path is sent in `session/new`.
+    cmd.cwd = config.durable_dir.clone()
+    let env: Vec<str> = ["ICHOR_LOG=${stderr_path(config, req.session_id)}"]
+    for entry in std.sys.Env.vars_bytes() {
+        let name = try std.text.from_utf8_slice(entry.key.view_of())
+        let value = try std.text.from_utf8_slice(entry.value.view_of())
+        if name is .Ok(n) {
+            if value is .Ok(v) {
+                if !n.starts_with("ICHOR_") {
+                    env.push("$n=$v")
+                }
+            }
+        }
+    }
+    // Use the Claude Code that is installed and signed in, not the copy bundled with the adapter.
+    if req.harness == "claude" && std.sys.Env.var_non_empty("CLAUDE_CODE_EXECUTABLE").is_none() {
+        if find_in_path("claude") is .Some(claude) {
+            env.push("CLAUDE_CODE_EXECUTABLE=$claude")
+        }
+    }
+    cmd.env = .Some(env)
+    let argv: Vec<str> = ["-c", r#"exec "$@" 2>"$ICHOR_LOG""#, "sh", launch.bin.clone()]
+    for a in launch.args {
+        argv.push(a.clone())
+    }
+    for a in argv {
+        cmd.args.push(a.clone())
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Capture
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+    }
+    std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { .. } => fail .Storage { message: "could not start '${launch.bin}' for harness '${req.harness}' in ${req.cwd}" }
+    }
+}
+
 priv fn spawn_agent(config: PiConfig, req: AgentTurnRequest) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { RoamError } {
+    if req.harness != "pi" && !req.harness.is_empty() {
+        return spawn_acp_agent(config, req, resolve_acp_launch(req.harness)?)?
+    }
     std.sys.Fs.make_dir_all(config.durable_dir) catch {
         std.sys.IoError { .. } => fail .Storage { message: "failed to create ${config.durable_dir}" }
     }
@@ -361,8 +455,9 @@ priv fn drop_proc(move proc: PiProc) needs { std.sys.Process } {
 }
 
 priv fn close_pool(move mu: std.sync.Mutex<PiPool>) needs { std.sys.Process } {
-    let PiPool { procs, .. } = move std.sync.Mutex.into_inner(move mu)
+    let PiPool { procs, scans, .. } = move std.sync.Mutex.into_inner(move mu)
     Vec.drain_with(move procs) { move p => drop_proc(move p) }
+    Vec.drain_with(move scans) { move p => drop_proc(move p) }
 }
 
 priv fn find_proc(pool: PiPool, session_id: str) -> Option<u64> {
@@ -382,8 +477,59 @@ priv fn remove_proc(mut pool: PiPool, i: u64) needs { std.sys.Process } {
     }
 }
 
+/// What was said before this agent joined. The file stays until a prompt has taken it along, since the
+/// agent may be stopped before that.
+priv fn read_history(seed_path: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(seed_path) catch {
+        std.sys.IoError { .. } => return ""
+        std.Malformed { .. } => return ""
+    }
+    let lines = std.json.decode<Vec<str>>(raw) catch { std.json.Bad { .. } => return "" }
+    let joined = std.text.join(lines, "\n\n")
+    if joined.len() > 40000 {
+        let start = joined.floor_char_boundary(joined.len() - 40000)
+        return joined[start..joined.len()].clone()
+    }
+    joined
+}
+
+priv fn drop_told_history(mut proc: PiProc) needs { std.sys.Fs } {
+    if proc.seed_path.is_empty() {
+        return
+    }
+    let told = match proc.acp {
+        .Some(acp) => acp.seed_context.is_empty()
+        .None => false
+    }
+    if told {
+        let _ = try std.sys.Fs.remove(proc.seed_path)
+        proc.seed_path = ""
+    }
+}
+
+priv fn load_acp_images(paths: Vec<str>) -> Vec<AcpImage> needs { std.sys.Fs } {
+    let out: Vec<AcpImage> = []
+    for p in paths {
+        let bytes = std.sys.Fs.read(p) catch { std.sys.IoError { .. } => continue }
+        let mime = if p.ends_with(".jpg") || p.ends_with(".jpeg") {
+            "image/jpeg"
+        } else if p.ends_with(".webp") {
+            "image/webp"
+        } else if p.ends_with(".gif") {
+            "image/gif"
+        } else {
+            "image/png"
+        }
+        out.push(AcpImage {
+            data: std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+            mime_type: mime
+        })
+    }
+    out
+}
+
 /// Index of the session's live process, starting one (and evicting an idle one) when needed.
-priv fn ensure_proc(mut pool: PiPool, config: PiConfig, req: AgentTurnRequest) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { RoamError } {
+priv fn ensure_proc(mut pool: PiPool, config: PiConfig, req: AgentTurnRequest) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env, sql.Db, std.sys.Random } fails { RoamError } {
     pool.seq += 1
     if find_proc(pool, req.session_id) is .Some(i) {
         if !pool.procs[i].stale || pool.procs[i].busy {
@@ -410,11 +556,32 @@ priv fn ensure_proc(mut pool: PiPool, config: PiConfig, req: AgentTurnRequest) -
             .None => fail .BadRequest { message: "$MAX_LIVE_PI sessions are already working; stop one first" }
         }
     }
+    let harness = if req.harness.is_empty() { "pi" } else { req.harness.clone() }
+    let mcp_token = if harness != "pi" { issue_mcp_token(req.session_id, req.workspace_id)? } else { "" }
     let child = spawn_agent(config, req)?
+    if harness != "pi" {
+        let mcp_url = "${config.server_url}/api/sessions/${req.session_id}/mcp"
+        let seed_path = std.path.join(config.durable_dir, "${req.session_id}.seed.json")
+        let seed_ctx = read_history(seed_path)
+        let (acp_state, init_req) = acp_new(harness.clone(), req.cwd.clone(), req.mode.clone(), req.external_session_id.clone(), req.after_entry, req.session_id.clone(), req.workspace_id.clone(), mcp_url, mcp_token, seed_ctx)
+        pool.procs.push_linear(PiProc {
+            child: .Some(move child)
+            session_id: req.session_id.clone()
+            workspace_id: req.workspace_id.clone()
+            harness
+            acp: .Some(move acp_state)
+            seed_path: if seed_ctx.is_empty() { "" } else { seed_path }
+            last_used: pool.seq
+        })
+        let idx = pool.procs.len() - 1
+        write_line(mut pool.procs[idx], init_req)?
+        return idx
+    }
     pool.procs.push_linear(PiProc {
         child: .Some(move child)
         session_id: req.session_id.clone()
         workspace_id: req.workspace_id.clone()
+        harness: "pi"
         last_used: pool.seq
     })
     pool.procs.len() - 1
@@ -480,7 +647,7 @@ pub fn take_lines(mut buf: std.bytes.Bytes) -> Vec<str> {
     out
 }
 
-priv fn poll_proc(mut proc: PiProc) -> PolledSession needs { std.sys.Process } {
+priv fn poll_proc(mut proc: PiProc) -> PolledSession needs { std.sys.Process, std.sys.Fs } {
     let exited = false
     let taken = std.mem.replace(mut proc.child, .None)
     match move taken {
@@ -505,15 +672,53 @@ priv fn poll_proc(mut proc: PiProc) -> PolledSession needs { std.sys.Process } {
         }
         .None => ()
     }
+    let raw_lines = take_lines(mut proc.line_buf)
+    let out_lines: Vec<str> = std.mem.replace(mut proc.queued_events, [])
+    let bound_ext = ""
+    let models_json = ""
+    let acp_taken = std.mem.replace(mut proc.acp, .None)
+    match move acp_taken {
+        .Some(acp) => {
+            let outgoing: Vec<str> = []
+            for line in raw_lines {
+                let step = acp_handle_line(mut acp, line)
+                if !step.bound_external_id.is_empty() {
+                    bound_ext = step.bound_external_id.clone()
+                }
+                if !step.models_json.is_empty() {
+                    models_json = step.models_json.clone()
+                }
+                for o in step.outgoing {
+                    outgoing.push(o.clone())
+                }
+                for ev in step.events {
+                    out_lines.push(ev.clone())
+                }
+            }
+            proc.acp = .Some(move acp)
+            for o in outgoing {
+                let _ = try write_line(mut proc, o)
+            }
+            drop_told_history(mut proc)
+        }
+        .None => {
+            for line in raw_lines {
+                out_lines.push(line.clone())
+            }
+        }
+    }
     PolledSession {
         session_id: proc.session_id.clone()
         workspace_id: proc.workspace_id.clone()
-        lines: take_lines(mut proc.line_buf)
+        harness: proc.harness.clone()
+        lines: out_lines
+        bound_external_id: bound_ext
+        models_json
         exited
     }
 }
 
-priv fn publish_pi(workspace_id: str, session_id: str, record: str) needs { http.SseHub } {
+pub fn publish_pi(workspace_id: str, session_id: str, record: str) needs { http.SseHub } {
     publish_to("ws:$workspace_id", session_id, record)
 }
 
@@ -538,8 +743,63 @@ priv fn last_log_line(config: PiConfig, session_id: str) -> str needs { std.sys.
     last
 }
 
+priv struct AcpGitRequest {
+    workspace_id: str
+    cwd: str
+    cmd_type: str
+    qid: str
+}
+
+priv fn run_acp_git_outside_lock(req: AcpGitRequest, session_id: str, cmd_json: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, http.SseHub } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(cmd_json))
+    let qcmd = std.json.encode(req.cmd_type)
+    let record = if req.cmd_type == "git_changes" {
+        match try git_changes(req.cwd) {
+            .Ok(ch) => "{\"type\":\"response\",\"id\":${req.qid},\"command\":$qcmd,\"success\":true,\"data\":${std.json.encode(ch)}}"
+            .Err(err) => "{\"type\":\"response\",\"id\":${req.qid},\"command\":$qcmd,\"success\":false,\"error\":${std.json.encode(err.format())}}"
+        }
+    } else if req.cmd_type == "git_diff" {
+        let path = json_str(cur, "path")
+        match try git_diff(req.cwd, path) {
+            .Ok(d) => "{\"type\":\"response\",\"id\":${req.qid},\"command\":$qcmd,\"success\":true,\"data\":${std.json.encode(d)}}"
+            .Err(err) => "{\"type\":\"response\",\"id\":${req.qid},\"command\":$qcmd,\"success\":false,\"error\":${std.json.encode(err.format())}}"
+        }
+    } else {
+        let message = json_str(cur, "message")
+        let paths: Vec<str> = []
+        let arr = cur.opt_field("paths") catch { std.json.Bad { .. } => .None }
+        if arr is .Some(a) {
+            let c = a
+            while true {
+                let next = c.next_elem() catch { std.json.Bad { .. } => .None }
+                let .Some(item) = next else { break }
+                let p = item.as_str() catch { std.json.Bad { .. } => "" }
+                if !p.is_empty() {
+                    paths.push(move p)
+                }
+            }
+        }
+        match try git_commit(req.cwd, message, paths) {
+            .Ok(cm) => "{\"type\":\"response\",\"id\":${req.qid},\"command\":$qcmd,\"success\":true,\"data\":${std.json.encode(cm)}}"
+            .Err(err) => "{\"type\":\"response\",\"id\":${req.qid},\"command\":$qcmd,\"success\":false,\"error\":${std.json.encode(err.format())}}"
+        }
+    }
+    publish_to("answers:${req.workspace_id}", session_id, record)
+}
+
+/// Starts an agent only to ask what it has: its models, and what is left of its plan.
+priv fn start_scan(mu: std.sync.Mutex<PiPool>, config: PiConfig, harness: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let (acp, init_req) = acp_new(harness.clone(), config.durable_dir.clone(), "ask", "", 0)
+    let launch = try resolve_acp_launch(harness)
+    add_scan(mu, config, .Models, harness, launch, .Some(move acp), init_req)
+}
+
+/// Tells every browser to look again at something.
+priv fn publish_all(kind: str) needs { http.SseHub } {
+    let _ = http.SseHub.publish("all", http.SseFrame { event: "sync", data: "{\"kind\":\"$kind\"}" })
+}
 /// Runs the engine processes, driven by the HTTP reactor's `Ticker`.
-pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, sql.Db, std.sys.Clock, http.SseHub } {
+pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, sql.Db, std.sys.Clock, http.SseHub } {
     let mu: std.sync.Mutex<PiPool> = std.sync.Mutex.new(PiPool {})
     defer close_pool(move mu)
 
@@ -552,18 +812,36 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
     fn send_prompt(req: AgentTurnRequest) fails { RoamError } {
         mu.with { mut pool =>
             let i = ensure_proc(mut pool, config, req)?
-            let cmd = RpcPromptCmd {
-                id: "prompt_${pool.seq}"
-                message: req.prompt.clone()
-                images: req.images.clone()
-                prefix: req.prefix.clone()
-                model: req.choice.model.clone()
-                thinking: req.choice.thinking.clone()
-                requestId: req.run_id.clone()
-                resumed: req.resumed
-                sender: req.sender
+            let acp_taken = std.mem.replace(mut pool.procs[i].acp, .None)
+            match move acp_taken {
+                .Some(acp) => {
+                    let full_text = if req.prefix.is_empty() { req.prompt.clone() } else { "${req.prefix}${req.prompt}" }
+                    let imgs = load_acp_images(req.images)
+                    let step = acp_send_prompt(mut acp, full_text, req.choice.model.clone(), req.run_id.clone(), imgs, req.choice.thinking.clone())
+                    pool.procs[i].acp = .Some(move acp)
+                    for o in step.outgoing {
+                        write_line(mut pool.procs[i], o)?
+                    }
+                    drop_told_history(mut pool.procs[i])
+                    for ev in step.events {
+                        pool.procs[i].queued_events.push(ev.clone())
+                    }
+                }
+                .None => {
+                    let cmd = RpcPromptCmd {
+                        id: "prompt_${pool.seq}"
+                        message: req.prompt.clone()
+                        images: req.images.clone()
+                        prefix: req.prefix.clone()
+                        model: req.choice.model.clone()
+                        thinking: req.choice.thinking.clone()
+                        requestId: req.run_id.clone()
+                        resumed: req.resumed
+                        sender: req.sender
+                    }
+                    write_line(mut pool.procs[i], std.json.encode(cmd))?
+                }
             }
-            write_line(mut pool.procs[i], std.json.encode(cmd))?
             if !req.run_id.is_empty() && !req.joins_run {
                 pool.procs[i].run_id = req.run_id.clone()
                 pool.procs[i].last_error = ""
@@ -573,20 +851,66 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
     }
 
     fn send_command(session_id: str, cmd_json: str) fails { RoamError } {
-        mu.with { mut pool =>
+        let git_req: Option<AcpGitRequest> = mu.with { mut pool =>
             match find_proc(pool, session_id) {
-                .Some(i) => write_line(mut pool.procs[i], cmd_json)?
-                .None => fail .BadRequest { message: "pi is not running for this session" }
+                .Some(i) => {
+                    let acp_taken = std.mem.replace(mut pool.procs[i].acp, .None)
+                    match move acp_taken {
+                        .Some(acp) => {
+                            let cur = std.json.Cursor.new(std.bytes.of_str(cmd_json))
+                            let cmd_type = json_str(cur, "type")
+                            if cmd_type == "git_changes" || cmd_type == "git_diff" || cmd_type == "git_commit" {
+                                let id_field = cur.opt_field("id") catch { std.json.Bad { .. } => .None }
+                                let qid = match id_field {
+                                    .Some(idf) => {
+                                        let raw = idf.raw() catch { std.json.Bad { .. } => [] }
+                                        let r = (try std.text.from_utf8_slice(raw)).ok() ?? ""
+                                        if r.is_empty() { "\"\"" } else { r }
+                                    }
+                                    .None => "\"\""
+                                }
+                                let gr = AcpGitRequest {
+                                    workspace_id: pool.procs[i].workspace_id.clone()
+                                    cwd: acp.cwd.clone()
+                                    cmd_type
+                                    qid
+                                }
+                                pool.procs[i].acp = .Some(move acp)
+                                .Some(gr)
+                            } else {
+                                let step = acp_handle_command(mut acp, cmd_json)
+                                pool.procs[i].acp = .Some(move acp)
+                                for o in step.outgoing {
+                                    write_line(mut pool.procs[i], o)?
+                                }
+                                for ev in step.events {
+                                    pool.procs[i].queued_events.push(ev.clone())
+                                }
+                                .None
+                            }
+                        }
+                        .None => {
+                            write_line(mut pool.procs[i], cmd_json)?
+                            .None
+                        }
+                    }
+                }
+                .None => fail .BadRequest { message: "agent is not running for this session" }
             }
+        }
+        if git_req is .Some(gr) {
+            run_acp_git_outside_lock(gr, session_id, cmd_json)
         }
     }
 
     fn tell_all(cmd_json: str) {
         mu.with { mut pool =>
             for i in 0..pool.procs.len() {
-                write_line(mut pool.procs[i], cmd_json) catch {
-                    // One that is ending learns it when it starts again.
-                    err => std.sys.Stdio.eprintln("an agent was not told: ${err.format()}")
+                if pool.procs[i].harness == "pi" {
+                    write_line(mut pool.procs[i], cmd_json) catch {
+                        // One that is ending learns it when it starts again.
+                        err => std.sys.Stdio.eprintln("an agent was not told: ${err.format()}")
+                    }
                 }
             }
         }
@@ -595,7 +919,20 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
     fn abort(session_id: str) fails { RoamError } {
         mu.with { mut pool =>
             if find_proc(pool, session_id) is .Some(i) {
-                write_line(mut pool.procs[i], std.json.encode(RpcSimpleCmd { r#type: "abort" }))?
+                let acp_taken = std.mem.replace(mut pool.procs[i].acp, .None)
+                match move acp_taken {
+                    .Some(acp) => {
+                        let step = acp_abort(mut acp)
+                        pool.procs[i].acp = .Some(move acp)
+                        for o in step.outgoing {
+                            write_line(mut pool.procs[i], o)?
+                        }
+                        for ev in step.events {
+                            pool.procs[i].queued_events.push(ev.clone())
+                        }
+                    }
+                    .None => write_line(mut pool.procs[i], std.json.encode(RpcSimpleCmd { r#type: "abort" }))?
+                }
             }
         }
     }
@@ -606,6 +943,7 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
                 remove_proc(mut pool, i)
             }
         }
+        revoke_mcp_tokens(session_id)
     }
 
     fn refresh() {
@@ -641,6 +979,7 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
                 remove_proc(mut pool, i)
             }
         }
+        revoke_mcp_tokens(session_id)
         let kept = std.path.join(config.undo_dir, session_id)
         std.sys.Fs.remove_tree(kept) catch {
             // Only old copies of files; leaving them is wasted space, not a problem.
@@ -668,12 +1007,56 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
         }
     }
 
+    fn live(session_id: str) -> LiveTurn {
+        mu.with { mut pool =>
+            match find_proc(pool, session_id) {
+                .Some(i) => {
+                    let now = pool.procs[i].live.clone()
+                    now.busy = pool.procs[i].busy
+                    match pool.procs[i].acp {
+                        .Some(acp) => {
+                            now.level = acp.current_level.clone()
+                            for m in acp.models {
+                                if m.id == acp.current_model_id {
+                                    now.model = m.name.clone()
+                                }
+                            }
+                        }
+                        .None => ()
+                    }
+                    now
+                }
+                .None => LiveTurn {}
+            }
+        }
+    }
+
+    fn read_pull(read: PullRead) {
+        add_scan(mu, config, .Pull(read.session_id.clone()), "", .Ok(HarnessLaunch { bin: "sh", args: read.args.clone() }), .None, "")
+    }
+
+    fn model_scans() -> Vec<ModelScan> {
+        mu.with { mut pool =>
+            let out: Vec<ModelScan> = []
+            for i in 0..pool.scans.len() {
+                if pool.scans[i].scan == .Models && !pool.scans[i].listed {
+                    out.push(ModelScan { harness: pool.scans[i].harness.clone(), running: true })
+                }
+            }
+            for (harness, error) in pool.scan_errors.entries() {
+                out.push(ModelScan { harness: harness.clone(), error: error.clone() })
+            }
+            out
+        }
+    }
+
     fn poll_events() -> u64 {
+        poll_scans(mu, config)
         let polled: Vec<PolledSession> = mu.with { mut pool =>
             let out: Vec<PolledSession> = []
             for i in 0..pool.procs.len() {
                 let p = poll_proc(mut pool.procs[i])
-                if p.exited || !p.lines.is_empty() {
+                if p.exited || !p.lines.is_empty() || !p.bound_external_id.is_empty() || !p.models_json.is_empty() {
                     out.push(move p)
                 }
             }
@@ -682,6 +1065,16 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
 
         let total: u64 = 0
         for p in polled {
+            if !p.bound_external_id.is_empty() {
+                set_external_session_id(p.session_id, p.harness, p.bound_external_id) catch {
+                    err => std.sys.Stdio.eprintln("could not save external session id: ${err.format()}")
+                }
+            }
+            if !p.models_json.is_empty() {
+                save_harness_catalog(p.harness, p.models_json) catch {
+                    err => std.sys.Stdio.eprintln("could not save harness catalog: ${err.format()}")
+                }
+            }
             total += p.lines.len()
             for line in p.lines {
                 let event = parse_pi_event(line)
@@ -713,6 +1106,7 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
                 let finished: Option<FinishedRun> = mu.with { mut pool =>
                     match find_proc(pool, p.session_id) {
                         .Some(i) => {
+                            note_live(mut pool.procs[i].live, line)
                             if event.event_type == "agent_start" {
                                 pool.procs[i].busy = true
                             }
@@ -753,18 +1147,32 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
             }
 
             if p.exited {
-                let run_id: str = mu.with { mut pool =>
+                let detail = last_log_line(config, p.session_id)
+                let label = harness_display_name(p.harness)
+                let error = if detail.is_empty() { "$label exited unexpectedly." } else { "$label exited: $detail" }
+                let (run_id, flushed): (str, Vec<str>) = mu.with { mut pool =>
                     match find_proc(pool, p.session_id) {
                         .Some(i) => {
                             let id = if pool.procs[i].busy { pool.procs[i].run_id.clone() } else { "" }
+                            let acp_taken = std.mem.replace(mut pool.procs[i].acp, .None)
+                            let fl: Vec<str> = match move acp_taken {
+                                .Some(acp) => acp_flush_on_exit(mut acp, error.clone())
+                                .None => []
+                            }
                             remove_proc(mut pool, i)
-                            id
+                            (id, fl)
                         }
-                        .None => ""
+                        .None => ("", [])
                     }
                 }
-                let detail = last_log_line(config, p.session_id)
-                let error = if detail.is_empty() { "Pi exited unexpectedly." } else { "Pi exited: $detail" }
+                revoke_mcp_tokens(p.session_id)
+                for fl_line in flushed {
+                    let ev = parse_pi_event(fl_line)
+                    if ev.event_type == "message_end" && ev.entry_id > 0 {
+                        record_pi_message(p.session_id, ev.entry_id, fl_line) catch { _ => () }
+                    }
+                    publish_pi(p.workspace_id, p.session_id, fl_line)
+                }
                 if !run_id.is_empty() {
                     finalize_durable_run(FinalizeRunSpec {
                         workspace_id: p.workspace_id.clone()

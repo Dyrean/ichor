@@ -58,6 +58,14 @@ priv const ROUTE_ATTACH: u32 = 67
 priv const ROUTE_FOLDERS: u32 = 68
 priv const ROUTE_ARCHIVE: u32 = 69
 priv const ROUTE_FORK: u32 = 70
+priv const ROUTE_HARNESSES: u32 = 71
+priv const ROUTE_MCP: u32 = 72
+priv const ROUTE_MCP_GET: u32 = 73
+priv const ROUTE_MCP_DELETE: u32 = 74
+priv const ROUTE_CATALOG: u32 = 75
+priv const ROUTE_CATALOG_REFRESH: u32 = 76
+priv const ROUTE_SWITCH: u32 = 77
+priv const ROUTE_LEAD: u32 = 84
 
 priv fn query_param(req: http.Request, key: str) -> Option<str> {
     let raw = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => return .None }
@@ -133,7 +141,7 @@ priv fn is_local_slash_command(body: str) -> bool {
     trimmed.starts_with("/kanban ") || trimmed.starts_with("/note ")
 }
 
-priv fn publish_sync(workspace_id: str, kind: str) needs { http.SseHub } {
+pub fn publish_sync(workspace_id: str, kind: str) needs { http.SseHub } {
     let _ = http.SseHub.publish("ws:$workspace_id", http.SseFrame { event: "sync", data: "{\"kind\":\"$kind\"}" })
 }
 
@@ -158,7 +166,7 @@ priv fn publish_document(workspace_id: str, news: DocumentNews) needs { http.Sse
     let _ = http.SseHub.publish("ws:$workspace_id", http.SseFrame { event: "document", data: std.json.encode(news) })
 }
 
-priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.Outcome needs { Page, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, http.SseHub, PiRpc } fails { RoamError } {
+priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.Outcome needs { Page, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process, http.SseHub, PiRpc } fails { RoamError } {
     let rid = req.route_id()
 
     if rid == ROUTE_INDEX {
@@ -172,8 +180,8 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     if rid == ROUTE_HEALTH {
         return .Reply(http.Response.json(200, HealthResponse {
             status: "ok"
-            version: "0.19.0"
-            engine: "blood-0.0.25+pi-durable-1.12.0"
+            version: VERSION
+            engine: "blood-0.0.25+pi-durable-1.12.0+acp"
         }))
     }
 
@@ -192,6 +200,37 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     // Keys come in a header only: an address ends up in logs and histories, and any website can
     // make a browser open one.
     let key = req.bearer() ?? ""
+    if rid == ROUTE_MCP_GET || rid == ROUTE_MCP_DELETE {
+        return .Reply(http.Response.error_json(405, "method_not_allowed", "use POST for MCP requests").with_header("Allow", "POST"))
+    }
+    if rid == ROUTE_MCP {
+        // Protect localhost MCP endpoint against browser DNS-rebinding (MCP Streamable HTTP spec).
+        let origin_hdr = req.header("Origin") ?? (req.header("origin") ?? "")
+        if !origin_hdr.is_empty() {
+            let local_origin = origin_hdr.starts_with("http://127.0.0.1") || origin_hdr.starts_with("http://localhost") || origin_hdr.starts_with("http://[::1]")
+            if !local_origin {
+                fail .Forbidden { message: "disallowed Origin for MCP endpoint" }
+            }
+        }
+        let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
+        let mcp_actor = authenticate_mcp_token(key, session_id)?
+        let actor = match mcp_actor {
+            .Some(a) => a
+            .None => {
+                let a = authenticate(key)?
+                require_write(a)?
+                a
+            }
+        }
+        let session = get_session(actor, session_id)?
+        let raw = std.text.from_utf8_slice(req.body_bytes()) catch {
+            std.Malformed { .. } => fail .BadRequest { message: "invalid UTF-8 MCP payload" }
+        }
+        return match handle_mcp_request(actor, session, raw) {
+            .Some(resp_json) => .Reply(http.Response.text(200, resp_json).with_content_type("application/json"))
+            .None => .Reply(http.Response.text(202, "").with_content_type("application/json"))
+        }
+    }
     let actor = authenticate(key)?
 
     if rid == ROUTE_SSE_STREAM {
@@ -211,6 +250,25 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     if rid == ROUTE_ME {
         // A device never learns its owner's key, or removing the device would not end its access.
         return .Reply(http.Response.json(200, Me { id: 1, name: actor.name.clone(), role: actor.role.clone(), workspace_id: actor.workspace_id.clone() }))
+    }
+    if rid == ROUTE_HARNESSES {
+        let list = list_harnesses()
+        if !(Role.parse(actor.role) ?? .Viewer).can_admin() {
+            for h in mut list {
+                h.binary = ""
+            }
+        }
+        return .Reply(http.Response.json(200, list))
+    }
+    if rid == ROUTE_CATALOG {
+        let admin = (Role.parse(actor.role) ?? .Viewer).can_admin()
+        return .Reply(http.Response.text(200, build_catalog_json(admin)?).with_content_type("application/json"))
+    }
+    if rid == ROUTE_CATALOG_REFRESH {
+        require_write(actor)?
+        let admin = (Role.parse(actor.role) ?? .Viewer).can_admin()
+        refresh_catalog(query_param(req, "harness") ?? "")?
+        return .Reply(http.Response.text(200, build_catalog_json(admin)?).with_content_type("application/json"))
     }
     if rid == ROUTE_FOLDERS {
         return .Reply(http.Response.json(200, list_folders(actor, query_param(req, "path") ?? "")?))
@@ -245,7 +303,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     }
     if rid == ROUTE_SESSIONS_CREATE {
         let body = decode_json_body<CreateSessionBody>(req)?
-        let created = create_session(actor, body.title, body.cwd)?
+        let created = create_session(actor, body.title, body.cwd, body.harness)?
         if (Role.parse(actor.role) ?? .Viewer).can_decide() {
             set_mode(actor, created.id, body.mode)?
         }
@@ -353,6 +411,12 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         remove_theme(actor, req.param(0) ?? "")?
         return .Reply(http.Response.no_content())
     }
+    if rid == ROUTE_SWITCH {
+        let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
+        switch_harness(actor, session_id, decode_json_body<SetHarnessBody>(req)?.harness)?
+        publish_sync(actor.workspace_id, "session.updated")
+        return .Reply(http.Response.json(200, "ok"))
+    }
     if rid == ROUTE_MODE {
         let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
         set_mode(actor, session_id, decode_json_body<SetModeBody>(req)?.mode)?
@@ -378,7 +442,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     if rid == ROUTE_HELPER_MESSAGE {
         let helper_id = req.param(0) ?? fail .BadRequest { message: "missing helper id" }
         let told = decode_json_body<PostMessageBody>(req)?
-        message_helper(actor, helper_id, told.body, told.guest)?
+        message_helper(actor, helper_id, told.body)?
         publish_sync(actor.workspace_id, "message.created")
         return .Reply(http.Response.json(201, "ok"))
     }
@@ -502,13 +566,15 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
 }
 
 /// Ichor streaming HTTP + SSE Exchange layer.
-pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, http.SseHub, PiRpc } {
+pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process, http.SseHub, PiRpc } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", ROUTE_INDEX)?
         b.add(.Get, "/{name}", ROUTE_ASSET)?
         b.add(.Get, "/vendor/{name}", ROUTE_VENDOR)?
         b.add(.Post, "/api/sessions/{id}/captain", ROUTE_CAPTAIN)?
         b.add(.Post, "/api/sessions/{id}/mode", ROUTE_MODE)?
+        b.add(.Post, "/api/sessions/{id}/harness", ROUTE_SWITCH)?
+        b.add(.Post, "/api/sessions/{id}/lead", ROUTE_LEAD)?
         b.add(.Post, "/api/sessions/{id}/archive", ROUTE_ARCHIVE)?
         b.add(.Post, "/api/sessions/{id}/fork", ROUTE_FORK)?
         b.add(.Post, "/api/sessions/{id}/images", ROUTE_IMAGE_SAVE)?
@@ -543,6 +609,9 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Post, "/api/sessions/{id}/helpers", ROUTE_HELPERS_START)?
         b.add(.Post, "/api/helpers/{id}/messages", ROUTE_HELPER_MESSAGE)?
         b.add(.Get, "/api/health", ROUTE_HEALTH)?
+        b.add(.Get, "/api/harnesses", ROUTE_HARNESSES)?
+        b.add(.Get, "/api/catalog", ROUTE_CATALOG)?
+        b.add(.Post, "/api/catalog/refresh", ROUTE_CATALOG_REFRESH)?
         b.add(.Get, "/api/folders", ROUTE_FOLDERS)?
         b.add(.Get, "/api/stream", ROUTE_SSE_STREAM)?
         b.add(.Get, "/api/me", ROUTE_ME)?
@@ -551,6 +620,9 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Get, "/api/sessions/{id}/messages", ROUTE_MESSAGES_LIST)?
         b.add(.Post, "/api/sessions/{id}/messages", ROUTE_MESSAGES_POST)?
         b.add(.Post, "/api/sessions/{id}/command", ROUTE_RPC_COMMAND)?
+        b.add(.Post, "/api/sessions/{id}/mcp", ROUTE_MCP)?
+        b.add(.Get, "/api/sessions/{id}/mcp", ROUTE_MCP_GET)?
+        b.add(.Delete, "/api/sessions/{id}/mcp", ROUTE_MCP_DELETE)?
         b.add(.Post, "/api/sessions/{id}/abort", ROUTE_RPC_ABORT)?
         b.add(.Delete, "/api/sessions/{id}", ROUTE_SESSIONS_DELETE)?
         b.add(.Get, "/api/objects", ROUTE_OBJECTS_LIST)?
@@ -602,6 +674,9 @@ pub fn follow_up() -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.St
             []
         }
     }
+    for workspace_id in answers.news {
+        publish_sync(workspace_id, "message.created")
+    }
     for workspace_id in delivery.news {
         publish_sync(workspace_id, "message.created")
     }
@@ -616,6 +691,7 @@ priv struct TickState {
     due: bool = true
     last_ms: u64 = 0
     ping_ms: u64 = 0
+    clock_ms: u64 = 0
 }
 
 priv fn close_ticks(move mu: std.sync.Mutex<TickState>) {
@@ -648,6 +724,18 @@ pub layer RoamTicker: http.Ticker needs { sql.Db, std.sys.Clock, std.sys.Fs, std
         }
         if ping {
             let _ = http.SseHub.publish("all", http.SseFrame { event: "ping", data: "{}" })
+        }
+        let clock = mu.with { mut t =>
+            let now = now_ms < t.clock_ms || now_ms - t.clock_ms >= 5000
+            if now {
+                t.clock_ms = now_ms
+            }
+            now
+        }
+        if clock {
+            follow_clock()
+            // Reports that waited for a larger budget go on without an agent having said something.
+            mu.with { mut t => t.due = true }
         }
         if look && follow_up() {
             mu.with { mut t => t.due = true }

@@ -1,0 +1,362 @@
+namespace ichor
+
+// Blood-native git inspection and committing for ACP sessions (matching engine/git.mjs).
+
+priv const GIT_EMPTY_TREE: str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+priv const GIT_MAX_DIFF: u64 = 400000
+priv const GIT_TIMEOUT_NS: u64 = 15000000000u64
+priv const GIT_COMMIT_TIMEOUT_NS: u64 = 120000000000u64
+
+@derive(std.Json, Eq, Show)
+pub struct GitFileChange {
+    pub path: str
+    pub status: str
+    pub add: Option<i64> = .None
+    pub del: Option<i64> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GitChangesResult {
+    pub repo: bool
+    pub branch: str = ""
+    pub files: Vec<GitFileChange> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GitDiffResult {
+    pub path: str
+    pub diff: str
+    pub cut: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GitCommitResult {
+    pub commit: str
+}
+
+priv struct GitNumStat {
+    add: Option<i64>
+    del: Option<i64>
+}
+
+priv fn git_command(cwd: str, args: Vec<str>, timeout_ns: u64 = GIT_TIMEOUT_NS) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = cwd.clone()
+    cmd.timeout_ns = timeout_ns
+    let env: Vec<str> = [
+        "GIT_TERMINAL_PROMPT=0"
+        "GIT_EDITOR=true"
+        "GIT_LITERAL_PATHSPECS=1"
+        "GIT_OPTIONAL_LOCKS=0"
+        "LC_ALL=C"
+    ]
+    for entry in std.sys.Env.vars_bytes() {
+        let name = try std.text.from_utf8_slice(entry.key.view_of())
+        let value = try std.text.from_utf8_slice(entry.value.view_of())
+        if name is .Ok(n) {
+            if value is .Ok(v) {
+                let overridden = n == "GIT_TERMINAL_PROMPT" || n == "GIT_EDITOR" || n == "GIT_LITERAL_PATHSPECS" || n == "GIT_OPTIONAL_LOCKS" || n == "LC_ALL"
+                if !overridden {
+                    env.push("$n=$v")
+                }
+            }
+        }
+    }
+    cmd.env = .Some(env)
+    cmd.args.push("-c")
+    cmd.args.push("core.fsmonitor=false")
+    cmd.args.push("-c")
+    cmd.args.push("core.quotePath=false")
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    cmd
+}
+
+priv fn run_git_str(cwd: str, args: Vec<str>, allow_exit_1: bool = false, timeout_ns: u64 = GIT_TIMEOUT_NS) -> str needs { std.sys.Process, std.sys.Env } fails { RoamError } {
+    let cmd = git_command(cwd, args, timeout_ns)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail .Storage { message: "git failed or timed out" }
+        std.sys.Nonzero { output } => {
+            if allow_exit_1 && output.status is .Code { code: 1u8 } {
+                return output.stdout
+            }
+            let msg = if !output.stderr.trim().is_empty() {
+                output.stderr.trim()
+            } else if !output.stdout.trim().is_empty() {
+                output.stdout.trim()
+            } else {
+                "git command failed"
+            }
+            fail .BadRequest { message: msg }
+        }
+    }
+    out.stdout
+}
+
+priv fn split_nul(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(raw)
+    let view = bytes.view_of()
+    let start: u64 = 0
+    for i in 0..view.len() {
+        if view[i] == 0u8 {
+            if i > start {
+                let s = try std.text.from_utf8_slice(view[start..i])
+                if s is .Ok(text) {
+                    out.push(move text)
+                }
+            }
+            start = i + 1
+        }
+    }
+    if start < view.len() {
+        let s = try std.text.from_utf8_slice(view[start..view.len()])
+        if s is .Ok(text) {
+            out.push(move text)
+        }
+    }
+    out
+}
+
+priv fn count_file_lines(path: str) -> Option<i64> needs { std.sys.Fs } {
+    // Never follow symlinks (e.g., to FIFOs or /dev/zero) and only read regular files.
+    let link = try std.sys.Fs.read_link(path)
+    if link.is_ok() {
+        return .None
+    }
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    if stat.kind != .File || stat.len > 1000000 {
+        return .None
+    }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    let view = bytes.view_of()
+    if view.is_empty() {
+        return .Some(0)
+    }
+    let n: i64 = 0
+    for i in 0..view.len() {
+        if view[i] == 0u8 {
+            return .None
+        }
+        if view[i] == 10u8 {
+            n += 1
+        }
+    }
+    if view[view.len() - 1] != 10u8 {
+        n += 1
+    }
+    .Some(n)
+}
+
+priv fn git_base(cwd: str) -> str needs { std.sys.Process, std.sys.Env } fails { RoamError } {
+    let head = run_git_str(cwd, ["rev-parse", "--verify", "-q", "HEAD"], true)?
+    if head.trim().is_empty() { GIT_EMPTY_TREE } else { "HEAD" }
+}
+
+priv fn strip_trailing_newlines(s: str) -> str {
+    let end = s.len()
+    while end > 0 && (s.byte(end - 1) == 10u8 || s.byte(end - 1) == 13u8) {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+/// Uncommitted changes below `cwd`, or `{ repo: false }` outside a git repository.
+pub fn git_changes(cwd: str) -> GitChangesResult needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { RoamError } {
+    let prefix_res = try run_git_str(cwd, ["rev-parse", "--show-prefix"])
+    let prefix = match prefix_res {
+        .Ok(p) => strip_trailing_newlines(p)
+        .Err(err) => {
+            let msg = err.format()
+            if msg.contains("not a git repository") || msg.contains("git failed") {
+                return GitChangesResult { repo: false }
+            }
+            fail err
+        }
+    }
+    let base = git_base(cwd)?
+    let status_raw = run_git_str(cwd, ["-c", "status.renames=false", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."])?
+    let numstat_raw = run_git_str(cwd, ["diff", "--numstat", "-z", "--no-renames", "--relative", "--no-ext-diff", base.clone(), "--", "."])?
+    let branch = run_git_str(cwd, ["branch", "--show-current"])?.trim()
+
+    let stats: std.Map<str, GitNumStat> = std.Map.new()
+    for row in split_nul(numstat_raw) {
+        let parts = row.split("\t")
+        if parts.len() >= 3 {
+            let add_val: Option<i64> = if parts[0] == "-" { .None } else { (try std.num.parse_i64(parts[0])).ok() }
+            let del_val: Option<i64> = if parts[1] == "-" { .None } else { (try std.num.parse_i64(parts[1])).ok() }
+            let p_parts: Vec<str> = []
+            for j in 2..parts.len() {
+                p_parts.push(parts[j].clone())
+            }
+            let rel = std.text.join(p_parts, "\t")
+            stats.insert(move rel, GitNumStat { add: add_val, del: del_val })
+        }
+    }
+
+    let files: Vec<GitFileChange> = []
+    for row in split_nul(status_raw) {
+        if row.len() < 4 {
+            continue
+        }
+        let code = row[0..2].clone()
+        let raw_path = row[3..row.len()].clone()
+        let rel = if !prefix.is_empty() && raw_path.starts_with(prefix) {
+            raw_path[prefix.len()..raw_path.len()].clone()
+        } else {
+            raw_path
+        }
+        if rel.is_empty() || rel.ends_with("/") {
+            continue
+        }
+        if code == "??" {
+            let add = count_file_lines(std.path.join(cwd, rel))
+            let del: Option<i64> = if add.is_some() { .Some(0) } else { .None }
+            files.push(GitFileChange { path: rel, status: "new", add, del })
+            continue
+        }
+        let kind = if code.contains("U") || code == "AA" || code == "DD" {
+            "conflict"
+        } else if code.contains("D") {
+            "deleted"
+        } else if code.contains("A") {
+            "new"
+        } else {
+            "changed"
+        }
+        let st = stats.lookup(rel)
+        let add_n: Option<i64> = match st { .Some(v) => v.add, .None => .None }
+        let del_n: Option<i64> = match st { .Some(v) => v.del, .None => .None }
+        files.push(GitFileChange { path: rel, status: kind, add: add_n, del: del_n })
+    }
+    files.sort_by { a, b => if a.path < b.path { .Less } else if a.path > b.path { .Greater } else { .Equal } }
+    GitChangesResult { repo: true, branch, files }
+}
+
+priv fn find_changed(files: Vec<GitFileChange>, path: str) -> Option<GitFileChange> {
+    for f in files {
+        if f.path == path {
+            return .Some(f.clone())
+        }
+    }
+    .None
+}
+
+/// The unified diff of one changed file.
+pub fn git_diff(cwd: str, path: str) -> GitDiffResult needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { RoamError } {
+    let ch = git_changes(cwd)?
+    let .Some(file) = find_changed(ch.files, path) else {
+        fail .BadRequest { message: "$path has no uncommitted changes any more." }
+    }
+    let tracked_raw = run_git_str(cwd, ["ls-files", "-z", "--", path.clone()])?
+    let tracked = !tracked_raw.is_empty() || file.status == "deleted"
+    let text = if tracked {
+        let base = git_base(cwd)?
+        run_git_str(cwd, ["diff", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv", base, "--", path.clone()])?
+    } else {
+        run_git_str(cwd, ["diff", "--no-color", "--no-index", "--no-ext-diff", "--no-textconv", "--", "/dev/null", path.clone()], true)?
+    }
+    let cut = text.len() > GIT_MAX_DIFF
+    let body = if cut {
+        let end = text.floor_char_boundary(GIT_MAX_DIFF)
+        text[0..end].clone()
+    } else {
+        text
+    }
+    GitDiffResult { path: path.clone(), diff: body, cut }
+}
+
+/// Commits exactly `paths`, leaving anything else that is staged as it was.
+pub fn git_commit(cwd: str, message: str, paths: Vec<str>) -> GitCommitResult needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { RoamError } {
+    let clean_msg = message.trim()
+    if clean_msg.is_empty() {
+        fail .BadRequest { message: "Write a commit message first." }
+    }
+    if paths.is_empty() {
+        fail .BadRequest { message: "Choose at least one file to commit." }
+    }
+    let ch = git_changes(cwd)?
+    for p in paths {
+        let .Some(f) = find_changed(ch.files, p) else {
+            fail .BadRequest { message: "$p has no uncommitted changes any more." }
+        }
+        if f.status == "conflict" {
+            fail .BadRequest { message: "Resolve the merge conflicts first." }
+        }
+    }
+    // Only run `git add -A` on paths that still exist on disk or in the index;
+    // paths already `git rm`'d from the index fail `git add -A -- <path>` with pathspec mismatch.
+    let to_add: Vec<str> = []
+    for p in paths {
+        let on_disk = std.sys.Fs.exists(std.path.join(cwd, p)) catch { std.sys.IoError { .. } => false }
+        let in_index = !(run_git_str(cwd, ["ls-files", "-z", "--", p.clone()])?).is_empty()
+        if on_disk || in_index {
+            to_add.push(p.clone())
+        }
+    }
+    if !to_add.is_empty() {
+        let add_args: Vec<str> = ["add", "-A", "--"]
+        for p in to_add {
+            add_args.push(p.clone())
+        }
+        let _ = run_git_str(cwd, add_args)?
+    }
+    let commit_args: Vec<str> = ["commit", "-q", "-m", clean_msg, "--only", "--"]
+    for p in paths {
+        commit_args.push(p.clone())
+    }
+    let _ = run_git_str(cwd, commit_args, false, GIT_COMMIT_TIMEOUT_NS)?
+    let hash = run_git_str(cwd, ["rev-parse", "--short", "HEAD"])?.trim()
+    GitCommitResult { commit: hash }
+}
+
+test "git_changes, git_diff, and git_commit handle empty repo, staged delete, and symlinks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ichor-git-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path().clone()
+
+        // Outside a git repo
+        let outside = git_changes(dir)?
+        assert !outside.repo
+
+        // Initialize empty repo with local identity
+        let _ = run_git_str(dir, ["init", "-q"])?
+        let _ = run_git_str(dir, ["config", "user.email", "test@ichor.local"])?
+        let _ = run_git_str(dir, ["config", "user.name", "Ichor Test"])?
+
+        // Create file and symlink
+        std.sys.write_text(std.path.join(dir, "a.txt"), "hello\nworld\n")?
+        std.sys.Fs.symlink("/dev/zero", std.path.join(dir, "zero-link"))?
+        let ch1 = git_changes(dir)?
+        assert ch1.repo
+        assert ch1.files.len() == 2
+        let a_file = find_changed(ch1.files, "a.txt")
+        assert a_file is .Some(af) && af.status == "new" && af.add == .Some(2)
+        let sym_file = find_changed(ch1.files, "zero-link")
+        assert sym_file is .Some(sf) && sf.add.is_none()
+
+        // Diff untracked file and commit it
+        let d1 = git_diff(dir, "a.txt")?
+        assert d1.diff.contains("+hello")
+        let c1 = git_commit(dir, "add a", ["a.txt"])?
+        assert !c1.commit.is_empty()
+
+        // Staged deletion (`git rm`) commits cleanly
+        let _ = run_git_str(dir, ["rm", "-q", "a.txt"])?
+        let ch2 = git_changes(dir)?
+        let del_file = find_changed(ch2.files, "a.txt")
+        assert del_file is .Some(df) && df.status == "deleted"
+        let c2 = git_commit(dir, "remove a", ["a.txt"])?
+        assert !c2.commit.is_empty()
+    }
+}
+
+test "split_nul splits NUL-separated git output" {
+    let raw = std.text.from_utf8([97u8, 0u8, 98u8, 99u8, 0u8])?
+    let parts = split_nul(raw)
+    assert parts.len() == 2
+    assert parts[0] == "a"
+    assert parts[1] == "bc"
+}

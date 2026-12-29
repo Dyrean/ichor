@@ -337,37 +337,16 @@ async function importPiSession() {
   }, context);
   imported = true;
 }
-// Seed a forked session with the copied conversation history up to the fork point.
+// What was said before Pi joined: in the session this one was forked from, or here with another agent.
 const seedFile = join(args.dir, `${args.session}.seed.json`);
-if (isNew && existsSync(seedFile)) {
+if (existsSync(seedFile)) {
   try {
-    const rawLines = JSON.parse(readFileSync(seedFile, "utf8"));
-    const parts = [];
-    for (const line of Array.isArray(rawLines) ? rawLines : []) {
-      if (line.startsWith("pi_record: ")) {
-        try {
-          const rec = JSON.parse(line.slice(11));
-          const msg = rec?.message;
-          if (msg?.role === "assistant" && Array.isArray(msg.content)) {
-            const t = msg.content.filter((c) => c.type === "text").map((c) => c.text).join("\n").trim();
-            if (t) parts.push(`assistant: ${t}`);
-          }
-        } catch {}
-      } else if (line.trim()) {
-        parts.push(line);
-      }
-    }
-    const said = parts.join("\n\n").slice(-60_000);
-    if (said) {
-      await root.submit({
-        type: "write",
-        entry: { kind: "ichor.forked", model: [{ role: "user", content: `Forked conversation history up to this point:\n\n${said}`, timestamp: Date.now() }] },
-      }, context);
-    }
+    const said = JSON.parse(readFileSync(seedFile, "utf8")).join("\n\n").slice(-60_000);
+    const content = `${isNew ? "This conversation so far, some of it with another agent" : "Since your last answer, this conversation went on with another agent"}:\n\n${said}`;
+    await root.submit({ type: "write", entry: { kind: "ichor.forked", model: [{ role: "user", content, timestamp: Date.now() }] } }, context);
+    unlinkSync(seedFile);
   } catch (err) {
-    console.error(`could not seed forked session: ${err.message}`);
-  } finally {
-    try { unlinkSync(seedFile); } catch {}
+    console.error(`could not read what was said before: ${err.message}`);
   }
 }
 // A session from before Durable: give the model what was said, since only its text carries over.
@@ -402,7 +381,7 @@ async function report(view) {
   const before = live;
   live = next;
   for (const event of liveEvents(before, next)) {
-    if (event.type === "tool_execution_start" && !READ_ONLY_TOOLS.has(event.toolName)) turnTouched = true;
+    if (event.type === "tool_execution_start" && touches(event.toolName)) turnTouched = true;
     emit(event.type === "tool_execution_start" ? { ...event, detail: toolDetail(event.toolCallId) } : event);
   }
   if (next.run && !before.run) await host.emit({ type: "agent_start" });
@@ -528,7 +507,7 @@ const commands = {
   },
   set_plan_mode: ({ on }) => planner.setMode(on),
   update_plan: ({ plan }) => planner.setPlan(plan),
-  delete_artifact: ({ id }) => artifacts.remove(id),
+  delete_artifact: ({ artifactId, id }) => artifacts.remove(artifactId ?? id),
   async approve_plan({ plan }) {
     const next = await planner.approve(plan);
     if (!live.run) {
@@ -543,7 +522,7 @@ const commands = {
     return next;
   },
   review: () => scouting.review(),
-  answer_permission: (answer) => permissions.answer(answer),
+  answer_permission: ({ permissionId, id, ...rest }) => permissions.answer({ id: permissionId ?? id, ...rest }),
   set_mode({ mode }) {
     if (!MODES.includes(mode)) throw new Error(`Unknown mode: ${mode}`);
     permissions.setMode(mode);
@@ -582,7 +561,7 @@ const commands = {
     if (!text) throw new Error("Model returned an empty commit message.");
     return { message: text };
   },
-  get_available_models: () => ({ models: hosted.map((m) => ({ provider: m.provider, id: m.id, name: m.name, levels: getSupportedThinkingLevels(m) })) }),
+  get_available_models: () => ({ models: hosted.map((m) => ({ provider: m.provider, id: m.id, name: m.name, contextWindow: m.contextWindow ?? 0, levels: getSupportedThinkingLevels(m) })) }),
   get_commands: () => ({
     commands: [
       ...(project.get().shortcuts ?? []).map((s) => ({ name: s.name, description: s.prompt.slice(0, 90), shortcut: true })),

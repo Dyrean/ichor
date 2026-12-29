@@ -96,14 +96,6 @@ pub fn RoamError.http_status(e: RoamError) -> u16 {
     }
 }
 
-/// A shared workspace in Ichor.
-@derive(std.Json, sql.Row, Eq, Show)
-pub struct Workspace {
-    pub id: str
-    pub name: str
-    pub created_at: str
-}
-
 /// A multiplayer participant with an invite token and role.
 @derive(std.Json, sql.Row, Eq, Show)
 pub struct Participant {
@@ -139,6 +131,9 @@ pub struct Session {
     pub mode: str
     /// 1 when archived from the active sidebar list.
     pub archived: i64 = 0
+    pub about: str = ""
+    /// Which harness runs this session: `pi`, `antigravity`, `opencode`, `claude`, or `codex`.
+    pub harness: str = "pi"
 }
 
 /// A single durable message in a session. `author_kind` is `human`, `agent` (plain text), `error`, `output` (of a
@@ -191,22 +186,18 @@ pub struct CountRow {
 
 /// Request payloads for HTTP JSON endpoints.
 @derive(std.Json, Eq, Show)
-pub struct CreateInviteBody {
-    pub name: str
-    pub role: str = "editor"
-}
-
-@derive(std.Json, Eq, Show)
 pub struct CreateSessionBody {
     pub title: str = ""
     pub cwd: str = ""
     pub captain: bool = false
     pub mode: str = "edit"
+    pub harness: str = "pi"
 }
 
 @derive(Copy, std.Json, Eq, Show)
 pub struct SetCaptainBody {
     pub on: bool
+}
 }
 
 @derive(std.Json, Eq, Show)
@@ -224,8 +215,6 @@ pub struct StartHelperBody {
     pub copy: str = ""
     pub model: str = ""
     pub thinking: str = ""
-    /// A guest asked the lead for this work.
-    pub guest: bool = false
 }
 
 @derive(std.Json, Eq, Show)
@@ -236,8 +225,6 @@ pub struct PostMessageBody {
     pub model: str = ""
     /// Thinking level to switch to first; empty keeps it.
     pub thinking: str = ""
-    /// Set by a lead's agent when a guest asked for the work.
-    pub guest: bool = false
     /// Names of pictures uploaded for this session.
     pub images: Vec<str> = []
     /// Wait until the session's current work is done instead of joining it.

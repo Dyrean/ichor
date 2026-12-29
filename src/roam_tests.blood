@@ -11,7 +11,12 @@ priv layer FakePiRpc(busy: Vec<str>): PiRpc {
     fn tell_all(_cmd_json: str) { () }
     fn run_script(_args: Vec<str>) fails { RoamError } { () }
     fn busy_sessions() -> Vec<str> { busy.clone() }
+    fn live(_session_id: str) -> LiveTurn { LiveTurn {} }
     fn poll_events() -> u64 { 0 }
+    fn scan_models(_harness: str) { () }
+    fn read_pull(_read: PullRead) { () }
+    fn read_history() { () }
+    fn model_scans() -> Vec<ModelScan> { [ModelScan { harness: "claude", error: "not signed in" }] }
 }
 
 test "bootstrap creates default workspace, owner, and session" {
@@ -443,13 +448,67 @@ test "a message to a busy session steers it instead of starting another run" {
 }
 
 test "RoamExchange routes compile with SSE and RPC endpoints" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test, std.sys.SystemStdio, sql.sqlite.Memory, http.SseHub.None, FakePiRpc([]), Page.Live, RoamExchange } {
+    provide { std.sys.Host, sql.sqlite.Memory, http.SseHub.None, FakePiRpc([]), Page.Live, RoamExchange } {
         init_schema()?
         let _ = bootstrap_default("owner-tok")?
         let b = http.RouterBuilder.new()
         http.Exchange.routes(mut b)?
         let router = b.compile()?
-        assert router.len() == 58
+        assert router.len() == 91
+    }
+}
+
+test "harness catalog persists and builds unified catalog JSON" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Env.Test, sql.sqlite.Memory, FakePiRpc([]) } {
+        init_schema()?
+        save_harness_catalog("antigravity", "[{\"provider\":\"antigravity\",\"id\":\"gemini-4-neon\",\"name\":\"Gemini 4 Neon\",\"levels\":[],\"context_window\":1000000}]")?
+        let rows = load_harness_catalog()?
+        assert rows.len() == 1 && rows[0].harness == "antigravity"
+        let json = build_catalog_json(false)?
+        assert json.contains("gemini-4-neon")
+        assert json.contains("\"harnesses\"")
+        assert json.contains("\"scanning\":false,\"error\":\"not signed in\"")
+    }
+}
+
+test "scoped MCP tokens only authenticate their bound session and fail general auth" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, http.SseHub.None } {
+        init_schema()?
+        let owner = ensure_owner()?
+        let s1 = create_session(owner, "S1", "", "antigravity")?
+        let s2 = create_session(owner, "S2", "", "antigravity")?
+        let tok = issue_mcp_token(s1.id, owner.workspace_id)?
+        assert tok.starts_with("mcp_")
+
+        // General API authentication MUST reject scoped MCP tokens (C1).
+        let gen_auth = try authenticate(tok)
+        assert gen_auth.is_err()
+
+        // Valid only for its own session, rejected for other sessions.
+        let ok1 = authenticate_mcp_token(tok, s1.id)?
+        assert ok1.is_some()
+        let bad2 = authenticate_mcp_token(tok, s2.id)?
+        assert bad2.is_none()
+
+        // Revoking invalidates it immediately.
+        revoke_mcp_tokens(s1.id)
+        let after = authenticate_mcp_token(tok, s1.id)?
+        assert after.is_none()
+    }
+}
+
+test "creating and forking a session preserves harness and external_session_id" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, http.SseHub.None } {
+        init_schema()?
+        let owner = ensure_owner()?
+        let s = create_session(owner, "ACP Work", "", "antigravity")?
+        assert s.harness == "antigravity"
+        set_external_session_id(s.id, "antigravity", "ext_sess_99")?
+        assert session_external_id(s.id)? == "ext_sess_99"
+        let fetched = get_session(owner, s.id)?
+        assert fetched.harness == "antigravity"
+        let forked = fork_session(owner, s.id, 0)?
+        assert forked.harness == "antigravity"
     }
 }
 
@@ -655,6 +714,39 @@ test "attached files keep their names and stay apart from each other" {
         assert std.sys.Fs.read_text(one)? == "hello"
         for bad in ["", "../x", "a/b", ".env", "a\nb"] {
             assert (try save_file("s1", bad, data)) is .Err(.BadRequest { .. })
+        }
+    }
+}
+
+test "a session goes on with another harness, and Pi hears only what it missed" {
+    provide { std.sys.Host, sql.sqlite.Memory, FakePiRpc([]) } {
+        init_schema()?
+        let owner = bootstrap_default("owner-tok")?
+        let made = create_session(owner, "Switch")?
+        let seed = ".ichor/durable/${made.id}.seed.json"
+        // Only what this computer has can be switched to, so the row stands in for Codex.
+        let _ = post_message(owner, made.id, "with pi")?
+        record_pi_message(made.id, 7, r#"{"type":"message_end","entryId":7,"message":{"role":"assistant","content":[{"type":"text","text":"pi says"}]}}"#)?
+        let _ = sql.exec("INSERT INTO pi_parked(session_id, last_entry, last_message) SELECT ?, 7, MAX(id) FROM messages", [sql.text(made.id)])?
+        set_external_session_id(made.id, "codex", "ext")?
+        let _ = post_message(owner, made.id, "with codex")?
+        record_pi_message(made.id, 30, r#"{"type":"message_end","entryId":30,"message":{"role":"assistant","content":[{"type":"text","text":"codex says"}]}}"#)?
+
+        switch_harness(owner, made.id, "pi")?
+        let told = std.sys.Fs.read_text(seed)?
+        std.sys.Fs.remove(seed)?
+        assert told.contains("user: with codex") && told.contains("assistant: codex says")
+        assert !told.contains("with pi") && !told.contains("message_end")
+        // Pi numbers on from where it was, not from where Codex got to.
+        assert last_entry(made.id)? == 7
+        assert get_session(owner, made.id)?.harness == "pi"
+        let msgs = list_messages(made.id)?
+        assert msgs[msgs.len() - 1].author_kind == "switch"
+
+        set_external_session_id(made.id, "codex", "ext")?
+        provide { FakePiRpc([made.id.clone()]) } {
+            let busy = try switch_harness(owner, made.id, "pi")
+            assert busy.is_err()
         }
     }
 }

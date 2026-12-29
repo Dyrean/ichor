@@ -1,0 +1,1340 @@
+namespace ichor
+
+// Pure Blood implementation of the Agent Client Protocol (ACP, JSON-RPC 2.0 over stdio).
+// Drives official ToS-compliant ACP servers (`agy acp`, `opencode acp`, `claude-agent-acp`, `codex-acp`)
+// directly from the Blood server and translates their stream into Ichor's canonical event format.
+
+@derive(std.Json, Eq, Show)
+pub struct AcpModelInfo {
+    pub provider: str
+    pub id: str
+    pub name: str
+    pub levels: Vec<str> = []
+    pub context_window: i64 = 0
+    pub description: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AcpCommandInfo {
+    pub name: str
+    pub description: str
+    pub source: str = "acp"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AcpPermOption {
+    pub option_id: str
+    pub name: str
+    pub kind: str
+}
+
+@derive(Eq, Show)
+pub struct AcpPendingPermission {
+    pub id: i64
+    pub rpc_id_raw: str
+    pub tool_name: str
+    pub title: str
+    pub raw_input_json: str
+    pub options: Vec<AcpPermOption>
+}
+
+@derive(Eq, Show)
+pub struct AcpImage {
+    pub data: str
+    pub mime_type: str
+}
+
+@derive(Eq, Show)
+pub struct AcpToolBlock {
+    pub id: str
+    pub name: str
+    pub title: str
+}
+
+@derive(Eq, Show)
+pub struct AcpPendingPrompt {
+    pub text: str
+    pub model: str
+    pub request_id: str
+    pub images: Vec<AcpImage> = []
+    pub level: str = ""
+}
+
+/// Per-session ACP client state held inside `PiProc`.
+pub struct AcpSession {
+    pub session_id: str = ""
+    pub workspace_id: str = ""
+    pub harness: str
+    pub cwd: str
+    pub mode: str = "edit"
+    pub mcp_url: str = ""
+    pub mcp_token: str = ""
+    pub http_mcp_supported: bool = false
+    pub image_supported: bool = false
+    pub quota_supported: bool = false
+    pub quota_rpc_id: Option<i64> = .None
+    pub seed_context: str = ""
+    pub next_rpc_id: i64 = 1
+    pub init_rpc_id: Option<i64> = .None
+    pub session_rpc_id: Option<i64> = .None
+    /// It reports totals, so its single calls aren't counted again.
+    pub counts_total: bool = false
+    pub prompt_rpc_id: Option<i64> = .None
+    pub initialized: bool = false
+    pub load_supported: bool = false
+    pub loading_history: bool = false
+    pub external_session_id: str = ""
+    pub resume_session_id: str = ""
+    pub next_entry_id: i64 = 1
+    pub current_model_id: str = ""
+    pub model_config_id: str = ""
+    pub current_level: str = ""
+    pub level_config_id: str = ""
+    pub models: Vec<AcpModelInfo> = []
+    pub commands: Vec<AcpCommandInfo> = []
+    pub pending_prompts: Vec<AcpPendingPrompt> = []
+    pub pending_permissions: Vec<AcpPendingPermission> = []
+    /// Accumulated assistant blocks for the current turn, flushed as `message_end` on completion or exit.
+    pub turn_started: bool = false
+    pub next_block_idx: i64 = 0
+    pub text_block_idx: Option<i64> = .None
+    pub thinking_block_idx: Option<i64> = .None
+    pub turn_text: str = ""
+    pub turn_thinking: str = ""
+    pub turn_tools: Vec<AcpToolBlock> = []
+}
+
+/// Output produced by one ACP step: lines to write to the child's stdin and canonical Ichor events to emit.
+pub struct AcpStep {
+    pub outgoing: Vec<str> = []
+    pub events: Vec<str> = []
+    pub bound_external_id: str = ""
+    pub models_json: str = ""
+}
+
+/// Creates a new ACP session state and returns the initial `initialize` JSON-RPC request.
+pub fn acp_new(harness: str, cwd: str, mode: str, resume_session_id: str, after_entry: i64, session_id: str = "", workspace_id: str = "", mcp_url: str = "", mcp_token: str = "", seed_context: str = "") -> (AcpSession, str) {
+    let state = AcpSession {
+        session_id: session_id.clone()
+        workspace_id: workspace_id.clone()
+        harness: harness.clone()
+        cwd: cwd.clone()
+        mode: mode.clone()
+        mcp_url: mcp_url.clone()
+        mcp_token: mcp_token.clone()
+        seed_context: seed_context.clone()
+        next_rpc_id: 2
+        init_rpc_id: .Some(1)
+        resume_session_id: resume_session_id.clone()
+        next_entry_id: after_entry + 1
+    }
+    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientInfo\":{\"name\":\"ichor\",\"version\":\"$VERSION\"},\"clientCapabilities\":{\"session\":{\"tokenUsage\":{}}}}}"
+    (move state, init_req)
+}
+
+priv fn acp_alloc_id(mut s: AcpSession) -> i64 {
+    let id = s.next_rpc_id
+    s.next_rpc_id += 1
+    id
+}
+
+priv fn json_quote(s: str) -> str {
+    std.json.encode(s)
+}
+
+priv fn acp_mcp_servers_json(s: AcpSession) -> str {
+    if !s.http_mcp_supported || s.mcp_url.is_empty() || s.mcp_token.is_empty() {
+        return "[]"
+    }
+    let url = json_quote(s.mcp_url)
+    let auth = json_quote("Bearer ${s.mcp_token}")
+    "[{\"type\":\"http\",\"name\":\"ichor\",\"url\":$url,\"headers\":[{\"name\":\"Authorization\",\"value\":$auth}]}]"
+}
+
+priv fn acp_session_new_req(mut s: AcpSession) -> str {
+    let id = acp_alloc_id(mut s)
+    s.session_rpc_id = .Some(id)
+    let mcp = acp_mcp_servers_json(s)
+    if !s.resume_session_id.is_empty() && s.load_supported {
+        s.loading_history = true
+        let sid = json_quote(s.resume_session_id)
+        let cwd = json_quote(s.cwd)
+        return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"session/load\",\"params\":{\"sessionId\":$sid,\"cwd\":$cwd,\"mcpServers\":$mcp}}"
+    }
+    s.loading_history = false
+    let cwd = json_quote(s.cwd)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"session/new\",\"params\":{\"cwd\":$cwd,\"mcpServers\":$mcp}}"
+}
+
+priv fn acp_build_prompt_req(mut s: AcpSession, text: str, images: Vec<AcpImage>, mut step: AcpStep) -> str {
+    let id = acp_alloc_id(mut s)
+    s.prompt_rpc_id = .Some(id)
+    s.turn_started = false
+    s.next_block_idx = 0
+    s.text_block_idx = .None
+    s.thinking_block_idx = .None
+    s.turn_text = ""
+    s.turn_thinking = ""
+    s.turn_tools.clear()
+    let sid = json_quote(s.external_session_id)
+    // What was said before this agent joined goes before its first prompt, once.
+    let full_text = if !s.seed_context.is_empty() {
+        let seed = std.mem.replace(mut s.seed_context, "")
+        "This conversation so far, some of it with another agent:\n\n$seed\n\n---\n\n$text"
+    } else {
+        text.clone()
+    }
+    let blocks: Vec<str> = ["{\"type\":\"text\",\"text\":${json_quote(full_text)}}"]
+    if !images.is_empty() {
+        if s.image_supported {
+            for img in images {
+                blocks.push("{\"type\":\"image\",\"data\":${json_quote(img.data)},\"mimeType\":${json_quote(img.mime_type)}}")
+            }
+        } else {
+            let note = "${harness_display_name(s.harness)} did not advertise image input support; ${images.len()} attached image(s) were not sent."
+            step.events.push("{\"type\":\"command_output\",\"level\":\"warning\",\"message\":${json_quote(note)}}")
+        }
+    }
+    let prompt_arr = "[${std.text.join(blocks, ",")}]"
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"session/prompt\",\"params\":{\"sessionId\":$sid,\"prompt\":$prompt_arr}}"
+}
+
+priv fn acp_set_model_req(mut s: AcpSession, model_id: str) -> str {
+    let mid = acp_alloc_id(mut s)
+    let sid = json_quote(s.external_session_id)
+    let qm = json_quote(model_id)
+    if !s.model_config_id.is_empty() {
+        let cid = json_quote(s.model_config_id)
+        return "{\"jsonrpc\":\"2.0\",\"id\":$mid,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":$sid,\"configId\":$cid,\"value\":$qm}}"
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":$mid,\"method\":\"session/set_model\",\"params\":{\"sessionId\":$sid,\"modelId\":$qm}}"
+}
+
+priv fn acp_set_level_req(mut s: AcpSession, level: str) -> str {
+    let id = acp_alloc_id(mut s)
+    s.current_level = level.clone()
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":${json_quote(s.external_session_id)},\"configId\":${json_quote(s.level_config_id)},\"value\":${json_quote(level)}}}"
+}
+
+/// Whether the current model can be set to `level`. Asking for one it lacks is an error in ACP.
+priv fn has_level(s: AcpSession, level: str) -> bool {
+    if level.is_empty() || s.level_config_id.is_empty() {
+        return false
+    }
+    for m in s.models {
+        if m.id == s.current_model_id {
+            return m.levels.contains(level)
+        }
+    }
+    false
+}
+
+priv fn acp_dispatch_prompt(mut s: AcpSession, text: str, model: str, level: str, images: Vec<AcpImage>, mut step: AcpStep) {
+    if !model.is_empty() {
+        let bare = strip_provider_prefix(model, s.harness)
+        // One it doesn't have was chosen for another agent, just before this one took over.
+        let known = s.models.is_empty()
+        for m in s.models {
+            known = known || m.id == bare
+        }
+        if known && !bare.is_empty() && bare != s.current_model_id {
+            s.current_model_id = bare.clone()
+            step.outgoing.push(acp_set_model_req(mut s, bare))
+            // The server answers with the level it kept, so the one wanted is always sent again.
+            s.current_level = ""
+        }
+    }
+    if level != s.current_level && has_level(s, level) {
+        step.outgoing.push(acp_set_level_req(mut s, level))
+    }
+    step.outgoing.push(acp_build_prompt_req(mut s, text, images, mut step))
+    step.events.push("{\"type\":\"agent_start\"}")
+}
+
+/// Queues or immediately dispatches a user prompt over ACP.
+/// Never overwrites an in-flight prompt or drops queued prompts during handshake.
+pub fn acp_send_prompt(mut s: AcpSession, text: str, model: str, request_id: str, images: Vec<AcpImage> = [], level: str = "") -> AcpStep {
+    let step = AcpStep {}
+    if s.external_session_id.is_empty() || s.prompt_rpc_id.is_some() {
+        s.pending_prompts.push(AcpPendingPrompt { text: text.clone(), model: model.clone(), request_id: request_id.clone(), images: images.clone(), level: level.clone() })
+        return step
+    }
+    acp_dispatch_prompt(mut s, text, model, level, images, mut step)
+    step
+}
+
+priv fn pop_front_prompt(mut q: Vec<AcpPendingPrompt>) -> Option<AcpPendingPrompt> {
+    if q.is_empty() {
+        return .None
+    }
+    let first = q[0].clone()
+    let rest: Vec<AcpPendingPrompt> = []
+    for i in 1..q.len() {
+        rest.push(q[i].clone())
+    }
+    q = move rest
+    .Some(first)
+}
+
+/// Aborts the current turn, cancels all pending permissions, and drops queued prompts.
+pub fn acp_abort(mut s: AcpSession) -> AcpStep {
+    let step = AcpStep {}
+    let had_queued = !s.pending_prompts.is_empty()
+    s.pending_prompts.clear()
+    // ACP requires answering every pending permission request with `cancelled` on abort.
+    let perms = std.mem.replace(mut s.pending_permissions, [])
+    for p in perms {
+        step.outgoing.push(permission_response_json(p.rpc_id_raw, .None))
+        step.events.push("{\"type\":\"permission_done\",\"id\":${p.id}}")
+    }
+    if s.external_session_id.is_empty() {
+        if had_queued {
+            step.events.push("{\"type\":\"agent_settled\",\"aborted\":true,\"error\":\"\"}")
+        }
+        return step
+    }
+    let sid = json_quote(s.external_session_id)
+    step.outgoing.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":$sid}}")
+    step
+}
+
+/// Flushes any accumulated partial assistant output if the ACP child exits mid-turn.
+pub fn acp_flush_on_exit(mut s: AcpSession, error_msg: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let perms = std.mem.replace(mut s.pending_permissions, [])
+    for p in perms {
+        out.push("{\"type\":\"permission_done\",\"id\":${p.id}}")
+    }
+    if !s.turn_text.is_empty() || !s.turn_thinking.is_empty() || !s.turn_tools.is_empty() {
+        out.push(build_message_end_event(mut s, "error", error_msg))
+        s.turn_text = ""
+        s.turn_thinking = ""
+        s.turn_tools.clear()
+    }
+    out
+}
+
+priv fn strip_provider_prefix(model: str, harness: str) -> str {
+    let prefix = "$harness/"
+    if model.starts_with(prefix) {
+        return model[prefix.len()..model.len()].clone()
+    }
+    model.clone()
+}
+
+priv fn raw_str(cur: std.json.Cursor) -> str {
+    let raw = cur.raw() catch { std.json.Bad { .. } => return "" }
+    std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => "" }
+}
+
+priv fn opt_cursor_i64(cur: std.json.Cursor, key: str) -> Option<i64> {
+    cur.opt_i64(key) catch { std.json.Bad { .. } => .None }
+}
+
+/// Effort levels from least to most, as ACP servers spell them.
+priv const EFFORTS: [str; 8] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+
+/// One entry of an ACP select option.
+priv struct AcpChoice {
+    value: str
+    name: str
+    description: str
+}
+
+/// The entries of a select option. Some servers put them in named groups, which are flattened here.
+priv fn acp_choices(options: std.json.Cursor) -> Vec<AcpChoice> {
+    let out: Vec<AcpChoice> = []
+    let c = options
+    while true {
+        let next = c.next_elem() catch { std.json.Bad { .. } => .None }
+        let .Some(item) = next else { break }
+        let value = json_str(item, "value")
+        if !value.is_empty() {
+            let name = json_str(item, "name")
+            out.push(AcpChoice { value: value.clone(), name: if name.is_empty() { value } else { name }, description: json_str(item, "description") })
+            continue
+        }
+        let inner = item.opt_field("options") catch { std.json.Bad { .. } => .None }
+        if inner is .Some(group) {
+            for choice in acp_choices(group) {
+                out.push(choice.clone())
+            }
+        }
+    }
+    out
+}
+
+/// The efforts `model_id` comes in, when the server also lists every pairing as a model of its own:
+/// `gemini-4-neon-high` (Antigravity) or `gpt-6-luna[high]` (Codex).
+priv fn paired_levels(pairs: Vec<AcpModelInfo>, model_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for level in EFFORTS {
+        for p in pairs {
+            if p.id == "$model_id-$level" || p.id == "$model_id[$level]" {
+                out.push(level.clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Reads the models, the efforts of each, and the current choice from anything that carries
+/// `models` or `configOptions`. Returns whether it held any of them.
+priv fn read_models(mut s: AcpSession, result: std.json.Cursor) -> bool {
+    let listed: Vec<AcpModelInfo> = []
+    let listed_current = ""
+    let models_obj = result.opt_field("models") catch { std.json.Bad { .. } => .None }
+    if models_obj is .Some(mo) {
+        listed_current = json_str(mo, "currentModelId")
+        let avail = mo.opt_field("availableModels") catch { std.json.Bad { .. } => .None }
+        if avail is .Some(arr) {
+            let c = arr
+            while true {
+                let next = c.next_elem() catch { std.json.Bad { .. } => .None }
+                let .Some(item) = next else { break }
+                let mid = json_str(item, "modelId")
+                let name = json_str(item, "name")
+                if !mid.is_empty() {
+                    listed.push(AcpModelInfo {
+                        provider: s.harness.clone()
+                        id: mid.clone()
+                        name: if name.is_empty() { mid } else { name }
+                        description: json_str(item, "description")
+                    })
+                }
+            }
+        }
+    }
+
+    // `configOptions` keeps model and effort apart, so it wins over a list of every pairing.
+    let choices: Vec<AcpChoice> = []
+    let levels: Vec<str> = []
+    let level = ""
+    let configured = false
+    let cfg_opts = result.opt_field("configOptions") catch { std.json.Bad { .. } => .None }
+    if cfg_opts is .Some(arr) {
+        configured = true
+        let c = arr
+        while true {
+            let next = c.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(opt) = next else { break }
+            let cat = json_str(opt, "category")
+            let cid = json_str(opt, "id")
+            let is_model = cat == "model" || (cat.is_empty() && cid == "model")
+            if !is_model && cat != "thought_level" {
+                continue
+            }
+            let opts = opt.opt_field("options") catch { std.json.Bad { .. } => .None }
+            let found: Vec<AcpChoice> = match opts {
+                .Some(o) => acp_choices(o)
+                .None => []
+            }
+            if is_model {
+                s.model_config_id = cid
+                s.current_model_id = json_str(opt, "currentValue")
+                choices = move found
+            } else {
+                s.level_config_id = cid
+                level = json_str(opt, "currentValue")
+                for f in found {
+                    levels.push(f.value.clone())
+                }
+            }
+        }
+    }
+    if configured {
+        s.current_level = level
+    }
+    if choices.is_empty() && listed.is_empty() {
+        return configured
+    }
+
+    // A later update has no pairings, so it only says what the current model can do.
+    if listed.is_empty() && !s.models.is_empty() {
+        for m in mut s.models {
+            if m.id == s.current_model_id {
+                m.levels = levels.clone()
+            }
+        }
+        return true
+    }
+    let split = !choices.is_empty()
+    if !split {
+        s.current_model_id = listed_current
+        for m in listed {
+            choices.push(AcpChoice { value: m.id.clone(), name: m.name.clone(), description: m.description.clone() })
+        }
+    }
+    let paired = false
+    if split {
+        for ch in choices {
+            paired = paired || !paired_levels(listed, ch.value).is_empty()
+        }
+    }
+    let models: Vec<AcpModelInfo> = []
+    for ch in choices {
+        models.push(AcpModelInfo {
+            provider: s.harness.clone()
+            id: ch.value.clone()
+            name: ch.name.clone()
+            levels: if paired && ch.value != s.current_model_id { paired_levels(listed, ch.value) } else { levels.clone() }
+            description: ch.description.clone()
+        })
+    }
+    s.models = move models
+    true
+}
+
+/// Takes in a change of model or effort that the server reports, and tells browsers about it.
+priv fn sync_config(mut s: AcpSession, result: std.json.Cursor, mut step: AcpStep) {
+    let model = s.current_model_id.clone()
+    let level = s.current_level.clone()
+    let models = s.models.clone()
+    if !read_models(mut s, result) {
+        return
+    }
+    if s.models != models {
+        step.models_json = std.json.encode(s.models)
+        step.events.push("{\"type\":\"models_changed\"}")
+    }
+    if s.current_model_id != model || s.current_level != level {
+        step.events.push(agent_changed_event(s))
+    }
+}
+
+priv fn agent_changed_event(s: AcpSession) -> str {
+    "{\"type\":\"agent_changed\",\"model\":${current_model_json(s)},\"thinkingLevel\":${json_quote(s.current_level)}}"
+}
+
+priv fn build_message_end_event(mut s: AcpSession, stop_reason: str, error_msg: str) -> str {
+    let entry_id = s.next_entry_id
+    s.next_entry_id += 1
+    let blocks: Vec<str> = []
+    if !s.turn_thinking.is_empty() {
+        blocks.push("{\"type\":\"thinking\",\"thinking\":${json_quote(s.turn_thinking)}}")
+    }
+    for tb in s.turn_tools {
+        blocks.push("{\"type\":\"toolCall\",\"id\":${json_quote(tb.id)},\"name\":${json_quote(tb.name)},\"arguments\":{\"title\":${json_quote(tb.title)}}}")
+    }
+    if !s.turn_text.is_empty() {
+        blocks.push("{\"type\":\"text\",\"text\":${json_quote(s.turn_text)}}")
+    }
+    let content = "[${std.text.join(blocks, ",")}]"
+    let err_part = if error_msg.is_empty() { "" } else { ",\"errorMessage\":${json_quote(error_msg)}" }
+    let sr = json_quote(stop_reason)
+    "{\"type\":\"message_end\",\"entryId\":$entry_id,\"message\":{\"role\":\"assistant\",\"content\":$content,\"stopReason\":$sr$err_part}}"
+}
+
+priv fn ensure_turn_started(mut s: AcpSession, mut step: AcpStep) {
+    if !s.turn_started {
+        s.turn_started = true
+        step.events.push("{\"type\":\"message_start\",\"message\":{\"role\":\"assistant\"}}")
+    }
+}
+
+priv fn handle_session_update(mut s: AcpSession, update: std.json.Cursor, mut step: AcpStep) {
+    let kind = json_str(update, "sessionUpdate")
+    if kind == "available_commands_update" {
+        let avail = update.opt_field("availableCommands") catch { std.json.Bad { .. } => .None }
+        if avail is .Some(arr) {
+            let cmds: Vec<AcpCommandInfo> = []
+            let c = arr
+            while true {
+                let next = c.next_elem() catch { std.json.Bad { .. } => .None }
+                let .Some(item) = next else { break }
+                let name = json_str(item, "name")
+                if !name.is_empty() {
+                    cmds.push(AcpCommandInfo {
+                        name
+                        description: json_str(item, "description")
+                    })
+                }
+            }
+            s.commands = move cmds
+        }
+        return
+    }
+    if kind == "usage_update" {
+        // The total so far, when it is given, also counts what `token_usage` adds up.
+        let ev = match field(update, "cumulativeUsage") {
+            .Some(all) => acp_counts(all, false)
+            .None => UsageEvent {}
+        }
+        ev.used = (opt_cursor_i64(update, "used")) ?? -1
+        ev.size = count_field(update, "size")
+        if field(update, "cost") is .Some(cost) {
+            if json_str(cost, "currency") == "USD" {
+                ev.cost_micros = to_micros((cost.opt_f64("amount") catch { std.json.Bad { .. } => .None }) ?? -1.0)
+            }
+        }
+        s.counts_total = s.counts_total || ev.total > 0
+        step.events.push(std.json.encode(ev))
+        return
+    }
+    if kind == "token_usage" {
+        if !s.counts_total && s.harness != "claude" {
+            if field(update, "usage") is .Some(usage) {
+                step.events.push(std.json.encode(acp_counts(usage, true)))
+            }
+        }
+        return
+    }
+    if kind == "config_option_update" {
+        sync_config(mut s, update, mut step)
+        return
+    }
+    // Ignore replayed historical chunks while `session/load` is in flight so transcripts are not duplicated.
+    if s.loading_history {
+        return
+    }
+    if kind == "agent_message_chunk" {
+        let content = update.opt_field("content") catch { std.json.Bad { .. } => .None }
+        if content is .Some(c) {
+            let text = json_str(c, "text")
+            if !text.is_empty() {
+                ensure_turn_started(mut s, mut step)
+                let idx = match s.text_block_idx {
+                    .Some(i) => i
+                    .None => {
+                        let i = s.next_block_idx
+                        s.next_block_idx += 1
+                        s.text_block_idx = .Some(i)
+                        step.events.push("{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_start\",\"contentIndex\":$i}}")
+                        i
+                    }
+                }
+                s.turn_text.push(text.clone())
+                step.events.push("{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"contentIndex\":$idx,\"delta\":${json_quote(text)}}}")
+            }
+        }
+        return
+    }
+    if kind == "agent_thought_chunk" {
+        let content = update.opt_field("content") catch { std.json.Bad { .. } => .None }
+        if content is .Some(c) {
+            let text = json_str(c, "text")
+            if !text.is_empty() {
+                ensure_turn_started(mut s, mut step)
+                let idx = match s.thinking_block_idx {
+                    .Some(i) => i
+                    .None => {
+                        let i = s.next_block_idx
+                        s.next_block_idx += 1
+                        s.thinking_block_idx = .Some(i)
+                        step.events.push("{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"thinking_start\",\"contentIndex\":$i}}")
+                        i
+                    }
+                }
+                s.turn_thinking.push(text.clone())
+                step.events.push("{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"thinking_delta\",\"contentIndex\":$idx,\"delta\":${json_quote(text)}}}")
+            }
+        }
+        return
+    }
+    if kind == "tool_call" {
+        let call_id = json_str(update, "toolCallId")
+        let title = json_str(update, "title")
+        let tool_kind = json_str(update, "kind")
+        let tool_name = if !tool_kind.is_empty() { tool_kind } else if !title.is_empty() { title.clone() } else { "tool" }
+        if !call_id.is_empty() {
+            s.turn_tools.push(AcpToolBlock { id: call_id.clone(), name: tool_name.clone(), title: title.clone() })
+            step.events.push("{\"type\":\"tool_execution_start\",\"toolCallId\":${json_quote(call_id)},\"toolName\":${json_quote(tool_name)},\"detail\":${json_quote(title)}}")
+        }
+        return
+    }
+    if kind == "tool_call_update" {
+        let call_id = json_str(update, "toolCallId")
+        let title = json_str(update, "title")
+        let status = json_str(update, "status")
+        if !call_id.is_empty() {
+            let summary = if !title.is_empty() && !status.is_empty() { "$title ($status)" } else if !title.is_empty() { title } else { status }
+            if !summary.is_empty() {
+                step.events.push("{\"type\":\"tool_execution_update\",\"toolCallId\":${json_quote(call_id)},\"partialResult\":{\"content\":[{\"type\":\"text\",\"text\":${json_quote(summary)}}]}}")
+            }
+        }
+    }
+}
+
+/// Strictly selects an ACP permission option without ever escalating on plain Allow or falling back to `options[0]`.
+priv fn pick_permission_option(options: Vec<AcpPermOption>, allow: bool, always: bool) -> Option<str> {
+    if allow {
+        if always {
+            for o in options {
+                if o.kind == "allow_always" {
+                    return .Some(o.option_id.clone())
+                }
+            }
+            for o in options {
+                if o.kind == "allow_once" {
+                    return .Some(o.option_id.clone())
+                }
+            }
+            return .None
+        }
+        // Plain Allow: only pick `allow_once`, never silently escalate to `allow_always`.
+        for o in options {
+            if o.kind == "allow_once" {
+                return .Some(o.option_id.clone())
+            }
+        }
+        return .None
+    }
+    for o in options {
+        if o.kind == "reject_once" {
+            return .Some(o.option_id.clone())
+        }
+    }
+    for o in options {
+        if o.kind == "reject_always" {
+            return .Some(o.option_id.clone())
+        }
+    }
+    .None
+}
+
+priv fn permission_response_json(rpc_id_raw: str, option_id: Option<str>) -> str {
+    match option_id {
+        .Some(opt) => "{\"jsonrpc\":\"2.0\",\"id\":$rpc_id_raw,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${json_quote(opt)}}}}"
+        .None => "{\"jsonrpc\":\"2.0\",\"id\":$rpc_id_raw,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}"
+    }
+}
+
+priv fn format_permission_request_json(harness: str, id: i64, tool_name: str, title: str, raw_input_json: str) -> str {
+    // Namespace ACP tools as `acp:<kind>` so ACP `edit` never collides with Pi's `edit` renderer.
+    let namespaced = "acp:$tool_name"
+    let args_json = if !raw_input_json.is_empty() && raw_input_json.starts_with("{") {
+        raw_input_json.clone()
+    } else {
+        "{\"action\":${json_quote(title)}}"
+    }
+    "{\"id\":$id,\"tool\":${json_quote(namespaced)},\"args\":$args_json,\"why\":\"is requested by ${harness_display_name(harness)}\"}"
+}
+
+priv fn handle_permission_request(mut s: AcpSession, rpc_id_raw: str, params: std.json.Cursor, mut step: AcpStep) {
+    let options: Vec<AcpPermOption> = []
+    let opts_field = params.opt_field("options") catch { std.json.Bad { .. } => .None }
+    if opts_field is .Some(arr) {
+        let c = arr
+        while true {
+            let next = c.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(item) = next else { break }
+            let oid = json_str(item, "optionId")
+            if !oid.is_empty() {
+                options.push(AcpPermOption {
+                    option_id: oid
+                    name: json_str(item, "name")
+                    kind: json_str(item, "kind")
+                })
+            }
+        }
+    }
+    let tool_name = "tool"
+    let title = "Allow agent action?"
+    let raw_input_json = ""
+    let tc = params.opt_field("toolCall") catch { std.json.Bad { .. } => .None }
+    if tc is .Some(t) {
+        let k = json_str(t, "kind")
+        let ti = json_str(t, "title")
+        if !k.is_empty() {
+            tool_name = k
+        }
+        if !ti.is_empty() {
+            title = ti
+        }
+        let ri = t.opt_field("rawInput") catch { std.json.Bad { .. } => .None }
+        if ri is .Some(r) {
+            raw_input_json = raw_str(r)
+        }
+    }
+
+    // In `full` mode, auto-approve immediately with `allow_once` (or `allow_always` if only that exists).
+    if s.mode == "full" {
+        let chosen = pick_permission_option(options, true, true)
+        step.outgoing.push(permission_response_json(rpc_id_raw, chosen))
+        return
+    }
+
+    let req_id = s.next_rpc_id
+    s.next_rpc_id += 1
+    s.pending_permissions.push(AcpPendingPermission {
+        id: req_id
+        rpc_id_raw: rpc_id_raw.clone()
+        tool_name: tool_name.clone()
+        title: title.clone()
+        raw_input_json: raw_input_json.clone()
+        options
+    })
+    let req_json = format_permission_request_json(s.harness, req_id, tool_name, title, raw_input_json)
+    step.events.push("{\"type\":\"permission_request\",\"request\":$req_json}")
+}
+
+/// Asks how much of the plan is left, unless that is being answered already.
+pub fn ask_limits(mut s: AcpSession, mut step: AcpStep) {
+    if !s.quota_supported || s.quota_rpc_id.is_some() {
+        return
+    }
+    let id = acp_alloc_id(mut s)
+    s.quota_rpc_id = .Some(id)
+    step.outgoing.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"quota/status\",\"params\":{}}")
+}
+
+priv fn note_limits(status: std.json.Cursor, mut step: AcpStep) {
+    step.events.push("{\"type\":\"limits\",\"limits\":${std.json.encode(quota_limits(status))}}")
+}
+
+/// Processes one JSON-RPC line received from an ACP server's stdout.
+pub fn acp_handle_line(mut s: AcpSession, line: str) -> AcpStep {
+    let step = AcpStep {}
+    if !line.starts_with("{") {
+        return step
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(line))
+    let method = json_str(cur, "method")
+
+    // Server -> Client notification or request
+    if !method.is_empty() {
+        let params = cur.opt_field("params") catch { std.json.Bad { .. } => .None }
+        if method == "session/update" {
+            if params is .Some(p) {
+                let upd = p.opt_field("update") catch { std.json.Bad { .. } => .None }
+                if upd is .Some(u) {
+                    handle_session_update(mut s, u, mut step)
+                }
+            }
+            return step
+        }
+        if method == "quota/status_update" {
+            if params is .Some(p) {
+                note_limits(p, mut step)
+            }
+            return step
+        }
+        if method == "session/request_permission" {
+            let id_field = cur.opt_field("id") catch { std.json.Bad { .. } => .None }
+            if id_field is .Some(idf) {
+                if params is .Some(p) {
+                    handle_permission_request(mut s, raw_str(idf), p, mut step)
+                }
+            }
+            return step
+        }
+        // Unknown server->client request with an id: reply with method not found so it never hangs.
+        let id_field = cur.opt_field("id") catch { std.json.Bad { .. } => .None }
+        if id_field is .Some(idf) {
+            step.outgoing.push("{\"jsonrpc\":\"2.0\",\"id\":${raw_str(idf)},\"error\":{\"code\":-32601,\"message\":\"Method not supported by Ichor ACP client\"}}")
+        }
+        return step
+    }
+
+    // Response to one of our requests (require an actual integer ID so null/missing IDs never match idle slots).
+    let resp_id = opt_cursor_i64(cur, "id")
+    let err_field = cur.opt_field("error") catch { std.json.Bad { .. } => .None }
+    if resp_id == s.quota_rpc_id && s.quota_rpc_id.is_some() {
+        s.quota_rpc_id = .None
+        match field(cur, "result") {
+            .Some(r) => note_limits(r, mut step)
+            // No limits is an answer too: whoever waits for them can stop.
+            .None => step.events.push("{\"type\":\"limits\",\"limits\":[]}")
+        }
+        return step
+    }
+    if err_field is .Some(ef) {
+        let err_msg = json_str(ef, "message")
+        if err_msg.is_empty() {
+            err_msg = "ACP request failed"
+        }
+        // "Internal error" alone says nothing; the reason is in the details.
+        let err_data = ef.opt_field("data") catch { std.json.Bad { .. } => .None }
+        if err_data is .Some(d) {
+            let details = json_str(d, "details")
+            if !details.is_empty() {
+                err_msg = "$err_msg: $details"
+            }
+        }
+        // If session/load failed, fall back cleanly to session/new and notify the user (L6).
+        if resp_id == s.session_rpc_id && s.session_rpc_id.is_some() && !s.resume_session_id.is_empty() {
+            s.resume_session_id = ""
+            s.loading_history = false
+            let note = "Could not resume previous session in ${harness_display_name(s.harness)}; started a fresh session."
+            step.events.push("{\"type\":\"command_output\",\"level\":\"warning\",\"message\":${json_quote(note)}}")
+            step.outgoing.push(acp_session_new_req(mut s))
+            return step
+        }
+        // Handshake failure (initialize or session/new): drop queued prompts and settle the run so it never hangs.
+        if (resp_id == s.init_rpc_id && s.init_rpc_id.is_some()) || (resp_id == s.session_rpc_id && s.session_rpc_id.is_some()) {
+            s.init_rpc_id = .None
+            s.session_rpc_id = .None
+            s.loading_history = false
+            let had_pending = !s.pending_prompts.is_empty()
+            s.pending_prompts.clear()
+            if had_pending {
+                step.events.push("{\"type\":\"agent_settled\",\"aborted\":false,\"error\":${json_quote(err_msg)}}")
+            } else {
+                step.events.push("{\"type\":\"server_error\",\"message\":${json_quote(err_msg)}}")
+            }
+            return step
+        }
+        if resp_id == s.prompt_rpc_id && s.prompt_rpc_id.is_some() {
+            s.prompt_rpc_id = .None
+            if !s.turn_text.is_empty() || !s.turn_thinking.is_empty() {
+                step.events.push(build_message_end_event(mut s, "error", err_msg.clone()))
+            }
+            step.events.push("{\"type\":\"agent_settled\",\"aborted\":false,\"error\":${json_quote(err_msg)}}")
+            return step
+        }
+        step.events.push("{\"type\":\"server_error\",\"message\":${json_quote(err_msg)}}")
+        return step
+    }
+
+    let result_field = cur.opt_field("result") catch { std.json.Bad { .. } => .None }
+    let .Some(res) = result_field else { return step }
+
+    if resp_id == s.init_rpc_id && s.init_rpc_id.is_some() {
+        s.init_rpc_id = .None
+        s.initialized = true
+        let caps = res.opt_field("agentCapabilities") catch { std.json.Bad { .. } => .None }
+        if caps is .Some(c) {
+            s.quota_supported = field(c, "quota").is_some()
+            s.load_supported = json_bool(c, "loadSession", false)
+            let mcp_caps = c.opt_field("mcpCapabilities") catch { std.json.Bad { .. } => .None }
+            if mcp_caps is .Some(mc) {
+                s.http_mcp_supported = json_bool(mc, "http", false)
+            }
+            let prompt_caps = c.opt_field("promptCapabilities") catch { std.json.Bad { .. } => .None }
+            if prompt_caps is .Some(pc) {
+                s.image_supported = json_bool(pc, "image", false)
+            }
+        }
+        if !s.resume_session_id.is_empty() && !s.load_supported {
+            let note = "${harness_display_name(s.harness)} does not support session resume; started a fresh session."
+            step.events.push("{\"type\":\"command_output\",\"level\":\"warning\",\"message\":${json_quote(note)}}")
+        }
+        step.outgoing.push(acp_session_new_req(mut s))
+        return step
+    }
+
+    if resp_id == s.session_rpc_id && s.session_rpc_id.is_some() {
+        s.session_rpc_id = .None
+        s.loading_history = false
+        let sid = json_str(res, "sessionId")
+        if !sid.is_empty() {
+            s.external_session_id = sid.clone()
+            step.bound_external_id = sid
+        } else if !s.resume_session_id.is_empty() {
+            s.external_session_id = s.resume_session_id.clone()
+        }
+        if read_models(mut s, res) && !s.models.is_empty() {
+            step.models_json = std.json.encode(s.models)
+            step.events.push("{\"type\":\"models_changed\"}")
+        }
+        ask_limits(mut s, mut step)
+        if pop_front_prompt(mut s.pending_prompts) is .Some(p) {
+            acp_dispatch_prompt(mut s, p.text, p.model, p.level, p.images, mut step)
+        }
+        return step
+    }
+
+    if resp_id == s.prompt_rpc_id && s.prompt_rpc_id.is_some() {
+        s.prompt_rpc_id = .None
+        let stop_reason = json_str(res, "stopReason")
+        // Agents that don't report each call may sum up the turn here.
+        if field(res, "usage") is .Some(usage) {
+            let ev = acp_counts(usage, true)
+            if ev.total > 0 && !s.counts_total {
+                step.events.push(std.json.encode(ev))
+            }
+        }
+        ask_limits(mut s, mut step)
+        let aborted = stop_reason == "cancelled"
+        if !s.turn_text.is_empty() || !s.turn_thinking.is_empty() || !s.turn_tools.is_empty() {
+            let sr = if aborted { "aborted" } else { "stop" }
+            step.events.push(build_message_end_event(mut s, sr, ""))
+            s.turn_text = ""
+            s.turn_thinking = ""
+            s.turn_tools.clear()
+        }
+        // If another prompt was queued while this turn ran, dispatch it next; otherwise settle.
+        if !aborted {
+            if pop_front_prompt(mut s.pending_prompts) is .Some(next_p) {
+                acp_dispatch_prompt(mut s, next_p.text, next_p.model, next_p.level, next_p.images, mut step)
+                return step
+            }
+        } else {
+            s.pending_prompts.clear()
+        }
+        step.events.push("{\"type\":\"agent_settled\",\"aborted\":$aborted,\"error\":\"\"}")
+        return step
+    }
+
+    // What is left answers `session/set_config_option`.
+    sync_config(mut s, res, mut step)
+    step
+}
+
+priv fn current_model_json(s: AcpSession) -> str {
+    for m in s.models {
+        if m.id == s.current_model_id {
+            return std.json.encode(m)
+        }
+    }
+    if !s.current_model_id.is_empty() {
+        return std.json.encode(AcpModelInfo {
+            provider: s.harness.clone()
+            id: s.current_model_id.clone()
+            name: s.current_model_id.clone()
+        })
+    }
+    "null"
+}
+
+priv fn pending_permissions_json(s: AcpSession) -> str {
+    let items: Vec<str> = []
+    for p in s.pending_permissions {
+        items.push(format_permission_request_json(s.harness, p.id, p.tool_name, p.title, p.raw_input_json))
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+/// Handles a non-git Ichor RPC command JSON line for an ACP session directly in Blood.
+/// Git commands are executed outside `PiPool`'s mutex in `agent.blood` so slow hooks never block the server.
+pub fn acp_handle_command(mut s: AcpSession, cmd_json: str) -> AcpStep needs { sql.Db, http.SseHub } {
+    let step = AcpStep {}
+    if !cmd_json.starts_with("{") {
+        return step
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(cmd_json))
+    let cmd_type = json_str(cur, "type")
+    let id_field = cur.opt_field("id") catch { std.json.Bad { .. } => .None }
+    let qid = match id_field {
+        .Some(idf) => {
+            let r = raw_str(idf)
+            if r.is_empty() { "\"\"" } else { r }
+        }
+        .None => "\"\""
+    }
+    let qcmd = json_quote(cmd_type)
+
+    if cmd_type == "get_state" {
+        let model_json = current_model_json(s)
+        let perms_json = pending_permissions_json(s)
+        let h = json_quote(s.harness)
+        let arts_json = if s.session_id.is_empty() {
+            "[]"
+        } else {
+            let arts = (try list_session_artifacts(s.session_id)).ok() ?? []
+            std.json.encode(arts)
+        }
+        let plan_json = if s.session_id.is_empty() {
+            "{\"mode\":false,\"plan\":null}"
+        } else {
+            let ps = (try get_session_plan(s.session_id)).ok() ?? SessionPlanState {}
+            std.json.encode(ps)
+        }
+        let data = "{\"model\":$model_json,\"thinkingLevel\":${json_quote(s.current_level)},\"questions\":[],\"permissions\":$perms_json,\"canRedo\":false,\"review\":null,\"reviewing\":false,\"plan\":$plan_json,\"checks\":null,\"artifacts\":$arts_json,\"capabilities\":{\"harness\":$h,\"protocol\":\"acp\",\"undo\":false,\"compact\":false,\"costTracking\":false,\"mcp\":${s.http_mcp_supported}}}"
+        step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":$data}")
+        return step
+    }
+    if cmd_type == "delete_artifact" {
+        let art_id = json_str(cur, "artifactId")
+        if art_id.is_empty() {
+            art_id = json_str(cur, "id")
+        }
+        let ok = if s.session_id.is_empty() { false } else { (try delete_session_artifact(s.workspace_id, s.session_id, art_id)).ok() ?? false }
+        step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":$ok}")
+        return step
+    }
+    if cmd_type == "set_plan_mode" {
+        let on = json_bool(cur, "on", false)
+        let prev = if s.session_id.is_empty() { SessionPlanState {} } else { (try get_session_plan(s.session_id)).ok() ?? SessionPlanState {} }
+        let next = SessionPlanState { mode: on, plan: prev.plan }
+        let saved = if s.session_id.is_empty() { next } else { (try save_session_plan(s.workspace_id, s.session_id, next)).ok() ?? SessionPlanState { mode: on } }
+        step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":${std.json.encode(saved)}}")
+        return step
+    }
+    if cmd_type == "update_plan" {
+        let prev = if s.session_id.is_empty() { SessionPlanState {} } else { (try get_session_plan(s.session_id)).ok() ?? SessionPlanState {} }
+        let plan_field = cur.opt_field("plan") catch { std.json.Bad { .. } => .None }
+        let next_plan: Option<SessionPlan> = match plan_field {
+            .Some(pf) => {
+                let raw = raw_str(pf).trim()
+                if raw == "null" {
+                    .None
+                } else {
+                    match try std.json.decode<SessionPlan>(raw) {
+                        .Ok(p) => .Some(p)
+                        .Err(_) => {
+                            step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":false,\"error\":\"Invalid plan payload\"}")
+                            return step
+                        }
+                    }
+                }
+            }
+            .None => .None
+        }
+        let next = SessionPlanState { mode: prev.mode, plan: next_plan }
+        let saved = if s.session_id.is_empty() { next } else { (try save_session_plan(s.workspace_id, s.session_id, next)).ok() ?? SessionPlanState { mode: prev.mode } }
+        step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":${std.json.encode(saved)}}")
+        return step
+    }
+    if cmd_type == "approve_plan" {
+        let prev = if s.session_id.is_empty() { SessionPlanState {} } else { (try get_session_plan(s.session_id)).ok() ?? SessionPlanState {} }
+        let plan_field = cur.opt_field("plan") catch { std.json.Bad { .. } => .None }
+        let base: Option<SessionPlan> = match plan_field {
+            .Some(pf) => {
+                let raw = raw_str(pf).trim()
+                if raw == "null" { prev.plan } else { (try std.json.decode<SessionPlan>(raw)).ok() }
+            }
+            .None => prev.plan
+        }
+        let .Some(p) = base else {
+            step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":false,\"error\":\"There is no plan to approve.\"}")
+            return step
+        }
+        let steps: Vec<PlanStep> = []
+        for st in p.steps {
+            let st_status = if st.status == "done" { "done" } else { "pending" }
+            steps.push(PlanStep { id: st.id.clone(), title: st.title.clone(), status: st_status })
+        }
+        let approved = SessionPlan { title: p.title.clone(), status: "approved", steps }
+        let next = SessionPlanState { mode: prev.mode, plan: .Some(approved.clone()) }
+        let saved = if s.session_id.is_empty() { next } else { (try save_session_plan(s.workspace_id, s.session_id, next)).ok() ?? SessionPlanState { mode: prev.mode } }
+        let sent = acp_send_prompt(mut s, "Plan \"${approved.title}\" is approved. Carry out the steps in order and call update_plan_step as you start and finish each step.", "", "")
+        for o in sent.outgoing {
+            step.outgoing.push(o.clone())
+        }
+        for e in sent.events {
+            step.events.push(e.clone())
+        }
+        step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":${std.json.encode(saved)}}")
+        return step
+    }
+    if cmd_type == "get_available_models" {
+        let models_json = std.json.encode(s.models)
+        step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":{\"models\":$models_json}}")
+        return step
+    }
+    if cmd_type == "set_model" {
+        let mid = json_str(cur, "modelId")
+        if !mid.is_empty() && !s.external_session_id.is_empty() {
+            s.current_model_id = mid.clone()
+            step.outgoing.push(acp_set_model_req(mut s, mid))
+            let model_json = current_model_json(s)
+            step.events.push(agent_changed_event(s))
+            step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":$model_json}")
+            return step
+        }
+        step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":false,\"error\":\"Model selection is not ready yet\"}")
+        return step
+    }
+    if cmd_type == "set_thinking_level" {
+        let level = json_str(cur, "level")
+        if s.external_session_id.is_empty() || !has_level(s, level) {
+            step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":false,\"error\":\"This model can't be set to that effort now\"}")
+            return step
+        }
+        step.outgoing.push(acp_set_level_req(mut s, level))
+        step.events.push(agent_changed_event(s))
+        step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":{}}")
+        return step
+    }
+    if cmd_type == "get_commands" {
+        let cmds_json = std.json.encode(s.commands)
+        step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":{\"commands\":$cmds_json}}")
+        return step
+    }
+    if cmd_type == "get_session_stats" {
+        step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":{\"contextUsage\":null,\"cost\":0,\"budgetUsd\":0}}")
+        return step
+    }
+    if cmd_type == "set_mode" {
+        let mode = json_str(cur, "mode")
+        if !mode.is_empty() {
+            s.mode = mode.clone()
+            // Switching to `full` immediately resolves any waiting permission requests.
+            if mode == "full" {
+                let perms = std.mem.replace(mut s.pending_permissions, [])
+                for p in perms {
+                    let chosen = pick_permission_option(p.options, true, true)
+                    step.outgoing.push(permission_response_json(p.rpc_id_raw, chosen))
+                    step.events.push("{\"type\":\"permission_done\",\"id\":${p.id}}")
+                }
+            }
+        }
+        step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":{}}")
+        return step
+    }
+    if cmd_type == "answer_permission" {
+        let perm_id = opt_cursor_i64(cur, "permissionId") ?? (opt_cursor_i64(cur, "id") ?? 0)
+        let allow = json_bool(cur, "allow", false)
+        let always = json_bool(cur, "always", false)
+        let found_idx: Option<u64> = .None
+        for i in 0..s.pending_permissions.len() {
+            if s.pending_permissions[i].id == perm_id {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        if found_idx is .Some(i) {
+            let taken = try s.pending_permissions.swap_remove(i)
+            if taken is .Ok(perm) {
+                let opt = pick_permission_option(perm.options, allow, always)
+                step.outgoing.push(permission_response_json(perm.rpc_id_raw, opt))
+                step.events.push("{\"type\":\"permission_done\",\"id\":$perm_id}")
+            }
+        }
+        step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":{}}")
+        return step
+    }
+
+    step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":false,\"error\":\"Command '$cmd_type' is only available in Pi sessions\"}")
+    step
+}
+
+test "acp handshake, streaming chunks, queuing, and turn completion" {
+    let (s, init_req) = acp_new("antigravity", "/tmp/proj", "edit", "", 0)
+    assert init_req.contains("\"method\":\"initialize\"")
+
+    // Queue two prompts while handshake is still running (H5).
+    let q1 = acp_send_prompt(mut s, "first", "", "run_1")
+    let q2 = acp_send_prompt(mut s, "second", "", "run_2")
+    assert q1.outgoing.is_empty() && q2.outgoing.is_empty()
+    assert s.pending_prompts.len() == 2
+
+    // Initialize response -> triggers session/new.
+    let step1 = acp_handle_line(mut s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}")
+    assert step1.outgoing.len() == 1
+    assert step1.outgoing[0].contains("\"method\":\"session/new\"")
+
+    // session/new response -> binds external ID, parses models, emits models_changed, flushes first queued prompt.
+    let step2 = acp_handle_line(mut s, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"ext_42\",\"models\":{\"currentModelId\":\"gemini-pro\",\"availableModels\":[{\"modelId\":\"gemini-pro\",\"name\":\"Gemini Pro\"}]}}}")
+    assert step2.bound_external_id == "ext_42"
+    assert s.models.len() == 1
+    assert step2.outgoing.len() == 1
+    assert step2.outgoing[0].contains("\"first\"")
+    assert s.pending_prompts.len() == 1
+
+    // Streaming text then thinking uses distinct block indexes (M5).
+    let step3 = acp_handle_line(mut s, "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"ext_42\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Hi!\"}}}}")
+    assert step3.events[1].contains("\"contentIndex\":0")
+    let step3b = acp_handle_line(mut s, "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"ext_42\",\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Hmm\"}}}}")
+    assert step3b.events[0].contains("\"contentIndex\":1")
+
+    // First prompt finishes -> message_end + dispatches second queued prompt (doesn't settle early).
+    let step4 = acp_handle_line(mut s, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}")
+    assert step4.events[0].contains("\"type\":\"message_end\"")
+    assert step4.outgoing.len() == 1
+    assert step4.outgoing[0].contains("\"second\"")
+
+    // Second prompt finishes -> settles.
+    let step5 = acp_handle_line(mut s, "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"stopReason\":\"end_turn\"}}")
+    assert step5.events[0].contains("\"type\":\"agent_settled\"")
+}
+
+test "acp handshake error settles queued run and stray null-id error does not settle idle session" {
+    let (s, _) = acp_new("claude", "/tmp/proj", "edit", "", 0)
+    let _ = acp_send_prompt(mut s, "hello", "", "run_1")
+    let err_step = acp_handle_line(mut s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"Authentication required\"}}")
+    assert err_step.events.len() == 1
+    assert err_step.events[0].contains("\"type\":\"agent_settled\"")
+    assert err_step.events[0].contains("Authentication required")
+    assert s.pending_prompts.is_empty()
+
+    // Stray error with null id must not emit agent_settled (M6).
+    let stray = acp_handle_line(mut s, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"noise\"}}")
+    assert stray.events.len() == 1
+    assert stray.events[0].contains("\"type\":\"server_error\"")
+}
+
+test "acp session/load ignores replayed history until load completes" {
+    let (s, _) = acp_new("antigravity", "/tmp/proj", "edit", "ext_old", 0)
+    let step1 = acp_handle_line(mut s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}")
+    assert step1.outgoing[0].contains("\"method\":\"session/load\"")
+    assert s.loading_history
+    let replay = acp_handle_line(mut s, "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"ext_old\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"old\"}}}}")
+    assert replay.events.is_empty()
+    let loaded = acp_handle_line(mut s, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}")
+    let _ = loaded
+    assert !s.loading_history
+}
+
+test "acp permission never escalates on plain Allow and abort cancels pending permissions" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, http.SseHub.None } {
+        let (s_edit, _) = acp_new("claude", "/tmp/proj", "edit", "", 0)
+        // allow_always appears BEFORE allow_once (like Claude exit-plan prompt): plain Allow must pick allow_once (H1).
+        let ask = acp_handle_line(mut s_edit, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"ext_1\",\"toolCall\":{\"toolCallId\":\"t2\",\"title\":\"Edit file\",\"kind\":\"edit\"},\"options\":[{\"optionId\":\"bypass\",\"name\":\"Bypass\",\"kind\":\"allow_always\"},{\"optionId\":\"once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"}]}}")
+        assert ask.events[0].contains("\"tool\":\"acp:edit\"")
+        let perm_id = s_edit.pending_permissions[0].id
+        let answered = acp_handle_command(mut s_edit, "{\"id\":$perm_id,\"type\":\"answer_permission\",\"allow\":true,\"always\":false}")
+        assert answered.outgoing[0].contains("\"optionId\":\"once\"")
+
+        // Pending permission is cancelled on abort (H6).
+        let _ = acp_handle_line(mut s_edit, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"ext_1\",\"toolCall\":{\"toolCallId\":\"t3\",\"title\":\"Run bash\",\"kind\":\"execute\"},\"options\":[{\"optionId\":\"once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"}]}}")
+        let aborted = acp_abort(mut s_edit)
+        assert aborted.outgoing[0].contains("\"outcome\":\"cancelled\"")
+        assert aborted.events[0].contains("\"type\":\"permission_done\"")
+        assert s_edit.pending_permissions.is_empty()
+    }
+}
+
+test "acp passes HTTP MCP server to session/new when agent advertises http mcpCapabilities" {
+    let (s, _) = acp_new("antigravity", "/tmp/proj", "edit", "", 0, "sess_1", "ws_1", "http://127.0.0.1:7777/api/sessions/sess_1/mcp", "mcp_secret")
+    let step = acp_handle_line(mut s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"mcpCapabilities\":{\"http\":true}}}}")
+    assert s.http_mcp_supported
+    assert step.outgoing.len() == 1
+    assert step.outgoing[0].contains("\"type\":\"http\"")
+    assert step.outgoing[0].contains("/api/sessions/sess_1/mcp")
+    assert step.outgoing[0].contains("Bearer mcp_secret")
+}
+
+test "acp splits models from efforts, and sends both before the prompt" {
+    let (s, _) = acp_new("antigravity", "/tmp/proj", "edit", "", 0)
+    let _ = acp_send_prompt(mut s, "hi", "antigravity/sonnet", "run_1", [], "low")
+    let _ = acp_handle_line(mut s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}")
+    let opened = acp_handle_line(mut s, r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"x","models":{"currentModelId":"neon-high","availableModels":[{"modelId":"neon-xhigh","name":"Neon (XHigh)"},{"modelId":"neon-high","name":"Neon (High)"},{"modelId":"sonnet-high","name":"Sonnet (High)"},{"modelId":"sonnet-low","name":"Sonnet (Low)"},{"modelId":"orchestrator","name":"Orchestrator"}]},"configOptions":[{"id":"model","category":"model","currentValue":"neon","options":[{"value":"neon","name":"Neon"},{"group":"more","name":"More","options":[{"value":"sonnet","name":"Sonnet"},{"value":"orchestrator","name":"Orchestrator"}]}]},{"id":"thought_level","category":"thought_level","currentValue":"high","options":[{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]}]}}"#)
+    assert s.models.len() == 3
+    assert s.models[0].levels == ["high", "xhigh"]
+    assert s.models[1].name == "Sonnet" && s.models[1].levels == ["low", "high"]
+    assert s.models[2].levels.is_empty()
+    assert opened.outgoing.len() == 3
+    assert opened.outgoing[0].contains("\"configId\":\"model\",\"value\":\"sonnet\"")
+    assert opened.outgoing[1].contains("\"configId\":\"thought_level\",\"value\":\"low\"")
+    assert opened.outgoing[2].contains("session/prompt")
+
+    s.prompt_rpc_id = .None
+    let foreign = acp_send_prompt(mut s, "hi", "fake/other", "run_2", [], "low")
+    assert foreign.outgoing.len() == 1 && s.current_model_id == "sonnet"
+
+    // The server's answer is what counts, and it says nothing new about the other models.
+    let set = acp_handle_line(mut s, r#"{"jsonrpc":"2.0","id":4,"result":{"configOptions":[{"id":"model","category":"model","currentValue":"sonnet","options":[{"value":"neon"},{"value":"sonnet"}]},{"id":"thought_level","category":"thought_level","currentValue":"high","options":[{"value":"low"},{"value":"high"}]}]}}"#)
+    assert set.events.len() == 1 && set.events[0].contains("\"thinkingLevel\":\"high\"")
+    assert s.models[0].levels == ["high", "xhigh"]
+}
+
+test "acp gives every model the efforts of the only list there is, and explains internal errors" {
+    let (s, _) = acp_new("claude", "/tmp/proj", "edit", "", 0)
+    let _ = acp_handle_line(mut s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}")
+    let _ = acp_handle_line(mut s, r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"x","configOptions":[{"id":"model","category":"model","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"opus","name":"Opus"}]},{"id":"effort","category":"thought_level","currentValue":"default","options":[{"value":"default"},{"value":"low"}]}]}}"#)
+    assert s.models.len() == 2 && s.models[1].levels == ["default", "low"]
+    let failed = acp_handle_line(mut s, r#"{"jsonrpc":"2.0","id":99,"error":{"code":-32603,"message":"Internal error","data":{"details":"signal SIGSEGV"}}}"#)
+    assert failed.events[0].contains("Internal error: signal SIGSEGV")
+}
+
+test "acp reports what a turn used and what is left of the plan" {
+    let (s, init_req) = acp_new("claude", "/tmp/proj", "edit", "", 0)
+    assert init_req.contains("tokenUsage")
+    let _ = acp_handle_line(mut s, r#"{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"quota":{}}}}"#)
+    let opened = acp_handle_line(mut s, r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"x"}}"#)
+    assert opened.outgoing.len() == 1 && opened.outgoing[0].contains("quota/status")
+    let limits = acp_handle_line(mut s, r#"{"jsonrpc":"2.0","id":3,"result":{"pools":[{"meters":[{"usedPercent":4,"window":"PT5H"}]}]}}"#)
+    assert limits.events == [r#"{"type":"limits","limits":[{"group":"","models":"","name":"5 hours","used":4,"resets":""}]}"#]
+    let used = acp_handle_line(mut s, r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":900,"size":1000,"cost":{"amount":0.42,"currency":"USD"},"cumulativeUsage":{"totalTokens":1200,"outputTokens":200}}}}"#)
+    let ev = std.json.decode<UsageEvent>(used.events[0])?
+    assert ev == UsageEvent { total: 1200, output: 200, cost_micros: 420000, used: 900, size: 1000 }
+
+    // Codex counts each call, and has no price.
+    let (c, _) = acp_new("codex", "/tmp/proj", "edit", "", 0)
+    let one = acp_handle_line(mut c, r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"token_usage","usage":{"totalTokens":50,"inputTokens":40,"outputTokens":10}}}}"#)
+    let call = std.json.decode<UsageEvent>(one.events[0])?
+    assert call.adds && call.total == 50 && call.cost_micros == -1 && call.used == -1
+}

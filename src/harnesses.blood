@@ -1,0 +1,263 @@
+namespace ichor
+
+/// Metadata for a supported coding-agent harness, returned by `GET /api/harnesses`.
+@derive(std.Json, Eq, Show)
+pub struct HarnessInfo {
+    pub id: str
+    pub name: str
+    pub protocol: str
+    pub available: bool
+    pub binary: str
+    pub description: str
+    pub install_hint: str
+}
+
+/// Resolved command and arguments to spawn an official harness subprocess.
+@derive(Eq, Show)
+pub struct HarnessLaunch {
+    pub bin: str
+    pub args: Vec<str>
+}
+
+/// Normalizes a requested harness ID, defaulting empty strings to `"pi"`.
+pub fn normalize_harness(raw: str) -> str fails { RoamError } {
+    let clean = raw.trim()
+    if clean.is_empty() || clean == "pi" {
+        return "pi"
+    }
+    if clean == "antigravity" || clean == "opencode" || clean == "claude" || clean == "codex" {
+        return clean
+    }
+    fail .BadRequest { message: "unknown harness '$clean' (expected pi, antigravity, opencode, claude, or codex)" }
+}
+
+/// Display name for a harness ID.
+pub fn harness_display_name(id: str) -> str {
+    if id == "antigravity" {
+        return "Antigravity"
+    }
+    if id == "opencode" {
+        return "OpenCode"
+    }
+    if id == "claude" {
+        return "Claude Code"
+    }
+    if id == "codex" {
+        return "Codex"
+    }
+    "Pi"
+}
+
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    // Follow symlinks (npm/claude/vite-plus global shims are symlinks) before checking file kind and mode.
+    let resolved = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => path.clone() }
+    let stat = std.sys.Fs.stat(resolved) catch { std.sys.IoError { .. } => return false }
+    if stat.kind != .File {
+        return false
+    }
+    stat.mode == 0u16 || (stat.mode & 73u16) != 0u16
+}
+
+/// Searches `PATH` and common user bin directories for an executable file named `bin`.
+pub fn find_in_path(bin: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if bin.is_empty() {
+        return .None
+    }
+    if bin.contains("/") {
+        return if is_executable_file(bin) { .Some(bin.clone()) } else { .None }
+    }
+    let dirs: Vec<str> = []
+    let path_env = std.sys.Env.var_non_empty("PATH") ?? ""
+    for dir in path_env.split(":") {
+        let clean_dir = dir.trim()
+        if !clean_dir.is_empty() {
+            dirs.push(move clean_dir)
+        }
+    }
+    // Desktop app launches often miss interactive shell PATH additions (npm-global, pnpm, bun, .local/bin).
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        for sub in [".local/bin", ".npm-global/bin", ".local/share/pnpm", ".bun/bin", ".cargo/bin", ".local/share/vite-plus/bin"] {
+            let extra = std.path.join(home, sub)
+            if !dirs.contains(extra) {
+                dirs.push(move extra)
+            }
+        }
+    }
+    for dir in dirs {
+        let candidate = std.path.join(dir, bin)
+        if is_executable_file(candidate) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+/// Resolves the official, ToS-compliant ACP launch command for a non-Pi harness.
+pub fn resolve_acp_launch(harness: str) -> HarnessLaunch needs { std.sys.Env, std.sys.Fs } fails { RoamError } {
+    if harness == "antigravity" {
+        let bin = find_in_path("agy") ?? fail .BadRequest { message: "Antigravity CLI ('agy') was not found in PATH" }
+        return HarnessLaunch { bin, args: ["acp"] }
+    }
+    if harness == "opencode" {
+        let bin = find_in_path("opencode") ?? fail .BadRequest { message: "OpenCode CLI ('opencode') was not found in PATH" }
+        return HarnessLaunch { bin, args: ["acp"] }
+    }
+    if harness == "claude" {
+        if find_in_path("claude-agent-acp") is .Some(bin) {
+            return HarnessLaunch { bin, args: [] }
+        }
+        if find_in_path("claude-code-acp") is .Some(bin) {
+            return HarnessLaunch { bin, args: [] }
+        }
+        if find_in_path("claude") is .Some(_) {
+            if find_in_path("npx") is .Some(npx) {
+                return HarnessLaunch { bin: npx, args: ["-y", "@agentclientprotocol/claude-agent-acp"] }
+            }
+        }
+        fail .BadRequest { message: "Claude Code ACP adapter ('claude-agent-acp' or 'claude' + 'npx') was not found in PATH" }
+    }
+    if harness == "codex" {
+        if find_in_path("codex-acp") is .Some(bin) {
+            return HarnessLaunch { bin, args: [] }
+        }
+        if find_in_path("codex") is .Some(_) {
+            if find_in_path("npx") is .Some(npx) {
+                return HarnessLaunch { bin: npx, args: ["-y", "@agentclientprotocol/codex-acp"] }
+            }
+        }
+        fail .BadRequest { message: "Codex ACP adapter ('codex-acp' or 'codex' + 'npx') was not found in PATH" }
+    }
+    fail .BadRequest { message: "harness '$harness' is not an ACP harness" }
+}
+
+/// Probes the host machine for all supported official harnesses and returns their availability.
+pub fn list_harnesses() -> Vec<HarnessInfo> needs { std.sys.Env, std.sys.Fs } {
+    let agy_bin = find_in_path("agy")
+    let opencode_bin = find_in_path("opencode")
+    let claude_acp = find_in_path("claude-agent-acp")
+    let claude_code_acp = find_in_path("claude-code-acp")
+    let claude_bin = find_in_path("claude")
+    let codex_acp = find_in_path("codex-acp")
+    let codex_bin = find_in_path("codex")
+    let npx_bin = find_in_path("npx")
+
+    let claude_resolved: Option<str> = match claude_acp {
+        .Some(b) => .Some(b)
+        .None => match claude_code_acp {
+            .Some(b) => .Some(b)
+            .None => if claude_bin.is_some() && npx_bin.is_some() { claude_bin } else { .None }
+        }
+    }
+    let codex_resolved: Option<str> = match codex_acp {
+        .Some(b) => .Some(b)
+        .None => if codex_bin.is_some() && npx_bin.is_some() { codex_bin } else { .None }
+    }
+
+    [
+        HarnessInfo {
+            id: "pi"
+            name: "Pi"
+            protocol: "pi-durable"
+            available: true
+            binary: "node"
+            description: "Built-in Pi Durable harness with Code Mode, Undo, Plan Mode, Artifacts, and Team helpers."
+            install_hint: "Built in"
+        }
+        HarnessInfo {
+            id: "antigravity"
+            name: "Antigravity"
+            protocol: "acp"
+            available: agy_bin.is_some()
+            binary: agy_bin ?? ""
+            description: "Google Antigravity via official native ACP server (agy acp)."
+            install_hint: "Install the Antigravity CLI ('agy') and sign in."
+        }
+        HarnessInfo {
+            id: "claude"
+            name: "Claude Code"
+            protocol: "acp"
+            available: claude_resolved.is_some()
+            binary: claude_resolved ?? ""
+            description: "Anthropic Claude Code via official ACP adapter (@agentclientprotocol/claude-agent-acp)."
+            install_hint: "Install Claude Code ('claude') or 'claude-agent-acp' and sign in."
+        }
+        HarnessInfo {
+            id: "codex"
+            name: "Codex"
+            protocol: "acp"
+            available: codex_resolved.is_some()
+            binary: codex_resolved ?? ""
+            description: "OpenAI Codex via official ACP adapter (codex-acp)."
+            install_hint: "Install Codex CLI ('codex') or 'codex-acp' and sign in."
+        }
+        HarnessInfo {
+            id: "opencode"
+            name: "OpenCode"
+            protocol: "acp"
+            available: opencode_bin.is_some()
+            binary: opencode_bin ?? ""
+            description: "OpenCode via official native ACP server (opencode acp)."
+            install_hint: "Install OpenCode ('opencode') to enable."
+        }
+    ]
+}
+
+/// Builds the unified `GET /api/catalog` JSON combining harness availability with cached models.
+pub fn build_catalog_json(can_admin: bool) -> str needs { sql.Db, std.sys.Env, std.sys.Fs, PiRpc } fails { RoamError } {
+    let harnesses = list_harnesses()
+    let scans = PiRpc.model_scans()
+    let cached = load_harness_catalog()?
+    let entries: Vec<str> = []
+    for h in harnesses {
+        let models_json = "[]"
+        let updated_at = ""
+        for row in cached {
+            if row.harness == h.id {
+                models_json = row.models_json.clone()
+                updated_at = row.updated_at.clone()
+                break
+            }
+        }
+        let scanning = false
+        let error = ""
+        for scan in scans {
+            if scan.harness == h.id {
+                scanning = scan.running
+                error = scan.error.clone()
+            }
+        }
+        let bin = if can_admin { h.binary.clone() } else { "" }
+        entries.push("{\"id\":${std.json.encode(h.id)},\"name\":${std.json.encode(h.name)},\"protocol\":${std.json.encode(h.protocol)},\"available\":${h.available},\"binary\":${std.json.encode(bin)},\"description\":${std.json.encode(h.description)},\"install_hint\":${std.json.encode(h.install_hint)},\"models\":$models_json,\"updated_at\":${std.json.encode(updated_at)},\"scanning\":$scanning,\"error\":${std.json.encode(error)}}")
+    }
+    "{\"harnesses\":[${std.text.join(entries, ",")}]}"
+}
+
+/// Starts reading the models of `only`, or of every installed ACP harness when it is empty.
+pub fn refresh_catalog(only: str) needs { std.sys.Env, std.sys.Fs, PiRpc } fails { RoamError } {
+    let wanted = if only.is_empty() { "" } else { normalize_harness(only)? }
+    for h in list_harnesses() {
+        if h.protocol == "acp" && h.available && (wanted.is_empty() || h.id == wanted) {
+            PiRpc.scan_models(h.id)
+        }
+    }
+}
+
+test "normalize_harness accepts known harnesses and rejects unknown ones" {
+    assert normalize_harness("")? == "pi"
+    assert normalize_harness("  pi  ")? == "pi"
+    assert normalize_harness("antigravity")? == "antigravity"
+    assert normalize_harness("opencode")? == "opencode"
+    assert normalize_harness("claude")? == "claude"
+    assert normalize_harness("codex")? == "codex"
+    let bad = try normalize_harness("unsupported")
+    assert bad.is_err()
+}
+
+test "list_harnesses follows symlinks for installed CLIs" {
+    provide { std.sys.Host } {
+        let hs = list_harnesses()
+        // At minimum Pi is always available; any symlinked CLI on this host resolves cleanly without crashing.
+        assert hs.len() == 5
+        assert hs[0].id == "pi" && hs[0].available
+    }
+}

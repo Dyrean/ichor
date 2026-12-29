@@ -163,6 +163,72 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
     );
     CREATE TABLE IF NOT EXISTS plugins_off (id TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS archived_sessions (session_id TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS session_harnesses (
+        session_id TEXT PRIMARY KEY,
+        harness TEXT NOT NULL DEFAULT 'pi',
+        external_session_id TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS history (
+        log TEXT NOT NULL,
+        hour INTEGER NOT NULL,
+        agent TEXT NOT NULL,
+        model TEXT NOT NULL,
+        session TEXT NOT NULL,
+        calls INTEGER NOT NULL,
+        input INTEGER NOT NULL,
+        cached INTEGER NOT NULL,
+        written INTEGER NOT NULL,
+        output INTEGER NOT NULL,
+        thinking INTEGER NOT NULL,
+        cost_input INTEGER NOT NULL,
+        cost_cached INTEGER NOT NULL,
+        cost_written INTEGER NOT NULL,
+        cost_output INTEGER NOT NULL,
+        saved INTEGER NOT NULL,
+        unpriced INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS session_usage (
+        session_id TEXT NOT NULL,
+        source TEXT NOT NULL,
+        total INTEGER NOT NULL,
+        input INTEGER NOT NULL,
+        output INTEGER NOT NULL,
+        cached INTEGER NOT NULL,
+        cost_micros INTEGER NOT NULL,
+        used INTEGER NOT NULL,
+        size INTEGER NOT NULL,
+        seq INTEGER NOT NULL,
+        PRIMARY KEY (session_id, source)
+    );
+    CREATE TABLE IF NOT EXISTS pi_parked (
+        session_id TEXT PRIMARY KEY,
+        last_entry INTEGER NOT NULL,
+        last_message INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS session_artifacts (
+        session_id TEXT NOT NULL,
+        id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        content TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (session_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS session_plans (
+        session_id TEXT PRIMARY KEY,
+        mode INTEGER NOT NULL DEFAULT 0,
+        plan_json TEXT NOT NULL DEFAULT 'null'
+    );
+    CREATE TABLE IF NOT EXISTS mcp_tokens (
+        token_hash TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS harness_catalog (
+        harness TEXT PRIMARY KEY,
+        models_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS queued_choice (queued_id INTEGER PRIMARY KEY, model TEXT NOT NULL, thinking TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS devices (
         id TEXT PRIMARY KEY,
@@ -348,10 +414,11 @@ pub fn get_session(actor: Participant, session_id: str) -> Session needs { sql.D
 
 /// Creates a session (Editor or Owner) whose agent works in `cwd`. An empty title is filled in from
 /// the first message.
-pub fn create_session(actor: Participant, title: str, cwd: str = "") -> Session needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { RoamError } {
+pub fn create_session(actor: Participant, title: str, cwd: str = "", harness: str = "pi") -> Session needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { RoamError } {
     if !participant_role(actor).can_write() {
         fail .Forbidden { message: "viewers cannot create sessions" }
     }
+    let clean_harness = normalize_harness(harness)?
     let dir = cwd.trim().clone()
     if !dir.is_empty() {
         dir = std.sys.Fs.resolve(dir) catch { std.sys.IoError { .. } => fail .BadRequest { message: "folder not found: $dir" } }
@@ -379,6 +446,12 @@ pub fn create_session(actor: Participant, title: str, cwd: str = "") -> Session 
             [sql.text(id), sql.text(dir)],
         ) catch { err => fail map_sql_err(err) }
     }
+    if clean_harness != "pi" {
+        let _ = sql.exec(
+            "INSERT OR REPLACE INTO session_harnesses(session_id, harness, external_session_id) VALUES(?, ?, '')",
+            [sql.text(id), sql.text(clean_harness)],
+        ) catch { err => fail map_sql_err(err) }
+    }
     Session {
         id
         workspace_id: actor.workspace_id.clone()
@@ -393,6 +466,7 @@ pub fn create_session(actor: Participant, title: str, cwd: str = "") -> Session 
         is_captain: 0
         run_status: ""
         mode: "edit"
+        harness: clean_harness
     }
 }
 
@@ -447,12 +521,12 @@ pub fn fork_session(actor: Participant, source_id: str, up_to: i64) -> Session n
     let source = get_session(actor, source_id)?
     let base_title = if source.title.is_empty() { "Session" } else { source.title.clone() }
     let title = if base_title.starts_with("Fork: ") { base_title.clone() } else { "Fork: $base_title" }
-    let forked = create_session(actor, title, source.cwd.clone())?
+    let forked = create_session(actor, title, source.cwd.clone(), source.harness.clone())?
     if !source.mode.is_empty() && source.mode != "edit" {
         let _ = sql.exec("INSERT OR REPLACE INTO session_modes(session_id, mode) VALUES(?, ?)", [sql.text(forked.id), sql.text(source.mode)]) catch { err => fail map_sql_err(err) }
     }
     let msgs = list_messages(source_id, 0)?
-    let seed_lines: Vec<str> = []
+    let copied: Vec<Message> = []
     for m in msgs {
         if up_to > 0 && m.id > up_to {
             break
@@ -469,12 +543,33 @@ pub fn fork_session(actor: Participant, source_id: str, up_to: i64) -> Session n
             seed_lines.push("pi_record: ${m.body}")
         }
     }
-    if !seed_lines.is_empty() {
-        let durable_dir = ".ichor/durable"
-        let _ = std.sys.Fs.make_dir_all(durable_dir) catch { std.sys.IoError { .. } => {} }
-        let _ = std.sys.write_text("$durable_dir/${forked.id}.seed.json", std.json.encode(seed_lines)) catch { std.sys.IoError { .. } => {} }
+    // Before the change, so that a failure leaves the session as it was.
+    PiRpc.stop(session_id)
+    leave_history(session_id, missed)?
+
+    let entry: i64 = match parked {
+        .Some(p) => p.last_entry
+        .None => 0
     }
-    forked
+    let position = last_entry(session_id)?
+    let now = now_iso()
+    let note = "Continued with ${harness_display_name(next)}"
+    sql.tx { t =>
+        provide { sql.InTx(t.id()) } {
+            if session.harness == "pi" {
+                let _ = sql.exec("INSERT OR REPLACE INTO pi_parked(session_id, last_entry, last_message) VALUES(?, ?, ?)", [sql.text(session_id), sql.int(position), sql.int(newest)])?
+            }
+            // Pi numbers its entries itself, and would leave out those below a position another agent reached.
+            if next == "pi" {
+                let _ = sql.exec("INSERT OR REPLACE INTO session_entries(session_id, last_entry) VALUES(?, ?)", [sql.text(session_id), sql.int(entry)])?
+            }
+            let _ = sql.exec("INSERT OR REPLACE INTO session_harnesses(session_id, harness, external_session_id) VALUES(?, ?, '')", [sql.text(session_id), sql.text(next)])?
+            // A queued message was meant for a model the next agent doesn't have.
+            let _ = sql.exec("UPDATE queued_choice SET model = '', thinking = '' WHERE queued_id IN (SELECT id FROM queued WHERE session_id = ?)", [sql.text(session_id)])?
+            let _ = sql.exec("DELETE FROM messages WHERE session_id = ? AND author_kind = 'switch' AND id = (SELECT MAX(id) FROM messages WHERE session_id = ?)", [sql.text(session_id), sql.text(session_id)])?
+            let _ = sql.exec("INSERT INTO messages(session_id, author, author_kind, body, created_at) SELECT ?, 'Ichor', 'switch', ?, ? WHERE EXISTS (SELECT 1 FROM messages WHERE session_id = ?)", [sql.text(session_id), sql.text(note), sql.text(now), sql.text(session_id)])?
+        }
+    } catch { err => fail map_sql_err(err) }
 }
 
 /// The newest Pi Durable entry of a session that is saved here.
@@ -792,6 +887,9 @@ pub fn resume_runs() -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } f
 
 priv fn resume_run(run: AgentRun) needs { sql.Db, std.sys.Fs, PiRpc } fails { RoamError } {
     let req = turn_request(workspace_owner(run.workspace_id)?, run.session_id)?
+    if req.harness != "pi" && !req.harness.is_empty() {
+        fail .Conflict { message: "${harness_display_name(req.harness)} session was interrupted by a server restart; retry to continue" }
+    }
     req.run_id = run.id.clone()
     req.prompt = run.prompt.clone()
     req.images = run_images(run)?
@@ -840,7 +938,98 @@ pub fn build_agent_context(actor: Participant) -> str needs { sql.Db, std.sys.Fs
     std.text.join(lines, "\n")
 }
 
-/// Everything `PiRpc` needs to run this session's `pi`.
+@derive(sql.Row, Eq, Show)
+priv struct ExternalSessionRow {
+    external_session_id: str
+}
+
+/// Returns the persisted ACP/external session ID for resuming an external harness session.
+pub fn session_external_id(session_id: str) -> str needs { sql.Db } fails { RoamError } {
+    let row = sql.query_opt<ExternalSessionRow>(
+        "SELECT external_session_id FROM session_harnesses WHERE session_id = ?",
+        [sql.text(session_id)],
+    ) catch { err => fail map_sql_err(err) }
+    match row {
+        .Some(r) => r.external_session_id
+        .None => ""
+    }
+}
+
+/// Persists the native external session ID assigned by an ACP harness so it can be resumed.
+pub fn set_external_session_id(session_id: str, harness: str, external_id: str) needs { sql.Db } fails { RoamError } {
+    let _ = sql.exec(
+        "INSERT OR REPLACE INTO session_harnesses(session_id, harness, external_session_id) VALUES(?, ?, ?)",
+        [sql.text(session_id), sql.text(harness), sql.text(external_id)],
+    ) catch { err => fail map_sql_err(err) }
+}
+
+/// Issues a random Bearer token scoped ONLY to `POST /api/sessions/{session_id}/mcp`.
+pub fn issue_mcp_token(session_id: str, workspace_id: str) -> str needs { sql.Db, std.sys.Random } fails { RoamError } {
+    let raw = std.sys.Random.bytes(24) catch { _ => fail .Storage { message: "no system randomness available" } }
+    let token = "mcp_${std.enc.hex_str(raw)}"
+    let _ = sql.exec("DELETE FROM mcp_tokens WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    let _ = sql.exec(
+        "INSERT INTO mcp_tokens(token_hash, session_id, workspace_id) VALUES(?, ?, ?)",
+        [sql.text(key_hash(token)), sql.text(session_id), sql.text(workspace_id)],
+    ) catch { err => fail map_sql_err(err) }
+    token
+}
+
+/// Revokes any MCP token issued for `session_id`.
+pub fn revoke_mcp_tokens(session_id: str) needs { sql.Db } {
+    let _ = sql.exec("DELETE FROM mcp_tokens WHERE session_id = ?", [sql.text(session_id)]) catch { _ => 0 }
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct McpTokenRow {
+    workspace_id: str
+}
+
+/// Authenticates a scoped MCP token ONLY for its bound `session_id`, returning an editor-level synthetic actor.
+pub fn authenticate_mcp_token(token: str, session_id: str) -> Option<Participant> needs { sql.Db } fails { RoamError } {
+    if !token.starts_with("mcp_") {
+        return .None
+    }
+    let found = sql.query_opt<McpTokenRow>(
+        "SELECT workspace_id FROM mcp_tokens WHERE token_hash = ? AND session_id = ?",
+        [sql.text(key_hash(token)), sql.text(session_id)],
+    ) catch { err => fail map_sql_err(err) }
+    match found {
+        .Some(row) => .Some(Participant {
+            token: ""
+            workspace_id: row.workspace_id
+            name: "MCP"
+            role: "editor"
+            created_at: ""
+        })
+        .None => .None
+    }
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct HarnessCatalogRow {
+    pub harness: str
+    pub models_json: str
+    pub updated_at: str
+}
+
+/// Saves the discovered model list JSON for a harness so the unified picker loads instantly.
+pub fn save_harness_catalog(harness: str, models_json: str) needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    let _ = sql.exec(
+        "INSERT OR REPLACE INTO harness_catalog(harness, models_json, updated_at) VALUES(?, ?, ?)",
+        [sql.text(harness), sql.text(models_json), sql.text(now_iso())],
+    ) catch { err => fail map_sql_err(err) }
+}
+
+/// Loads all cached harness model catalogs from SQLite.
+pub fn load_harness_catalog() -> Vec<HarnessCatalogRow> needs { sql.Db } fails { RoamError } {
+    sql.query_as<HarnessCatalogRow>(
+        "SELECT harness, models_json, updated_at FROM harness_catalog",
+        [],
+    ) catch { err => fail map_sql_err(err) }
+}
+
+/// Everything `PiRpc` needs to run this session's agent harness.
 pub fn turn_request(actor: Participant, session_id: str) -> AgentTurnRequest needs { sql.Db, std.sys.Fs } fails { RoamError } {
     let session = get_session(actor, session_id)?
     AgentTurnRequest {
@@ -856,6 +1045,8 @@ pub fn turn_request(actor: Participant, session_id: str) -> AgentTurnRequest nee
         name: session.title.clone()
         mode: session.mode.clone()
         plugins: plugins_for_engine()?
+        harness: session.harness.clone()
+        external_session_id: session_external_id(session_id)?
     }
 }
 
@@ -891,7 +1082,7 @@ pub fn start_durable_turn(actor: Participant, session_id: str, prompt: str, choi
 }
 
 /// A lead's message to its helper.
-pub fn start_lead_turn(lead: Participant, session_id: str, prompt: str, choice: ModelChoice, _guest: bool) -> Option<AgentRun> needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } fails { RoamError } {
+pub fn start_lead_turn(lead: Participant, session_id: str, prompt: str, choice: ModelChoice) -> Option<AgentRun> needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } fails { RoamError } {
     let req = turn_request(lead, session_id)?
     req.prompt = prompt.clone()
     req.choice = choice.clone()
@@ -928,6 +1119,7 @@ priv fn start_turn(actor: Participant, mut req: AgentTurnRequest) -> Option<Agen
         ],
     ) catch { err => fail map_sql_err(err) }
 
+    expect_report(run)?
     req.run_id = run.id.clone()
     let started = try PiRpc.send_prompt(req)
     if started is .Err(err) {
