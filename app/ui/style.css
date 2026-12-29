@@ -16,8 +16,8 @@ body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-appl
 main{max-width:580px;margin:0 auto;padding:min(10vh,76px) 24px 48px}
 .brand{margin:0 0 28px}
 h1{font:500 32px/1.15 "Iowan Old Style","Palatino Linotype",Georgia,serif;display:flex;align-items:center;gap:14px;margin:0;letter-spacing:-.015em}
-h1 svg{height:34px;fill:var(--accent)}
-.sub{margin:8px 0 0 40px;color:var(--muted);font-size:14.5px}
+h1 svg{width:30px;height:30px;fill:var(--accent)}
+.sub{margin:8px 0 0 44px;color:var(--muted);font-size:14.5px}
 .card{background:var(--raise);border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin-bottom:16px;box-shadow:0 2px 12px color-mix(in srgb,#000 5%,transparent)}
 h2{font-size:13px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);margin:0 0 6px}
 .hint{margin:0 0 12px;color:var(--muted);font-size:13.5px}
