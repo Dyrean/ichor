@@ -1,0 +1,325 @@
+namespace ichor
+
+// Goals of Captains, and what they may spend on them. A goal is something to reach: a number, or a result in words. A
+// Captain only proposes one. The person launches it, and with that sets how much the Captain and its crew may use.
+
+/// The most crew threads that may work at once, however high someone sets it.
+priv const MOST_CREW: i64 = 16
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct Goal {
+    pub id: i64
+    pub session_id: str
+    pub title: str
+    /// `metric` or `outcome`.
+    pub kind: str
+    /// How anyone can tell that it is reached.
+    pub proof: str
+    pub unit: str
+    pub baseline: f64
+    pub target: f64
+    pub value: f64
+    pub progress: str
+    /// `proposed`, `active`, `paused`, `done` or `ended`.
+    pub status: str
+    /// What the Captain asks for; 0 where it asks for nothing.
+    pub ask_micros: i64
+    pub ask_tokens: i64
+    pub ask_crew: i64
+}
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct GoalPoint {
+    pub goal_id: i64
+    pub at: str
+    pub value: f64
+}
+
+/// What a Captain and its crew may use, and did use since that was set. 0 is no limit.
+@derive(std.Json, Eq, Show)
+pub struct CaptainLimits {
+    pub budget_micros: i64 = 0
+    pub spent_micros: i64 = 0
+    pub token_limit: i64 = 0
+    pub tokens: i64 = 0
+    pub crew: i64 = 8
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoalsView {
+    pub goals: Vec<Goal>
+    pub points: Vec<GoalPoint>
+    pub limits: CaptainLimits
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoalBody {
+    /// `launch`, `pause`, `resume`, `end` or `delete`.
+    pub action: str
+    pub limits: Option<LimitsBody> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LimitsBody {
+    pub budget_micros: i64 = 0
+    pub token_limit: i64 = 0
+    pub crew: i64 = 8
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct LimitsRow2 {
+    budget_micros: i64
+    token_limit: i64
+    crew: i64
+    base_micros: i64
+    base_tokens: i64
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct SpentRow {
+    tokens: i64
+    micros: i64
+}
+
+/// Everything a Captain and its crew used so far, with threads that were deleted since.
+priv fn spent_by(captain: str) -> SpentRow needs { sql.Db } fails { RoamError } {
+    sql.query_one<SpentRow>(
+        """
+        SELECT COALESCE(SUM(total), 0) AS tokens, COALESCE(SUM(MAX(cost_micros, 0)), 0) AS micros FROM session_usage
+        WHERE session_id = ?1 OR session_id = 'gone:' || ?1 OR session_id IN (SELECT child_id FROM thread_parents WHERE parent_id = ?1)
+        """,
+        [sql.text(captain)],
+    ) catch { err => fail map_sql_err(err) }
+}
+
+/// Keeps what a crew thread used when it leaves, so that a budget can't be stretched by deleting threads.
+pub fn keep_spent(session_id: str) needs { sql.Db } fails { RoamError } {
+    let _ = sql.exec(
+        """
+        INSERT OR REPLACE INTO session_usage(session_id, source, total, input, output, cached, cost_micros, used, size, seq)
+        SELECT 'gone:' || p.parent_id, u.session_id || ':' || u.source, u.total, u.input, u.output, u.cached, u.cost_micros, u.used, u.size, u.seq
+        FROM session_usage u JOIN thread_parents p ON p.child_id = u.session_id JOIN captain_threads c ON c.session_id = p.parent_id
+        WHERE u.session_id = ?
+        """,
+        [sql.text(session_id)],
+    ) catch { err => fail map_sql_err(err) }
+}
+
+pub fn captain_limits(captain: str) -> CaptainLimits needs { sql.Db } fails { RoamError } {
+    let row = sql.query_opt<LimitsRow2>("SELECT budget_micros, token_limit, crew, base_micros, base_tokens FROM captain_limits WHERE session_id = ?", [sql.text(captain)]) catch { err => fail map_sql_err(err) }
+    let spent = spent_by(captain)?
+    match row {
+        .Some(r) => CaptainLimits { budget_micros: r.budget_micros, spent_micros: spent.micros - r.base_micros, token_limit: r.token_limit, tokens: spent.tokens - r.base_tokens, crew: r.crew }
+        .None => CaptainLimits { spent_micros: spent.micros, tokens: spent.tokens }
+    }
+}
+
+/// Leaves a budget as it is when a thread with a past joins (1) or leaves (-1) the crew.
+pub fn shift_spent(captain: str, session_id: str, sign: i64) needs { sql.Db } fails { RoamError } {
+    let _ = sql.exec(
+        """
+        UPDATE captain_limits SET
+            base_tokens = base_tokens + ?3 * (SELECT COALESCE(SUM(total), 0) FROM session_usage WHERE session_id = ?2),
+            base_micros = base_micros + ?3 * (SELECT COALESCE(SUM(MAX(cost_micros, 0)), 0) FROM session_usage WHERE session_id = ?2)
+        WHERE session_id = ?1
+        """,
+        [sql.text(captain), sql.text(session_id), sql.int(sign)],
+    ) catch { err => fail map_sql_err(err) }
+}
+
+/// Sets what a Captain may use from now on.
+pub fn set_captain_limits(actor: Participant, captain: str, body: LimitsBody) needs { sql.Db } fails { RoamError } {
+    if !participant_role(actor).can_decide() {
+        fail .Forbidden { message: "guests can't set limits" }
+    }
+    let _ = get_session(actor, captain)?
+    if captain_about(captain)? is .None {
+        fail .BadRequest { message: "only Captains have limits" }
+    }
+    if body.budget_micros < 0 || body.token_limit < 0 || body.crew < 1 || body.crew > MOST_CREW {
+        fail .BadRequest { message: "a crew can be 1 to $MOST_CREW threads, and limits can't be below 0" }
+    }
+    let spent = spent_by(captain)?
+    let _ = sql.exec("INSERT OR REPLACE INTO captain_limits(session_id, budget_micros, token_limit, crew, base_micros, base_tokens) VALUES(?, ?, ?, ?, ?, ?)", [sql.text(captain), sql.int(body.budget_micros), sql.int(body.token_limit), sql.int(body.crew), sql.int(spent.micros), sql.int(spent.tokens)]) catch { err => fail map_sql_err(err) }
+}
+
+/// Fails when a Captain and its crew used up what they may.
+pub fn check_budget(captain: str) needs { sql.Db } fails { RoamError } {
+    if captain.is_empty() || captain_about(captain)? is .None {
+        return
+    }
+    let l = captain_limits(captain)?
+    if l.budget_micros > 0 && l.spent_micros >= l.budget_micros {
+        fail .BadRequest { message: "the budget is used up: ${money(l.spent_micros)} of ${money(l.budget_micros)}. Tell the person what is done and what is left; only they can raise it" }
+    }
+    if l.token_limit > 0 && l.tokens >= l.token_limit {
+        fail .BadRequest { message: "the token limit is used up: ${short_count(l.tokens)} of ${short_count(l.token_limit)}. Tell the person what is done and what is left; only they can raise it" }
+    }
+}
+
+// ---- Goals ----
+
+priv const GOAL_FIELDS: str = "id, session_id, title, kind, proof, unit, baseline, target, value, progress, status, ask_micros, ask_tokens, ask_crew"
+
+pub fn goals_view(session_id: str) -> GoalsView needs { sql.Db } fails { RoamError } {
+    let goals = sql.query_as<Goal>("SELECT $GOAL_FIELDS FROM goals WHERE session_id = ? ORDER BY id", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    let points = sql.query_as<GoalPoint>("SELECT p.goal_id, p.at, p.value FROM goal_points p JOIN goals g ON g.id = p.goal_id WHERE g.session_id = ? ORDER BY p.rowid", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    GoalsView { goals, points, limits: captain_limits(session_id)? }
+}
+
+priv fn goal_of(session_id: str, id: i64) -> Goal needs { sql.Db } fails { RoamError } {
+    let row = sql.query_opt<Goal>("SELECT $GOAL_FIELDS FROM goals WHERE session_id = ? AND id = ?", [sql.text(session_id), sql.int(id)]) catch { err => fail map_sql_err(err) }
+    row ?? fail .NotFound { message: "no goal $id. See list_goals" }
+}
+
+priv fn plain_number(x: f64) -> bool { x > -1000000000000.0 && x < 1000000000000.0 }
+
+/// A number as people write it.
+priv fn show_number(x: f64) -> str {
+    let hundredths = if x < 0.0 { 0 - (0.5 - x * 100.0).to_i64() } else { (x * 100.0 + 0.5).to_i64() }
+    let size = if hundredths < 0 { 0 - hundredths } else { hundredths }
+    let sign = if hundredths < 0 { "-" } else { "" }
+    let rest = size % 100
+    if rest == 0 { "$sign${size / 100}" } else if rest % 10 == 0 { "$sign${size / 100}.${rest / 10}" } else { "$sign${size / 100}.${if rest < 10 { "0" } else { "" }}$rest" }
+}
+
+priv fn propose_goal(from: Session, args: std.json.Cursor) -> str needs { sql.Db } fails { RoamError } {
+    if from.is_lead != 1 {
+        fail .BadRequest { message: "only a Captain has goals. The person can make this thread one" }
+    }
+    let title = json_str(args, "title").replace("\n", " ").trim().clone()
+    let proof = json_str(args, "proof").trim().clone()
+    if title.is_empty() || proof.is_empty() {
+        fail .BadRequest { message: "a goal needs a title and a proof: how anyone can tell that it is reached" }
+    }
+    let target = number(args, "target")
+    let baseline = number(args, "baseline") ?? 0.0
+    let aim = target ?? 0.0
+    if !plain_number(baseline) || !plain_number(aim) || (target.is_some() && baseline == aim) {
+        fail .BadRequest { message: "baseline and target have to be two different numbers" }
+    }
+    let micros = to_micros(number(args, "budget_dollars") ?? 0.0)
+    let tokens = count_field(args, "token_limit")
+    let crew = count_field(args, "crew")
+    let _ = sql.exec(
+        "INSERT INTO goals(session_id, title, kind, proof, unit, baseline, target, value, progress, status, ask_micros, ask_tokens, ask_crew) VALUES(?, ?, ?, ?, ?, ?, ?, ?, '', 'proposed', ?, ?, ?)",
+        [
+            sql.text(from.id)
+            sql.text(title)
+            sql.text(if target.is_some() { "metric" } else { "outcome" })
+            sql.text(proof)
+            sql.text(json_str(args, "unit"))
+            sql.real(baseline)
+            sql.real(aim)
+            sql.real(baseline)
+            sql.int(if micros > 0 { micros } else { 0 })
+            sql.int(tokens)
+            sql.int(if crew > MOST_CREW { MOST_CREW } else { crew })
+        ],
+    ) catch { err => fail map_sql_err(err) }
+    "Proposed \"$title\". The person sees it above the chat and launches it with a budget, or changes it. Say in a line what you propose, and end your turn. Start nothing for it before that."
+}
+
+priv fn update_goal(from: Session, args: std.json.Cursor) -> str needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    let g = goal_of(from.id, opt_cursor_i64(args, "goal") ?? 0)?
+    if g.status != "active" {
+        fail .BadRequest { message: "this goal is ${g.status}, so there is no progress to note" }
+    }
+    let said = json_str(args, "progress").trim().clone()
+    let value = number(args, "value") ?? g.value
+    if !plain_number(value) {
+        fail .BadRequest { message: "that is no number" }
+    }
+    let done = json_bool(args, "reached", false)
+    let there = if g.target > g.baseline { value >= g.target } else { value <= g.target }
+    if done && g.kind == "metric" && !there {
+        fail .BadRequest { message: "${show_number(value)} is not ${show_number(g.target)} yet. A goal with a number is reached when the number is" }
+    }
+    let _ = sql.exec("UPDATE goals SET value = ?, progress = CASE WHEN ?2 = '' THEN progress ELSE ?2 END, status = ?3 WHERE id = ?4", [sql.real(value), sql.text(said), sql.text(if done { "done" } else { "active" }), sql.int(g.id)]) catch { err => fail map_sql_err(err) }
+    if number(args, "value").is_some() {
+        let _ = sql.exec("INSERT INTO goal_points(goal_id, at, value) VALUES(?, ?, ?)", [sql.int(g.id), sql.text(now_iso()), sql.real(value)]) catch { err => fail map_sql_err(err) }
+    }
+    if done { "\"${g.title}\" is reached." } else { "Noted." }
+}
+
+priv fn goals_text(from: Session) -> str needs { sql.Db } fails { RoamError } {
+    let v = goals_view(from.id)?
+    let lines: Vec<str> = []
+    for g in v.goals {
+        let number = if g.kind == "metric" { ", ${show_number(g.value)}${g.unit} on the way from ${show_number(g.baseline)}${g.unit} to ${show_number(g.target)}${g.unit}" } else { "" }
+        lines.push("${g.id}. ${g.title} [${g.status}$number]\n   Proof: ${g.proof}${if g.progress.is_empty() { "" } else { "\n   ${g.progress}" }}")
+    }
+    let l = v.limits
+    lines.push("Used: ${money(l.spent_micros)}${if l.budget_micros > 0 { " of ${money(l.budget_micros)}" } else { "" }} at API prices, ${short_count(l.tokens)}${if l.token_limit > 0 { " of ${short_count(l.token_limit)}" } else { "" }} tokens. At most ${l.crew} crew threads at once.")
+    std.text.join(lines, "\n")
+}
+
+/// What a person does with a goal. Launching it, or going on with it, wakes the Captain.
+pub fn act_on_goal(actor: Participant, session_id: str, id: i64, body: GoalBody) needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } fails { RoamError } {
+    if !participant_role(actor).can_decide() {
+        fail .Forbidden { message: "guests can't decide about goals" }
+    }
+    let s = get_session(actor, session_id)?
+    let g = goal_of(session_id, id)?
+    if body.limits is .Some(l) {
+        set_captain_limits(actor, session_id, l)?
+    }
+    if body.action == "delete" {
+        let _ = sql.exec("DELETE FROM goals WHERE id = ?", [sql.int(id)]) catch { err => fail map_sql_err(err) }
+        let _ = sql.exec("DELETE FROM goal_points WHERE goal_id = ?", [sql.int(id)]) catch { err => fail map_sql_err(err) }
+        return
+    }
+    let next = match body.action {
+        "launch" | "resume" => "active"
+        "pause" => "paused"
+        "end" => "ended"
+        _ => fail .BadRequest { message: "unknown action: ${body.action}" }
+    }
+    let _ = sql.exec("UPDATE goals SET status = ? WHERE id = ?", [sql.text(next), sql.int(id)]) catch { err => fail map_sql_err(err) }
+    if next != "active" {
+        return
+    }
+    let l = captain_limits(session_id)?
+    let room: Vec<str> = []
+    if l.budget_micros > 0 { room.push("${money(l.budget_micros)} at API prices") }
+    if l.token_limit > 0 { room.push("${short_count(l.token_limit)} tokens") }
+    room.push("${l.crew} crew threads at once")
+    let what = "The person ${if body.action == "launch" { "launched" } else { "goes on with" }} goal $id, \"${g.title}\". You and your crew may use ${std.text.join(room, ", ")}. Begin, and note progress with update_goal."
+    let text = "Goal: ${g.title}"
+    let owner = Participant { name: actor.name.clone(), ..workspace_owner(s.workspace_id)? }
+    if PiRpc.busy_sessions().contains(session_id) {
+        queue_message(owner, session_id, what, [], ModelChoice {})?
+        return
+    }
+    let _ = sql.exec("INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, ?, 'human', ?, ?)", [sql.text(session_id), sql.text(actor.name), sql.text("${if body.action == "launch" { "Launched" } else { "Go on with" }} the ${text.lower()[0..1]}${text[1..text.len()]}"), sql.text(now_iso())]) catch { err => fail map_sql_err(err) }
+    if start_lead_turn(owner, session_id, "[$what]", ModelChoice {})? is .Some(run) {
+        link_run(run)?
+    }
+}
+
+/// What `/goal` and `/swarm` mean to a Captain. Any other message stays as it is.
+pub fn captain_command(session: Session, body: str) -> str {
+    let words = body.trim()
+    if session.is_lead != 1 {
+        return body.clone()
+    }
+    if words == "/goal" || words.starts_with("/goal ") {
+        let wish = words[5..words.len()].trim()
+        if wish.is_empty() {
+            return "[The person typed /goal] List your goals with list_goals in a few lines, and ask what to add or change."
+        }
+        return "[The person typed /goal] $wish\n\nMake this a goal. If something can be measured, measure it now for the baseline and set a target. Otherwise name the result that proves it. Then propose it with propose_goal, with a budget and crew that fit. Start nothing before it is launched."
+    }
+    if words == "/swarm" || words.starts_with("/swarm ") {
+        let wish = words[6..words.len()].trim()
+        if wish.is_empty() {
+            return "[The person typed /swarm] Ask in one line what the swarm is for. It is waves of crew threads working in parallel toward one goal."
+        }
+        return "[The person typed /swarm] $wish\n\nPlan a swarm: waves of crew threads that work toward one goal in parallel. Choose the shape that fits and name it:\n- Hillclimb: threads try different ways to move one number; after each wave keep what moved it, measure again, and go on from there.\n- Sweep: a queue of items that don't depend on each other. Write the queue in NOTES.md, give each thread a few, and count them as done out of the total (a metric goal).\n- Build: parts that don't touch the same files, built in parallel and then put together.\nPropose it as one goal with propose_goal: the shape and first wave in the proof, and a budget and crew that fit. Once it is launched, start the first wave with start_thread and workspace copy, and end your turn. When the reports are in, review and bring in what is good, note progress with update_goal, and start the next wave until the goal or the budget is reached."
+    }
+    body.clone()
+}
+
+test "numbers of goals" {
+    assert show_number(12.0) == "12" && show_number(0.5) == "0.5" && show_number(-3.25) == "-3.25" && show_number(99.999) == "100"
+}

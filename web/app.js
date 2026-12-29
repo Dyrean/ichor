@@ -174,6 +174,8 @@ function needs(id) {
   const s = store.get(id);
   if (s?.question) return s.question.title ?? "a question";
   const p = s?.permissions.values().next().value;
+  const goals = meta(id)?.proposed;
+  if (!p && goals) return goals === 1 ? "a goal to launch" : `${goals} goals to launch`;
   return p ? `may it ${{ bash: `run ${(p.args.command ?? "").replace(/^export GIT_EDITOR.*\n/, "").split("\n")[0]}`, edit: `edit ${p.args.path}`, write: `write ${p.args.path}` }[p.tool] ?? `use ${p.tool.replace(/^mcp__/, "").replace(/_+/g, " ")}`}?` : "";
 }
 const inPi = (id) => meta(id)?.source === "pi";
@@ -375,6 +377,7 @@ const heard = {
       await loadSessions();
       if (view.kind === "chat" && ["message.created", "queue.changed"].includes(kind) && !sending) await sync(view.id);
       if (view.kind === "chat" && !meta(view.id)) location.hash = "#/";
+      if (view.kind === "chat" && meta(view.id)?.is_lead) await loadGoals(view.id);
       if (view.kind === "automations") await loadAutomations();
     }
   }),
@@ -1363,8 +1366,71 @@ const editCaptain = guard(async (id) => {
   await loadSessions();
   toast("Saved. It hears about changed rules with your next message.");
 });
+// ---- Goals of a Captain, and what it may spend on them ----
+
+async function loadGoals(id) {
+  session(id).goals = await api(`/api/sessions/${id}/goals`);
+  drawGoals();
+}
 const plainNumber = (n) => `${Math.round(n * 100) / 100}`;
+/** "2M", "500k" or "1200" as a number; 0 for nothing, and NaN for what is no count. */
+function countIn(text) {
+  const m = /^\s*([\d.]+)\s*([km]?)\s*$/i.exec(text);
+  return !text.trim() ? 0 : m ? Math.round(m[1] * { "": 1, k: 1e3, m: 1e6 }[m[2].toLowerCase()]) : NaN;
+}
+/** Asks what a Captain may use. `ask` is what its goal proposes. Returns null when someone changed their mind. */
+async function askLimits(id, title, say, go, ask = {}) {
+  const now = session(id).goals.limits;
+  const dollars = ask.ask_micros || now.budget_micros || (ask.id ? 5e6 : 0), most = ask.ask_tokens || now.token_limit;
+  const money = el("input", { type: "number", min: 0, step: "0.01", value: dollars ? dollars / 1e6 : "", placeholder: "No limit", ariaLabel: "Dollars" });
+  const count = el("input", { value: most ? tokens(most) : "", placeholder: "No limit, or such as 2M", ariaLabel: "Tokens" });
+  const crew = el("input", { type: "number", min: 1, max: 16, step: 1, required: true, value: ask.ask_crew || now.crew, ariaLabel: "Threads at once" });
+  const yes = await dialog((form) => form.append(el("h3", { textContent: title }), ...say.map((textContent) => el("p", { textContent })),
+    field("Dollars at API prices", money, "Codex and Antigravity don't say what they cost. Limit tokens for those."), field("Tokens", count), field("Threads that work at once", crew),
+    el("p", { className: "g-note", textContent: "Counts from now on, for the Captain and its crew. At the limit nothing new starts; turns that already run finish." }),
+    row(cancel(), el("button", { value: "ok", className: "primary", textContent: go }))));
+  if (!yes) return null;
+  const token_limit = countIn(count.value);
+  if (Number.isNaN(token_limit)) throw new Error("Write tokens as a number, such as 500k or 2M.");
+  return { budget_micros: Math.round(Number(money.value || 0) * 1e6), token_limit, crew: Number(crew.value) };
+}
 let goalsShown = "";
+function drawGoals() {
+  const id = view.kind === "chat" && meta(view.id)?.is_lead ? view.id : "";
+  const v = id && session(id).goals, host = $("goals");
+  const limited = v && (v.limits.budget_micros > 0 || v.limits.token_limit > 0);
+  host.hidden = !v || (!v.goals.length && !limited);
+  const is = host.hidden ? "" : JSON.stringify([id, v]);
+  if (is === goalsShown) return; // drawing it anew would pour the blood again
+  goalsShown = is;
+  if (host.hidden) return host.replaceChildren();
+  const act = (g, action, limits) => guard(async () => { picker.close(); await api(`/api/sessions/${id}/goals/${g.id}`, { method: "POST", body: { action, limits } }); await loadSessions(); await loadGoals(id); })();
+  const launch = guard(async (g) => { const limits = await askLimits(id, "Launch this goal", [g.title, `Reached when: ${g.proof}`], "Launch", g); if (limits) await act(g, "launch", limits); });
+  const STATE = { proposed: "Proposed", paused: "Paused", done: "Reached", ended: "Ended" };
+  const rowOf = (g) => {
+    const metric = g.kind === "metric", share = metric ? Math.min(1, Math.max(0, (g.value - g.baseline) / (g.target - g.baseline))) : 0;
+    const more = el("button", { type: "button", className: "quiet g-more", innerHTML: picker.SIGNS.dots, ariaLabel: "More" });
+    more.onclick = () => picker.open(more, () => [
+      ...(g.status === "active" ? [picker.action({ sign: picker.SIGNS.clock, title: "Pause", pick: () => act(g, "pause") })] : []),
+      ...(["active", "paused"].includes(g.status) ? [picker.action({ sign: picker.SIGNS.tick, title: "End it", pick: () => act(g, "end") })] : []),
+      picker.action({ sign: picker.SIGNS.trash, title: g.status === "proposed" ? "Dismiss" : "Remove", danger: true, pick: () => act(g, "delete") }),
+    ], { kind: "actions" });
+    return el("div", { className: `goal ${g.status}` },
+      el("div", { className: "g-head" }, el("strong", { textContent: g.title, title: g.title }),
+        ...(metric ? [el("span", { className: "g-num", textContent: `${plainNumber(g.status === "proposed" ? g.baseline : g.value)}${g.unit} → ${plainNumber(g.target)}${g.unit}` })] : []),
+        ...(STATE[g.status] ? [el("span", { className: `plan-badge ${{ proposed: "draft", done: "done" }[g.status] ?? ""}`, textContent: STATE[g.status] })] : []),
+        ...(canWrite() ? [...(g.status === "proposed" ? [el("button", { type: "button", className: "primary", textContent: "Launch…", onclick: () => launch(g) })] : g.status === "paused" ? [el("button", { type: "button", textContent: "Go on", onclick: () => act(g, "resume") })] : []), more] : [])),
+      ...(metric && ["active", "paused", "done"].includes(g.status) ? [picker.gauge(share, `${Math.round(share * 100)}% of the way`)] : []),
+      ...(g.progress || g.status === "proposed" ? [el("p", { textContent: g.status === "proposed" ? `Reached when: ${g.proof}` : g.progress })] : []));
+  };
+  const l = v.limits;
+  const used = [l.budget_micros > 0 ? `${money(l.spent_micros)} of ${money(l.budget_micros)}` : l.spent_micros > 0 && money(l.spent_micros), `${tokens(l.tokens)}${l.token_limit > 0 ? ` of ${tokens(l.token_limit)}` : ""} tokens`, `up to ${l.crew} threads`].filter(Boolean).join(" · ");
+  const share = Math.max(l.budget_micros > 0 ? l.spent_micros / l.budget_micros : 0, l.token_limit > 0 ? l.tokens / l.token_limit : 0);
+  host.replaceChildren(...v.goals.filter((g) => g.status !== "ended").map(rowOf),
+    el("div", { className: `g-used${share >= 1 ? " low" : ""}` }, ...(limited ? [html(picker.vial(1 - share))] : []), el("span", { textContent: share >= 1 ? `Budget used up: ${used}` : used }), el("span", { className: "grow" }),
+      ...(canWrite() ? [el("button", { type: "button", className: "quiet", textContent: "Limits…", onclick: guard(async () => { const limits = await askLimits(id, "What it may use", [], "Save"); if (limits) { await api(`/api/sessions/${id}/limits`, { method: "POST", body: limits }); await loadGoals(id); } }) })] : [])));
+}
+const CAPTAIN_COMMANDS = [{ name: "goal", description: "Propose something to reach, with a way to prove it" }, { name: "swarm", description: "Plan waves of threads that work on one goal at the same time" }];
 
 /** What other threads need from a person, above the message box. */
 function drawNeeds() {
@@ -2413,7 +2479,7 @@ const suggest = guard(async () => {
   } else if (!id) return closeMenu();
   else if (slash) {
     const q = slash[1].toLowerCase();
-    const sc = (session(id).project?.shortcuts ?? []).map((s) => ({ name: s.name, description: s.prompt.slice(0, 90) }));
+    const sc = [...(meta(id)?.is_lead ? CAPTAIN_COMMANDS : []), ...(session(id).project?.shortcuts ?? []).map((s) => ({ name: s.name, description: s.prompt.slice(0, 90) }))];
     const seen = new Set(sc.map((s) => s.name.toLowerCase()));
     const all = [...sc, ...(session(id).pi?.commands ?? []).filter((c) => !seen.has(c.name.toLowerCase()))];
     items = all.filter((c) => c.name.toLowerCase().includes(q)).slice(0, 30)
@@ -3486,6 +3552,7 @@ const route = guard(async () => {
   $(view.kind === "home" ? "home-slot" : "chat-slot").append($("composer"));
   input.value = view.kind === "chat" ? session(view.id).draft : "";
   drawQueue();
+  drawGoals();
   drawPlan(view.id);
   drawChecks(view.id);
   $("jump").hidden = true;

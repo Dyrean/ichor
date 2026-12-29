@@ -82,6 +82,9 @@ priv const ROUTE_AUTOMATION_HOOK: u32 = 95
 priv const ROUTE_HOOK: u32 = 96
 priv const ROUTE_PULL: u32 = 97
 priv const ROUTE_PULL_WATCH: u32 = 98
+priv const ROUTE_GOALS: u32 = 99
+priv const ROUTE_GOAL_ACT: u32 = 100
+priv const ROUTE_CAPTAIN_LIMITS: u32 = 101
 
 priv fn query_param(req: http.Request, key: str) -> Option<str> {
     let raw = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => return .None }
@@ -479,6 +482,20 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         publish_sync(actor.workspace_id, "session.updated")
         return .Reply(http.Response.json(200, "ok"))
     }
+    if rid == ROUTE_GOALS {
+        return .Reply(http.Response.json(200, goals_view(get_session(actor, req.param(0) ?? "")?.id)?))
+    }
+    if rid == ROUTE_GOAL_ACT {
+        let goal: Option<u64> = try std.num.parse_u64(req.param(1) ?? "")
+        act_on_goal(actor, req.param(0) ?? "", (goal ?? 0).to_i64(), decode_json_body<GoalBody>(req)?)?
+        publish_sync(actor.workspace_id, "message.created")
+        return .Reply(http.Response.json(200, "ok"))
+    }
+    if rid == ROUTE_CAPTAIN_LIMITS {
+        set_captain_limits(actor, req.param(0) ?? "", decode_json_body<LimitsBody>(req)?)?
+        publish_sync(actor.workspace_id, "session.updated")
+        return .Reply(http.Response.json(200, "ok"))
+    }
     if rid == ROUTE_TIMERS_CLEAR {
         require_write(actor)?
         clear_timers(get_session(actor, req.param(0) ?? "")?.id)?
@@ -693,6 +710,9 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Delete, "/api/sessions/{id}/timers", ROUTE_TIMERS_CLEAR)?
         b.add(.Get, "/api/sessions/{id}/pull", ROUTE_PULL)?
         b.add(.Post, "/api/sessions/{id}/pull", ROUTE_PULL_WATCH)?
+        b.add(.Get, "/api/sessions/{id}/goals", ROUTE_GOALS)?
+        b.add(.Post, "/api/sessions/{id}/goals/{goal}", ROUTE_GOAL_ACT)?
+        b.add(.Post, "/api/sessions/{id}/limits", ROUTE_CAPTAIN_LIMITS)?
         b.add(.Get, "/api/sessions/{id}/copy", ROUTE_COPY_WORK)?
         b.add(.Post, "/api/sessions/{id}/copy", ROUTE_COPY_BRING)?
         b.add(.Get, "/api/automations", ROUTE_AUTOMATIONS)?

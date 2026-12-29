@@ -144,6 +144,10 @@ pub struct Session {
     pub pull_url: str = ""
     pub pull_number: i64 = 0
     pub pull_status: str = ""
+    /// The Captain's goal in progress, how far it is (0 to 1, or -1 when that is no number), and how many it proposes.
+    pub goal: str = ""
+    pub goal_share: f64 = -1.0
+    pub proposed: i64 = 0
     /// Which harness runs this session: `pi`, `antigravity`, `opencode`, `claude`, or `codex`.
     pub harness: str = "pi"
 }

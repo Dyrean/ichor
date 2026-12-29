@@ -31,6 +31,7 @@ export const SIGNS = {
   link: line("M6.5 9.5l3-3M7 4.8l1.4-1.4a2.9 2.9 0 014.2 4.2L11.2 9M9 11.2l-1.4 1.4a2.9 2.9 0 01-4.2-4.2L4.8 7"),
   crown: line("M2.5 12.5h11l1-7.5-3.6 2.6L8 3 5.1 7.6 1.5 5z"),
   pull: line("M4.5 5.5v5M4.5 5.5a1.7 1.7 0 100-3.4 1.7 1.7 0 000 3.4zM4.5 13.9a1.7 1.7 0 100-3.4 1.7 1.7 0 000 3.4zM11.5 13.9a1.7 1.7 0 100-3.4 1.7 1.7 0 000 3.4zM11.5 10.5V6.2a2 2 0 00-2-2H7.6M9.2 2.4L7.4 4.2l1.8 1.8"),
+  goal: line("M8 2a6 6 0 100 12A6 6 0 008 2zM8 5a3 3 0 100 6 3 3 0 000-6zM8 8h.01"),
   trash: line("M3 4.5h10M6.5 4.5v-2h3v2M4.2 4.5l.6 9h6.4l.6-9"),
   next: line("M6.2 4L10 8l-3.8 4"),
   play: line("M5 3.2v9.6L12.6 8z"),
@@ -134,20 +135,52 @@ export const heading = (textContent) => node("h4", { textContent });
 
 const LEVELS = { off: "Off", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra", max: "Max", ultra: "Ultra", none: "None", default: "Default" };
 export const levelName = (level) => LEVELS[level] ?? level;
-/** How full the drop is for a level, out of the ones a model has. */
-export const levelShare = (levels, level) => (levels.length < 2 ? 1 : 0.12 + (0.88 * Math.max(0, levels.indexOf(level))) / (levels.length - 1));
-/** The row of drops that sets how hard Pi thinks. */
-export function effort(levels, level, pick) {
-  const row = node("div", { className: "effort" });
-  row.setAttribute("role", "group");
-  row.setAttribute("aria-label", "Effort");
-  for (const l of levels) {
-    const b = node("button", { type: "button", onclick: () => pick(l), innerHTML: drop(levelShare(levels, l)) });
-    b.setAttribute("role", "menuitemradio");
-    b.setAttribute("aria-checked", l === level);
-    b.dataset.value = b.dataset.key = l;
-    b.append(node("span", { textContent: levelName(l) }));
-    row.append(b);
+/** Blood that fills a tube from top to bottom, up to `front()` (0 to 1), in big pixels like the drops. Slow
+    currents move inside it and its front ripples, more so while it moves. With `pour` it starts out empty. */
+function blood(front, { pour = false } = {}) {
+  const PX = 2, canvas = node("canvas"), ctx = canvas.getContext("2d", { willReadFrequently: true });
+  const still = matchMedia("(prefers-reduced-motion:reduce)").matches;
+  const own = Math.random() * 100; // no two tubes move alike
+  const GRAIN = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5].map((n) => (n + 0.5) / 16);
+  let at = pour && !still ? 0 : null, speed = 0, last = 0, picture, shades;
+  function frame(now) {
+    const w = Math.round(canvas.clientWidth / PX), h = Math.round(canvas.clientHeight / PX);
+    if (!canvas.isConnected || !w) return; // closed; opening the menu makes a new one
+    if (!still) requestAnimationFrame(frame);
+    if (now - last < 33) return;
+    last = now;
+    if (canvas.width !== w || canvas.height !== h) {
+      Object.assign(canvas, { width: w, height: h });
+      ctx.fillStyle = getComputedStyle(canvas).color;
+      ctx.fillRect(0, 0, 1, 1);
+      const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+      const mix = (to, by) => [r, g, b].map((c) => Math.round(c + (to - c) * by));
+      shades = { deep: mix(0, 0.34), dark: mix(0, 0.17), plain: [r, g, b], light: mix(255, 0.16), shine: mix(255, 0.42) };
+      picture = ctx.createImageData(w, h);
+    }
+    const goal = front() * w;
+    at ??= goal;
+    speed = (speed + (goal - at) * 0.07) * 0.74;
+    at = still ? goal : at + speed;
+    const t = still ? own : now / 1000 + own;
+    const swell = goal < 1 ? 0 : 0.7 + Math.min(2.6, Math.abs(speed) * 0.9);
+    // Full is full: its front lies past the end of the tube.
+    const whole = goal >= w - 0.5 && at >= w - 0.5;
+    picture.data.fill(0);
+    for (let y = 0; y < h; y++) {
+      const end = whole ? w : Math.min(w, Math.round(at + Math.sin(y / 1.5 + t * 2.6) * swell + Math.sin(y / 0.9 - t * 1.7) * swell * 0.4));
+      for (let x = 0; x < end; x++) {
+        const current = Math.sin(x / 12 - t * 0.9 + Math.sin(y / 2.4 + t * 0.7) * 1.1) + Math.sin(x / 5.1 + y / 1.9 - t * 1.5) * 0.45;
+        const v = current * 0.42 + (y / (h - 1)) * 0.75 - 0.1; // darker towards the bottom
+        const grain = GRAIN[(x & 3) + (y & 3) * 4];
+        let c = v > 0.62 + grain * 0.5 ? shades.deep : v > 0.12 + grain * 0.5 ? shades.dark : v < -0.12 - grain * 0.4 ? shades.light : shades.plain;
+        if (!whole && x >= end - 1) c = shades.shine;
+        else if (y === 1 && Math.sin(x / 9 - t * 0.55) + Math.sin(x / 23 + t * 0.3) > 0.75) c = shades.shine; // light on the glass
+        const i = (x + y * w) * 4;
+        picture.data[i] = c[0]; picture.data[i + 1] = c[1]; picture.data[i + 2] = c[2]; picture.data[i + 3] = 255;
+      }
+    }
+    ctx.putImageData(picture, 0, 0);
   }
   requestAnimationFrame(frame);
   return canvas;

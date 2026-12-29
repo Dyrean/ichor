@@ -112,7 +112,9 @@ pub fn send_message(actor: Participant, session_id: str, body: str, choice: Mode
     let paths = image_paths(session_id, images)?
     let _ = post_message(actor, session_id, body)?
     attach_images(session_id, images)?
-    let run = start_durable_turn(actor, session_id, body, choice, paths)?
+    // A Captain gets what `/goal` and `/swarm` mean; the chat keeps what was typed.
+    let prompt = captain_command(get_session(actor, session_id)?, body)
+    let run = start_durable_turn(actor, session_id, prompt, choice, paths)?
     if run is .Some(started) {
         link_run(started)?
     }

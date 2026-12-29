@@ -254,6 +254,22 @@ td>div i{display:block;height:100%;border-radius:2px;background:var(--ag,color-m
 :is(.s-pull,.pull):is(.failing,.conflict,.changes){color:var(--accent)}
 :is(.s-pull,.pull).ready{color:var(--add-fg)}
 .p-say{margin:0;padding:3px 10px 7px;max-width:320px;font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+/* Goals */
+.s-sub.goal .vial,.s-sub.goal>.sign{flex:none}
+.s-sub.goal>.sign{width:12px;height:12px}
+#goals{margin-bottom:8px;padding:10px 12px;border:1px solid var(--line);border-radius:12px;background:var(--raise);max-height:38vh;overflow-y:auto}
+.goal+.goal{margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
+.g-head{display:flex;align-items:center;gap:9px;font-size:14px}
+.g-head strong{flex:1;min-width:0;font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.g-num{font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.g-more{display:grid;place-items:center;padding:4px 6px}
+.g-more .sign{width:14px;height:14px}
+.goal.paused .gauge{opacity:.5}
+.goal p{margin:5px 0 0;font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+.g-used{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.goal+.g-used{margin-top:8px}
+.g-used.low>span{color:var(--accent)}
+.g-note{font-size:13px;color:var(--muted)}
 #gate form{display:flex;gap:8px}#gate input{flex:1}
 
 #chat{display:flex;flex-direction:column;position:relative}
