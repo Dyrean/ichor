@@ -17,9 +17,41 @@ export const SIGNS = {
   solo: `<svg class="sign crew" viewBox="0 0 10 13" shape-rendering="crispEdges" aria-hidden="true"><path d="${SHAPE}"/></svg>`,
   team: `<svg class="sign crew" viewBox="0 0 24 13" shape-rendering="crispEdges" aria-hidden="true"><path d="${SHAPE}" transform="translate(7)"/><path opacity=".55" d="${SHAPE}" transform="translate(0 5) scale(.6)"/><path opacity=".55" d="${SHAPE}" transform="translate(18 5) scale(.6)"/></svg>`,
   plan: line("M3 4h10M3 8h7M3 12h5M11.5 10.5l1.5 1.5 2.5-3"),
+  all: line("M2.5 2.5h4.2v4.2H2.5zM9.3 2.5h4.2v4.2H9.3zM2.5 9.3h4.2v4.2H2.5zM9.3 9.3h4.2v4.2H9.3z"),
+  star: line("M8 1.8l1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.6l-3.8 2 .7-4.3-3.1-3 4.3-.6z"),
+  refresh: line("M2.5 8a5.5 5.5 0 009.9 3.3M13.5 8a5.5 5.5 0 00-9.9-3.3M3.4 1.9v3h3M12.6 14.1v-3h-3"),
+  layers: line("M8 2l6 3-6 3-6-3zM2 8l6 3 6-3M2 11l6 3 6-3"),
+  tick: line("M3.5 8.5l3 3 6-7"),
+  plus: line("M8 3v10M3 8h10"),
+  dots: line("M3.5 8h.01M8 8h.01M12.5 8h.01"),
+  hash: line("M6.2 2.5l-1.4 11M11.2 2.5l-1.4 11M2.8 5.8h11M2.2 10.2h11"),
+  rename: line("M2.5 13.5l.8-3.3 7.4-7.4 2.5 2.5-7.4 7.4z"),
+  fork: line("M4.5 5.5v5M4.5 5.5a1.7 1.7 0 100-3.4 1.7 1.7 0 000 3.4zM4.5 13.9a1.7 1.7 0 100-3.4 1.7 1.7 0 000 3.4zM11.5 5.5a1.7 1.7 0 100-3.4 1.7 1.7 0 000 3.4zM11.5 5.5c0 3-3 3-5.3 4"),
+  link: line("M6.5 9.5l3-3M7 4.8l1.4-1.4a2.9 2.9 0 014.2 4.2L11.2 9M9 11.2l-1.4 1.4a2.9 2.9 0 01-4.2-4.2L4.8 7"),
+  crown: line("M2.5 12.5h11l1-7.5-3.6 2.6L8 3 5.1 7.6 1.5 5z"),
+  trash: line("M3 4.5h10M6.5 4.5v-2h3v2M4.2 4.5l.6 9h6.4l.6-9"),
+  next: line("M6.2 4L10 8l-3.8 4"),
+  play: line("M5 3.2v9.6L12.6 8z"),
+  clock: line("M8 2.2a5.8 5.8 0 100 11.6A5.8 5.8 0 008 2.2zM8 5v3.2l2 1.3"),
+  archive: line("M2 3h12v3H2zM3 6v7h10V6M6.5 9h3"),
+  restore: line("M3 6.5h6.5a3.2 3.2 0 010 6.5H6M5.5 4L3 6.5 5.5 9"),
+  search: line("M7 2.5a4.5 4.5 0 100 9 4.5 4.5 0 000-9zM10.3 10.3l3.2 3.2"),
 };
-/** A ring filled to `percent`. */
-export const ring = (percent) => `<svg class="ring" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" pathLength="100"/><circle cx="10" cy="10" r="7.5" pathLength="100" stroke-dasharray="${Math.max(2, Math.min(100, percent))} 100" transform="rotate(-90 10 10)"/></svg>`;
+const brand = (d) => `<svg class="brand" viewBox="0 0 24 24" fill-rule="evenodd" aria-hidden="true"><path d="${d}"/></svg>`;
+/** The marks of the harnesses, by ID, and of Gemini. */
+export const BRANDS = {
+  pi: brand("M420 280H280V140H0V0H420zM560 560H420V280H560zM140 560H0V140H140V280H280V420H140z").replace("0 0 24 24", "-50 -50 660 660"),
+  antigravity: brand("M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"),
+  claude: brand("m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z"),
+  codex: brand("M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z"),
+  gemini: brand("M11.04 19.32Q12 21.51 12 24q0-2.49.93-4.68.96-2.19 2.58-3.81t3.81-2.55Q21.51 12 24 12q-2.49 0-4.68-.93a12.3 12.3 0 0 1-3.81-2.58 12.3 12.3 0 0 1-2.58-3.81Q12 2.49 12 0q0 2.49-.96 4.68-.93 2.19-2.55 3.81a12.3 12.3 0 0 1-3.81 2.58Q2.49 12 0 12q2.49 0 4.68.96 2.19.93 3.81 2.55t2.55 3.81"),
+  opencode: brand("M16 6H8v12h8V6zm4 16H4V2h16v20z"),
+};
+/** A little glass tube with `share` (0 to 1) of its blood left, as SVG text. */
+export function vial(share) {
+  const w = Math.round(Math.min(1, Math.max(0, share)) * 14);
+  return `<svg class="vial" viewBox="0 0 20 8" shape-rendering="crispEdges" aria-hidden="true"><path class="glass" d="M0 0h2v8H0zM2 1h15v1H2zM2 6h15v1H2zM17 2h1v4h-1z"/>${w ? `<path d="M3 3h${w}v2H3z"/>` : ""}</svg>`;
+}
 
 const pop = node("div", { id: "pop", popover: "auto" });
 let from = null; // the button it belongs to
@@ -32,21 +64,27 @@ function place() {
   const { offsetWidth: w, offsetHeight: h } = pop;
   const above = at.top - 8 >= h || at.top > innerHeight - at.bottom;
   pop.style.left = `${Math.max(8, Math.min(at.left - 6, innerWidth - w - 8))}px`;
-  pop.style.top = `${above ? Math.max(8, at.top - h - 8) : at.bottom + 8}px`;
+  pop.style.top = `${above ? Math.max(8, at.top - h - 8) : Math.max(8, Math.min(at.bottom + 8, innerHeight - h - 8))}px`;
+  pop.style.transformOrigin = `${at.left - pop.offsetLeft + 20}px ${above ? "100%" : "0"}`;
 }
 function fill() {
-  pop.replaceChildren(...build().filter(Boolean));
+  const kids = build().filter(Boolean);
+  // A menu that changes in place returns the nodes it already shows. Putting them back in would lose focus and scroll.
+  if (kids.length !== pop.childNodes.length || kids.some((k, i) => k !== pop.childNodes[i])) pop.replaceChildren(...kids);
   place();
 }
 /** Opens the menu over `button`. `make()` returns what goes in it, and runs again on `refresh()`. */
-export function open(button, make) {
+export function open(button, make, { wide = false, kind = "" } = {}) {
   if (closed.by === button && performance.now() - closed.at < 250) return; // the press that just closed it
   from = button;
   build = make;
+  pop.classList.toggle("wide", Boolean(wide));
+  pop.classList.toggle("actions", kind === "actions");
+  pop.replaceChildren();
   pop.showPopover();
   fill();
   button.setAttribute("aria-expanded", "true");
-  (pop.querySelector("[aria-checked=true]") ?? pop.querySelector("input,button"))?.focus({ preventScroll: true });
+  ((wide && matchMedia("(hover:hover)").matches && pop.querySelector("input")) || (pop.querySelector("[aria-checked=true]") ?? pop.querySelector("input,button")))?.focus({ preventScroll: true });
 }
 export const refresh = () => { if (pop.matches(":popover-open")) { const at = document.activeElement?.dataset?.key; fill(); if (at) pop.querySelector(`[data-key="${CSS.escape(at)}"]`)?.focus({ preventScroll: true }); } };
 export const close = () => { if (pop.matches(":popover-open")) pop.hidePopover(); };
@@ -59,7 +97,7 @@ pop.addEventListener("toggle", (e) => {
 pop.addEventListener("keydown", (e) => {
   const step = { ArrowDown: 1, ArrowUp: -1, ArrowRight: 1, ArrowLeft: -1 }[e.key];
   if (!step || (e.target.tagName === "INPUT" && !["ArrowDown", "ArrowUp"].includes(e.key))) return;
-  const all = [...pop.querySelectorAll("[role=menuitemradio]:not(:disabled)")];
+  const all = [...pop.querySelectorAll("[role^=menuitem]:not(:disabled)")];
   if (!all.length) return;
   e.preventDefault();
   all[(all.indexOf(document.activeElement) + step + all.length) % all.length].focus();
@@ -76,9 +114,23 @@ export function choice({ value, sign = "", title, text, on, pick }) {
   b.append(node("span", { className: "what" }, node("b", { textContent: title }), ...(text ? [node("small", { textContent: text })] : [])));
   return b;
 }
+/** Something to do in a menu: `{ sign, title, more, danger, pick }`. `more` marks one that opens another menu. */
+export function action({ sign = "", title, more = false, danger = false, pick }) {
+  const b = node("button", { type: "button", className: `act${danger ? " danger" : ""}`, onclick: pick, innerHTML: `${sign}<span></span>${more ? SIGNS.next : ""}` });
+  b.children[sign ? 1 : 0].textContent = title;
+  b.setAttribute("role", "menuitem");
+  b.dataset.key = title;
+  return b;
+}
+export const rule = () => node("hr");
+/** Opens a menu at a point, for `owner`, such as where someone pressed the right button on it. */
+export function openAt(owner, x, y, make) {
+  const point = { left: x, right: x, top: y, bottom: y - 6 };
+  open({ getBoundingClientRect: () => point, setAttribute() {}, focus: (how) => owner.focus?.(how) }, make, { kind: "actions" });
+}
 export const heading = (textContent) => node("h4", { textContent });
 
-const LEVELS = { off: "Off", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra", max: "Max" };
+const LEVELS = { off: "Off", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra", max: "Max", ultra: "Ultra", none: "None", default: "Default" };
 export const levelName = (level) => LEVELS[level] ?? level;
 /** How full the drop is for a level, out of the ones a model has. */
 export const levelShare = (levels, level) => (levels.length < 2 ? 1 : 0.12 + (0.88 * Math.max(0, levels.indexOf(level))) / (levels.length - 1));
@@ -95,5 +147,91 @@ export function effort(levels, level, pick) {
     b.append(node("span", { textContent: levelName(l) }));
     row.append(b);
   }
-  return row;
+  requestAnimationFrame(frame);
+  return canvas;
+}
+/** Blood behind the whole page, in dots: it hangs from the top, gathers at the bottom and leaves the middle clear. It
+    flows faster the more `stir()` says goes on, is gone below 0, and stands still for who wants no motion. */
+export function pool(stir) {
+  const canvas = node("canvas"), ctx = canvas.getContext("2d", { willReadFrequently: true });
+  const still = matchMedia("(prefers-reduced-motion:reduce)");
+  const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5].map((n) => (n + 0.5) / 16);
+  let t = Math.random() * 100, last = 0, speed = 1, picture, color, colored = 0;
+  function frame(now) {
+    requestAnimationFrame(frame);
+    if (now - last < 66 || (!canvas.clientWidth && !canvas.hidden)) return; // not on this page, or drawn a moment ago
+    // Never more than 400 dots across, so a large screen costs no more than a small one.
+    const px = Math.max(4, Math.ceil(canvas.clientWidth / 400));
+    const w = Math.ceil(canvas.clientWidth / px), h = Math.ceil(canvas.clientHeight / px);
+    const sized = canvas.width !== w || canvas.height !== h;
+    if (still.matches && !sized && now - colored < 2000) return;
+    const how = stir();
+    canvas.hidden = how < 0;
+    if (how < 0) return;
+    speed += (1 + Math.min(4, how) * 0.9 - speed) * 0.05;
+    if (!still.matches) t += (Math.min(200, now - last) / 1000) * speed;
+    last = now;
+    if (sized) { Object.assign(canvas, { width: w, height: h }); picture = ctx.createImageData(w, h); }
+    if (sized || now - colored > 2000) { // the theme may have changed
+      colored = now;
+      ctx.clearRect(0, 0, 1, 1);
+      ctx.fillStyle = getComputedStyle(canvas).color;
+      ctx.fillRect(0, 0, 1, 1);
+      color = ctx.getImageData(0, 0, 1, 1).data;
+    }
+    const to = picture.data;
+    for (let x = 0; x < w; x++) {
+      // How far it hangs down here, and how high it stands.
+      const hang = Math.max(0.04, 0.24 + 0.13 * Math.sin(x / 47 + t * 0.11) + 0.08 * Math.sin(x / 19 - t * 0.17) + 0.05 * Math.sin(x / 8 + t * 0.23));
+      const stand = 0.13 + 0.05 * Math.sin(x / 39 - t * 0.2) + 0.025 * Math.sin(x / 13 + t * 0.35);
+      for (let y = 0; y < h; y++) {
+        const i = (x + y * w) * 4 + 3, at = y / h;
+        const top = 1 - at / hang, low = 1 - (1 - at) / stand;
+        const most = Math.max(top, low);
+        if (most <= -0.05) { to[i] = 0; continue; }
+        const flow = Math.sin(x / 15 + y / 11 - t * 0.5 + Math.sin(y / 17 + t * 0.3) * 1.4) * 0.16;
+        const v = most * 0.72 + flow * Math.min(1, most * 3);
+        const on = v > BAYER[(x & 3) + (y & 3) * 4];
+        to[i - 3] = color[0]; to[i - 2] = color[1]; to[i - 1] = color[2];
+        to[i] = on ? 30 + Math.min(1, Math.max(0, most)) * 105 : 0;
+      }
+    }
+    ctx.putImageData(picture, 0, 0);
+  }
+  requestAnimationFrame(frame);
+  return canvas;
+}
+/** A tube with blood in it up to `share` (0 to 1). `says` is for who can't see it. */
+export function gauge(share, says) {
+  const tube = node("div", { className: "gauge" }, blood(() => share, { pour: true }));
+  tube.setAttribute("role", "img");
+  tube.setAttribute("aria-label", says);
+  return tube;
+}
+/** A bar that blood fills up to the level. No level is the harness's own default. */
+export function slider(levels, level, pick) {
+  const input = node("input", { type: "range", min: 0, max: levels.length - 1, step: 1 });
+  input.setAttribute("aria-label", "Effort");
+  let at = level;
+  const bar = node("div", { className: "mp-slider" }, blood(() => { const i = levels.indexOf(at); return i < 0 ? 0 : (11 + (i / (levels.length - 1)) * (bar.clientWidth - 22)) / bar.clientWidth; }), ...levels.map((_, i) => { const t = node("i", { className: "stop" }); t.style.setProperty("--at", i / (levels.length - 1)); return t; }), node("i", { className: "knob" }), input);
+  const show = (l) => {
+    at = l;
+    const i = levels.indexOf(l);
+    bar.classList.toggle("unset", i < 0);
+    bar.style.setProperty("--at", Math.max(0, i) / (levels.length - 1));
+    input.value = Math.max(0, i);
+    input.setAttribute("aria-valuetext", levelName(l || "default"));
+  };
+  const name = node("b");
+  const set = (l) => { name.textContent = levelName(l || "default"); show(l); };
+  set(level);
+  let saved = level;
+  const save = () => { const l = levels[input.value]; if (l !== saved) pick((saved = l)); };
+  input.oninput = () => set(levels[input.value]);
+  input.onchange = save;
+  input.onclick = () => { if (!at) { set(levels[input.value]); save(); } }; // the first stop, when nothing was set: no change to hear of
+  return {
+    node: node("div", { className: "mp-effort" }, node("div", { className: "mp-fact" }, node("span", { textContent: "Effort" }), name), bar),
+    set: (l) => { saved = l; set(l); },
+  };
 }
