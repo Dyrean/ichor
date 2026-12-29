@@ -17,6 +17,7 @@
     <button id="go-back" class="dock-btn" title="Back" aria-label="Back"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.8 4L6 8l3.8 4"/></svg></button>
     <button id="go-on" class="dock-btn" title="Forward" aria-label="Forward"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.2 4L10 8l-3.8 4"/></svg></button>
   </div>
+  <a id="go-automations" class="link side-go" href="#/automations"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2a5.8 5.8 0 100 11.6A5.8 5.8 0 008 2.2zM8 5v3.2l2 1.3"/></svg><span>Automations</span></a>
   <div class="side-scroll">
     <div id="sessions"></div>
     <div id="archive-wrap" hidden></div>
@@ -44,6 +45,7 @@
     <span id="folder"></span>
     <span id="offline" hidden>Reconnecting…</span>
     <span id="panel-toggles"></span>
+    <button id="captain-btn" class="quiet" hidden>Captain</button>
     <button id="project-btn" class="quiet" hidden>Project</button>
     <button id="artifacts-toggle" class="quiet" aria-expanded="false" hidden>Artifacts</button>
     <button id="threads-toggle" class="quiet" aria-expanded="false" hidden>Threads</button>
@@ -93,6 +95,8 @@
       </form>
     </div>
   </section>
+
+  <section id="automations" hidden><div class="home-in"></div></section>
 
   <section id="app" hidden><iframe id="frame" title="App" sandbox="allow-scripts allow-forms allow-modals"></iframe></section>
   <section id="gate" hidden><div class="home-in"><h2>Sign in this device</h2><p id="gate-say">On a device that is signed in, open <b>Settings</b>, choose <b>Add a device</b> and enter this code:</p><output id="gate-code" aria-live="polite">····-····</output><p>No other device? On the server, run <code id="gate-run">ichor approve</code>.</p><details><summary>I have a link</summary><form id="gate-form"><input id="gate-input" aria-label="Link" placeholder="Paste the link"><button>Open</button></form></details></div></section>

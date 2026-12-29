@@ -131,7 +131,15 @@ pub struct Session {
     pub mode: str
     /// 1 when archived from the active sidebar list.
     pub archived: i64 = 0
+    /// 1 when it stays on top of the list.
+    pub pinned: i64 = 0
+    /// The thread that started this one, or the Captain whose crew it is in; empty otherwise.
+    pub parent_id: str = ""
+    /// 1 for a Captain, and what it is for.
+    pub is_lead: i64 = 0
     pub about: str = ""
+    /// When its next timer runs out, or empty.
+    pub timer_at: str = ""
     /// Which harness runs this session: `pi`, `antigravity`, `opencode`, `claude`, or `codex`.
     pub harness: str = "pi"
 }
@@ -198,6 +206,15 @@ pub struct CreateSessionBody {
 pub struct SetCaptainBody {
     pub on: bool
 }
+
+@derive(std.Json, Eq, Show)
+pub struct TitleBody {
+    pub title: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SetHarnessBody {
+    pub harness: str
 }
 
 @derive(std.Json, Eq, Show)
@@ -227,6 +244,8 @@ pub struct PostMessageBody {
     pub thinking: str = ""
     /// Names of pictures uploaded for this session.
     pub images: Vec<str> = []
+    /// Threads the message mentions, which the agent may then read.
+    pub threads: Vec<str> = []
     /// Wait until the session's current work is done instead of joining it.
     pub queue: bool = false
 }

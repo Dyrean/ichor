@@ -1,0 +1,257 @@
+namespace ichor
+
+// A thread's own copy of a project: a git worktree of everything as it is now, uncommitted work included, on no
+// branch. Nothing is committed to the project's own branches, and no git hooks run for these copies. What
+// `engine/copies.mjs` does for Pi's helpers, for threads with any agent.
+
+priv const SLOW_GIT_NS: u64 = 120000000000
+
+/// What a thread changed in its copy since its work was last brought in.
+@derive(std.Json, Eq, Show)
+pub struct CopyWork {
+    pub files: Vec<str> = []
+    pub diff: str = ""
+    pub cut: bool = false
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct CopyRow {
+    dir: str
+}
+
+priv struct Repo {
+    top: str
+    prefix: str
+}
+
+priv fn copy_ref(id: str) -> str { "refs/ichor/$id" }
+
+priv fn git_env(cwd: str, args: Vec<str>, extra: Vec<str>, timeout_ns: u64 = GIT_TIMEOUT_NS) -> str needs { std.sys.Process, std.sys.Env } fails { RoamError } {
+    let cmd = git_command(cwd, args, timeout_ns)
+    let env: Vec<str> = std.mem.replace(mut cmd.env, .None) ?? []
+    for e in extra {
+        env.push(e.clone())
+    }
+    cmd.env = .Some(env)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail .Storage { message: "git failed or timed out" }
+        std.sys.Nonzero { output } => fail .BadRequest { message: if output.stderr.trim().is_empty() { "git command failed" } else { output.stderr.trim() } }
+    }
+    out.stdout
+}
+
+priv fn repo_of(cwd: str) -> Option<Repo> needs { std.sys.Process, std.sys.Env } {
+    let said = run_git_str(cwd, ["rev-parse", "--show-toplevel", "--show-prefix"]) catch { _ => return .None }
+    let lines = said.split("\n")
+    if lines[0].is_empty() { return .None }
+    .Some(Repo { top: lines[0].clone(), prefix: if lines.len() > 1 { lines[1].clone() } else { "" } })
+}
+
+/// Everything in a worktree that git doesn't ignore, as a tree, without touching its index.
+priv fn snapshot(top: str, id: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { RoamError } {
+    let index = "${std.path.join(copies_dir(), "$id.index")}"
+    let _ = try std.sys.Fs.remove(index)
+    let env: Vec<str> = ["GIT_INDEX_FILE=$index"]
+    let made = try {
+        // Starting from the real index lets git skip files that haven't changed.
+        let real = run_git_str(top, ["rev-parse", "--path-format=absolute", "--git-path", "index"])?.trim().clone()
+        let _ = try std.sys.Fs.copy_file(real, index)
+        let _ = git_env(top, ["add", "-A", "--", "."], env, SLOW_GIT_NS)?
+        // The link to installed packages is Ichor's own, and no work.
+        if is_link(std.path.join(top, "node_modules")) {
+            let _ = git_env(top, ["rm", "-q", "--cached", "--ignore-unmatch", "--", "node_modules"], env)?
+        }
+        git_env(top, ["write-tree"], env)?.trim().clone()
+    }
+    let _ = try std.sys.Fs.remove(index)
+    match made {
+        .Ok(tree) => tree
+        .Err(err) => fail err
+    }
+}
+
+priv fn is_link(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.read_link(path)).is_ok()
+}
+
+/// Where copies are, as a whole path.
+priv fn copies_dir() -> str needs { std.sys.Fs } {
+    std.path.join(std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "." }, ".ichor/worktrees")
+}
+
+/// Makes a copy of the project `cwd` is in for the thread `id`, and returns the matching folder in it.
+pub fn create_copy(cwd: str, id: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, sql.Db } fails { RoamError } {
+    let .Some(repo) = repo_of(cwd) else {
+        fail .BadRequest { message: "this folder is not a git repository, so there can't be a copy of it. Work in the same folder instead" }
+    }
+    let root = copies_dir()
+    std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => fail .Storage { message: "could not make $root" } }
+    let dir = std.path.join(root, id)
+    let as_ichor: Vec<str> = ["GIT_AUTHOR_NAME=Ichor", "GIT_AUTHOR_EMAIL=ichor@localhost", "GIT_COMMITTER_NAME=Ichor", "GIT_COMMITTER_EMAIL=ichor@localhost"]
+    let tree = snapshot(repo.top, id)?
+    let args: Vec<str> = ["commit-tree", tree, "-m", "Ichor: where a thread started"]
+    let head = run_git_str(repo.top, ["rev-parse", "--verify", "-q", "HEAD"], true)?.trim().clone()
+    if !head.is_empty() {
+        args.push("-p")
+        args.push(head)
+    }
+    let start = git_env(repo.top, args, as_ichor)?.trim().clone()
+    let _ = run_git_str(repo.top, ["update-ref", copy_ref(id), start.clone()])?
+    let _ = run_git_str(repo.top, ["worktree", "prune"])?
+    let _ = run_git_str(repo.top, ["-c", "core.hooksPath=/dev/null", "worktree", "add", "-q", "--detach", dir.clone(), start], false, SLOW_GIT_NS)?
+    // Installed packages aren't in git, and most projects can't run their tests without them.
+    let packages = std.path.join(repo.top, "node_modules")
+    if std.sys.Fs.exists(packages) catch { std.sys.IoError { .. } => false } {
+        let link = std.sys.command("ln")
+        for a in ["-s", packages, std.path.join(dir, "node_modules")] {
+            link.args.push(a.clone())
+        }
+        let _ = try std.sys.Process.run_status(link)
+    }
+    let _ = sql.exec("INSERT OR REPLACE INTO thread_copies(session_id, dir, home) VALUES(?, ?, ?)", [sql.text(id), sql.text(dir), sql.text(cwd)]) catch { err => fail map_sql_err(err) }
+    if repo.prefix.is_empty() { dir } else { std.path.join(dir, repo.prefix) }
+}
+
+/// The copy a thread works in, or empty.
+pub fn copy_of(session_id: str) -> str needs { sql.Db } fails { RoamError } {
+    let row = sql.query_opt<CopyRow>("SELECT dir FROM thread_copies WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    match row {
+        .Some(r) => r.dir
+        .None => ""
+    }
+}
+
+/// The folder a thread's copy was made from.
+pub fn copy_home(session_id: str) -> str needs { sql.Db } fails { RoamError } {
+    let row = sql.query_opt<CopyRow>("SELECT home AS dir FROM thread_copies WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    match row {
+        .Some(r) => r.dir
+        .None => fail .BadRequest { message: "that thread works in the project's own folder, so its changes are there already" }
+    }
+}
+
+priv struct Work {
+    base: str
+    tree: str
+    files: Vec<str>
+}
+
+priv fn work_in(dir: str, id: str) -> Work needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { RoamError } {
+    let base = run_git_str(dir, ["rev-parse", "--verify", copy_ref(id)])?.trim().clone()
+    let tree = snapshot(dir, id)?
+    let files = split_nul(run_git_str(dir, ["diff", "--name-only", "-z", "--no-renames", base.clone(), tree.clone()])?)
+    Work { base, tree, files }
+}
+
+pub fn copy_work(session_id: str) -> CopyWork needs { std.sys.Process, std.sys.Env, std.sys.Fs, sql.Db } fails { RoamError } {
+    let dir = copy_of(session_id)?
+    if dir.is_empty() {
+        fail .BadRequest { message: "that thread works in the project's own folder, so its changes are there already" }
+    }
+    let w = work_in(dir, session_id)?
+    let diff = run_git_str(dir, ["diff", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv", w.base, w.tree])?
+    let cut = diff.len() > GIT_MAX_DIFF / 5
+    if cut {
+        diff = diff[0..diff.floor_char_boundary(GIT_MAX_DIFF / 5)].clone()
+    }
+    CopyWork { files: w.files, diff, cut }
+}
+
+/// Puts a thread's changes into `cwd` as uncommitted work: all of them, or none when any of them doesn't fit.
+pub fn bring_in_copy(session_id: str, cwd: str) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs, sql.Db } fails { RoamError } {
+    let dir = copy_of(session_id)?
+    if dir.is_empty() {
+        fail .BadRequest { message: "that thread works in the project's own folder, so its changes are there already" }
+    }
+    let .Some(repo) = repo_of(cwd) else {
+        fail .BadRequest { message: "this folder is not a git repository" }
+    }
+    let common = "--git-common-dir"
+    let ours = run_git_str(repo.top, ["rev-parse", "--path-format=absolute", common.clone()])?
+    if ours != run_git_str(dir, ["rev-parse", "--path-format=absolute", common.clone()])? {
+        fail .BadRequest { message: "that thread works on another project" }
+    }
+    let w = work_in(dir, session_id)?
+    if w.files.is_empty() {
+        return []
+    }
+    // Through a file, since a patch can hold any bytes.
+    let patch = std.path.join(copies_dir(), "$session_id.patch")
+    let _ = run_git_str(dir, ["diff", "--binary", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv", "--output=$patch", w.base.clone(), w.tree.clone()])?
+    let applied = try run_git_str(repo.top, ["apply", "--whitespace=nowarn", patch.clone()])
+    let _ = try std.sys.Fs.remove(patch)
+    if applied is .Err(err) {
+        fail .Conflict { message: "nothing was brought in, because the project changed in the same places meanwhile: ${err.format().replace("bad request: ", "")}" }
+    }
+    let as_ichor: Vec<str> = ["GIT_AUTHOR_NAME=Ichor", "GIT_AUTHOR_EMAIL=ichor@localhost", "GIT_COMMITTER_NAME=Ichor", "GIT_COMMITTER_EMAIL=ichor@localhost"]
+    let next = git_env(dir, ["commit-tree", w.tree.clone(), "-p", w.base.clone(), "-m", "Ichor: brought in"], as_ichor)?.trim().clone()
+    let _ = run_git_str(dir, ["update-ref", copy_ref(session_id), next.clone()])?
+    // So the thread's own list of changes starts over too, unless it has made commits of its own.
+    if run_git_str(dir, ["rev-parse", "HEAD"])?.trim() == w.base {
+        let _ = run_git_str(dir, ["reset", "-q", "--mixed", next])?
+    }
+    w.files
+}
+
+/// Deletes a thread's copy, with what was not brought in.
+pub fn delete_copy(session_id: str) needs { std.sys.Fs, sql.Db } fails { RoamError } {
+    let dir = copy_of(session_id)?
+    // Whatever the database says, only a folder that can be a copy is ever deleted.
+    if !dir.is_empty() && is_copy_of(dir, session_id) {
+        // Its link to the packages goes by itself first, so nothing can follow it into the project.
+        let packages = std.path.join(dir, "node_modules")
+        if is_link(packages) {
+            std.sys.Fs.remove(packages) catch { std.sys.IoError { .. } => fail .Storage { message: "could not delete $packages" } }
+        }
+        if std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => false } {
+            std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => fail .Storage { message: "could not delete $dir" } }
+        }
+    }
+    let _ = sql.exec("DELETE FROM thread_copies WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+}
+
+test "a copy starts with uncommitted work, comes back whole, and goes without touching the project" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        init_schema()?
+        let top = "/tmp/ichor-copy-test-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all("$top/node_modules/pkg")?
+        defer {
+            let _ = try std.sys.Fs.remove_tree(top)
+        }
+        std.sys.write_text("$top/node_modules/pkg/keep.js", "kept")?
+        std.sys.write_text("$top/.gitignore", "node_modules\n")?
+        std.sys.write_text("$top/a.txt", "one\n")?
+        let me: Vec<str> = ["GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t"]
+        let _ = run_git_str(top, ["init", "-q"])?
+        let _ = run_git_str(top, ["add", "."])?
+        let _ = git_env(top, ["commit", "-q", "-m", "first"], me)?
+        std.sys.write_text("$top/a.txt", "one\nuncommitted\n")?
+        std.sys.write_text("$top/new.txt", "untracked\n")?
+
+        let id = "copytest_${std.sys.Clock.now()}"
+        let dir = create_copy(top, id)?
+        assert std.sys.Fs.read_text("$dir/a.txt")? == "one\nuncommitted\n" && std.sys.Fs.read_text("$dir/new.txt")? == "untracked\n"
+        assert std.sys.Fs.read_text("$dir/node_modules/pkg/keep.js")? == "kept"
+        assert copy_work(id)?.files.is_empty()
+
+        std.sys.write_text("$dir/new.txt", "changed\n")?
+        std.sys.write_text("$dir/b.txt", "made\n")?
+        assert copy_work(id)?.files == ["b.txt", "new.txt"]
+        assert std.sys.Fs.read_text("$top/new.txt")? == "untracked\n"
+        assert bring_in_copy(id, top)?.len() == 2
+        assert std.sys.Fs.read_text("$top/new.txt")? == "changed\n" && std.sys.Fs.read_text("$top/b.txt")? == "made\n"
+        assert bring_in_copy(id, top)?.is_empty()
+
+        // When both changed the same place, nothing comes in.
+        std.sys.write_text("$dir/b.txt", "copy\n")?
+        std.sys.write_text("$dir/c.txt", "copy\n")?
+        std.sys.write_text("$top/b.txt", "project\n")?
+        let clash = try bring_in_copy(id, top)
+        assert clash is .Err(.Conflict { .. })
+        assert !std.sys.Fs.exists("$top/c.txt")? && std.sys.Fs.read_text("$top/b.txt")? == "project\n"
+
+        delete_copy(id)?
+        assert !std.sys.Fs.exists(dir)? && copy_of(id)?.is_empty()
+        assert std.sys.Fs.read_text("$top/node_modules/pkg/keep.js")? == "kept"
+    }
+}

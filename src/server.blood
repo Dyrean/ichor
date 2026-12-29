@@ -65,7 +65,21 @@ priv const ROUTE_MCP_DELETE: u32 = 74
 priv const ROUTE_CATALOG: u32 = 75
 priv const ROUTE_CATALOG_REFRESH: u32 = 76
 priv const ROUTE_SWITCH: u32 = 77
+priv const ROUTE_TITLE: u32 = 82
+priv const ROUTE_PIN: u32 = 83
 priv const ROUTE_LEAD: u32 = 84
+priv const ROUTE_CREW: u32 = 85
+priv const ROUTE_NOTES: u32 = 86
+priv const ROUTE_NOTE_SAVE: u32 = 87
+priv const ROUTE_TIMERS_CLEAR: u32 = 88
+priv const ROUTE_COPY_WORK: u32 = 89
+priv const ROUTE_COPY_BRING: u32 = 90
+priv const ROUTE_AUTOMATIONS: u32 = 91
+priv const ROUTE_AUTOMATION_SAVE: u32 = 92
+priv const ROUTE_AUTOMATION_DELETE: u32 = 93
+priv const ROUTE_AUTOMATION_RUN: u32 = 94
+priv const ROUTE_AUTOMATION_HOOK: u32 = 95
+priv const ROUTE_HOOK: u32 = 96
 
 priv fn query_param(req: http.Request, key: str) -> Option<str> {
     let raw = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => return .None }
@@ -197,6 +211,16 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         return .Reply(http.Response.json(200, claimed))
     }
 
+    if rid == ROUTE_HOOK {
+        // The address itself is the secret here, and only starts what its automation says.
+        if req.body_bytes().len() > 262144 {
+            fail .BadRequest { message: "the body is too long" }
+        }
+        let workspace_id = run_hook(req.param(0) ?? "", std.text.from_utf8_lossy(req.body_bytes()))?
+        publish_sync(workspace_id, "message.created")
+        return .Reply(http.Response.json(202, "accepted"))
+    }
+
     // Keys come in a header only: an address ends up in logs and histories, and any website can
     // make a browser open one.
     let key = req.bearer() ?? ""
@@ -323,6 +347,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         let body = decode_json_body<PostMessageBody>(req)?
         require_write(actor)?
         adopt_pi_session(actor, get_session(actor, session_id)?)?
+        body.body = mention_threads(actor, session_id, body.body, body.threads)?
         if body.queue && PiRpc.busy_sessions().contains(session_id) {
             queue_message(actor, session_id, body.body, body.images, ModelChoice { model: body.model.clone(), thinking: body.thinking.clone() })?
             publish_sync(actor.workspace_id, "queue.changed")
@@ -410,6 +435,80 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     if rid == ROUTE_THEME_REMOVE {
         remove_theme(actor, req.param(0) ?? "")?
         return .Reply(http.Response.no_content())
+    }
+    if rid == ROUTE_TITLE {
+        rename_session(actor, req.param(0) ?? "", decode_json_body<TitleBody>(req)?.title)?
+        publish_sync(actor.workspace_id, "session.updated")
+        return .Reply(http.Response.json(200, "ok"))
+    }
+    if rid == ROUTE_PIN {
+        set_pinned(actor, req.param(0) ?? "", decode_json_body<SetCaptainBody>(req)?.on)?
+        publish_sync(actor.workspace_id, "session.updated")
+        return .Reply(http.Response.json(200, "ok"))
+    }
+    if rid == ROUTE_LEAD {
+        set_captain_info(actor, req.param(0) ?? "", decode_json_body<SetCaptainInfoBody>(req)?)?
+        publish_sync(actor.workspace_id, "session.updated")
+        return .Reply(http.Response.json(200, "ok"))
+    }
+    if rid == ROUTE_CREW {
+        set_crew(actor, req.param(0) ?? "", decode_json_body<CrewBody>(req)?.captain)?
+        publish_sync(actor.workspace_id, "session.updated")
+        return .Reply(http.Response.json(200, "ok"))
+    }
+    if rid == ROUTE_NOTES {
+        return .Reply(http.Response.json(200, list_notes(get_session(actor, req.param(0) ?? "")?.id)?))
+    }
+    if rid == ROUTE_NOTE_SAVE {
+        require_write(actor)?
+        if !(Role.parse(actor.role) ?? .Viewer).can_decide() {
+            fail .Forbidden { message: "guests can't change a Captain's rules" }
+        }
+        let note = decode_json_body<NoteBody>(req)?
+        let _ = write_note(get_session(actor, req.param(0) ?? "")?.id, note.name, note.text)?
+        return .Reply(http.Response.json(200, "ok"))
+    }
+    if rid == ROUTE_TIMERS_CLEAR {
+        require_write(actor)?
+        clear_timers(get_session(actor, req.param(0) ?? "")?.id)?
+        publish_sync(actor.workspace_id, "session.updated")
+        return .Reply(http.Response.json(200, "ok"))
+    }
+    if rid == ROUTE_COPY_WORK {
+        require_write(actor)?
+        return .Reply(http.Response.json(200, copy_work(get_session(actor, req.param(0) ?? "")?.id)?))
+    }
+    if rid == ROUTE_COPY_BRING {
+        require_write(actor)?
+        let child = get_session(actor, req.param(0) ?? "")?
+        if PiRpc.busy_sessions().contains(child.id) {
+            fail .Conflict { message: "wait until it is done" }
+        }
+        return .Reply(http.Response.json(200, bring_in_copy(child.id, copy_home(child.id)?)?))
+    }
+    if rid == ROUTE_AUTOMATIONS {
+        return .Reply(http.Response.json(200, list_automations(actor)?))
+    }
+    if rid == ROUTE_AUTOMATION_SAVE {
+        let id = save_automation(actor, decode_json_body<AutomationBody>(req)?)?
+        publish_sync(actor.workspace_id, "automations.changed")
+        return .Reply(http.Response.json(200, id))
+    }
+    if rid == ROUTE_AUTOMATION_DELETE {
+        delete_automation(actor, req.param(0) ?? "")?
+        publish_sync(actor.workspace_id, "automations.changed")
+        return .Reply(http.Response.no_content())
+    }
+    if rid == ROUTE_AUTOMATION_RUN {
+        require_write(actor)?
+        let session_id = run_automation(actor.workspace_id, req.param(0) ?? "", "by hand", "")?
+        publish_sync(actor.workspace_id, "message.created")
+        return .Reply(http.Response.json(202, session_id))
+    }
+    if rid == ROUTE_AUTOMATION_HOOK {
+        let secret = set_hook(actor, req.param(0) ?? "", decode_json_body<SetCaptainBody>(req)?.on)?
+        publish_sync(actor.workspace_id, "automations.changed")
+        return .Reply(http.Response.json(200, secret))
     }
     if rid == ROUTE_SWITCH {
         let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
@@ -574,7 +673,21 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Post, "/api/sessions/{id}/captain", ROUTE_CAPTAIN)?
         b.add(.Post, "/api/sessions/{id}/mode", ROUTE_MODE)?
         b.add(.Post, "/api/sessions/{id}/harness", ROUTE_SWITCH)?
+        b.add(.Post, "/api/sessions/{id}/title", ROUTE_TITLE)?
+        b.add(.Post, "/api/sessions/{id}/pin", ROUTE_PIN)?
         b.add(.Post, "/api/sessions/{id}/lead", ROUTE_LEAD)?
+        b.add(.Post, "/api/sessions/{id}/crew", ROUTE_CREW)?
+        b.add(.Get, "/api/sessions/{id}/notes", ROUTE_NOTES)?
+        b.add(.Post, "/api/sessions/{id}/notes", ROUTE_NOTE_SAVE)?
+        b.add(.Delete, "/api/sessions/{id}/timers", ROUTE_TIMERS_CLEAR)?
+        b.add(.Get, "/api/sessions/{id}/copy", ROUTE_COPY_WORK)?
+        b.add(.Post, "/api/sessions/{id}/copy", ROUTE_COPY_BRING)?
+        b.add(.Get, "/api/automations", ROUTE_AUTOMATIONS)?
+        b.add(.Post, "/api/automations", ROUTE_AUTOMATION_SAVE)?
+        b.add(.Delete, "/api/automations/{id}", ROUTE_AUTOMATION_DELETE)?
+        b.add(.Post, "/api/automations/{id}/run", ROUTE_AUTOMATION_RUN)?
+        b.add(.Post, "/api/automations/{id}/hook", ROUTE_AUTOMATION_HOOK)?
+        b.add(.Post, "/api/hooks/{secret}", ROUTE_HOOK)?
         b.add(.Post, "/api/sessions/{id}/archive", ROUTE_ARCHIVE)?
         b.add(.Post, "/api/sessions/{id}/fork", ROUTE_FORK)?
         b.add(.Post, "/api/sessions/{id}/images", ROUTE_IMAGE_SAVE)?
@@ -672,6 +785,12 @@ pub fn follow_up() -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.St
         err => {
             std.sys.Stdio.eprintln("could not start a queued message: ${err.format()}")
             []
+        }
+    }
+    let answers = deliver_answers(GATHER_NS) catch {
+        err => {
+            std.sys.Stdio.eprintln("could not pass on an answer: ${err.format()}")
+            Delivery {}
         }
     }
     for workspace_id in answers.news {

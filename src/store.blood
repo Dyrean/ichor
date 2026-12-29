@@ -168,6 +168,16 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
         harness TEXT NOT NULL DEFAULT 'pi',
         external_session_id TEXT NOT NULL DEFAULT ''
     );
+    CREATE TABLE IF NOT EXISTS pinned_sessions (session_id TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS thread_parents (child_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS thread_children ON thread_parents(parent_id);
+    CREATE TABLE IF NOT EXISTS thread_waits (run_id TEXT NOT NULL, parent_id TEXT NOT NULL, PRIMARY KEY (run_id, parent_id));
+    CREATE TABLE IF NOT EXISTS thread_grants (session_id TEXT NOT NULL, thread_id TEXT NOT NULL, PRIMARY KEY (session_id, thread_id));
+    CREATE TABLE IF NOT EXISTS thread_copies (session_id TEXT PRIMARY KEY, dir TEXT NOT NULL, home TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS captain_threads (session_id TEXT PRIMARY KEY, about TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS captain_notes (session_id TEXT NOT NULL, name TEXT NOT NULL, text TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (session_id, name));
+    CREATE TABLE IF NOT EXISTS told_standing (session_id TEXT PRIMARY KEY, mark TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS timers (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, at_ns INTEGER NOT NULL, note TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS history (
         log TEXT NOT NULL,
         hour INTEGER NOT NULL,
@@ -187,6 +197,27 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
         saved INTEGER NOT NULL,
         unpriced INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS automations (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        cwd TEXT NOT NULL,
+        harness TEXT NOT NULL,
+        model TEXT NOT NULL,
+        model_name TEXT NOT NULL,
+        effort TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        cron TEXT NOT NULL,
+        enabled INTEGER NOT NULL,
+        single INTEGER NOT NULL,
+        session_id TEXT NOT NULL DEFAULT '',
+        max_per_day INTEGER NOT NULL,
+        hook_hash TEXT NOT NULL DEFAULT '',
+        checked_ns INTEGER NOT NULL,
+        last_local TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS automation_runs (automation_id TEXT NOT NULL, at TEXT NOT NULL, why TEXT NOT NULL, session_id TEXT NOT NULL, problem TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS session_usage (
         session_id TEXT NOT NULL,
         source TEXT NOT NULL,
@@ -535,12 +566,78 @@ pub fn fork_session(actor: Participant, source_id: str, up_to: i64) -> Session n
             "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, ?, ?, ?, ?)",
             [sql.text(forked.id), sql.text(m.author), sql.text(m.author_kind), sql.text(m.body), sql.text(m.created_at)],
         ) catch { err => fail map_sql_err(err) }
-        if m.author_kind == "human" {
-            seed_lines.push("user: ${m.body}")
-        } else if m.author_kind == "agent" {
-            seed_lines.push("assistant: ${m.body}")
-        } else if m.author_kind == "pi" {
-            seed_lines.push("pi_record: ${m.body}")
+        copied.push(m.clone())
+    }
+    leave_history(forked.id, copied)?
+    forked
+}
+
+/// Leaves what was said in `msgs` for the session's agent, which reads it before its next message.
+/// Replaces what was left before and not read yet.
+priv fn leave_history(session_id: str, msgs: Vec<Message>) needs { std.sys.Fs } fails { RoamError } {
+    let lines = transcript(msgs)
+    let dir = ".ichor/durable"
+    let path = "$dir/$session_id.seed.json"
+    if lines.is_empty() {
+        // Usually there is none.
+        let _ = try std.sys.Fs.remove(path)
+        return
+    }
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail .Storage { message: "failed to create $dir" } }
+    std.sys.write_text(path, std.json.encode(lines)) catch { std.sys.IoError { .. } => fail .Storage { message: "could not save the conversation for the next agent" } }
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct ParkedRow {
+    last_entry: i64
+    last_message: i64
+}
+
+/// Continues a session with another harness. The new agent is told what was said before.
+///
+/// Pi keeps its own record of the session, so when it comes back it only has to hear what it missed.
+/// The others start afresh and hear all of it.
+pub fn switch_harness(actor: Participant, session_id: str, harness: str) needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock, PiRpc } fails { RoamError } {
+    if !participant_role(actor).can_write() {
+        fail .Forbidden { message: "viewers cannot change sessions" }
+    }
+    let next = normalize_harness(harness)?
+    let session = get_session(actor, session_id)?
+    if session.harness == next {
+        return
+    }
+    if session.source == "pi" {
+        fail .BadRequest { message: "send a message to continue this session here first" }
+    }
+    if session.is_captain == 1 || !session.captain_id.is_empty() {
+        fail .BadRequest { message: "only Pi can work in a team" }
+    }
+    if PiRpc.busy_sessions().contains(session_id) {
+        fail .Conflict { message: "wait for ${harness_display_name(session.harness)} to finish first" }
+    }
+    let installed = false
+    for h in list_harnesses() {
+        installed = installed || (h.id == next && h.available)
+    }
+    if !installed {
+        fail .BadRequest { message: "${harness_display_name(next)} is not installed on this computer" }
+    }
+
+    let msgs = list_messages(session_id)?
+    let newest: i64 = if msgs.is_empty() { 0 } else { msgs[msgs.len() - 1].id }
+    let missed: Vec<Message> = []
+    let parked: Option<ParkedRow> = if next == "pi" {
+        sql.query_opt<ParkedRow>("SELECT last_entry, last_message FROM pi_parked WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    } else {
+        .None
+    }
+    let heard: i64 = match parked {
+        .Some(p) => p.last_message
+        .None => 0
+    }
+    for m in msgs {
+        if m.id > heard {
+            missed.push(m.clone())
         }
     }
     // Before the change, so that a failure leaves the session as it was.
@@ -1121,7 +1218,12 @@ priv fn start_turn(actor: Participant, mut req: AgentTurnRequest) -> Option<Agen
 
     expect_report(run)?
     req.run_id = run.id.clone()
+    let (standing, mark) = standing_text(get_session(actor, req.session_id)?)?
+    req.prefix = "$standing${req.prefix}"
     let started = try PiRpc.send_prompt(req)
+    if started is .Ok(_) {
+        note_told(req.session_id, mark)?
+    }
     if started is .Err(err) {
         run.status = "failed"
         run.error = err.format()

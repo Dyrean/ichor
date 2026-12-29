@@ -1,0 +1,221 @@
+namespace ichor
+
+// Captains: threads that last, and run others. A Captain can be any agent. The threads it starts are its crew, and
+// it hears from them whenever they end a turn. What it must not forget is in its files: its own rules, the rules of
+// its crew, and its plan.
+
+/// How long a Captain's file may be.
+priv const MAX_NOTE: u64 = 24000
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct Note {
+    pub name: str
+    pub text: str
+    pub updated_at: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SetCaptainInfoBody {
+    pub on: bool = true
+    pub about: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct NoteBody {
+    pub name: str
+    pub text: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrewBody {
+    /// The Captain to join, or empty to leave its crew.
+    pub captain: str = ""
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct AboutRow {
+    about: str
+}
+
+/// What a thread's Captain is for, or None when it is no Captain.
+pub fn captain_about(session_id: str) -> Option<str> needs { sql.Db } fails { RoamError } {
+    let row = sql.query_opt<AboutRow>("SELECT about FROM captain_threads WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    match row {
+        .Some(r) => .Some(r.about)
+        .None => .None
+    }
+}
+
+/// Makes a thread a Captain, changes what it is for, or turns it back into a thread. Its crew stays as it is.
+pub fn set_captain_info(actor: Participant, session_id: str, body: SetCaptainInfoBody) needs { sql.Db } fails { RoamError } {
+    if !participant_role(actor).can_decide() {
+        fail .Forbidden { message: "guests can't make Captains" }
+    }
+    let s = get_session(actor, session_id)?
+    if s.source == "pi" {
+        fail .BadRequest { message: "send a message to continue this session here first" }
+    }
+    if !s.captain_id.is_empty() || !s.parent_id.is_empty() {
+        fail .BadRequest { message: "a thread that works for another can't be a Captain" }
+    }
+    if s.is_captain == 1 {
+        fail .BadRequest { message: "this thread leads a Pi team. Start a new thread for a Captain" }
+    }
+    if body.on {
+        if body.about.len() > 4000 {
+            fail .BadRequest { message: "that is too long. Put details in its rules" }
+        }
+        let _ = sql.exec("INSERT INTO captain_threads(session_id, about) VALUES(?1, ?2) ON CONFLICT(session_id) DO UPDATE SET about = ?2", [sql.text(session_id), sql.text(body.about.trim())]) catch { err => fail map_sql_err(err) }
+    } else {
+        let _ = sql.exec("DELETE FROM captain_threads WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    }
+}
+
+/// Puts a thread in a Captain's crew, or takes it out.
+pub fn set_crew(actor: Participant, session_id: str, captain: str) needs { sql.Db } fails { RoamError } {
+    if !participant_role(actor).can_decide() {
+        fail .Forbidden { message: "guests can't change a crew" }
+    }
+    let s = get_session(actor, session_id)?
+    if captain.is_empty() {
+        shift_spent(s.parent_id, session_id, -1)?
+        let _ = sql.exec("DELETE FROM thread_parents WHERE child_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+        return
+    }
+    let lead = get_session(actor, captain)?
+    if captain_about(captain)? is .None || captain == session_id {
+        fail .BadRequest { message: "that thread is no Captain" }
+    }
+    if s.source == "pi" || !s.captain_id.is_empty() || s.is_captain == 1 || captain_about(session_id)? is .Some(_) {
+        fail .BadRequest { message: "this thread can't join a crew" }
+    }
+    // Its Captain writes to it, and may not reach further through it than by itself.
+    if mode_rank(s.mode) > mode_rank(lead.mode) {
+        fail .BadRequest { message: "\"${thread_title(s)}\" may do more without asking than its Captain. Change that first" }
+    }
+    if s.parent_id != captain {
+        shift_spent(s.parent_id, session_id, -1)?
+        shift_spent(captain, session_id, 1)?
+    }
+    let _ = sql.exec("INSERT OR REPLACE INTO thread_parents(child_id, parent_id) VALUES(?, ?)", [sql.text(session_id), sql.text(captain)]) catch { err => fail map_sql_err(err) }
+}
+
+priv fn note_name(raw: str) -> str fails { RoamError } {
+    for name in ["AGENTS.md", "CREW.md", "NOTES.md"] {
+        if raw.trim().lower() == name.lower() {
+            return name.clone()
+        }
+    }
+    fail .BadRequest { message: "a Captain has AGENTS.md (its own rules), CREW.md (rules for its crew) and NOTES.md (its plan)" }
+}
+
+pub fn list_notes(session_id: str) -> Vec<Note> needs { sql.Db } fails { RoamError } {
+    sql.query_as<Note>("SELECT name, text, updated_at FROM captain_notes WHERE session_id = ? ORDER BY name", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+}
+
+priv fn note_text(session_id: str, name: str) -> str needs { sql.Db } fails { RoamError } {
+    for n in list_notes(session_id)? {
+        if n.name == name {
+            return n.text.clone()
+        }
+    }
+    ""
+}
+
+pub fn write_note(session_id: str, raw_name: str, text: str) -> str needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    let name = note_name(raw_name)?
+    if captain_about(session_id)? is .None {
+        fail .BadRequest { message: "only a Captain has these files" }
+    }
+    if text.len() > MAX_NOTE {
+        fail .BadRequest { message: "$name can hold $MAX_NOTE letters. Shorten it" }
+    }
+    let _ = sql.exec("INSERT OR REPLACE INTO captain_notes(session_id, name, text, updated_at) VALUES(?, ?, ?, ?)", [sql.text(session_id), sql.text(name), sql.text(text), sql.text(now_iso())]) catch { err => fail map_sql_err(err) }
+    name
+}
+
+/// What an agent has to know about its place before it goes on, or empty when it was told already. The second
+/// value is what `note_told` keeps, once the prompt with it was sent.
+pub fn standing_text(session: Session) -> (str, str) needs { sql.Db } fails { RoamError } {
+    let about = captain_about(session.id)?
+    let text = if about is .Some(purpose) {
+        let rules = note_text(session.id, "AGENTS.md")?
+        """
+        [You are the Captain "${thread_title(session)}" in Ichor: a thread that lasts and runs other threads, your crew. The person sees this chat and your crew.
+        - Your purpose: ${if purpose.is_empty() { "ask the person what you are for, and keep their answer in AGENTS.md" } else { purpose }}
+        - Do small things yourself. For real work, start a crew thread for each part with start_thread. Threads that change files get workspace "copy", so they can't get in each other's way.
+        - After starting threads, say in a line or two who does what and end your turn. You are woken when they are done, once for those that end together. Never wait, sleep or poll.
+        - Look at a thread's changes with review_thread before you trust them. Send problems back with message_thread, and put good work into the project with bring_in_thread.
+        - You remember little by yourself. Keep your plan and what is open in NOTES.md with write_note, and read it with read_note when you lack context. When the person gives you a rule, write it in AGENTS.md, or in CREW.md if it is for every crew thread.
+        - For a larger aim with a result that can be proven, propose a goal with propose_goal. Work on it only once the person launched it, note measured progress with update_goal, and stop when it is reached or the budget is used up.
+        - Go on by yourself with work that fits your purpose and can be undone. Ask before you commit, push, merge, delete, spend or do anything that can't be undone.
+        - Tell the person only what they need: decisions, results and what is stuck.${if rules.is_empty() { "" } else { "\nYour rules (AGENTS.md):\n$rules" }}]
+        """
+    } else if !session.parent_id.is_empty() {
+        let rules = note_text(session.parent_id, "CREW.md")?
+        let copy = if copy_of(session.id)?.is_empty() { "" } else { " You have your own copy of the project here, so change what you need; the one who started you brings it in. Don't commit." }
+        "[Another thread started you for one part of its work, and gets your last message as your report. End with what you did, how you checked it and what is still open. If you need a decision, end your turn with the question.$copy${if rules.is_empty() { "" } else { "\nRules for every thread of this crew:\n$rules" }}]"
+    } else {
+        ""
+    }
+    if text.is_empty() {
+        return ("", "")
+    }
+    // Another agent, or another session of the same one, hasn't heard it.
+    let mark = key_hash("${session.harness}\n$text")
+    let told = sql.query_opt<AboutRow>("SELECT mark AS about FROM told_standing WHERE session_id = ?", [sql.text(session.id)]) catch { err => fail map_sql_err(err) }
+    if told is .Some(row) {
+        if row.about == mark {
+            return ("", "")
+        }
+    }
+    ("$text\n\n", mark)
+}
+
+pub fn note_told(session_id: str, mark: str) needs { sql.Db } fails { RoamError } {
+    if !mark.is_empty() {
+        let _ = sql.exec("INSERT OR REPLACE INTO told_standing(session_id, mark) VALUES(?, ?)", [sql.text(session_id), sql.text(mark)]) catch { err => fail map_sql_err(err) }
+    }
+}
+
+/// A Captain hears how each turn of its crew ends, whoever started it.
+pub fn expect_report(run: AgentRun) needs { sql.Db } fails { RoamError } {
+    let _ = sql.exec(
+        "INSERT OR IGNORE INTO thread_waits(run_id, parent_id) SELECT ?, p.parent_id FROM thread_parents p JOIN captain_threads c ON c.session_id = p.parent_id WHERE p.child_id = ?",
+        [sql.text(run.id), sql.text(run.session_id)],
+    ) catch { err => fail map_sql_err(err) }
+}
+
+test "a Captain knows its rules, and its crew theirs" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_schema()?
+        let owner = ensure_owner()?
+        let c = create_session(owner, "Mobile", "", "claude")?
+        let t = create_session(owner, "Fix login", "")?
+        assert standing_text(c)?.0.is_empty()
+        let early = try write_note(c.id, "NOTES.md", "x")
+        assert early.is_err()
+
+        set_captain_info(owner, c.id, SetCaptainInfoBody { about: "the iOS app" })?
+        let lead = get_session(owner, c.id)?
+        assert lead.is_lead == 1 && lead.about == "the iOS app"
+        let (told, mark) = standing_text(lead)?
+        assert told.contains("the iOS app") && !told.contains("Your rules")
+        note_told(c.id, mark)?
+        assert standing_text(lead)?.0.is_empty()
+        assert write_note(c.id, "agents.MD", "Ask me first.")? == "AGENTS.md"
+        assert standing_text(lead)?.0.contains("Ask me first.")
+
+        set_crew(owner, t.id, c.id)?
+        let _ = write_note(c.id, "CREW.md", "Write a test.")?
+        let member = get_session(owner, t.id)?
+        assert member.parent_id == c.id
+        assert standing_text(member)?.0.contains("Write a test.")
+        let nested = try set_captain_info(owner, t.id, SetCaptainInfoBody {})
+        assert nested.is_err()
+        set_crew(owner, t.id, "")?
+        assert get_session(owner, t.id)?.parent_id.is_empty()
+        let odd = try write_note(c.id, "../x", "x")
+        assert odd.is_err()
+    }
+}

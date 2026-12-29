@@ -31,6 +31,7 @@ import { createWidgets } from "./widgets.mjs";
 import { loadPlugins } from "./plugins.mjs";
 import { createProjectStore, detectSuggestedChecks, runChecks } from "./project.mjs";
 import { loadRoles } from "./roles.mjs";
+import { createThreads } from "./threads.mjs";
 import { createScouts } from "./scouts.mjs";
 import { createUndo } from "./undo.mjs";
 
@@ -168,10 +169,12 @@ if (args.role === "captain") registry.install(crew.extension);
 const documents = createDocuments({ session: args.session, helper: args.role === "helper", panels: plugins.panels, guides: plugins.guides });
 const artifacts = createArtifacts({ emit, keep: (data) => note("ichor.artifact", data) });
 const widgets = createWidgets();
+// Helpers of a team have their lead. Without these tools Pi still works, so a server that doesn't answer is no reason to stop.
+const threads = args.role === "helper" ? undefined : await createThreads({ session: args.session }).catch((err) => void console.error(`no thread tools: ${err.message}`));
 const project = createProjectStore({ rootDir: dirname(args.dir), cwd: args.cwd, emit });
 const planner = createPlanner({ emit, keep: (data) => note("ichor.plan", data) });
 const scouting = createScouts({
-  cwd: args.cwd, harness: () => harness, context, roles, crew: [crew.extension, documents, artifacts.extension, widgets, planner.extension], emit,
+  cwd: args.cwd, harness: () => harness, context, roles, crew: [crew.extension, ...(threads ? [threads.extension] : []), documents, artifacts.extension, widgets, planner.extension], emit,
   lookTools: CodingTools.tools.filter((t) => t.name === "read" || t.name === "bash"),
   own: () => ({ model: agent.model, thinkingLevel: agent.thinkingLevel }),
   modelFor: (name) => { const m = namedModel(name); return m && ref(m); },
@@ -182,6 +185,7 @@ registry.install(scouting.scouts);
 registry.install(documents);
 registry.install(artifacts.extension);
 registry.install(widgets);
+if (threads) registry.install(threads.extension);
 registry.install(project.memoryExtension);
 if (args.role !== "helper") registry.install(planner.extension);
 registry.install(scouting.reviewer);
@@ -192,6 +196,8 @@ let lastChecks = null;
 let checkAttempts = 0;
 let turnTouched = false;
 const READ_ONLY_TOOLS = new Set(["read", "ls", "grep", "find", "tool_search", "scout", "list_helpers", "review_helper", "list_documents", "read_document", "propose_plan", "update_plan_step", "render_widget"]);
+/** Whether a tool may change files, after which the project's checks have to run. */
+const touches = (name) => (threads?.kind(name) ? threads.kind(name) === "change" : !READ_ONLY_TOOLS.has(name));
 const MAX_CHECK_RETRIES = 3;
 async function sessionCost() {
   const usage = await harness.snapshot(UsageDoc, root.id, context);
@@ -238,7 +244,7 @@ delete process.env.ICHOR_TOKEN;
 // ---- Permissions ----
 
 const permissions = createPermissions({
-  cwd: args.cwd, mode: args.mode, readOnly: host.readOnly, emit,
+  cwd: args.cwd, mode: args.mode, readOnly: (name) => host.readOnly(name) || threads?.kind(name) === "free", emit,
   remember: (rules) => root.submit({ type: "write", entry: { kind: "ichor.allowed", data: { rules } } }, context),
   signal: (...a) => harness.signal(...a, context),
   looksOnly: (conversation) => conversation !== root.id,

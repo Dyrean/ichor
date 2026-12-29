@@ -163,7 +163,11 @@ const folderName = (cwd) => (cwd ? cwd.split("/").filter(Boolean).pop() ?? "/" :
 const helpersOf = (id) => sessions.filter((s) => s.captain_id === id);
 /** The title of a thread that a tool call names, by ID or title. */
 const threadNamed = (who) => (meta(who) ? titleOf(meta(who)) : who);
+/** The threads that work for one: its crew, those it started, or a team's helpers. */
+const crewOf = (id) => sessions.filter((s) => s.parent_id === id || s.captain_id === id);
 const workingHelpers = (id) => helpersOf(id).filter((h) => busy.has(h.id));
+/** The folder of a thread's project, also when it works in a copy of it. */
+const projectOf = (s) => (ownCopy(s.id) && meta(s.parent_id || s.captain_id)?.cwd) || s.cwd;
 const ownCopy = (id) => /\/\.ichor\/worktrees\/[^/]+/.test(meta(id)?.cwd ?? "");
 /** What a session wants from a person, in a few words, or "". */
 function needs(id) {
@@ -363,6 +367,7 @@ const heard = {
   sync: guard(async (e) => {
     const { kind } = JSON.parse(e.data);
     if (kind === "device.joined") { if (me.role === "owner") toast("A new device signed in. See Settings."); }
+    else if (kind === "automations.changed") { if (view.kind === "automations") await loadAutomations(); }
     else if (kind === "models.changed") { me = await api("/api/me"); if (view.kind === "chat" && session(view.id).pi) await loadModels(view.id); drawBar(); picker.refresh(); }
     else if (kind.startsWith("object.")) $("frame").contentWindow?.postMessage({ ichor: "change" }, "*");
     else if (kind.startsWith("plugin.")) { await loadApps(); drawHeader(); if (panelPlugin() && !plugins.some((p) => p.enabled && p.id === panelPlugin())) showPanel(null); }
@@ -370,6 +375,7 @@ const heard = {
       await loadSessions();
       if (view.kind === "chat" && ["message.created", "queue.changed"].includes(kind) && !sending) await sync(view.id);
       if (view.kind === "chat" && !meta(view.id)) location.hash = "#/";
+      if (view.kind === "automations") await loadAutomations();
     }
   }),
   pi: guard((e) => {
@@ -603,6 +609,8 @@ const TOOLS = {
   scout: ["Scouted", (a) => a.task],
   write_document: ["Drew", (a) => a.name], edit_document: ["Changed", (a) => a.name], read_document: ["Looked at", (a) => a.name], list_documents: ["Looked for boards", () => ""],
   start_thread: ["Started", (a) => a.title || a.task?.split("\n")[0]], read_thread: ["Read thread", (a) => threadNamed(a.thread)], message_thread: ["Messaged", (a) => threadNamed(a.thread)],
+  review_thread: ["Reviewed", (a) => threadNamed(a.thread)], bring_in_thread: ["Brought in", (a) => threadNamed(a.thread)], list_threads: ["Looked for threads", (a) => a.query], list_agents: ["Looked at", () => "the agents"],
+  set_timer: ["Set a timer", (a) => (a.minutes ? `${a.minutes} minutes` : "")], read_note: ["Read", (a) => a.name], write_note: ["Wrote", (a) => a.name], create_captain: ["Made a Captain", (a) => a.name], create_automation: ["Saved an automation", (a) => a.name],
   start_helper: ["Started", (a) => a.name], review_helper: ["Reviewed", (a) => a.helper], bring_in_helper: ["Brought in", (a) => a.helper],
   message_helper: ["Messaged", (a) => a.helper], stop_helper: ["Stopped", (a) => a.helper], list_helpers: ["Checked on helpers", () => ""],
 };
@@ -777,6 +785,7 @@ function helperCard(id, name) {
 }
 function reportPart(key, row) {
   const r = JSON.parse(row.body);
+  if (r.status === "timer") return { key, step: true, alone: true, cls: "step", summary: `<span class="verb">Timer</span><span class="arg">${esc(r.text || "The time is up.")}</span>`, body: "" };
   const how = { completed: "reported back", aborted: "was stopped" }[r.status] ?? "failed";
   return { key, step: true, alone: true, cls: "step report", summary: `${face(r.helper, r.status === "completed" ? "awake" : "failed")}<span class="verb">${esc(r.name)} ${how}</span>`, body: `<div class="md">${markdown(r.text || "It said nothing.")}</div>` };
 }
@@ -803,7 +812,7 @@ function commandOutput(text) {
 function parts(id) {
   const s = session(id);
   const out = [];
-  const people = new Set(s.items.filter((i) => i.row.author_kind === "human").map((i) => i.row.author));
+  const people = new Set(s.items.filter((i) => i.row.author_kind === "human" && !/^(Thread|Automation): /.test(i.row.author)).map((i) => i.row.author));
   const live = busy.has(id);
   const blocks = (content, key, streaming) => content.forEach((c, n) => {
     if (!c) return;
@@ -836,9 +845,14 @@ function parts(id) {
     } else if (row.author_kind === "output") {
       out.push({ key, cls: "output", html: commandOutput(row.body) });
     } else if (row.author_kind === "human") {
-      const { text, files } = splitFiles(row.body);
-      const msgActs = !live && canWrite() ? `<span class="you-acts"><button type="button" class="fork" data-fork="${row.id}" title="Fork a new session from this message">Fork</button>${row.run_id ? `<button type="button" class="undo" data-undo="${row.id}">Undo</button>` : ""}</span>` : "";
-      out.push({ key, cls: "you", html: `${people.size > 1 || row.author === "Captain" ? `<div class="who">${row.author === "Captain" ? "From the lead" : `${esc(row.author)}${answeredBy(s.items, n)}`}</div>` : ""}${esc(text)}${files.length ? `<div class="pics">${files.map((f) => fileChip(f).outerHTML).join("")}</div>` : ""}${row.images ? `<div class="pics">${row.images.split(",").map((n) => `<img data-image="${esc(n)}" alt="Attached image">`).join("")}</div>` : ""}${msgActs}` });
+      const { text, files, threads } = splitFiles(row.body);
+      const sender = /^(Thread|Automation): (.+)$/s.exec(row.author);
+      const canUndo = row.run_id && row.id > switched && (meta(id)?.harness || "pi") === "pi";
+      const msgActs = !live && canWrite() ? `<span class="you-acts"><button type="button" class="fork" data-fork="${row.id}" title="Fork a new session from this message">Fork</button>${canUndo ? `<button type="button" class="undo" data-undo="${row.id}">Undo</button>` : ""}</span>` : "";
+      out.push({ key, cls: "you", html: `${sender ? `<div class="who">${sender[1] === "Thread" ? "From the thread" : "From the automation"} ${esc(sender[2])}</div>` : people.size > 1 || row.author === "Captain" ? `<div class="who">${row.author === "Captain" ? "From the lead" : `${esc(row.author)}${answeredBy(s.items, n)}`}</div>` : ""}${esc(text)}${files.length ? `<div class="pics">${files.map((f) => fileChip(f).outerHTML).join("")}</div>` : ""}${threads.length ? `<div class="pics">${threads.map((t) => `<a class="t-chip" href="#/s/${esc(t.id)}">${picker.SIGNS.hash}${esc(meta(t.id) ? titleOf(meta(t.id)) : t.title)}</a>`).join("")}</div>` : ""}${row.images ? `<div class="pics">${row.images.split(",").map((n) => `<img data-image="${esc(n)}" alt="Attached image">`).join("")}</div>` : ""}${msgActs}` });
+    } else if (row.author_kind === "switch") {
+      const to = harnesses.find((h) => row.body.endsWith(` ${h.name}`));
+      out.push({ key, cls: "switched", html: `<span>${to ? harnessIcon(to.id) : ""}${esc(row.body)}</span>` });
     } else if (row.author_kind === "report") {
       out.push(reportPart(key, row));
     } else if (row.author_kind === "error") out.push({ key, cls: "note err", html: esc(row.body) });
@@ -850,8 +864,10 @@ function parts(id) {
   for (const p of s.permissions.values()) out.push(permissionPart(id, p));
   for (const h of helpersOf(id)) for (const p of store.get(h.id)?.permissions.values() ?? []) out.push(permissionPart(h.id, p, titleOf(h)));
   if (s.canRedo && !live) out.push({ key: "redo", cls: "note", html: `<span>You undid your message and what followed.</span>${canWrite() ? "<button data-redo>Put it back</button>" : ""}` });
-  const helping = live ? [] : workingHelpers(id);
+  const helping = live ? [] : crewOf(id).filter((h) => busy.has(h.id));
   if (helping.length) out.push({ key: "helping", cls: "working", html: `${face(id, "awake")}<span>Waiting for ${esc(helping.map((h) => titleOf(h)).join(", "))}</span>` });
+  const wakes = !live && meta(id)?.timer_at && until(meta(id).timer_at);
+  if (wakes) out.push({ key: "timer", cls: "note", html: `<span>Goes on by itself in ${wakes}.</span>${canWrite() ? "<button data-untimer>Don't</button>" : ""}` });
   if (!live && s.run && ["interrupted", "failed", "aborted"].includes(s.run.status)) {
     const why = { interrupted: "This run could not be continued after a restart.", failed: "This run didn't finish.", aborted: "Stopped." }[s.run.status];
     out.push({ key: `run.${s.run.id}`, cls: "note", html: `<span>${why}</span>${canWrite() ? `<button data-retry="${esc(s.run.id)}">Run again</button>` : ""}` });
@@ -932,6 +948,7 @@ $("log").onclick = guard(async (e) => {
   if (run) { run.disabled = true; stick = true; await api(`/api/sessions/${view.id}/messages`, { method: "POST", body: { body: run.dataset.run } }); await sync(view.id); }
   const answer = e.target.closest("[data-answer]");
   if (answer) await answerPermission(answer.closest("[data-permission]"), answer.dataset.answer);
+  if (e.target.closest("[data-untimer]")) return api(`/api/sessions/${view.id}/timers`, { method: "DELETE" });
   const fork = e.target.closest("[data-fork]");
   if (fork) {
     fork.disabled = true;
@@ -1043,7 +1060,7 @@ function dotClass(id) {
   return m === "asking" ? "s-dot ask" : m === "working" ? "s-dot work" : m === "failed" ? "s-dot bad" : "s-dot";
 }
 function helperGrid(id) {
-  const hs = helpersOf(id);
+  const hs = crewOf(id);
   if (!hs.length) return null;
   return el("span", { className: "h-grid", title: `${hs.length} helper ${hs.length === 1 ? "thread" : "threads"}` },
     ...hs.slice(0, 9).map((h) => el("i", { className: mood(h.id) })));
@@ -1061,8 +1078,17 @@ function sessionRow(s, archived) {
       await api(`/api/sessions/${s.id}/archive`, { method: "POST", body: { on: !archived } });
       await loadSessions();
     }),
-  }) : null;
-  a.append(el("span", { className: dotClass(s.id) }), el("span", { className: "s-title", textContent: titleOf(s) }), right, ...(archBtn ? [archBtn] : []));
+  });
+  if (put) put.setAttribute("aria-label", put.title);
+  a.oncontextmenu = (e) => {
+    e.preventDefault();
+    const at = a.getBoundingClientRect();
+    const show = () => picker.openAt(a, e.clientX || at.left + 40, e.clientY || at.bottom, threadActions(s.id));
+    // Where this comes as the button goes down, letting go of it would close the menu again.
+    if (e.buttons) addEventListener("pointerup", () => setTimeout(show), { once: true }); else show();
+  };
+  const grid = helperGrid(s.id);
+  a.append(...(withFace ? [faceOf(s.id)] : []), el("span", { className: "s-title", textContent: titleOf(s) }), ...(grid ? [grid] : []), s.pinned ? el("span", { className: "s-pin", title: "Pinned", innerHTML: picker.SIGNS.pin }) : "", timeOf(s), ...(put ? [put] : []), subLine(s));
   return a;
 }
 let sideBy = localStorage.getItem("ichor_side_by") ?? "recent";
@@ -1081,6 +1107,11 @@ function sideHead(title, add, menu) {
   const more = menu && button("More", picker.SIGNS.dots, () => picker.open(more, menu));
   return el("div", { className: "side-sec" }, el("h2", { textContent: title }), ...(add && canWrite() ? [button(add[0], picker.SIGNS.plus, add[1])] : []), ...(more ? [more] : []));
 }
+const threadMenu = () => [
+  picker.heading("Show threads"),
+  ...[["recent", picker.SIGNS.clock, "Newest first"], ["project", picker.SIGNS.folder, "By project"]].map(([value, sign, title]) => picker.choice({ value, sign, title, on: sideBy === value, pick: () => { sideBy = value; localStorage.setItem("ichor_side_by", value); picker.close(); drawSide(); } })),
+  ...(canWrite() ? [picker.heading("New thread"), picker.choice({ value: "folder", sign: picker.SIGNS.plus, title: "In another folder…", on: false, pick: () => { picker.close(); threadIn(); } })] : []),
+];
 /** The first `most` of a list, any that must stay in sight, and a button for the rest. */
 function someOf(key, list, most, make) {
   const open = expanded.has(key);
@@ -1112,15 +1143,15 @@ function drawSide() {
     }),
   }) : null;
   $("sessions").replaceChildren(
-    el("div", { className: "side-sec" }, el("span", { textContent: "Projects" }), ...(addProjBtn ? [addProjBtn] : [])),
-    ...[...groups].flatMap(([cwd, list]) => [
-      el("div", { className: "group", textContent: folderName(cwd), title: cwd }),
-      ...list.filter((s, n) => n < SHOWN || expanded.has(cwd) || busy.has(s.id) || (view.kind === "chat" && (view.id === s.id || meta(view.id)?.captain_id === s.id)) || workingHelpers(s.id).length).flatMap((s) => [
-        sessionRow(s, false),
-        ...helpersOf(s.id).toReversed().map((h) => { const b = sessionRow(h, false); b.classList.add("helper"); return b; }),
-      ]),
-      ...(list.length > SHOWN ? [el("button", { className: "more", textContent: expanded.has(cwd) ? "Show fewer" : `Show all ${list.length}`, onclick: () => { expanded.has(cwd) ? expanded.delete(cwd) : expanded.add(cwd); drawSide(); } })] : []),
-    ]),
+    ...(teams.length || invite ? [sideHead("Captains", invite ? null : ["New Captain", () => newCaptain()]), ...(invite ? [invite] : someOf("teams", teams, SHOWN, (s) => [
+      sessionRow(s, { withFace: true }),
+      ...someOf(`crew ${s.id}`, under(s), SHOWN, (c) => [nested(c)]),
+    ]))] : []),
+    sideHead("Threads", ["New thread", startThread], threadMenu),
+    ...(sideBy === "project"
+      ? [...Map.groupBy(threads, (s) => s.cwd)].flatMap(([cwd, list]) => { const head = el("div", { className: "group", title: cwd }, projectTag(cwd)); head.append(folderName(cwd)); return [head, ...someOf(cwd, list, SHOWN, row)]; })
+      : someOf("threads", threads, SHOWN_RECENT, row)),
+    ...(threads.length ? [] : [el("p", { className: "s-none", textContent: "No threads yet." })]),
   );
   $("sessions").parentElement.scrollTop = scroll;
   $("archive-wrap").hidden = !archived.length;
@@ -1133,6 +1164,7 @@ function drawSide() {
     toggle.innerHTML = `<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="3" rx="1"/><path d="M3 6v6.5A1.5 1.5 0 004.5 14h7a1.5 1.5 0 001.5-1.5V6M6.5 9.5h3"/></svg><span>Archive</span><em>${archived.length}</em><i>›</i>`;
     $("archive-wrap").replaceChildren(toggle, ...(archiveOpen ? archived.map((s) => sessionRow(s, { archived: true })) : []));
   }
+  drawNeeds();
   drawHome();
 }
 // ---- What can be done with a thread ----
@@ -1145,6 +1177,29 @@ const renameThread = guard(async (id) => {
   await loadSessions();
 });
 const copyText = guard(async (text, said) => { await navigator.clipboard.writeText(text); toast(said); });
+
+// ---- Captains: threads that last, and run others ----
+
+/** Agents to choose from, with the models known of each: `value` is `{ harness, model, model_name, effort }`. */
+function agentChoice(value) {
+  const agent = el("select", { ariaLabel: "Agent" }, ...harnesses.filter((h) => h.available).map((h) => el("option", { value: h.id, textContent: h.name })));
+  const model = el("select", { ariaLabel: "Model" }), effort = el("select", { ariaLabel: "Effort" });
+  const modelsOf = () => (agent.value === "pi" ? fresh()?.models ?? [] : harnesses.find((h) => h.id === agent.value)?.models ?? []);
+  const drawEffort = () => {
+    const levels = modelsOf().find((m) => modelKey(m) === model.value)?.levels ?? [];
+    effort.replaceChildren(el("option", { value: "", textContent: "Usual effort" }), ...levels.map((l) => el("option", { value: l, textContent: picker.levelName(l) })));
+    effort.hidden = !levels.length;
+  };
+  const drawModels = () => { model.replaceChildren(el("option", { value: "", textContent: "Usual model" }), ...modelsOf().map((m) => el("option", { value: modelKey(m), textContent: m.name ?? m.id }))); drawEffort(); };
+  agent.onchange = drawModels;
+  model.onchange = drawEffort;
+  if (value.harness) agent.value = value.harness;
+  drawModels();
+  if (value.model) model.value = value.model;
+  drawEffort();
+  if (value.effort) effort.value = value.effort;
+  return { node: el("div", { className: "a-pick" }, agent, model, effort), read: () => ({ harness: agent.value, model: model.value, model_name: model.value ? model.selectedOptions[0].textContent : "", effort: effort.value }) };
+}
 const field = (label, control, hint) => el("label", { className: "a-field" }, el("span", { textContent: label }), control, ...(hint ? [el("small", { textContent: hint })] : []));
 /** The folders Ichor knows, to choose one from. */
 function folderChoice(start) {
@@ -1153,8 +1208,55 @@ function folderChoice(start) {
   node.value = start;
   return { node, read: () => node.value };
 }
+/** Makes a Captain: a new thread, or `from`, which keeps what was said in it. */
+const newCaptain = guard(async (from = "") => {
+  const name = el("input", { placeholder: "Mobile", value: from ? titleOf(meta(from)) : "", ariaLabel: "Name", required: true });
+  const about = el("textarea", { rows: 3, placeholder: "The iOS app: split the work, keep track of it, and tell me what needs a decision.", ariaLabel: "What it is for" });
+  const pick = from ? null : agentChoice({ harness: newHarness });
+  const folder = from ? null : folderChoice(newFolder ?? "");
+  const yes = await dialog((form) => form.append(
+    el("h3", { textContent: from ? "Make it a Captain" : "New Captain" }),
+    el("p", { textContent: "A Captain is a thread that lasts. It starts other threads for the work, reads their reports, and tells you only what needs you." }),
+    field("Name", name), field("What it is for", about),
+    ...(from ? [] : [field("Agent", pick.node), field("Folder", folder.node)]),
+    row(cancel(), el("button", { value: "ok", className: "primary", textContent: from ? "Make it a Captain" : "Create" }))));
+  if (!yes) return;
+  let id = from;
+  if (!id) id = (await api("/api/sessions", { method: "POST", body: { title: name.value.trim(), cwd: folder.read(), mode: newMode, harness: pick.read().harness } })).id;
+  else if (name.value.trim() !== titleOf(meta(id))) await api(`/api/sessions/${id}/title`, { method: "POST", body: { title: name.value } });
+  await api(`/api/sessions/${id}/lead`, { method: "POST", body: { on: true, about: about.value } });
+  await loadSessions();
+  // The model is chosen in the thread, as for any other.
+  const chosen = pick?.read();
+  if (chosen?.model) { const [provider, ...rest] = chosen.model.split("/"); const known = (chosen.harness === "pi" ? fresh()?.models : harnesses.find((h) => h.id === chosen.harness)?.models)?.find((m) => modelKey(m) === chosen.model); session(id).want = { harness: chosen.harness, provider, id: rest.join("/"), name: chosen.model_name, levels: known?.levels ?? [], level: chosen.effort }; }
+  location.hash = `#/s/${id}`;
+});
+const NOTES = { "AGENTS.md": ["Its rules", "What it must keep to, such as what needs your word first."], "CREW.md": ["Rules for its crew", "Every thread it starts reads these."], "NOTES.md": ["Its plan", "It keeps this itself."] };
+const editCaptain = guard(async (id) => {
+  const notes = await api(`/api/sessions/${id}/notes`);
+  const textOfNote = (name) => notes.find((n) => n.name === name)?.text ?? "";
+  const about = el("textarea", { rows: 2, value: meta(id).about, ariaLabel: "What it is for" });
+  const boxes = Object.entries(NOTES).map(([name, [label, hint]]) => [name, field(`${label} · ${name}`, el("textarea", { rows: name === "NOTES.md" ? 7 : 4, value: textOfNote(name), ariaLabel: label }), hint)]);
+  const yes = await dialog((form) => { form.className = "captain"; form.append(el("h3", { textContent: titleOf(meta(id)) }), field("What it is for", about), ...boxes.map(([, box]) => box), row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Save" }))); });
+  if (!yes) return;
+  if (about.value !== meta(id).about) await api(`/api/sessions/${id}/lead`, { method: "POST", body: { on: true, about: about.value } });
+  for (const [name, box] of boxes) { const text = box.querySelector("textarea").value; if (text !== textOfNote(name)) await api(`/api/sessions/${id}/notes`, { method: "POST", body: { name, text } }); }
+  await loadSessions();
+  toast("Saved. It hears about changed rules with your next message.");
+});
 const plainNumber = (n) => `${Math.round(n * 100) / 100}`;
 let goalsShown = "";
+
+/** What other threads need from a person, above the message box. */
+function drawNeeds() {
+  const list = view.kind === "chat" ? sessions.filter((s) => s.id !== view.id && needs(s.id)) : [];
+  $("needs").hidden = !list.length;
+  $("needs").replaceChildren(...(list.length ? [el("b", { textContent: "Needs you" })] : []), ...list.slice(0, 4).map((s) => el("a", { href: `#/s/${s.id}` }, el("span", { textContent: titleOf(s) }), el("small", { textContent: needs(s.id) }))));
+}
+
+// ---- Automations: prompts that start by themselves ----
+
+const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 /** A schedule in words, where it is one of the usual kinds. */
 function scheduleText(cron) {
   if (!cron) return "Only by hand or webhook";
@@ -1164,6 +1266,73 @@ function scheduleText(cron) {
   if (/^\d+$/.test(m) && h === "*" && d === "*" && mo === "*" && w === "*") return `Every hour at :${m.padStart(2, "0")}`;
   return cron;
 }
+let automations = [];
+const loadAutomations = guard(async () => { automations = canWrite() ? await api("/api/automations") : []; drawAutomations(); });
+function drawAutomations() {
+  const page = $("automations").firstElementChild;
+  const body = (a, more) => { const { id, name, prompt, cwd, harness, model, model_name, effort, mode, cron, max_per_day } = a; return { id, name, prompt, cwd, harness, model, model_name, effort, mode, cron, max_per_day, enabled: a.enabled === 1, single: a.single === 1, ...more }; };
+  page.replaceChildren(
+    el("div", { className: "a-head" }, el("h2", { textContent: "Automations" }), el("button", { type: "button", className: "primary", textContent: "New automation", onclick: () => editAutomation() })),
+    el("p", { className: "a-lead", textContent: "Prompts that start by themselves: on a schedule, when an address is called, or when you press play. They run while Ichor runs." }),
+    ...automations.map(({ automation: a, next_at, runs }) => {
+      const on = el("input", { type: "checkbox", checked: a.enabled === 1, ariaLabel: `${a.name} is on` });
+      on.onchange = guard(async () => { await api("/api/automations", { method: "POST", body: body(a, { enabled: on.checked }) }); await loadAutomations(); });
+      const play = el("button", { type: "button", className: "dock-btn", title: "Run now", innerHTML: picker.SIGNS.play, onclick: guard(async () => { const id = await api(`/api/automations/${a.id}/run`, { method: "POST" }); await loadSessions(); location.hash = `#/s/${id}`; }) });
+      play.setAttribute("aria-label", `Run ${a.name} now`);
+      const last = runs[0];
+      return el("div", { className: `a-row${a.enabled ? "" : " off"}` },
+        el("label", { className: "a-switch" }, on, el("i")),
+        el("button", { type: "button", className: "a-open", onclick: () => editAutomation(a) }, el("b", { textContent: a.name }),
+          el("span", { textContent: [scheduleText(a.cron), a.hook && "webhook", harnessInfo(a.harness).name + (a.model_name ? ` · ${a.model_name}` : ""), a.cwd && folderName(a.cwd)].filter(Boolean).join("  ·  ") })),
+        el("span", { className: "a-when" }, ...(next_at ? [el("small", { textContent: `next in ${until(next_at)}` })] : []),
+          ...(last ? [last.session_id ? el("a", { href: `#/s/${last.session_id}`, textContent: `ran ${shortAgo(last.at)}${shortAgo(last.at) === "now" ? "" : " ago"}` }) : el("small", { className: "bad", textContent: "didn't start", title: last.problem })] : [])),
+        play);
+    }),
+    ...(automations.length ? [] : [el("div", { className: "mp-empty a-empty", innerHTML: `${picker.drop(1)}<b>Nothing runs by itself yet</b><p>Such as “every weekday at 9, look for failing tests and fix them”. You can also ask any agent to set one up.</p>` })]));
+}
+const editAutomation = guard(async (a) => {
+  const name = el("input", { value: a?.name ?? "", placeholder: "Nightly check", ariaLabel: "Name", required: true });
+  const prompt = el("textarea", { rows: 5, value: a?.prompt ?? "", placeholder: "Run the tests. If any fail, find the cause and fix it, and tell me what it was.", ariaLabel: "Prompt", required: true });
+  const [m = "0", h = "9", , , w = "*"] = (a?.cron ?? "").split(/\s+/).map((x) => x || undefined);
+  const plain = /^\d+$/.test(m) && /^\d+$/.test(h);
+  const kinds = { "": "Only by hand or webhook", day: "Every day", work: "Every weekday", week: "Every week", hour: "Every hour", own: "Own schedule" };
+  const said = !a?.cron ? (a ? "" : "day") : scheduleText(a.cron) === a.cron ? "own" : h === "*" ? "hour" : w === "1-5" ? "work" : w === "*" ? "day" : "week";
+  const kind = el("select", { ariaLabel: "When" }, ...Object.entries(kinds).map(([value, textContent]) => el("option", { value, textContent })));
+  kind.value = said;
+  const day = el("select", { ariaLabel: "Day" }, ...DAYS.map((textContent, value) => el("option", { value, textContent })));
+  day.value = /^[0-7]$/.test(w) ? w % 7 : 1;
+  const time = el("input", { type: "time", value: plain ? `${h.padStart(2, "0")}:${m.padStart(2, "0")}` : "09:00", ariaLabel: "Time" });
+  const own = el("input", { value: a?.cron ?? "0 9 * * 1-5", ariaLabel: "Schedule", spellcheck: false });
+  const show = () => { day.hidden = kind.value !== "week"; time.hidden = !["day", "work", "week"].includes(kind.value); own.hidden = kind.value !== "own"; };
+  kind.onchange = show;
+  show();
+  const cronOf = () => { const [hh, mm] = time.value.split(":").map(Number); return { "": "", day: `${mm} ${hh} * * *`, work: `${mm} ${hh} * * 1-5`, week: `${mm} ${hh} * * ${day.value}`, hour: "0 * * * *", own: own.value }[kind.value]; };
+  const pick = agentChoice(a ?? { harness: newHarness, model: "" });
+  const folder = folderChoice(a?.cwd ?? newFolder ?? "");
+  const mode = el("select", { ariaLabel: "What it may do" }, ...Object.entries(MODE).map(([value, [title]]) => el("option", { value, textContent: title })));
+  mode.value = a?.mode ?? "edit";
+  const single = el("input", { type: "checkbox", checked: a?.single === 1 });
+  const most = el("input", { type: "number", min: 0, value: a?.max_per_day ?? 0, ariaLabel: "Runs a day" });
+  const hook = el("div", { className: "a-hook" });
+  const drawHook = (secret) => {
+    const has = secret ?? a?.hook;
+    hook.replaceChildren(...(secret ? [el("input", { readOnly: true, value: `${location.origin}/api/hooks/${secret}`, onclick: (e) => e.target.select() }), el("small", { textContent: "This address is shown only now. Whoever has it can start this automation." })] : []),
+      el("button", { type: "button", textContent: has ? "New address" : "Make an address", onclick: guard(async () => { a.hook = 1; drawHook(await api(`/api/automations/${a.id}/hook`, { method: "POST", body: { on: true } })); }) }),
+      ...(has ? [el("button", { type: "button", textContent: "Take it away", onclick: guard(async () => { await api(`/api/automations/${a.id}/hook`, { method: "POST", body: { on: false } }); a.hook = 0; drawHook(); }) })] : []));
+  };
+  if (a) drawHook();
+  const answer = await dialog((form) => { form.className = "captain"; form.append(
+    el("h3", { textContent: a ? "Automation" : "New automation" }), field("Name", name), field("Prompt", prompt),
+    field("When", el("div", { className: "a-pick" }, kind, day, time, own)), field("Agent", pick.node), field("Folder", folder.node),
+    field("What it may do", mode, "It may wait for you when it has to ask. You see that under “Needs you”."),
+    el("label", { className: "tick" }, single, "Go on in the same thread every time"),
+    field("Runs in 24 hours, at most", most, "0 for any number."),
+    ...(a ? [field("Webhook", hook, "A POST to this address starts it. The agent sees what was sent, as information.")] : []),
+    row(...(a ? [el("button", { value: "delete", className: "left", textContent: "Delete" })] : []), cancel(), el("button", { value: "ok", className: "primary", textContent: "Save" }))); });
+  if (answer?.value === "delete") await api(`/api/automations/${a.id}`, { method: "DELETE" });
+  else if (answer) await api("/api/automations", { method: "POST", body: { id: a?.id ?? "", name: name.value, prompt: prompt.value, cwd: folder.read(), ...pick.read(), mode: mode.value, cron: cronOf(), enabled: a ? a.enabled === 1 : true, single: single.checked, max_per_day: Number(most.value) || 0 } });
+  await loadAutomations();
+});
 // ---- New session page ----
 
 const OTHER = "\u0000other";
@@ -1325,6 +1494,7 @@ function drawHeader() {
   document.title = title && title !== "Home" ? `${title} · Ichor` : "Ichor";
   $("folder").textContent = s?.cwd ? folderName(s.cwd) : "";
   $("folder").title = s ? s.cwd : "";
+  if (s?.parent_id && meta(s.parent_id)) $("folder").replaceChildren(meta(s.parent_id).is_lead ? "in the crew of " : "started by ", el("a", { href: `#/s/${s.parent_id}`, textContent: titleOf(meta(s.parent_id)) }));
   if (s?.captain_id && meta(s.captain_id)) $("folder").replaceChildren("helper of ", el("a", { href: `#/s/${s.captain_id}`, textContent: titleOf(meta(s.captain_id)) }));
   $("files-toggle").hidden = !s || readOnly(view.id);
   const changed = s ? session(view.id).changes : null;
@@ -1346,7 +1516,11 @@ function drawHeader() {
   $("dock-artifacts").classList.toggle("has-dot", arts.length > 0);
   $("dock-files").hidden = !s || readOnly(view.id);
   const proj = s ? session(view.id).project : null;
-  $("project-btn").hidden = !s || readOnly(view.id) || Boolean(s.captain_id);
+  const isPiSession = !s || (s.harness || "pi") === "pi";
+  drawPull(s || null);
+  $("captain-btn").hidden = !s || !s.is_lead || !canWrite();
+  $("captain-btn").onclick = () => editCaptain(view.id);
+  $("project-btn").hidden = !s || !isPiSession || readOnly(view.id) || Boolean(s.captain_id);
   $("project-btn").textContent = proj?.checks?.length ? `Project (${proj.checks.length})` : "Project";
   $("project-btn").onclick = () => openProjectSettings(view.id);
   $("delete").hidden = !s || !canWrite() || inPi(view.id);
@@ -1605,7 +1779,7 @@ function drawBar() {
     ...Object.entries(MODE).map(([value, [title, text]]) => picker.choice({ value, sign: picker.SIGNS[value], title, text, on: value === mode, pick: () => setMode(value) })),
   ]);
   const team = (s ? m?.is_captain === 1 : newTeam) ? "team" : "solo";
-  $("team").hidden = settled || Boolean(m?.captain_id);
+  $("team").hidden = settled || !s || team === "solo" || Boolean(m?.captain_id); // teams from before Captains keep their switch
   chip("team", { sign: picker.SIGNS[team], text: TEAM[team][0], title: TEAM[team][1] }, () => [
     picker.heading("Who does the work"),
     ...Object.entries(TEAM).map(([value, [title, text]]) => picker.choice({ value, sign: picker.SIGNS[value], title, text, on: value === team, pick: () => setTeam(value === "team") })),
@@ -1630,7 +1804,7 @@ function drawBar() {
   $("send").disabled = $("later").disabled = !$("input").value.trim() && !pictures.length;
   $("later").hidden = !working;
   $("attach").hidden = !canWrite() || Boolean(s && readOnly(view.id));
-  $("input").placeholder = !canWrite() ? "You can watch this session" : s && readOnly(view.id) ? "This session can only be read" : working ? "Steer Pi while it works" : s ? "Ask Pi anything. @ for files, / for commands" : "Ask Pi anything";
+  $("input").placeholder = !canWrite() ? "You can watch this session" : s && readOnly(view.id) ? "This session can only be read" : working ? `Steer ${hInfo.name} while it works` : s ? `Ask ${hInfo.name} anything. @ files, # threads, / commands` : `Ask ${hInfo.name} anything. # mentions a thread`;
   $("input").disabled = s ? readOnly(view.id) : !canWrite();
   const p = s ? s.pi : canWrite() ? (fresh() ?? { model: null, models: [], levels: [], level: "" }) : null;
   $("folder-pick").hidden = Boolean(s) || !canWrite();
@@ -1684,18 +1858,256 @@ function modelEntries(p, activeHarness, inChat) {
     const list = p.model && !p.models.some((m) => modelKey(m) === modelKey(p.model)) ? [p.model, ...p.models] : p.models;
     return list.map((m) => entry(harnessInfo(activeHarness), m));
   }
-  chip("model", { sign: picker.drop(levels.length ? picker.levelShare(levels, p.level) : 1), text: p.model?.name ?? p.model?.id ?? "Choose a model", more: levels.length ? picker.levelName(p.level) : "", title: "Model, and how hard it thinks" }, () => {
-    const now = view.kind === "chat" ? session(view.id).pi : fresh();
-    const words = modelQuery.toLowerCase().split(/\s+/);
-    const shown = models.filter((m) => words.every((w) => `${m.name ?? ""} ${m.id} ${m.provider}`.toLowerCase().includes(w)));
-    const groups = [...new Set(shown.map((m) => m.provider))];
-    const list = el("div", { className: "models" }, ...groups.flatMap((name) => [
-      ...(groups.length > 1 ? [picker.heading(name)] : []),
-      ...shown.filter((m) => m.provider === name).map((m) => picker.choice({ value: modelKey(m), title: m.name ?? m.id, on: modelKey(m) === modelKey(now?.model), pick: () => setModel(m) })),
-    ]), ...(shown.length || !models.length ? [] : [el("p", { textContent: "No model by that name." })]));
-    const find = models.length > 8 && el("input", { type: "search", placeholder: "Find a model", value: modelQuery, ariaLabel: "Find a model", oninput: (e) => { modelQuery = e.target.value; picker.refresh(); const f = $("pop").querySelector("input"); f.focus(); f.setSelectionRange(modelQuery.length, modelQuery.length); } });
-    return [find, list, ...(now?.levels.length > 1 ? [picker.heading("Effort"), picker.effort(now.levels, now.level, setLevel)] : [])];
-  });
+  // The open session's agent knows best what it has, once it runs.
+  const live = (h) => (inChat && h === activeHarness && p.models?.length ? p.models : null);
+  return [
+    ...(live("pi") ?? fresh()?.models ?? []).map((m) => entry(harnessInfo("pi"), m)),
+    ...harnesses.filter((h) => h.id !== "pi").flatMap((h) => (live(h.id) ?? h.models)?.length
+      ? (live(h.id) ?? h.models).map((m) => entry(h, m))
+      : [{ ...entry(h, { id: "", name: h.available ? "Default model" : "Not installed" }), isDefault: true, installHint: h.install_hint, scanning: h.scanning, error: h.error }]),
+  ];
+}
+const scanning = () => harnesses.some((h) => h.scanning);
+let scanWatch = null;
+/** Asks installed harnesses which models they have: the one named, or all of them. The server answers
+    at once and reads them in the background, so this looks again until it is done. */
+async function scanModels(only = "") {
+  const take = (res) => { if (Array.isArray(res?.harnesses)) harnesses = res.harnesses; drawBar(); picker.refresh(); };
+  take(await api(`/api/catalog/refresh${only ? `?harness=${only}` : ""}`, { method: "POST" }));
+  scanWatch ??= (async () => {
+    try {
+      while (scanning()) {
+        await new Promise((next) => setTimeout(next, 600));
+        take(await api("/api/catalog"));
+      }
+    } finally {
+      scanWatch = null;
+      for (const h of harnesses) h.scanning = false;
+      picker.refresh();
+    }
+  })();
+  return scanWatch;
+}
+const DAY = 86400000;
+/** Reads the models of harnesses that have none yet, or old ones. One that failed waits to be asked. */
+function scanStale() {
+  if (!canWrite()) return;
+  for (const h of harnesses) {
+    if (h.protocol !== "acp" || !h.available || h.error || h.scanning) continue;
+    // Models saved before efforts were kept apart from them have no description field.
+    const fresh = h.models?.length && h.models.every((m) => m.description !== undefined) && Date.now() - Date.parse(h.updated_at) < DAY;
+    if (!fresh) scanModels(h.id).catch(() => {});
+  }
+}
+const rescan = guard((only) => scanModels(only));
+function pickModel(e) {
+  if (!e.available) { toast(e.installHint || `${e.harnessName} is not installed on this machine.`); return false; }
+  if (view.kind === "chat") {
+    const id = view.id, s = session(id), now = harnessInfo(meta(id)?.harness);
+    if (e.harness === now.id && s.pi?.models.length && !s.want) return e.isDefault ? undefined : setModel(e);
+    if (e.harness !== now.id && busy.has(id)) { toast(`Wait for ${now.name} to finish, then switch.`); return false; }
+    const usual = usualLevels()[modelKey(e)];
+    const level = e.levels.includes(usual) ? usual : e.harness !== "pi" ? "" : e.levels.includes("medium") ? "medium" : e.levels.at(-1) ?? "";
+    s.want = e.isDefault ? null : { harness: e.harness, provider: e.provider, id: e.id, name: e.name, levels: e.levels, contextWindow: e.contextWindow, level };
+    // At once, so that a message sent while the switch is under way doesn't ask for the last agent's model.
+    if (s.pi && !s.want) s.pi.model = undefined;
+    showWanted(s);
+    if (e.harness !== now.id) return switchAgent(id, e.harness);
+    drawBar();
+    return picker.refresh();
+  }
+  newHarness = e.harness;
+  localStorage.setItem("ichor_harness", e.harness);
+  if (e.harness === "pi") return setModel({ provider: e.provider, id: e.id, name: e.name, levels: e.levels });
+  newTeam = newPlan = false;
+  const usual = usualLevels()[modelKey(e)];
+  setAcpModel(e.isDefault ? null : { harness: e.harness, provider: e.provider, id: e.id, name: e.name, level: e.levels.includes(usual) ? usual : "" });
+  drawBar();
+  picker.refresh();
+}
+/** Whether another agent may take over a session. Teams are Pi's, and Pi's own files stay as they are. */
+const canSwitch = (id) => { const m = meta(id); return Boolean(m) && !readOnly(id) && !inPi(id) && !m.captain_id && m.is_captain !== 1; };
+const switchAgent = guard(async (id, harness) => {
+  try { await api(`/api/sessions/${id}/harness`, { method: "POST", body: { harness } }); } catch (err) { session(id).want = null; await loadPi(id); throw err; }
+  await loadSessions();
+  picker.refresh();
+});
+/** What is chosen now: `{ harness, key, level }`. */
+function chosenModel(p, activeHarness, inChat) {
+  if (!inChat && activeHarness !== "pi") {
+    const m = newAcpModel?.harness === activeHarness ? newAcpModel : null;
+    return { key: catalogKey({ harness: activeHarness, provider: m?.provider ?? activeHarness, id: m?.id ?? "" }), level: m?.level ?? "", name: m?.name };
+  }
+  return { key: p.model ? `${activeHarness}:${modelKey(p.model)}` : "", level: p.level ?? "", name: p.model?.name ?? p.model?.id };
+}
+function drawModel(p, activeHarness = "pi", inChat = false) {
+  const isPi = activeHarness === "pi";
+  const now = chosenModel(p, activeHarness, inChat);
+  const levels = isPi && p.levels.length > 1 ? p.levels : [];
+  chip("model", {
+    sign: harnessIcon(activeHarness),
+    text: now.name ?? (isPi ? "Choose a model" : harnessInfo(activeHarness).name),
+    more: levels.length || (!isPi && now.level && now.level !== "default") ? picker.levelName(now.level) : !isPi && !now.name ? "default model" : "",
+    title: "Model, and how hard it thinks",
+    wide: true,
+  }, modelMenu(inChat));
+}
+/** The model picker: what to list, the models, and the details of one. Built once each time it
+    opens and then changed in place, so that it can move smoothly and keeps its scroll position. */
+function modelMenu(inChat) {
+  let shell = null, rail, list, detail, group, rows = [], listed = "", detailed = "", entries = [], shown = [], now, piLevel = "", wait;
+  const button = (className, title, html, onclick) => { const b = el("button", { type: "button", className, title, innerHTML: html, onclick }); b.setAttribute("aria-label", title); return b; };
+  const current = () => shown.find((e) => e.key === mpHoverKey) ?? shown.find((e) => e.key === now.key) ?? shown[0] ?? null;
+  const pick = (e) => { if (pickModel(e) !== false) picker.close(); };
+  const look = (key) => {
+    clearTimeout(wait);
+    if (mpHoverKey === key) return;
+    mpHoverKey = key;
+    mark();
+    drawDetail();
+  };
+  const mark = () => {
+    const at = current()?.key;
+    for (const r of rows) {
+      const on = r.dataset.key === now.key;
+      r.classList.toggle("focus", r.dataset.key === at);
+      r.classList.toggle("on", on);
+      r.setAttribute("aria-checked", on);
+    }
+  };
+  function build() {
+    mpHoverKey = null;
+    modelQuery = "";
+    if (inChat && mpFilter !== "favorites") mpFilter = "all";
+    const filters = [["all", "All models", picker.SIGNS.all], ["favorites", "Favorites", picker.SIGNS.star],
+      ...(inChat && !canSwitch(view.id) ? [] : (harnesses.length ? harnesses : [harnessInfo("pi")]).map((h) => [h.id, h.available ? h.name : `${h.name} (not installed)`, harnessIcon(h.id), !h.available]))];
+    rail = el("div", { className: "mp-pane mp-rail" }, ...filters.map(([id, title, html, dim]) => {
+      const b = button(`mp-rail-btn${dim ? " dim" : ""}`, title, html, () => { mpFilter = id; mpHoverKey = null; picker.refresh(); });
+      b.dataset.filter = id;
+      return b;
+    }), ...((inChat && !canSwitch(view.id)) || !canWrite() ? [] : [el("span", { className: "grow" }), button("mp-rail-btn mp-scan", "Look for new models", picker.SIGNS.refresh, () => rescan())]));
+    const search = el("input", { type: "search", placeholder: "Search models", ariaLabel: "Search models", autocomplete: "off", spellcheck: false, oninput: (e) => { modelQuery = e.target.value; mpHoverKey = null; picker.refresh(); } });
+    search.addEventListener("keydown", (e) => {
+      const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+      if (e.key === "Enter" && shown.length) { e.preventDefault(); pick(current()); }
+      if (!step || !shown.length) return;
+      e.preventDefault();
+      e.stopPropagation(); // the menu would move the focus, and typing on would no longer search
+      const keys = rows.map((r) => r.dataset.key);
+      look(keys[(keys.indexOf(current()?.key) + step + keys.length) % keys.length]);
+      rows.find((r) => r.dataset.key === mpHoverKey)?.scrollIntoView({ block: "nearest" });
+    });
+    group = button("mp-group", "Change how models are grouped", "", () => {
+      mpGroupBy = mpGroupBy === "harness" ? "provider" : "harness";
+      localStorage.setItem("ichor_mp_group", mpGroupBy);
+      picker.refresh();
+    });
+    list = el("div", { className: "mp-list" });
+    detail = el("div", { className: "mp-pane mp-detail" });
+    shell = el("div", { className: "mp-shell" }, rail, el("div", { className: "mp-pane mp-main" }, el("div", { className: "mp-head" }, search, group), list), detail);
+    listed = detailed = "";
+  }
+  function drawList() {
+    const words = modelQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    shown = entries.filter((e) => (mpFilter === "all" ? e.available : mpFilter === "favorites" ? favorites.has(e.key) : e.harness === mpFilter)
+      && words.every((w) => `${e.name} ${e.id} ${e.provider} ${e.harnessName} ${vendorOf(e).name}`.toLowerCase().includes(w)));
+    const what = JSON.stringify([mpFilter, mpGroupBy, modelQuery]);
+    const is = JSON.stringify([what, shown.map((e) => [e.key, e.name, e.scanning, favorites.has(e.key)])]);
+    if (is === listed) return;
+    const [again, scroll] = [listed && JSON.parse(listed)[0] === what, list.scrollTop];
+    const first = !listed;
+    listed = is;
+    rows = [];
+    const groups = Map.groupBy(shown, (e) => (mpGroupBy === "harness" ? e.harnessName : vendorOf(e).name));
+    const parts = [...groups].map(([name, of]) => {
+      const icon = mpGroupBy === "harness" ? harnessIcon(of[0].harness) : vendorOf(of[0]).icon;
+      const head = el("h4", { innerHTML: icon });
+      head.append(name);
+      return el("section", {}, head, ...of.flatMap((e) => {
+        if (e.isDefault && e.scanning) return [62, 48, 70].map((w) => { const bone = el("div", { className: "mp-bone" }, el("i"), el("i")); bone.style.setProperty("--w", `${w}%`); return bone; });
+        const row = el("button", {
+          type: "button", className: `mp-row${e.available ? "" : " dim"}`, onclick: () => pick(e), onfocus: () => look(e.key),
+          // Waits a moment, so crossing other models on the way to the details doesn't change them.
+          onpointerenter: () => { clearTimeout(wait); wait = setTimeout(look, 60, e.key); }, onpointerleave: () => clearTimeout(wait),
+          innerHTML: `<span class="mp-mark">${e.harness === "pi" ? picker.BRANDS.pi : vendorOf(e).icon}</span><span class="mp-name">${esc(e.name)}</span>${mpGroupBy === "provider" && e.harness !== "pi" ? `<small>${esc(e.harnessName)}</small>` : ""}${favorites.has(e.key) ? `<span class="mp-fav">${picker.SIGNS.star}</span>` : ""}<span class="mp-tick">${picker.SIGNS.tick}</span>`,
+        });
+        row.setAttribute("role", "menuitemradio");
+        row.dataset.key = e.key;
+        rows.push(row);
+        return [row];
+      }));
+    });
+    if (!parts.length) {
+      const [icon, title, text] = modelQuery ? [picker.SIGNS.search, "No match", "Try another name."]
+        : mpFilter === "favorites" ? [picker.SIGNS.star, "No favorites yet", "Add the models you use most, and find them here."]
+        : inChat && !entries.length ? [picker.SIGNS.refresh, `Waiting for ${harnessInfo(meta(view.id)?.harness).name}`, "Its models show up once it has started."]
+        : [picker.BRANDS.pi, "No models yet", "Pi's models show up after your first session with it."];
+      parts.push(el("div", { className: "mp-empty", innerHTML: `${icon}<b>${esc(title)}</b><p>${esc(text)}</p>` }));
+    }
+    list.replaceChildren(...parts);
+    const on = rows.find((r) => r.dataset.key === now.key);
+    const center = () => { list.scrollTop = on && !modelQuery ? on.offsetTop - list.clientHeight / 2 : 0; };
+    if (again) list.scrollTop = scroll; else center();
+    if (!again && !first) list.animate?.([{ opacity: 0, transform: "translateY(4px)" }, { opacity: 1, transform: "none" }], { duration: matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 160, easing: "ease-out" });
+    if (first) requestAnimationFrame(center); // not on the page yet
+  }
+  let slider = null;
+  function drawDetail() {
+    const e = current();
+    const last = e && usualLevels()[modelKey(e)];
+    // Picking another of Pi's models keeps the effort, unless that model was used with one before.
+    const level = !e ? "" : e.key === now.key ? now.level : e.levels.includes(last) ? last : e.harness === "pi" ? piLevel : "";
+    const is = JSON.stringify([e, favorites.has(e?.key)]);
+    if (is === detailed) return slider?.set(level); // only the effort moved, so let it slide
+    detailed = is;
+    slider = null;
+    detail.hidden = !e;
+    if (!e) return;
+    const fact = (name, value) => el("div", { className: "mp-fact" }, el("span", { textContent: name }), el("b", { textContent: value, title: value }));
+    const head = el("div", { className: "mp-about" }, el("span", { className: "mp-mark", innerHTML: e.harness === "pi" ? picker.BRANDS.pi : vendorOf(e).icon }), el("b", { textContent: e.name }));
+    const facts = [
+      fact("Runs in", e.harnessName),
+      ...(e.isDefault ? [] : [e.harness === "pi" ? fact("Provider", e.provider) : fact("Made by", vendorOf(e).name)]),
+      ...(e.contextWindow ? [fact("Context", formatContext(e.contextWindow))] : []),
+    ];
+    const note = !e.available ? e.installHint || "Not installed on this machine."
+      : e.scanning ? `Asking ${e.harnessName} which models it has…`
+      : e.error ? `Couldn't list its models. ${e.error}`
+      : e.isDefault ? `${e.harnessName} picks the model. Look for its models to choose one yourself.` : e.description;
+    const setTo = guard(async (lv) => {
+      if (e.key !== now.key && (await pickModel(e)) === false) return;
+      await setLevel(lv);
+    });
+    const joins = inChat && e.available && e.harness !== (meta(view.id)?.harness || "pi");
+    if (e.levels.length > 1) slider = picker.slider(e.levels, level, setTo);
+    const fav = favorites.has(e.key);
+    detail.replaceChildren(
+      head,
+      ...(note ? [el("p", { className: e.error ? "warn" : "", textContent: note })] : []),
+      el("div", { className: "mp-facts" }, ...facts),
+      ...(joins ? [el("p", { className: "mp-joins", textContent: `Picking it continues this thread in ${e.harnessName}, with what was said so far.` })] : []),
+      ...(slider ? [slider.node] : []),
+      ...(!e.available ? [] : [e.isDefault
+        ? el("button", { type: "button", className: `mp-do${e.scanning ? " spin" : ""}`, disabled: e.scanning || !canWrite(), innerHTML: `${picker.SIGNS.refresh}<span>${e.scanning ? "Looking…" : e.error ? "Try again" : "Look for models"}</span>`, onclick: () => rescan(e.harness) })
+        : el("button", { type: "button", className: `mp-do${fav ? " on" : ""}`, innerHTML: `${picker.SIGNS.star}<span>${fav ? "In favorites" : "Add to favorites"}</span>`, onclick: () => toggleFavorite(e.key) })]),
+    );
+  }
+  return () => {
+    if (!shell?.isConnected) build();
+    const p = (inChat ? session(view.id).pi : fresh()) ?? { model: null, models: [], levels: [], level: "" };
+    const harness = inChat ? meta(view.id)?.harness || "pi" : newHarness;
+    now = chosenModel(p, harness, inChat);
+    piLevel = p.level ?? "";
+    entries = modelEntries(p, harness, inChat);
+    for (const b of rail.querySelectorAll("[data-filter]")) { b.classList.toggle("on", b.dataset.filter === mpFilter); b.setAttribute("aria-pressed", b.dataset.filter === mpFilter); }
+    const scan = rail.querySelector(".mp-scan");
+    if (scan) { scan.classList.toggle("spin", scanning()); scan.disabled = scanning(); }
+    group.innerHTML = `${picker.SIGNS.layers}<span>${mpGroupBy === "harness" ? "By harness" : "By provider"}</span>`;
+    drawList();
+    mark();
+    drawDetail();
+    return [shell];
+  };
 }
 let newTeam = false;
 let newPlan = false;
@@ -1776,6 +2188,15 @@ const makeRoom = guard(async () => {
 const input = $("input");
 function fit() { input.style.height = "auto"; input.style.height = `${input.scrollHeight}px`; }
 
+const mentions = new Map(); // "#title" -> the thread it stands for
+const mentionedIn = (text) => [...mentions].filter(([title]) => text.includes(title)).map(([, id]) => id);
+/** Puts a mention of a thread at the end of what is being written. */
+function mentionThread(id) {
+  const title = `#${titleOf(meta(id))}`;
+  mentions.set(title, id);
+  input.value += `${input.value && !/\s$/.test(input.value) ? " " : ""}${title} `;
+  fit(); drawBar(); input.focus();
+}
 let menu = { items: [], at: 0 };
 function closeMenu() { menu = { items: [], at: 0 }; $("menu-pop").hidden = true; }
 const suggest = guard(async () => {
@@ -1823,6 +2244,7 @@ function drawMenu() {
 }
 function choose(n) {
   const it = menu.items[n];
+  if (it.thread) mentions.set(it.text.trim(), it.thread);
   input.setRangeText(it.text, it.from, input.selectionStart, "end");
   closeMenu(); fit(); drawBar(); input.focus();
 }
@@ -1849,10 +2271,15 @@ const LONGEST = 1568; // pixels; models see no more than this
 const fileChip = (name) => { const c = el("span", { className: "file", title: name }, el("b", { textContent: name }), el("small", { textContent: (/\.([^.]{1,6})$/.exec(name)?.[1] ?? "file").toUpperCase() })); return c; };
 /** Files are told to Pi at the end of the message. */
 const FILES_MARK = "\n\nAttached files:\n";
-function splitFiles(body) {
+const THREADS_MARK = "\n\nMentioned threads (read_thread opens them):\n";
+/** A message's own words, and what the server and this page added to them: files and mentioned threads. */
+function splitFiles(whole) {
+  const cut = whole.lastIndexOf(THREADS_MARK);
+  const threads = cut < 0 ? [] : [...whole.slice(cut + THREADS_MARK.length).matchAll(/^- (.*) \((\S+)\)$/gm)].map(([, title, id]) => ({ title, id }));
+  const body = threads.length ? whole.slice(0, cut) : whole;
   const at = body.lastIndexOf(FILES_MARK);
   const paths = at < 0 ? [] : body.slice(at + FILES_MARK.length).split("\n");
-  return paths.length && paths.every((p) => p.startsWith("- /")) ? { text: body.slice(0, at), files: paths.map((p) => p.split("/").pop()) } : { text: body, files: [] };
+  return paths.length && paths.every((p) => p.startsWith("- /")) ? { text: body.slice(0, at), files: paths.map((p) => p.split("/").pop()), threads } : { text: body, files: [], threads };
 }
 function drawPictures() {
   $("attached").hidden = !pictures.length;
@@ -1937,10 +2364,11 @@ $("composer").onsubmit = guard(async (e) => {
   try {
     let id = from.id;
     const copying = from.kind === "chat" && inPi(id);
-    const body = { body: text, queue };
+    const body = { body: text, queue, threads: mentionedIn(text) };
     if (from.kind === "home") {
       const cwd = newFolder || "";
-      const made = await api("/api/sessions", { method: "POST", body: { cwd, captain: newTeam, mode: newMode } });
+      const chosenHarness = newHarness || "pi";
+      const made = await api("/api/sessions", { method: "POST", body: { cwd, captain: chosenHarness === "pi" && newTeam, mode: newMode, harness: chosenHarness } });
       id = made.id;
       newTeam = false;
       if (chosenHarness === "pi" && newPlan) {
@@ -2164,7 +2592,7 @@ function drawChanges() {
   $("change-list").replaceChildren(...part("Edited by Pi here", mine), ...part(mine.length ? "Other changes in this folder" : "Changes in this folder", rest),
     ...(files.length ? [] : [el("p", { className: "empty", textContent: "Everything is committed." })]));
   for (const node of $("change-list").querySelectorAll(".change")) if (open.includes(node.dataset.path)) guard(() => toggleDiff(node, files.find((f) => f.path === node.dataset.path)))();
-  const copy = meta(id)?.captain_id && ownCopy(id);
+  const copy = (meta(id)?.captain_id || meta(id)?.parent_id) && ownCopy(id);
   $("changes").classList.toggle("copy", Boolean(copy));
   if (copy) $("branch").textContent = "Its own copy";
   $("bring").hidden = !copy || !files.length;
@@ -2187,7 +2615,7 @@ function chosen(touched = touchedBy(view.id)) {
   return s.changes.files.filter((f) => f.status !== "conflict" && isPicked(s, touched, f)).map((f) => f.path);
 }
 function drawCommit(touched) {
-  $("bring-go").textContent = busy.has(view.id) ? "Still working" : `Bring into ${folderName(meta(meta(view.id)?.captain_id)?.cwd)}`;
+  $("bring-go").textContent = busy.has(view.id) ? "Still working" : `Bring into ${folderName(meta(meta(view.id)?.captain_id || meta(view.id)?.parent_id)?.cwd)}`;
   $("bring-go").disabled = busy.has(view.id);
   const n = chosen(touched).length;
   $("commit-go").textContent = busy.has(view.id) ? "Pi is still working" : n ? `Commit ${n} ${n === 1 ? "file" : "files"}` : "Choose files to commit";
@@ -2318,10 +2746,10 @@ $("changes-toggle").onclick = guard(async () => {
 $("changes-close").onclick = () => showPanel(null);
 $("bring-go").onclick = guard(async () => {
   const id = view.id;
-  const captain = meta(id).captain_id;
+  const captain = meta(id).captain_id || meta(id).parent_id;
   $("bring-go").disabled = true;
   try {
-    const { files } = await pi(captain, "crew_bring_in", { helper: id }, 60000);
+    const files = meta(id).captain_id ? (await pi(captain, "crew_bring_in", { helper: id }, 60000)).files : await api(`/api/sessions/${id}/copy`, { method: "POST" });
     for (const f of files) session(captain).picked.set(f, true);
     toast(files.length ? `Brought in ${files.length} ${files.length === 1 ? "file" : "files"}. Commit them from ${titleOf(meta(captain))}.` : "Nothing new to bring in.");
     await loadChanges(id);
@@ -2650,14 +3078,15 @@ async function askUser(id, req) {
   await api(`/api/sessions/${id}/command`, { method: "POST", body });
 }
 
-$("delete").onclick = guard(async () => {
-  const { id } = view;
-  const captain = meta(id).captain_id;
-  const yes = await dialog((form) => form.append(el("h3", { textContent: `Delete “${titleOf(meta(id))}”?` }), el("p", { textContent: helpersOf(id).length ? "Its helpers and their copies of the project are deleted too, including work that was not brought in. Files in your project stay as they are." : ownCopy(id) ? "Its copy of the project is deleted too, including work that was not brought in. Files in your project stay as they are." : "Its messages and boards are removed for everyone. Files Pi changed stay as they are." }), row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Delete" }))));
+$("delete").onclick = () => deleteThread(view.id);
+const deleteThread = guard(async (id) => {
+  const captain = meta(id).captain_id || meta(id).parent_id;
+  const yes = await dialog((form) => form.append(el("h3", { textContent: `Delete “${titleOf(meta(id))}”?` }), el("p", { textContent: meta(id).is_lead ? "Its rules and notes go with it. Its crew stays, as threads of their own." : helpersOf(id).length ? "Its helpers and their copies of the project are deleted too, including work that was not brought in. Files in your project stay as they are." : ownCopy(id) ? "Its copy of the project is deleted too, including work that was not brought in. Files in your project stay as they are." : "Its messages and boards are removed for everyone. Files Pi changed stay as they are." }), row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Delete" }))));
   if (!yes) return;
   await api(`/api/sessions/${id}`, { method: "DELETE" });
   store.delete(id);
-  location.hash = captain ? `#/s/${captain}` : "#/";
+  if (view.id === id) location.hash = meta(captain) ? `#/s/${captain}` : "#/";
+  else await loadSessions();
 });
 
 // ---- Apps -----------------------------------------------------------------------------------
@@ -2851,6 +3280,7 @@ const route = guard(async () => {
   for (const k of ["home", "chat", "app"]) $(k).hidden = view.kind !== k;
   drawSide(); drawHeader();
   if (view.kind === "app") return openApp();
+  if (view.kind === "automations") return loadAutomations();
   $(view.kind === "home" ? "home-slot" : "chat-slot").append($("composer"));
   input.value = view.kind === "chat" ? session(view.id).draft : "";
   drawQueue();
