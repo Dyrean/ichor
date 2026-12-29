@@ -1,7 +1,7 @@
 # Plugins
 
 A plugin is a folder with a `plugin.json` and at least one of the files below. Owners manage them under
-*Settings*, *Plugins*. Pi can build one for you: ask it.
+*Settings*, *Plugins*. An agent can build one for you: ask it.
 
 ```json
 { "id": "my-plugin", "title": "Shown to people", "description": "One line", "version": "1.0.0", "needs": [] }
@@ -21,8 +21,8 @@ of the session's folder.
 
 ## Where they live
 
-- `plugins/` in Ichor's folder: what comes with it, and what Pi builds. Code there never runs,
-  because Pi can write there.
+- `plugins/` in Ichor's folder: what comes with it, and what agents build. Code there never runs,
+  because agents can write there.
 - *Add a plugin* takes a git address (`https://…`, with `#tag` for a version) or a folder. You see what is in
   it first, and code needs your explicit yes. That yes is for exactly those files: if one changes, the code
   stops running until you approve the update.

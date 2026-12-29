@@ -766,7 +766,7 @@ priv fn record_entry(session_id: str, entry_id: i64, record: str) needs { sql.Db
 
 priv fn insert_entry(session_id: str, entry_id: i64, record: str, now: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec(
-        "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, 'Pi', 'pi', ?, ?)",
+        "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, 'Agent', 'pi', ?, ?)",
         [sql.text(session_id), sql.text(record), sql.text(now)],
     )?
     let _ = sql.exec(
@@ -1075,7 +1075,7 @@ pub fn build_agent_context(actor: Participant) -> str needs { sql.Db, std.sys.Fs
         people.push("${p.name} (${p.role})")
     }
     let lines: Vec<str> = [
-        "You are running inside Ichor, a workspace for coding agents."
+        "You are running inside Ichor, a multi-agent coding workspace."
         "People: ${std.text.join(people, ", ")}. When several people take part, each message starts with [Name]."
         "Installed apps: ${std.text.join(plugin_names, ", ")}."
         "Apps are the simplest plugins. Plugins can also add a panel beside each session with its own documents, roles, themes and more: read $docs before you build one."

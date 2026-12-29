@@ -614,7 +614,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
             std.Malformed { .. } => fail .BadRequest { message: "invalid UTF-8 RPC payload" }
         }
         if !is_allowed_command(raw) {
-            fail .BadRequest { message: "that Pi command is not available here" }
+            fail .BadRequest { message: "that command is not available here" }
         }
         PiRpc.ensure_started(turn_request(actor, session_id)?)?
         PiRpc.send_command(session_id, raw)?

@@ -1554,7 +1554,7 @@ function drawHome() {
   const names = folders.map(folderName);
   const nameOf = (f) => (names.indexOf(folderName(f)) === names.lastIndexOf(folderName(f)) ? folderName(f) : f);
   chip("folder-pick", { sign: picker.SIGNS.folder, text: nameOf(newFolder), title: newFolder }, () => [
-    picker.heading("Where the agent works"),
+    picker.heading("Project folder"),
     ...[...folders, ...(folders.length ? [] : [""])].map((f) => picker.choice({ value: f, title: nameOf(f), text: f, on: f === newFolder, pick: () => {
       newFolder = f;
       localStorage.setItem("ichor_folder", f);
@@ -1995,9 +1995,9 @@ function chip(id, { sign = "", text, more = "", title = "", loud = false, wide =
   b.onclick = () => picker.open(b, menu, { wide });
 }
 const MODE = {
-  ask: ["Ask first", "It looks around freely, and asks before it changes or runs anything."],
-  edit: ["Edit freely", "It edits this project and runs everyday commands. It asks before anything risky."],
-  full: ["Full access", "It never asks. Only where you can afford to lose things."],
+  ask: ["Ask first", "The agent looks around freely, and asks before it changes or runs anything."],
+  edit: ["Edit freely", "The agent edits this project and runs everyday commands. It asks before anything risky."],
+  full: ["Full access", "The agent never asks. Only where you can afford to lose things."],
 };
 function drawBar() {
   const s = view.kind === "chat" ? session(view.id) : null;
@@ -2019,7 +2019,7 @@ function drawBar() {
     const pHtml = `${picker.SIGNS.plan}<span>Plan</span>`;
     if ($("plan-toggle").dataset.html !== pHtml) $("plan-toggle").innerHTML = $("plan-toggle").dataset.html = pHtml;
     $("plan-toggle").classList.toggle("loud", planOn);
-    $("plan-toggle").title = planOn ? "Plan mode is ON: it proposes a step-by-step plan for approval before editing" : "Turn on Plan mode: it proposes a plan before changing files";
+    $("plan-toggle").title = planOn ? `Plan mode is ON: ${hInfo.name} proposes a step-by-step plan for approval before editing` : `Turn on Plan mode: ${hInfo.name} proposes a plan before changing files`;
     $("plan-toggle").ariaLabel = "Plan mode";
     $("plan-toggle").ariaPressed = planOn;
     $("plan-toggle").onclick = guard(() => {
@@ -2513,7 +2513,7 @@ const makeRoom = guard(async () => {
   if (busy.has(id)) return toast(`Wait for ${agentName(id)} to finish first.`);
   toast("Summing up the older messages…");
   await pi(id, "compact", {}, 180000);
-  toast("Done. The summary is remembered.");
+  toast(`Done. ${agentName(id)} remembers the summary.`);
   const stats = await pi(id, "get_session_stats");
   session(id).pi.context = stats.contextUsage;
   drawBar();
@@ -2779,7 +2779,7 @@ function drawArtifacts(id) {
     onclick: () => { s.activeArtifact = a.id; drawArtifacts(id); },
   })));
   if (!active) {
-    $("artifact-body").replaceChildren(el("p", { className: "empty art-empty", textContent: "Ask for a dashboard, chart, diagram, or prototype and it will appear live here." }));
+    $("artifact-body").replaceChildren(el("p", { className: "empty art-empty", textContent: "Ask the agent for a dashboard, chart, diagram, or prototype and it will appear live here." }));
     return;
   }
   if (active.kind === "markdown") {
@@ -2884,7 +2884,7 @@ function drawChanges() {
     const all = list.every(picked);
     return [el("h3", {}, title, el("button", { type: "button", className: "quiet", textContent: all ? "Select none" : "Select all", onclick: () => { for (const f of list) if (f.status !== "conflict") s.picked.set(f.path, !all); drawChanges(); } })), ...list.map(rowOf)];
   };
-  $("change-list").replaceChildren(...part("Edited here", mine), ...part(mine.length ? "Other changes in this folder" : "Changes in this folder", rest),
+  $("change-list").replaceChildren(...part(`Edited by ${agentName(id)} here`, mine), ...part(mine.length ? "Other changes in this folder" : "Changes in this folder", rest),
     ...(files.length ? [] : [el("p", { className: "empty", textContent: "Everything is committed." })]));
   for (const node of $("change-list").querySelectorAll(".change")) if (open.includes(node.dataset.path)) guard(() => toggleDiff(node, files.find((f) => f.path === node.dataset.path)))();
   const copy = meta(id)?.parent_id && ownCopy(id);
@@ -2915,7 +2915,7 @@ function drawCommit(touched) {
   $("bring-go").textContent = busy.has(view.id) ? "Still working" : `Bring into ${folderName(meta(meta(view.id)?.parent_id)?.cwd)}`;
   $("bring-go").disabled = busy.has(view.id);
   const n = chosen(touched).length;
-  $("commit-go").textContent = busy.has(view.id) ? "Still working" : n ? `Commit ${n} ${n === 1 ? "file" : "files"}` : "Choose files to commit";
+  $("commit-go").textContent = busy.has(view.id) ? `${agentName(view.id)} is still working` : n ? `Commit ${n} ${n === 1 ? "file" : "files"}` : "Choose files to commit";
   $("commit-go").disabled = !n || busy.has(view.id);
   $("commit-gen").disabled = !n || busy.has(view.id);
 }
@@ -3453,7 +3453,7 @@ async function askUser(id, req) {
   s.question = null;
   drawSide();
   const answer = await dialog((form) => {
-    form.append(el("h3", { textContent: req.title ?? "A question for you" }));
+    form.append(el("h3", { textContent: req.title ?? "The agent has a question" }));
     if (req.message) form.append(el("p", { textContent: req.message }));
     if (req.method === "select") form.append(...req.options.map((o, n) => el("button", { className: "choice", value: `o${n}`, textContent: o })), row(cancel()));
     else if (req.method === "confirm") form.append(row(el("button", { value: "no", textContent: "No" }), el("button", { value: "yes", className: "primary", textContent: "Yes" })));
@@ -3469,7 +3469,7 @@ async function askUser(id, req) {
 $("delete").onclick = () => deleteThread(view.id);
 const deleteThread = guard(async (id) => {
   const captain = meta(id).parent_id;
-  const yes = await dialog((form) => form.append(el("h3", { textContent: `Delete “${titleOf(meta(id))}”?` }), el("p", { textContent: meta(id).is_lead ? "Its rules and notes go with it. Its crew stays, as threads of their own." : ownCopy(id) ? "Its copy of the project is deleted too, including work that was not brought in. Files in your project stay as they are." : "Its messages and boards are removed for everyone. Files it changed stay as they are." }), row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Delete" }))));
+  const yes = await dialog((form) => form.append(el("h3", { textContent: `Delete “${titleOf(meta(id))}”?` }), el("p", { textContent: meta(id).is_lead ? "Its rules and notes go with it. Its crew stays, as threads of their own." : ownCopy(id) ? "Its copy of the project is deleted too, including work that was not brought in. Files in your project stay as they are." : "Its messages and boards are removed for everyone. Files the agent changed stay as they are." }), row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Delete" }))));
   if (!yes) return;
   await api(`/api/sessions/${id}`, { method: "DELETE" });
   store.delete(id);
