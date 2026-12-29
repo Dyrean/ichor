@@ -85,6 +85,13 @@ pub fn RoamError.format(e: RoamError) -> str {
     }
 }
 
+/// Only what went wrong, for a person at a terminal.
+pub fn RoamError.plain(e: RoamError) -> str {
+    match e {
+        .Unauthorized { message } | .Forbidden { message } | .NotFound { message } | .BadRequest { message } | .Conflict { message } | .Storage { message } => message.clone()
+    }
+}
+
 pub fn RoamError.http_status(e: RoamError) -> u16 {
     match e {
         .Unauthorized { .. } => 401

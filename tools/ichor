@@ -1,310 +1,35 @@
 #!/bin/sh
-# Ichor CLI (Linux & macOS) — open desktop app, browser, current folder, update, or uninstall.
+# The `ichor` in your PATH (Linux & macOS). It finds Ichor's folder and runs Ichor there; what the commands do is in
+# src/launch.blood. Only `update` and `uninstall` are scripts, so they also work when Ichor itself can't be built.
 set -eu
 
-OS=$(uname -s 2>/dev/null || echo Linux)
-if [ "$OS" = "Darwin" ]; then
-  CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/Library/Application Support}/dev.ichor.app"
-  DATA_DIR="${XDG_DATA_HOME:-$HOME/Library/Application Support}"
-  CACHE_DIR="${XDG_CACHE_HOME:-$HOME/Library/Caches}"
+if [ "$(uname -s 2>/dev/null)" = Darwin ]; then
+  config="${XDG_CONFIG_HOME:-$HOME/Library/Application Support}/dev.ichor.app"
+  data="${XDG_DATA_HOME:-$HOME/Library/Application Support}"
 else
-  CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/dev.ichor.app"
-  DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
-  CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}"
+  config="${XDG_CONFIG_HOME:-$HOME/.config}/dev.ichor.app"
+  data="${XDG_DATA_HOME:-$HOME/.local/share}"
 fi
-BIN_DIR="$HOME/.local/bin"
-MANAGED_HOME="$DATA_DIR/ichor"
-PORT="${ICHOR_PORT:-7777}"
-URL="http://127.0.0.1:$PORT"
 
-resolve_home() {
-  if [ -n "${ICHOR_HOME:-}" ] && [ -d "$ICHOR_HOME" ]; then
-    printf '%s\n' "$ICHOR_HOME"
-    return
-  fi
-  if [ -f "$CONFIG_DIR/home" ]; then
-    saved=$(cat "$CONFIG_DIR/home" 2>/dev/null || true)
-    if [ -n "$saved" ] && [ -d "$saved" ]; then
-      printf '%s\n' "$saved"
-      return
-    fi
-  fi
-  for candidate in "$MANAGED_HOME" "$HOME/Projects/ichor"; do
-    if [ -d "$candidate" ] && [ -f "$candidate/package.blood" ]; then
-      printf '%s\n' "$candidate"
-      return
-    fi
-  done
-  echo "Ichor installation folder not found. Re-run the installer or set ICHOR_HOME." >&2
+home=
+for folder in "${ICHOR_HOME:-}" "$(cat "$config/home" 2>/dev/null || true)" "$data/ichor" "$HOME/Projects/ichor"; do
+  if [ -n "$folder" ] && [ -f "$folder/package.blood" ]; then home=$folder; break; fi
+done
+if [ -z "$home" ]; then
+  echo "Ichor's folder was not found. Run the installer again, or set ICHOR_HOME." >&2
   exit 1
-}
+fi
 
-find_node() {
-  if command -v node >/dev/null 2>&1; then
-    command -v node
-    return
-  fi
-  for n in "$HOME/.local/share/vite-plus/bin/node" /opt/homebrew/bin/node /usr/local/bin/node /usr/bin/node; do
-    if [ -x "$n" ]; then
-      printf '%s\n' "$n"
-      return
-    fi
-  done
-  printf '%s\n' "node"
-}
-
-ensure_server() {
-  home_dir="$1"
-  if curl -sf "$URL/api/health" >/dev/null 2>&1; then
-    return 0
-  fi
-  bin="$home_dir/target/ichor"
-  if [ ! -x "$bin" ]; then
-    echo "Ichor server binary missing at $bin. Run: ichor update" >&2
-    exit 1
-  fi
-  mkdir -p "$home_dir/.ichor"
-  node_bin=$(find_node)
-  if command -v setsid >/dev/null 2>&1; then
-    (cd "$home_dir" && exec setsid "$bin" serve --port "$PORT" --node-bin "$node_bin" >"$home_dir/.ichor/server.log" 2>&1 </dev/null) & echo $! >"$home_dir/.ichor/server.pid"
-  else
-    (cd "$home_dir" && exec nohup "$bin" serve --port "$PORT" --node-bin "$node_bin" >"$home_dir/.ichor/server.log" 2>&1 </dev/null) & echo $! >"$home_dir/.ichor/server.pid"
-  fi
-  i=0
-  while [ "$i" -lt 80 ]; do
-    if curl -sf "$URL/api/health" >/dev/null 2>&1; then
-      return 0
-    fi
-    sleep 0.15
-    i=$((i + 1))
-  done
-  echo "Ichor server took too long to start. Check $home_dir/.ichor/server.log" >&2
-  exit 1
-}
-
-open_url() {
-  target="$1"
-  if [ "$OS" = "Darwin" ] && command -v open >/dev/null 2>&1; then
-    open "$target"
-  elif command -v xdg-open >/dev/null 2>&1; then
-    nohup xdg-open "$target" >/dev/null 2>&1 &
-  else
-    echo "Open in your browser: $target"
-  fi
-}
-
-url_encode() {
-  if command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"
-  else
-    printf '%s' "$1" | sed 's/ /%20/g; s/#/%23/g; s/?/%3F/g; s/&/%26/g'
-  fi
-}
-
-# The servers that run from this folder, by number.
-servers_in() {
-  if [ -d /proc ]; then
-    for proc in /proc/[0-9]*; do
-      exe=$(readlink "$proc/exe" 2>/dev/null) || continue
-      [ "${exe% (deleted)}" = "$1/target/ichor" ] || continue
-      # `ichor link` and others are the same program, and end by themselves.
-      if tr '\0' ' ' <"$proc/cmdline" 2>/dev/null | grep -q ' serve'; then printf '%s\n' "${proc#/proc/}"; fi
-    done
-  elif command -v pgrep >/dev/null 2>&1; then
-    pgrep -f "$1/target/ichor serve" || true
-  fi
-}
-
-# Ends them, and says which. Fails when none ran.
-stop_server_in() {
-  pids=$(servers_in "$1")
-  rm -f "$1/.ichor/server.pid"
-  [ -n "$pids" ] || return 1
-  for pid in $pids; do
-    kill "$pid" 2>/dev/null || true
-    i=0
-    while kill -0 "$pid" 2>/dev/null; do
-      if [ "$i" -ge 60 ]; then
-        echo "Ichor ($pid) does not stop. End it with: kill -9 $pid" >&2
-        exit 1
-      fi
-      sleep 0.15
-      i=$((i + 1))
-    done
-  done
-}
-
-# The version of the server that answers, or nothing.
-running_version() {
-  curl -sf --max-time 2 "$URL/api/health" 2>/dev/null | sed -n 's/.*"version":"\([^"]*\)".*/\1/p'
-}
-
-usage() {
-  b=; d=; r=; o=
-  if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != dumb ]; then
-    e=$(printf '\033'); b="$e[1m" d="$e[2m" r="$e[38;5;167m" o="$e[0m"
-  fi
-  cat <<EOF
-
-  $r●$o ${b}Ichor$o  ${d}coding agents on your own computer$o
-
-  ${b}Open$o
-    ichor                  the desktop app, or the browser without it
-    ichor web              the browser
-    ichor native           the native app (early)
-    ichor . | <folder>     a new thread in that folder
-
-  ${b}Look$o
-    ichor status           whether it runs, and what it has
-    ichor threads [N]      the newest threads
-    ichor usage            what is left of each plan, tokens and cost
-    ichor logs [-f]        what the server says; -f follows it
-
-  ${b}Run$o
-    ichor start | stop | restart
-    ichor update           get the latest version and restart
-    ichor uninstall        remove Ichor; --all also removes settings and data
-
-  ${b}Devices$o
-    ichor link             a link that signs one device in, once
-    ichor approve CODE     let in the device that shows CODE
-
-  ${d}ichor serve [options]    run the server in this terminal
-  ichor version | help$o
-
-EOF
-}
-
-cmd="${1:-app}"
-
-case "$cmd" in
-  help|-h|--help)
-    usage
-    exit 0
-    ;;
-  version|-V|--version)
-    home_dir=$(resolve_home)
-    exec "$home_dir/target/ichor" version
-    ;;
-  serve|link|approve)
-    home_dir=$(resolve_home)
-    cd "$home_dir"
-    exec "$home_dir/target/ichor" "$@"
-    ;;
-  app)
-    if [ "$OS" = "Linux" ] && [ -x "$BIN_DIR/ichor-app" ]; then
-      nohup "$BIN_DIR/ichor-app" >/dev/null 2>&1 &
-      exit 0
-    fi
-    home_dir=$(resolve_home)
-    ensure_server "$home_dir"
-    open_url "$URL/"
-    ;;
-  web)
-    home_dir=$(resolve_home)
-    ensure_server "$home_dir"
-    open_url "$URL/"
-    ;;
-  native)
-    home_dir=$(resolve_home)
-    if [ ! -x "$home_dir/target/ichor-native" ]; then
-      echo "The native app isn't built yet. Build it once with:" >&2
-      echo "  cd '$home_dir/native' && blood build -o ../target/ichor-native" >&2
-      exit 1
-    fi
-    folder=$(cd "${2:-.}" && pwd -P)
-    ensure_server "$home_dir"
-    cd "$home_dir"
-    nohup ./target/ichor-native --url "$URL" --folder "$folder" >"$home_dir/.ichor/native.log" 2>&1 &
-    ;;
-  status|threads|usage)
-    home_dir=$(resolve_home)
-    if [ ! -x "$home_dir/target/ichor" ]; then
-      echo "Ichor isn't built yet. Run: ichor update" >&2
-      exit 1
-    fi
-    ICHOR_COLOR=0
-    if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != dumb ]; then ICHOR_COLOR=1; fi
-    ICHOR_RUNNING=$(running_version)
-    ICHOR_URL=$URL
-    export ICHOR_COLOR ICHOR_RUNNING ICHOR_URL
-    cd "$home_dir"
-    exec ./target/ichor "$@"
-    ;;
-  logs)
-    home_dir=$(resolve_home)
-    file="$home_dir/.ichor/server.log"
-    if [ ! -f "$file" ]; then echo "The server hasn't said anything yet." >&2; exit 1; fi
-    if [ "${2:-}" = "-f" ]; then exec tail -n 40 -f "$file"; fi
-    tail -n 40 "$file"
-    ;;
-  start)
-    home_dir=$(resolve_home)
-    ensure_server "$home_dir"
-    echo "Ichor is running at $URL"
-    ;;
-  stop)
-    home_dir=$(resolve_home)
-    if stop_server_in "$home_dir"; then echo "Ichor stopped."; else echo "Ichor wasn't running."; exit 1; fi
-    ;;
-  restart)
-    home_dir=$(resolve_home)
-    stop_server_in "$home_dir" || true
-    ensure_server "$home_dir"
-    echo "Ichor is running at $URL"
-    ;;
-  update)
-    home_dir=$(resolve_home)
-    cd "$home_dir"
-    exec ./tools/update.sh --pull
-    ;;
-  uninstall)
-    shift || true
-    all=0
-    for arg in "$@"; do
-      case "$arg" in
-        --all|--purge) all=1 ;;
-        -h|--help) echo "Usage: ichor uninstall [--all]"; exit 0 ;;
-        *) echo "Unknown option: $arg" >&2; exit 1 ;;
-      esac
-    done
-    home_dir=""
-    if home_dir=$(resolve_home 2>/dev/null); then
-      stop_server_in "$home_dir" || true
-      if [ "$OS" = "Linux" ] && [ -x "$home_dir/app/uninstall.sh" ]; then
-        if [ "$all" -eq 1 ]; then
-          "$home_dir/app/uninstall.sh" --purge
-        else
-          "$home_dir/app/uninstall.sh"
-        fi
-      fi
-    fi
-    rm -f "$BIN_DIR/ichor" "$BIN_DIR/ichor-app"
-    rm -rf "$DATA_DIR/ichor-app"
-    rm -f "$DATA_DIR/applications/dev.ichor.app.desktop" "$DATA_DIR/applications/ichor.desktop"
-    rm -f "$DATA_DIR/icons/hicolor/512x512/apps/dev.ichor.app.png" "$DATA_DIR/icons/hicolor/512x512/apps/ichor.png"
-    if [ "$all" -eq 1 ]; then
-      rm -rf "$CONFIG_DIR" "$DATA_DIR/dev.ichor.app" "$CACHE_DIR/dev.ichor.app" \
-        "$HOME/.config/dev.ichor.app"
-      if [ -n "$home_dir" ] && [ "$home_dir" = "$MANAGED_HOME" ]; then
-        rm -rf "$MANAGED_HOME"
-      fi
-      echo "Ichor and all local config/data have been removed."
-    else
-      echo "Ichor CLI and desktop app removed. Settings kept in $CONFIG_DIR (run 'ichor uninstall --all' to remove everything)."
-    fi
-    ;;
-  *)
-    if [ -d "$cmd" ]; then
-      abs=$(cd "$cmd" && pwd -P)
-      home_dir=$(resolve_home)
-      ensure_server "$home_dir"
-      enc=$(url_encode "$abs")
-      open_url "$URL/#/new?cwd=$enc"
-      echo "Opened Ichor for $abs"
-      exit 0
-    fi
-    echo "Unknown command or folder: $cmd (try 'ichor help')" >&2
-    exit 1
-    ;;
+ICHOR_FROM=$(pwd -P)
+export ICHOR_FROM
+cd "$home"
+[ $# -gt 0 ] || set -- app
+case "$1" in
+  update) exec ./tools/update.sh --pull ;;
+  uninstall) shift; exec ./tools/uninstall.sh "$@" ;;
 esac
+if [ ! -x target/ichor ]; then
+  echo "Ichor isn't built yet. Run: ichor update" >&2
+  exit 1
+fi
+exec "$(pwd -P)/target/ichor" "$@"

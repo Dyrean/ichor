@@ -1,0 +1,280 @@
+namespace ichor
+
+// The commands that start, stop and open Ichor. `tools/ichor`, which is what people have in their PATH, only finds
+// Ichor's folder and runs this program there. ICHOR_FROM says in which folder they were.
+
+/// What a command works with.
+pub struct Place {
+    /// Ichor's own folder, which is also the working one.
+    pub home: str
+    /// Where the person is.
+    pub from: str
+    pub port: str
+    pub color: bool
+}
+
+pub fn Place.url(p: Place) -> str { "http://127.0.0.1:${p.port}" }
+
+/// Ichor only ever asks itself, on this computer.
+pub layer OnlyHere: http.HostLookup {
+    fn resolve(_host: str) -> Vec<str> fails { http.FetchError } { ["127.0.0.1"] }
+}
+
+pub fn place_here() -> Place needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let home = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "." }
+    let dumb = (std.sys.Env.var_non_empty("TERM") ?? "dumb") == "dumb"
+    Place {
+        from: std.sys.Env.var_non_empty("ICHOR_FROM") ?? home.clone()
+        home
+        port: std.sys.Env.var_non_empty("ICHOR_PORT") ?? "7777"
+        color: std.sys.Stdio.is_tty(1) && !dumb && std.sys.Env.var_non_empty("NO_COLOR").is_none()
+    }
+}
+
+/// The version of the server that answers, or empty.
+pub fn running_version(p: Place) -> str needs { http.Client } {
+    let ask = http.ClientRequest.get("${p.url()}/api/health").with_timeout(http.ClientTimeout { connect_ms: 500, headers_ms: 2000, total_ms: 2000, idle_ms: 2000 })
+    let answer = http.Client.execute(ask) catch { _ => return "" }
+    json_str(std.json.Cursor.new(answer.body.view_of()), "version")
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$text\n")
+}
+
+/// Starts a program that goes on by itself, with what it says in `log`. Returns its number, or 0. The shell is only
+/// there for that: the program and its arguments never become part of a command line.
+priv fn launch(argv: Vec<str>, log: str) -> u64 needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    let script = r#"log=$1; shift; if command -v setsid >/dev/null 2>&1; then setsid "$@" >"$log" 2>&1 </dev/null & else nohup "$@" >"$log" 2>&1 </dev/null & fi; echo $!"#
+    cmd.args = ["-c", script, "sh", log.clone()]
+    for a in argv {
+        cmd.args.push(a.clone())
+    }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return 0 }
+    std.num.parse_u64(out.stdout.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+}
+
+priv fn pause(ms: i64) needs { std.sys.Clock } { std.time.sleep(std.time.Duration { ns: ms * 1000000 }) }
+
+priv fn is_alive(pid: u64) -> bool needs { std.sys.Process } { (try std.sys.Process.kill(pid, 0)).is_ok() }
+
+/// The servers that run from Ichor's folder, by number.
+priv fn servers_in(home: str) -> Vec<u64> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<u64> = []
+    let program = std.path.join(home, "target/ichor")
+    let entries = std.sys.Fs.list("/proc") catch { std.sys.IoError { .. } => [] }
+    if entries.is_empty() {
+        // Without /proc, as on macOS.
+        let cmd = std.sys.command("pgrep")
+        cmd.args = ["-f", "$program serve"]
+        let found = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return out }
+        for line in found.stdout.split("\n") {
+            let pid: Option<u64> = try std.num.parse_u64(line.trim())
+            if pid is .Some(n) {
+                out.push(n)
+            }
+        }
+        return out
+    }
+    for e in entries {
+        let pid: Option<u64> = try std.num.parse_u64(e.name)
+        let .Some(n) = pid else { continue }
+        // An updated program's old file is gone, which Linux adds to its name.
+        let exe = std.sys.Fs.read_link("/proc/$n/exe") catch { std.sys.IoError { .. } => continue }
+        if exe.replace(" (deleted)", "") != program {
+            continue
+        }
+        // `ichor link` and others are the same program, and end by themselves.
+        let line = std.sys.Fs.read("/proc/$n/cmdline") catch { std.sys.IoError { .. } => continue }
+        if serves(split_nul(std.text.from_utf8_lossy(line))) {
+            out.push(n)
+        }
+    }
+    out
+}
+
+priv fn serves(argv: Vec<str>) -> bool { argv.len() > 1 && argv[1] == "serve" }
+
+/// Ends the servers of this folder. Returns whether there were any.
+priv fn stop_server(p: Place) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { RoamError } {
+    let pids = servers_in(p.home)
+    for pid in pids {
+        // It may have ended by itself meanwhile.
+        let _ = try std.sys.Process.kill(pid, 15)
+        let gone = for _ in 0..90 {
+            if !is_alive(pid) {
+                break true
+            }
+            pause(100)
+        } else { false }
+        if !gone {
+            fail .Conflict { message: "Ichor ($pid) does not stop. End it with: kill -9 $pid" }
+        }
+    }
+    !pids.is_empty()
+}
+
+/// Starts the server unless one answers already.
+priv fn start_server(p: Place) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, http.Client } fails { RoamError } {
+    if !running_version(p).is_empty() {
+        return
+    }
+    let program = std.path.join(p.home, "target/ichor")
+    if find_in_path(program).is_none() {
+        fail .NotFound { message: "Ichor isn't built yet. Run: ichor update" }
+    }
+    std.sys.Fs.make_dir_all(std.path.join(p.home, ".ichor")) catch { std.sys.IoError { .. } => fail .Storage { message: "Ichor's folder can't be written to: ${p.home}" } }
+    let log = std.path.join(p.home, ".ichor/server.log")
+    let node = find_in_path("node") ?? find_in_path("/opt/homebrew/bin/node") ?? find_in_path("/usr/local/bin/node") ?? "node"
+    let pid = launch([program, "serve", "--port", p.port.clone(), "--node-bin", node], log)
+    for _ in 0..120 {
+        pause(100)
+        if !running_version(p).is_empty() {
+            return
+        }
+        if pid == 0 || !is_alive(pid) {
+            let said = last_lines(std.sys.Fs.read_text(log) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }, 1).trim().clone()
+            fail .Conflict { message: "Ichor stopped right away${if said.is_empty() { "" } else { ": $said" }}" }
+        }
+    }
+    fail .Conflict { message: "Ichor took too long to start. See: ichor logs" }
+}
+
+/// Opens an address the way this computer opens addresses.
+priv fn open_url(url: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    // Linux has another program called `open`.
+    let mac = !(std.sys.Fs.exists("/proc") catch { std.sys.IoError { .. } => false })
+    if find_in_path(if mac { "open" } else { "xdg-open" }) is .Some(opener) {
+        if launch([opener, url.clone()], "/dev/null") != 0 {
+            return
+        }
+    }
+    say("Open in your browser: $url")
+}
+
+/// A folder as part of an address.
+priv fn url_encode(text: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(text) {
+        let plain = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+        if plain {
+            out.push(std.text.from_utf8_lossy([b]))
+        } else {
+            out.push("%${std.enc.hex_str([b]).upper()}")
+        }
+    }
+    out
+}
+
+/// The folder that `name` means for the person, or None.
+priv fn folder_of(p: Place, name: str) -> Option<str> needs { std.sys.Fs } {
+    let path = if name.starts_with("/") { name.clone() } else { std.path.join(p.from, name) }
+    let whole = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return .None }
+    let _ = std.sys.Fs.list(whole) catch { std.sys.IoError { .. } => return .None }
+    .Some(whole)
+}
+
+/// The end of a text.
+priv fn last_lines(text: str, most: u64) -> str {
+    let lines = text.split("\n")
+    if !lines.is_empty() && lines[lines.len() - 1].is_empty() {
+        lines.truncate(lines.len() - 1)
+    }
+    let from: u64 = if lines.len() > most { lines.len() - most } else { 0 }
+    let out = ""
+    for i in from..lines.len() {
+        out.push("${lines[i]}\n")
+    }
+    out
+}
+
+/// Prints the end of the server's log, and with `follow` what comes after it as well.
+priv fn show_log(p: Place, follow: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { RoamError } {
+    let path = std.path.join(p.home, ".ichor/server.log")
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail .NotFound { message: "The server hasn't said anything yet." } }
+    let _ = try std.sys.Stdio.write_out(last_lines(std.text.from_utf8_lossy(bytes), 40))
+    let seen = bytes.len()
+    while follow {
+        pause(300)
+        let now = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => continue }
+        if now.len() < seen {
+            // Another server began it anew.
+            seen = 0
+        }
+        if now.len() > seen {
+            let told = try std.sys.Stdio.write_out(std.text.from_utf8_lossy(now[seen..now.len()]))
+            if told.is_err() {
+                return
+            }
+            seen = now.len()
+        }
+    }
+}
+
+/// Runs one of the commands of this file, and returns how it ends. None when `args` is something else.
+pub fn run_launcher(p: Place, args: Vec<str>) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client } fails { RoamError } {
+    let cmd = args[0].clone()
+    if cmd == "stop" {
+        let ran = stop_server(p)?
+        say(if ran { "Ichor stopped." } else { "Ichor wasn't running." })
+        return .Some(if ran { 0 } else { 1 })
+    }
+    if cmd == "logs" {
+        show_log(p, args.len() > 1 && args[1] == "-f")?
+        return .Some(0)
+    }
+    if cmd == "app" {
+        let app = std.path.join(std.sys.Env.var_non_empty("HOME") ?? "/", ".local/bin/ichor-app")
+        if find_in_path(app).is_some() && launch([app], "/dev/null") != 0 {
+            return .Some(0)
+        }
+    }
+    if cmd == "native" {
+        let program = std.path.join(p.home, "target/ichor-native")
+        if find_in_path(program).is_none() {
+            fail .NotFound { message: "The native app isn't built yet. Build it once with:\n  cd '${p.home}/native' && blood build -o ../target/ichor-native" }
+        }
+        let name = if args.len() > 1 { args[1].clone() } else { "." }
+        let folder = folder_of(p, name) ?? fail .NotFound { message: "There is no folder $name" }
+        start_server(p)?
+        if launch([program, "--url", p.url(), "--folder", folder], std.path.join(p.home, ".ichor/native.log")) == 0 {
+            fail .Conflict { message: "The native app could not be started." }
+        }
+        return .Some(0)
+    }
+    if cmd == "start" || cmd == "restart" {
+        if cmd == "restart" {
+            let _ = stop_server(p)?
+        }
+        start_server(p)?
+        say("Ichor is running at ${p.url()}")
+        return .Some(0)
+    }
+    if cmd == "web" || cmd == "app" {
+        start_server(p)?
+        open_url("${p.url()}/")
+        return .Some(0)
+    }
+    let folder = folder_of(p, cmd) ?? return .None
+    start_server(p)?
+    open_url("${p.url()}/#/new?cwd=${url_encode(folder)}")
+    say("Opened Ichor for $folder")
+    .Some(0)
+}
+
+test "what the launcher works with" {
+    assert url_encode("/home/me/my app#1/ü") == "%2Fhome%2Fme%2Fmy%20app%231%2F%C3%BC"
+    assert last_lines("a\nb\nc\n", 2) == "b\nc\n" && last_lines("", 3) == "" && last_lines("x", 3) == "x\n"
+    assert serves(["/x/target/ichor", "serve", "--port"]) && !serves(["/x/target/ichor", "link"]) && !serves(["x"])
+    assert help_text(false).contains("ichor stop") || help_text(false).contains("start | stop | restart")
+    assert !help_text(false).contains("\u{1b}")
+}
+
+test "folders are looked for where the person is" {
+    provide { std.sys.Host } {
+        let p = Place { home: "/", from: "/usr", port: "1", color: false }
+        assert folder_of(p, ".") == .Some("/usr") && folder_of(p, "no-such-folder").is_none() && folder_of(p, "/usr") == .Some("/usr")
+        assert servers_in("/no/such/place").is_empty()
+    }
+}

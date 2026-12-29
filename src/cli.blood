@@ -1,7 +1,6 @@
 namespace ichor
 
-// What `ichor status` and `ichor threads` print. The launcher (`tools/ichor`) says whether the server answers
-// and whether colours are welcome, since it knows the terminal.
+// What `ichor status`, `ichor threads` and `ichor usage` print.
 
 /// This version of Ichor. The desktop app replaces a running server whose version isn't the built one's.
 pub const VERSION: str = "0.20.0"
@@ -52,6 +51,41 @@ priv fn cell(text: str, width: u64) -> str {
     out
 }
 
+/// What `ichor help` prints.
+pub fn help_text(color: bool) -> str {
+    let p = Paint { on: color }
+    """
+
+      ${p.blood("●")} ${p.bold("Ichor")}  ${p.dim("coding agents on your own computer")}
+
+      ${p.bold("Open")}
+        ichor                  the desktop app, or the browser without it
+        ichor web              the browser
+        ichor native [folder]  the native app (early)
+        ichor . | <folder>     a new thread in that folder
+
+      ${p.bold("Look")}
+        ichor status           whether it runs, and what it has
+        ichor threads [N]      the newest threads
+        ichor usage            what is left of each plan, tokens and cost
+        ichor logs [-f]        what the server says; -f follows it
+
+      ${p.bold("Run")}
+        ichor start | stop | restart
+        ichor update           get the latest version and restart
+        ichor uninstall        remove Ichor; --all also removes settings and data
+
+      ${p.bold("Devices")}
+        ichor link             a link that signs one device in, once
+        ichor approve CODE     let in the device that shows CODE
+
+      ${p.dim("ichor serve [--port 7777] [--db ichor.db] [--node-bin node] [--model PROVIDER/ID]")}
+      ${p.dim("                         run the server in this terminal; --token KEY also takes KEY as an owner's key")}
+      ${p.dim("ichor version | help")}
+
+    """
+}
+
 /// How long ago, in the fewest letters.
 pub fn ago(seconds: i64) -> str {
     if seconds < 60 { return "now" }
@@ -70,7 +104,7 @@ priv fn folder_label(path: str) -> str {
     if name.is_empty() { "-" } else { name }
 }
 
-/// What the launcher found out.
+/// What `launch.blood` found out.
 @derive(Eq, Show)
 pub struct Launcher {
     /// The version of the server that answers, or empty.

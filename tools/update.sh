@@ -181,10 +181,9 @@ fi
 mkdir -p "$HOME/.local/bin"
 install -m 755 tools/ichor "$HOME/.local/bin/ichor"
 
-ICHOR_HOME=$here
-export ICHOR_HOME
 ran=0
-if ./tools/ichor stop >"$log" 2>&1; then ran=1; fi
+# By the new program: the old one may not know how.
+if ./target/ichor-next stop >"$log" 2>&1; then ran=1; fi
 mv target/ichor-next target/ichor
 if [ -d "$fresh/node_modules" ]; then
   if [ -e engine/node_modules ]; then mv engine/node_modules "$fresh/old"; fi
@@ -193,7 +192,7 @@ if [ -d "$fresh/node_modules" ]; then
 fi
 version=$(./target/ichor version)
 if [ $ran = 1 ]; then
-  step Restart "running" ./tools/ichor start || exit 1
+  step Restart "running" ./target/ichor start || exit 1
   pour
   printf '\n  %s%s is running.%s Reload open windows to see what is new.\n\n' "$bold" "$version" "$off"
 else
