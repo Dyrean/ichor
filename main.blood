@@ -314,7 +314,7 @@ priv fn serve_with_page(port: u16, db_path: str, owner_token: Option<str>, url: 
                     return 1
                 }
             }
-            let cut_runs = end_cut_runs() catch {
+            let _ = end_cut_runs() catch {
                 err => {
                     std.sys.Stdio.eprintln(err.format())
                     return 1
