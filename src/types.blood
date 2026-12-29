@@ -140,6 +140,10 @@ pub struct Session {
     pub about: str = ""
     /// When its next timer runs out, or empty.
     pub timer_at: str = ""
+    /// The pull request it watches, and how that is: see `PullRequest`, or `merged` and `closed`.
+    pub pull_url: str = ""
+    pub pull_number: i64 = 0
+    pub pull_status: str = ""
     /// Which harness runs this session: `pi`, `antigravity`, `opencode`, `claude`, or `codex`.
     pub harness: str = "pi"
 }

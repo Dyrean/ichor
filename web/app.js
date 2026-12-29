@@ -610,6 +610,7 @@ const TOOLS = {
   write_document: ["Drew", (a) => a.name], edit_document: ["Changed", (a) => a.name], read_document: ["Looked at", (a) => a.name], list_documents: ["Looked for boards", () => ""],
   start_thread: ["Started", (a) => a.title || a.task?.split("\n")[0]], read_thread: ["Read thread", (a) => threadNamed(a.thread)], message_thread: ["Messaged", (a) => threadNamed(a.thread)],
   review_thread: ["Reviewed", (a) => threadNamed(a.thread)], bring_in_thread: ["Brought in", (a) => threadNamed(a.thread)], list_threads: ["Looked for threads", (a) => a.query], list_agents: ["Looked at", () => "the agents"],
+  watch_pull_request: ["Watches", (a) => (a.url ? `pull request #${a.url.split("/").pop()}` : "no pull request any more")], list_goals: ["Read its goals", () => ""], propose_goal: ["Proposed a goal", (a) => a.title], update_goal: ["Noted progress", (a) => a.progress ?? ""],
   set_timer: ["Set a timer", (a) => (a.minutes ? `${a.minutes} minutes` : "")], read_note: ["Read", (a) => a.name], write_note: ["Wrote", (a) => a.name], create_captain: ["Made a Captain", (a) => a.name], create_automation: ["Saved an automation", (a) => a.name],
   start_helper: ["Started", (a) => a.name], review_helper: ["Reviewed", (a) => a.helper], bring_in_helper: ["Brought in", (a) => a.helper],
   message_helper: ["Messaged", (a) => a.helper], stop_helper: ["Stopped", (a) => a.helper], list_helpers: ["Checked on helpers", () => ""],
@@ -1065,10 +1066,96 @@ function helperGrid(id) {
   return el("span", { className: "h-grid", title: `${hs.length} helper ${hs.length === 1 ? "thread" : "threads"}` },
     ...hs.slice(0, 9).map((h) => el("i", { className: mood(h.id) })));
 }
-function sessionRow(s, archived) {
-  const active = view.kind === "chat" && view.id === s.id;
-  const a = el("a", { href: `#/s/${s.id}`, className: `s-row${s.folder_gone ? " old" : ""}` });
-  if (active) a.setAttribute("aria-current", "page");
+function harnessInfo(id) {
+  const key = id || "pi";
+  return harnesses.find((h) => h.id === key) ?? { id: key, name: key === "pi" ? "Pi" : key, protocol: key === "pi" ? "pi-durable" : "acp", available: key === "pi", description: "", install_hint: "" };
+}
+/** Two letters and a colour that stand for a project. */
+function projectTag(cwd) {
+  const name = folderName(cwd);
+  const words = name.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const tag = el("i", { className: "s-tag", textContent: (words.length > 1 ? words[0][0] + words[1][0] : name.slice(0, 2)).toUpperCase() });
+  tag.style.setProperty("--hue", [...name].reduce((h, c) => (h * 31 + c.codePointAt(0)) % 360, 7));
+  return tag;
+}
+function timeOf(s) {
+  const since = busy.has(s.id) && session(s.id).since;
+  return el("time", { className: "s-time", textContent: since ? `${Math.max(1, Math.floor((Date.now() - since) / 60000))}m` : shortAgo(s.active_at) });
+}
+/** Under a session's title: what it needs or does, or else where it is and who works in it. */
+function subLine(s) {
+  const need = needs(s.id);
+  if (need) return el("span", { className: "s-sub need", textContent: `Needs you: ${need}` });
+  if (busy.has(s.id)) return el("span", { className: "s-sub busy", textContent: session(s.id).doing || "Thinking" });
+  // It ended its turn, but something will wake it.
+  const waits = crewOf(s.id).filter((c) => busy.has(c.id)).length, wakes = s.timer_at && until(s.timer_at);
+  if (waits || wakes) return el("span", { className: "s-sub waits", textContent: waits ? `Waiting for ${waits} ${waits === 1 ? "thread" : "threads"}` : `Wakes in ${wakes}` });
+  if (s.goal) return el("span", { className: "s-sub goal", title: s.goal, innerHTML: `${s.goal_share < 0 ? picker.SIGNS.goal : picker.vial(s.goal_share)}<span class="s-where">${esc(s.goal)}</span>${pullTag(s)}` });
+  if (s.is_lead && s.about) return el("span", { className: "s-sub about", textContent: s.about, title: s.about });
+  const agent = harnessInfo(s.harness), lead = meta(s.parent_id || s.captain_id);
+  // The project is only worth a word where nothing above the row says it. Then the agent is just its mark.
+  const where = sideBy !== "project" && !(lead && projectOf(lead) === projectOf(s));
+  const who = el("span", { className: "s-who", title: `Runs in ${agent.name}`, innerHTML: harnessIcon(agent.id) });
+  if (where) { who.setAttribute("role", "img"); who.setAttribute("aria-label", who.title); } else who.append(agent.name);
+  const news = [...(mood(s.id) === "failed" ? [el("span", { className: "s-bad", textContent: "didn't finish" })] : []), ...(s.pull_url ? [html(pullTag(s))] : [])];
+  return el("span", { className: "s-sub" }, ...(where
+    ? [projectTag(projectOf(s)), el("span", { className: "s-where", textContent: `${folderName(projectOf(s))}${ownCopy(s.id) ? " (copy)" : ""}`, title: s.cwd }), ...news, who]
+    : [who, el("span", { className: "s-where", textContent: ownCopy(s.id) ? "own copy" : "" }), ...news]));
+}
+// ---- GitHub: the pull request a thread watches ----
+
+const PULL = { open: "open", draft: "draft", running: "checks running", failing: "checks failed", conflict: "has conflicts", changes: "changes asked for", ready: "ready to merge", merged: "merged", closed: "closed" };
+const html = (text) => { const t = document.createElement("template"); t.innerHTML = text; return t.content.firstChild; };
+const pullTag = (s) => (s.pull_url ? `<span class="s-pull ${s.pull_status}" title="Pull request #${s.pull_number}: ${PULL[s.pull_status] ?? s.pull_status}">${picker.SIGNS.pull}${s.pull_number}</span>` : "");
+/** The last pull request this thread's agent wrote about. */
+function pullTold(id) {
+  const recent = JSON.stringify(session(id).items.slice(-6).map((it) => it.msg?.content ?? it.body ?? ""));
+  return [...recent.matchAll(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/g)].at(-1)?.[0] ?? "";
+}
+const setPull = (id, url) => guard(async () => { picker.close(); await api(`/api/sessions/${id}/pull`, { method: "POST", body: { url } }); await loadSessions(); if (url) toast("Watching it. The thread wakes when it needs something."); })();
+const watchPull = guard(async (id) => {
+  const url = el("input", { type: "url", value: meta(id).pull_url || pullTold(id), placeholder: "https://github.com/owner/repo/pull/12", ariaLabel: "Pull request" });
+  const yes = await dialog((form) => form.append(el("h3", { textContent: "Watch a pull request" }),
+    el("p", { textContent: "This thread wakes when checks fail or pass, when a member of the repository reviews or comments, and when it no longer merges. Ichor asks GitHub through gh, about once a minute." }),
+    field("Address", url), row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Watch" }))));
+  if (yes && url.value.trim()) await setPull(id, url.value.trim());
+});
+function drawPull(s) {
+  const b = $("pull-btn");
+  const told = s && !s.pull_url && canWrite() && !inPi(s.id) ? pullTold(s.id) : "";
+  b.hidden = !s || (!s.pull_url && !told);
+  if (b.hidden) return;
+  b.className = `quiet pull ${s.pull_url ? s.pull_status : ""}`;
+  b.innerHTML = `${picker.SIGNS.pull}<span></span>`;
+  b.lastChild.textContent = s.pull_url ? `#${s.pull_number} ${PULL[s.pull_status] ?? ""}` : `Watch #${told.split("/").pop()}`;
+  b.title = s.pull_url || "Wake this thread when its pull request needs something";
+  b.onclick = !s.pull_url ? () => setPull(s.id, told) : guard(async () => {
+    const pull = await api(`/api/sessions/${s.id}/pull`);
+    if (!pull) return;
+    picker.open(b, () => [
+      picker.heading(`${pull.title || "Pull request"} #${pull.number}`),
+      ...[pull.checks && `Checks: ${pull.checks}`, pull.problem && `Can't read it now: ${pull.problem}`, !pull.state && !pull.problem && "Asking GitHub about it…"].filter(Boolean).map((t) => el("p", { className: "p-say", textContent: t })),
+      picker.action({ sign: picker.SIGNS.link, title: "Open on GitHub", pick: () => { picker.close(); window.open(pull.url, "_blank", "noopener"); } }),
+      ...(canWrite() ? [picker.action({ sign: picker.SIGNS.trash, title: "Stop watching", pick: () => setPull(s.id, "") })] : []),
+    ], { kind: "actions" });
+  });
+}
+const PULL_ASK = "Open a pull request for this work. If it isn't on a branch of its own yet, make one. Commit only what belongs to it, push the branch, and use gh pr create with a short title, what changed and how you checked it. Then call watch_pull_request with its address.";
+$("open-pr").onclick = guard(async () => {
+  const id = view.id;
+  const ask = el("textarea", { rows: 6, value: PULL_ASK, ariaLabel: "What to ask for" });
+  const agent = harnessInfo(meta(id).harness).name;
+  const yes = await dialog((form) => form.append(el("h3", { textContent: "Open a pull request" }), el("p", { textContent: `${agent} commits, pushes to GitHub and opens it. This is what it is asked:` }), ask,
+    row(cancel(), el("button", { value: "ok", className: "primary", textContent: `Ask ${agent}` }))));
+  if (!yes || !ask.value.trim()) return;
+  await api(`/api/sessions/${id}/messages`, { method: "POST", body: { body: ask.value.trim(), queue: true } });
+  if (view.id === id) await sync(id);
+});
+
+function sessionRow(s, { archived = false, withFace = false } = {}) {
+  const a = el("a", { href: `#/s/${s.id}`, className: `s-row${s.folder_gone ? " old" : ""}${withFace ? " faced" : ""}` });
+  a.dataset.session = s.id;
+  if (view.kind === "chat" && view.id === s.id) a.setAttribute("aria-current", "page");
   if (s.folder_gone) a.title = "Its folder no longer exists";
   const put = canWrite() && el("button", {
     type: "button", className: "s-arch", title: archived ? "Restore from archive" : "Archive", innerHTML: archived ? picker.SIGNS.restore : picker.SIGNS.archive,
@@ -1177,6 +1264,38 @@ const renameThread = guard(async (id) => {
   await loadSessions();
 });
 const copyText = guard(async (text, said) => { await navigator.clipboard.writeText(text); toast(said); });
+/** The menu of a thread, which opens where it was right-clicked. */
+function threadActions(id) {
+  let page = "main";
+  const act = (sign, title, run, more = {}) => picker.action({ sign, title, pick: () => { picker.close(); guard(run)(); }, ...more });
+  const post = (what, body) => async () => { await api(`/api/sessions/${id}/${what}`, { method: "POST", body }); await loadSessions(); };
+  return () => {
+    const s = meta(id);
+    if (!s) return [];
+    const open = [act(picker.SIGNS.link, "Copy link", () => copyText(`${location.origin}/#/s/${id}`, "Copied the link.")), act(picker.SIGNS.hash, "Copy ID", () => copyText(id, "Copied the ID."))];
+    if (!canWrite()) return open;
+    const captains = sessions.filter((c) => c.is_lead && !c.archived && c.id !== id);
+    if (page === "crew") return [picker.heading("Join the crew of"), ...captains.map((c) => act(picker.SIGNS.crown, titleOf(c), post("crew", { captain: c.id })))];
+    const own = !inPi(id) && !s.captain_id, plain = own && s.is_captain !== 1;
+    const here = view.kind === "home" || (view.kind === "chat" && view.id !== id && !readOnly(view.id));
+    return [
+      act(picker.SIGNS.pin, s.pinned ? "Unpin" : "Pin", post("pin", { on: !s.pinned })),
+      ...(here ? [act(picker.SIGNS.hash, view.kind === "home" ? "Mention in the new thread" : "Mention in this thread", () => mentionThread(id))] : []),
+      act(picker.SIGNS.plus, "New thread about this", async () => { newFolder = s.cwd; location.hash = "#/"; setTimeout(() => { drawHome(); mentionThread(id); }); }),
+      ...(own ? [picker.rule(),
+        act(picker.SIGNS.pull, s.pull_url ? "Watch another pull request…" : "Watch a pull request…", () => watchPull(id)),
+        act(picker.SIGNS.rename, "Rename…", () => renameThread(id)),
+        act(picker.SIGNS.fork, "Fork", async () => { const made = await api(`/api/sessions/${id}/fork`, { method: "POST", body: { message_id: 0 } }); await loadSessions(); location.hash = `#/s/${made.id}`; }),
+      ] : []),
+      ...(plain && s.is_lead ? [act(picker.SIGNS.crown, "Captain's rules and notes…", () => editCaptain(id)), act(picker.SIGNS.crown, "Turn back into a thread", post("lead", { on: false }))]
+        : plain && s.parent_id ? [act(picker.SIGNS.crown, meta(s.parent_id)?.is_lead ? "Remove from the crew" : "Separate from its thread", post("crew", { captain: "" }))]
+        : plain ? [act(picker.SIGNS.crown, "Make it a Captain…", () => newCaptain(id)), ...(captains.length ? [picker.action({ sign: picker.SIGNS.crown, title: "Add to a crew", more: true, pick: () => { page = "crew"; picker.refresh(); } })] : [])] : []),
+      picker.rule(), ...open, picker.rule(),
+      act(s.archived ? picker.SIGNS.restore : picker.SIGNS.archive, s.archived ? "Restore" : "Archive", post("archive", { on: !s.archived })),
+      ...(inPi(id) ? [] : [act(picker.SIGNS.trash, "Delete…", () => deleteThread(id), { danger: true })]),
+    ];
+  };
+}
 
 // ---- Captains: threads that last, and run others ----
 
@@ -1365,9 +1484,45 @@ function drawHome() {
       });
     } }),
   ]);
-  const recent = sessions.filter((s) => !s.captain_id && !s.archived).slice(0, 6);
-  $("recent").replaceChildren(...(recent.length ? [el("h3", { textContent: "Continue" }), ...recent.map((s) => el("a", { href: `#/s/${s.id}` }, faceOf(s.id),
-    el("span", { textContent: titleOf(s) }), el("span", { className: "where-pill", textContent: folderName(s.cwd), title: s.cwd }), el("time", { dateTime: s.active_at, textContent: shortAgo(s.active_at) })))] : []));
+  $("home-title").replaceChildren("What should we build in ", el("button", { type: "button", textContent: nameOf(newFolder), title: "Choose another folder", disabled: !canWrite(), onclick: () => $("folder-pick").click() }), "?");
+  if (!$("pool").firstChild) $("pool").append(picker.pool(() => (bloodFlows() ? busy.size : -1)));
+  drawNow();
+}
+const bloodFlows = () => localStorage.getItem("ichor_blood") !== "off";
+/** What goes on, under the message box on Home: what needs a person first, then what works, then where to go on. */
+function drawNow() {
+  const open = sessions.filter((s) => !s.archived);
+  const said = (s) => {
+    if (needs(s.id)) return needs(s.id);
+    if (busy.has(s.id)) return session(s.id).doing || "Thinking";
+    if (s.pull_url && !["merged", "closed"].includes(s.pull_status)) return `#${s.pull_number} ${PULL[s.pull_status] ?? ""}`;
+    if (mood(s.id) === "failed") return "didn't finish";
+    return s.goal || (s.timer_at && until(s.timer_at) ? `wakes in ${until(s.timer_at)}` : "");
+  };
+  const waits = (s) => needs(s.id) || (!busy.has(s.id) && ["ready", "changes", "failing", "conflict"].includes(s.pull_status));
+  const asking = open.filter(waits).slice(0, 6);
+  const working = open.filter((s) => busy.has(s.id) && !asking.includes(s)).slice(0, 8);
+  const rest = open.filter((s) => !s.captain_id && !s.parent_id && !asking.includes(s) && !working.includes(s)).slice(0, Math.max(3, 6 - asking.length - working.length));
+  const row = (s) => el("a", { href: `#/s/${s.id}`, oncontextmenu: (e) => { e.preventDefault(); const show = () => picker.openAt(e.target.closest("a") ?? document.body, e.clientX, e.clientY, threadActions(s.id)); if (e.buttons) addEventListener("pointerup", () => setTimeout(show), { once: true }); else show(); } }, faceOf(s.id),
+    el("span", { className: "n-what" }, el("b", { textContent: titleOf(s) }), el("small", { textContent: said(s) }), ...(s.goal && s.goal_share >= 0 ? [html(picker.vial(s.goal_share))] : [])), el("span", { className: "where-pill", textContent: folderName(projectOf(s)), title: s.cwd }), el("time", { dateTime: s.active_at, textContent: timeOf(s).textContent }));
+  const part = (title, list, kind) => (list.length ? [el("section", { className: kind }, el("h3", { textContent: title }), ...list.map(row))] : []);
+  $("recent").replaceChildren(...part("Needs you", asking, "asks"), ...part("Working now", working, "works"), ...part("Continue", rest, "rest"));
+  drawPlans();
+}
+/** What is left of each plan, on Home: the limit that ends first. */
+function drawPlans() {
+  const known = plans.filter((p) => p.limits.length);
+  $("plans").hidden = !known.length;
+  const buttons = known.map((p) => {
+    const n = least(p.limits);
+    // A menu may be open over the button, so it stays the same one.
+    const b = [...$("plans").children].find((k) => k.dataset.plan === p.id) ?? el("button", { type: "button", onclick: () => openUsage(b, p.id) });
+    b.dataset.plan = p.id;
+    Object.assign(b, { className: `quiet${n <= 10 ? " low" : ""}`, innerHTML: `${harnessIcon(p.id)}${picker.vial(n / 100)}<span>${n}%</span>`, title: `${p.name}: ${n}% left` });
+    b.setAttribute("aria-label", b.title);
+    return b;
+  });
+  if (buttons.length !== $("plans").children.length || buttons.some((b, i) => b !== $("plans").children[i])) $("plans").replaceChildren(...buttons);
 }
 
 /** Interactive folder browser dialog for the owner. Resolves to the chosen path, or null. */
@@ -1820,6 +1975,51 @@ function until(iso) {
 const left = (limit) => 100 - (limit.resets && Date.parse(limit.resets) < Date.now() ? 0 : limit.used); // its window began anew
 /** What a thread used and what is left of every plan, or of the one `only` names. Built once and kept while nothing
     changes, so the blood flows on. */
+function usageMenu(only = "") {
+  let was = "", kids = [];
+  const fact = (name, value) => el("div", { className: "u-fact" }, el("span", { textContent: name }), el("b", { textContent: value }));
+  const bar = (name, share, says, low) => el("div", { className: `u-bar${low ? " low" : ""}` }, el("div", { className: "mp-fact" }, el("span", { textContent: name }), el("b", { textContent: says })), picker.gauge(share, `${name}: ${says}`));
+  return () => {
+    const s = view.kind === "chat" ? session(view.id) : null, u = s?.usage;
+    const shown = plans.filter((p) => p.limits.length && (!only || p.id === only));
+    const harness = s ? meta(view.id)?.harness || "pi" : newHarness;
+    const budget = s?.pi?.budgetUsd ?? 0;
+    const is = JSON.stringify([view.id, u, shown.map((p) => p.limits), harness, budget]);
+    if (is === was) return kids;
+    was = is;
+    kids = [];
+    if (u?.total || u?.size) {
+      const box = el("section", { className: "u-thread" }, picker.heading("This thread"),
+        el("div", { className: "u-big" }, el("b", { textContent: tokens(u.total) }), el("span", { textContent: "tokens" }), ...(u.cost_micros >= 0 ? [el("b", { textContent: money(u.cost_micros) }), el("span", { textContent: "at API prices" })] : [])),
+        el("div", { className: "u-facts" }, fact("Read", tokens(u.input)), fact("From cache", tokens(u.cached)), fact("Written", tokens(u.output))));
+      if (u.cost_partial) box.append(el("p", { textContent: "Some of it ran in an agent that doesn't say what it costs." }));
+      else if (u.total && u.cost_micros < 0) box.append(el("p", { textContent: `${harnessInfo(harness).name} doesn't say what this costs.` }));
+      if (u.size > 0 && u.used >= 0) { const full = Math.min(1, u.used / u.size); box.append(bar("Memory", full, `${Math.round(full * 100)}% of ${tokens(u.size)}`, full > 0.9)); }
+      if (harness === "pi" && budget > 0) { const spent = Math.min(1, Math.max(0, u.cost_micros) / (budget * 1e6)); box.append(bar("Spending limit", spent, `${money(Math.max(0, u.cost_micros))} of $${budget.toFixed(2)}`, spent >= 0.8)); }
+      kids.push(box);
+    }
+    // The plan in use comes first.
+    for (const p of shown.sort((a, b) => (b.id === harness) - (a.id === harness))) {
+      const head = picker.heading("");
+      head.innerHTML = harnessIcon(p.id);
+      head.append(p.name);
+      const box = el("section", {}, head);
+      let group = "";
+      for (const l of p.limits) {
+        if (l.group !== group) { group = l.group; box.append(el("small", { textContent: group })); }
+        const n = left(l), again = n < 100 && until(l.resets);
+        box.append(bar(l.name, n / 100, `${n}% left${again ? ` · back in ${again}` : ""}`, n <= 10));
+      }
+      kids.push(box);
+    }
+    if (!shown.length && canWrite()) kids.push(el("p", { textContent: "Asking your agents what is left of their plans…" }));
+    if (canWrite()) kids.push(el("section", { className: "u-do" }, el("button", { type: "button", className: "pick plain", textContent: "All usage…", onclick: () => { picker.close(); location.hash = "#/usage"; } })));
+    if (s && harness === "pi" && s.pi) kids.push(el("section", { className: "u-do" },
+      el("button", { type: "button", className: "pick plain", textContent: "Sum up older messages now", onclick: () => { picker.close(); makeRoom(); } }),
+      el("button", { type: "button", className: "pick plain", textContent: "Project checks, memory & budget…", onclick: () => { picker.close(); openProjectSettings(view.id); } })));
+    return kids;
+  };
+}
 const modelKey = (m) => (m ? `${m.provider}/${m.id}` : "");
 const catalogKey = (e) => `${e.harness}:${e.provider}/${e.id}`;
 let modelQuery = "";
@@ -2597,7 +2797,9 @@ function drawChanges() {
   if (copy) $("branch").textContent = "Its own copy";
   $("bring").hidden = !copy || !files.length;
   $("commit").hidden = copy || !files.length;
-  $("review").hidden = !files.length;
+  $("open-pr").hidden = copy || !canWrite() || Boolean(meta(id)?.pull_url && !["merged", "closed"].includes(meta(id).pull_status));
+  const isPiChanges = (meta(id)?.harness || "pi") === "pi";
+  $("review").hidden = !files.length || !isPiChanges;
   $("review").disabled = s.reviewing;
   $("review").textContent = s.reviewing ? "Reviewing…" : "Review";
   $("commit-gen").hidden = !isPiChanges;
@@ -3296,7 +3498,8 @@ const route = guard(async () => {
     // Pi may have continued or rewound it since; its file is the truth.
     if (inPi(here)) reread(here);
     paint();
-    await Promise.all([sync(here), loadRun(here)]);
+    await Promise.all([sync(here), loadRun(here), loadUsage(here), ...(meta(here).is_lead ? [loadGoals(here)] : [])]);
+    drawHeader(); // it may tell of a pull request
     if (matchMedia("(hover:hover)").matches) input.focus();
     const waits = session(here).question;
     if (waits && session(here).pi) {

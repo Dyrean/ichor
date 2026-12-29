@@ -45,6 +45,7 @@
     <span id="folder"></span>
     <span id="offline" hidden>Reconnecting…</span>
     <span id="panel-toggles"></span>
+    <button id="pull-btn" class="quiet" aria-haspopup="menu" hidden></button>
     <button id="captain-btn" class="quiet" hidden>Captain</button>
     <button id="project-btn" class="quiet" hidden>Project</button>
     <button id="artifacts-toggle" class="quiet" aria-expanded="false" hidden>Artifacts</button>
@@ -105,7 +106,7 @@
 <aside id="files" aria-label="Changes, files, threads and artifacts" hidden>
   <div class="grip" data-size="files" role="separator" aria-orientation="vertical" aria-label="Resize panel" tabindex="0"></div>
   <div id="changes" hidden>
-    <div class="files-head"><span id="branch"></span><button id="review" class="quiet">Review</button><button id="changes-close" class="quiet">Close</button></div>
+    <div class="files-head"><span id="branch"></span><button id="review" class="quiet">Review</button><button id="open-pr" class="quiet" hidden>Open pull request</button><button id="changes-close" class="quiet">Close</button></div>
     <div id="verdict" hidden></div>
     <div id="change-list"></div>
     <div id="notes" hidden><button type="button" id="notes-go"></button></div>

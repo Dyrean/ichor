@@ -178,6 +178,21 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
     CREATE TABLE IF NOT EXISTS captain_notes (session_id TEXT NOT NULL, name TEXT NOT NULL, text TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (session_id, name));
     CREATE TABLE IF NOT EXISTS told_standing (session_id TEXT PRIMARY KEY, mark TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS timers (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, at_ns INTEGER NOT NULL, note TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS pulls (
+        session_id TEXT PRIMARY KEY,
+        url TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        state TEXT NOT NULL,
+        status TEXT NOT NULL,
+        checks TEXT NOT NULL,
+        problem TEXT NOT NULL,
+        me TEXT NOT NULL,
+        based INTEGER NOT NULL,
+        polled_ns INTEGER NOT NULL,
+        changed_ns INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS pull_events (session_id TEXT NOT NULL, key TEXT NOT NULL, text TEXT NOT NULL, wakes INTEGER NOT NULL, told INTEGER NOT NULL, UNIQUE (session_id, key));
     CREATE TABLE IF NOT EXISTS history (
         log TEXT NOT NULL,
         hour INTEGER NOT NULL,
@@ -419,12 +434,30 @@ priv fn visible_sessions(actor: Participant, id: Option<str>) -> Vec<Session> ne
                EXISTS (SELECT 1 FROM captains k WHERE k.session_id = s.id) AS is_captain,
                COALESCE((SELECT r.status FROM agent_runs r WHERE r.session_id = s.id ORDER BY r.created_at DESC LIMIT 1), '') AS run_status,
                COALESCE((SELECT p.mode FROM session_modes p WHERE p.session_id = s.id), 'edit') AS mode,
-               EXISTS (SELECT 1 FROM archived_sessions a WHERE a.session_id = s.id) AS archived
-        FROM sessions s LEFT JOIN session_dirs d ON d.session_id = s.id LEFT JOIN crew c ON c.session_id = s.id
+               EXISTS (SELECT 1 FROM archived_sessions a WHERE a.session_id = s.id) AS archived,
+               EXISTS (SELECT 1 FROM pinned_sessions q WHERE q.session_id = s.id) AS pinned,
+               COALESCE((SELECT t.parent_id FROM thread_parents t WHERE t.child_id = s.id), '') AS parent_id,
+               EXISTS (SELECT 1 FROM captain_threads l WHERE l.session_id = s.id) AS is_lead,
+               COALESCE((SELECT l.about FROM captain_threads l WHERE l.session_id = s.id), '') AS about,
+               COALESCE((SELECT strftime('%Y-%m-%dT%H:%M:%SZ', MIN(w.at_ns) / 1000000000, 'unixepoch') FROM timers w WHERE w.session_id = s.id), '') AS timer_at,
+               COALESCE(g.url, '') AS pull_url, COALESCE(g.number, 0) AS pull_number,
+               CASE WHEN g.state IN ('MERGED', 'CLOSED') THEN lower(g.state) ELSE COALESCE(g.status, '') END AS pull_status,
+               COALESCE((SELECT x.title FROM goals x WHERE x.session_id = s.id AND x.status = 'active' ORDER BY x.id LIMIT 1), '') AS goal,
+               COALESCE((SELECT CASE WHEN x.kind = 'metric' THEN MAX(0.0, MIN(1.0, (x.value - x.baseline) / (x.target - x.baseline))) ELSE -1.0 END FROM goals x WHERE x.session_id = s.id AND x.status = 'active' ORDER BY x.id LIMIT 1), -1.0) AS goal_share,
+               (SELECT COUNT(*) FROM goals x WHERE x.session_id = s.id AND x.status = 'proposed') AS proposed,
+               COALESCE((SELECT h.harness FROM session_harnesses h WHERE h.session_id = s.id), 'pi') AS harness
+        FROM sessions s LEFT JOIN session_dirs d ON d.session_id = s.id LEFT JOIN crew c ON c.session_id = s.id LEFT JOIN pulls g ON g.session_id = s.id
         WHERE s.workspace_id = ?
         UNION ALL
         SELECT i.id, ?, i.title, 'Pi', i.created_at, i.cwd, i.active_at, 'pi', 0, '', 0, '', 'edit',
-               EXISTS (SELECT 1 FROM archived_sessions a WHERE a.session_id = i.id) AS archived
+               EXISTS (SELECT 1 FROM archived_sessions a WHERE a.session_id = i.id) AS archived,
+               EXISTS (SELECT 1 FROM pinned_sessions q WHERE q.session_id = i.id) AS pinned,
+               '' AS parent_id,
+               0 AS is_lead,
+               '' AS about,
+               '' AS timer_at,
+               '' AS pull_url, 0 AS pull_number, '' AS pull_status, '' AS goal, -1.0 AS goal_share, 0 AS proposed,
+               'pi' AS harness
         FROM pi_index i
         WHERE ? = 1 AND i.id <> '' AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = i.id)
         """

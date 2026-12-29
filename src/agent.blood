@@ -227,6 +227,8 @@ pub service PiRpc default PiRpc.Disabled {
     fn poll_events() -> u64
     /// Starts asking an ACP harness which models it has. The answer goes to the catalog.
     fn scan_models(harness: str)
+    /// Starts reading a pull request with `gh`. What it says goes to `note_pull`.
+    fn read_pull(read: PullRead)
     /// Starts reading the logs of every agent. What is new goes to `keep_log`.
     fn read_history()
     /// The harnesses being asked now, and those whose last answer was an error.
@@ -265,6 +267,28 @@ pub layer PiRpc.Disabled: PiRpc {
     fn read_history() { () }
     fn model_scans() -> Vec<ModelScan> { [] }
 }
+
+/// What a process that isn't a session's agent was started to find out.
+@derive(Eq, Show)
+priv enum Scan {
+    /// The models of a harness, and what is left of its plan.
+    Models
+    /// What is left of Antigravity's plan, which only a command of its own says.
+    AntigravityLimits
+    /// How the pull request of this session is.
+    Pull(str)
+    /// What the logs of all agents say.
+    History
+}
+
+/// A name for each, as there is never a second one of the same.
+priv fn scan_id(scan: Scan, harness: str) -> str {
+    match scan {
+        .Models => "scan-$harness"
+        .AntigravityLimits => "scan-antigravity-limits"
+        .Pull(session_id) => "scan-pull-$session_id"
+        .History => "scan-history"
+    }
 }
 
 priv struct PiProc {
@@ -798,6 +822,95 @@ priv fn start_scan(mu: std.sync.Mutex<PiPool>, config: PiConfig, harness: str) n
 priv fn publish_all(kind: str) needs { http.SseHub } {
     let _ = http.SseHub.publish("all", http.SseFrame { event: "sync", data: "{\"kind\":\"$kind\"}" })
 }
+
+/// Takes in what `gh` said about a thread's pull request, and tells browsers when it changed.
+priv fn keep_pull(session_id: str, line: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio, http.SseHub } {
+    let changed = note_pull(session_id, line) catch {
+        err => {
+            std.sys.Stdio.eprintln("could not note a pull request: ${err.format()}")
+            return
+        }
+    }
+    if changed {
+        publish_all("session.updated")
+    }
+}
+
+/// Saves what each scan found out, and ends those that said all or never will.
+priv fn poll_scans(mu: std.sync.Mutex<PiPool>, config: PiConfig) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, sql.Db, http.SseHub } {
+    mu.with { mut pool =>
+        let i = pool.scans.len()
+        while i > 0 {
+            i -= 1
+            let p = poll_proc(mut pool.scans[i])
+            let scan = pool.scans[i].scan.clone()
+            let error = ""
+            let done = p.exited || std.sys.Clock.now() > pool.scans[i].last_used
+            for line in p.lines {
+                let kind = json_str(std.json.Cursor.new(std.bytes.of_str(line)), "type")
+                match scan {
+                    .Pull(session_id) => {
+                        pool.scans[i].listed = pool.scans[i].listed || kind == "pr_lines"
+                        keep_pull(session_id, line)
+                    }
+                    .History => keep_history(kind, line)
+                    .AntigravityLimits => keep_limits(p.harness, agy_limits(line))
+                    .Models => {
+                        if kind == "limits" {
+                            keep_limits(p.harness, limits_in(line))
+                            done = done || pool.scans[i].listed
+                        } else if kind == "server_error" && !pool.scans[i].listed {
+                            error = json_str(std.json.Cursor.new(std.bytes.of_str(line)), "message")
+                        }
+                    }
+                }
+            }
+            if done && scan == .History {
+                publish_all("history.changed")
+            }
+            if done && !pool.scans[i].listed && scan is .Pull(session_id) {
+                let why = if p.exited { last_log_line(config, p.session_id) } else { "GitHub took too long to answer." }
+                note_pull_problem(session_id, if why.is_empty() { "gh could not read it." } else { why }) catch {
+                    err => std.sys.Stdio.eprintln("could not note a pull request: ${err.format()}")
+                }
+            }
+            if !p.bound_external_id.is_empty() {
+                pool.scans[i].listed = true
+                if p.models_json.is_empty() {
+                    error = "${harness_display_name(p.harness)} did not list any models."
+                } else {
+                    save_harness_catalog(p.harness, p.models_json) catch {
+                        err => std.sys.Stdio.eprintln("could not save harness catalog: ${err.format()}")
+                    }
+                }
+                let more = match pool.scans[i].acp {
+                    .Some(acp) => acp.quota_rpc_id.is_some()
+                    .None => false
+                }
+                // The limits take a moment longer, and aren't worth waiting for long.
+                pool.scans[i].last_used = std.sys.Clock.now() + 10000000000
+                done = done || !more
+            }
+            if scan == .Models && !pool.scans[i].listed && error.is_empty() && done {
+                error = if p.exited { last_log_line(config, p.session_id) } else { "${harness_display_name(p.harness)} took too long to answer." }
+                if error.is_empty() {
+                    error = "${harness_display_name(p.harness)} exited unexpectedly."
+                }
+            }
+            if !error.is_empty() {
+                pool.scan_errors.insert(p.harness.clone(), error)
+            } else if !done {
+                continue
+            }
+            let taken = try pool.scans.swap_remove(i)
+            match move taken {
+                .Ok(ended) => drop_proc(move ended)
+                .Err(_) => ()
+            }
+        }
+    }
+}
+
 /// Runs the engine processes, driven by the HTTP reactor's `Ticker`.
 pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, sql.Db, std.sys.Clock, http.SseHub } {
     let mu: std.sync.Mutex<PiPool> = std.sync.Mutex.new(PiPool {})

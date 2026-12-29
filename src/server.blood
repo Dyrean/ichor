@@ -80,6 +80,8 @@ priv const ROUTE_AUTOMATION_DELETE: u32 = 93
 priv const ROUTE_AUTOMATION_RUN: u32 = 94
 priv const ROUTE_AUTOMATION_HOOK: u32 = 95
 priv const ROUTE_HOOK: u32 = 96
+priv const ROUTE_PULL: u32 = 97
+priv const ROUTE_PULL_WATCH: u32 = 98
 
 priv fn query_param(req: http.Request, key: str) -> Option<str> {
     let raw = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => return .None }
@@ -468,6 +470,15 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         let _ = write_note(get_session(actor, req.param(0) ?? "")?.id, note.name, note.text)?
         return .Reply(http.Response.json(200, "ok"))
     }
+    if rid == ROUTE_PULL {
+        return .Reply(http.Response.json(200, pull_of(get_session(actor, req.param(0) ?? "")?.id)?))
+    }
+    if rid == ROUTE_PULL_WATCH {
+        require_write(actor)?
+        watch_pull(get_session(actor, req.param(0) ?? "")?.id, decode_json_body<WatchBody>(req)?.url)?
+        publish_sync(actor.workspace_id, "session.updated")
+        return .Reply(http.Response.json(200, "ok"))
+    }
     if rid == ROUTE_TIMERS_CLEAR {
         require_write(actor)?
         clear_timers(get_session(actor, req.param(0) ?? "")?.id)?
@@ -680,6 +691,8 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Get, "/api/sessions/{id}/notes", ROUTE_NOTES)?
         b.add(.Post, "/api/sessions/{id}/notes", ROUTE_NOTE_SAVE)?
         b.add(.Delete, "/api/sessions/{id}/timers", ROUTE_TIMERS_CLEAR)?
+        b.add(.Get, "/api/sessions/{id}/pull", ROUTE_PULL)?
+        b.add(.Post, "/api/sessions/{id}/pull", ROUTE_PULL_WATCH)?
         b.add(.Get, "/api/sessions/{id}/copy", ROUTE_COPY_WORK)?
         b.add(.Post, "/api/sessions/{id}/copy", ROUTE_COPY_BRING)?
         b.add(.Get, "/api/automations", ROUTE_AUTOMATIONS)?
@@ -802,7 +815,36 @@ pub fn follow_up() -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.St
     for workspace_id in started {
         publish_sync(workspace_id, "message.created")
     }
-    delivery.waiting
+    delivery.waiting || answers.waiting
+}
+
+/// Starts what the clock makes due: timers of threads, automations and a look at pull requests.
+priv fn follow_clock() needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, http.SseHub, PiRpc } {
+    let news = try {
+        let woken = ring_timers()?
+        for read in due_pulls(0)? {
+            PiRpc.read_pull(read)
+        }
+        for w in deliver_pull_news()? {
+            if !woken.contains(w) {
+                woken.push(w.clone())
+            }
+        }
+        for w in run_due_automations()? {
+            if !woken.contains(w) {
+                woken.push(w.clone())
+            }
+        }
+        woken
+    }
+    match news {
+        .Ok(all) => {
+            for workspace_id in all {
+                publish_sync(workspace_id, "message.created")
+            }
+        }
+        .Err(err) => std.sys.Stdio.eprintln("could not start what is due: ${err.format()}")
+    }
 }
 
 @derive(Copy)

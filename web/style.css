@@ -247,7 +247,12 @@ body.is-home #pool{display:block}
 @media (prefers-color-scheme:light){#pool canvas{opacity:.42}}
 td>div{height:3px;margin-top:6px;margin-right:32px}
 td>div i{display:block;height:100%;border-radius:2px;background:var(--ag,color-mix(in srgb,var(--fg) 32%,transparent))}
+/* Pull requests */
+.s-pull{flex:none;display:inline-flex;align-items:center;gap:3px;font-variant-numeric:tabular-nums}
+.s-pull .sign,.pull .sign{width:12px;height:12px}
 .pull{display:inline-flex;align-items:center;gap:6px}
+:is(.s-pull,.pull):is(.failing,.conflict,.changes){color:var(--accent)}
+:is(.s-pull,.pull).ready{color:var(--add-fg)}
 .p-say{margin:0;padding:3px 10px 7px;max-width:320px;font-size:13px;color:var(--muted);overflow-wrap:anywhere}
 #gate form{display:flex;gap:8px}#gate input{flex:1}
 
