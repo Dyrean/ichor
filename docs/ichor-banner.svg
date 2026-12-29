@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 168" width="1200" height="168" role="img" aria-labelledby="title desc">
+  <title id="title">Ichor</title>
+  <desc id="desc">A crimson pulse breaks into gold seams and resumes on the other side of the Ichor wordmark.</desc>
+  <defs>
+    <linearGradient id="silk" x1=".65" y1="0" x2=".35" y2="1">
+      <stop stop-color="#ff8a70"/>
+      <stop offset=".36" stop-color="#ff515b"/>
+      <stop offset=".78" stop-color="#ec1645"/>
+      <stop offset="1" stop-color="#c40840"/>
+    </linearGradient>
+    <linearGradient id="fold" x2="1" y2=".2">
+      <stop stop-color="#92042f"/>
+      <stop offset="1" stop-color="#f72b4b"/>
+    </linearGradient>
+    <linearGradient id="pulse">
+      <stop stop-color="#dc1f3a" stop-opacity=".12"/>
+      <stop offset=".55" stop-color="#dc1f3a"/>
+      <stop offset=".83" stop-color="#ff5b57"/>
+      <stop offset="1" stop-color="#f6bd5b"/>
+    </linearGradient>
+    <g id="trace" fill="none" stroke-linejoin="round" stroke-linecap="round">
+      <path stroke="url(#pulse)" stroke-width="3" d="M0 88H144Q155 88 160 81Q171 66 182 81Q187 88 199 88H223L234 102L251 31L270 134L284 88H309Q319 88 327 76Q342 58 357 77L371 88H390"/>
+      <path stroke="#f8c76c" stroke-width="2.5" d="M390 88L398 82L403 85L411 73L417 77L428 65L435 66L447 52"/>
+      <path stroke="#d59842" stroke-width="1.45" d="M398 82L401 94L412 98L416 110L424 113L434 126M417 77L421 84L430 87M411 73L408 61L415 51L413 45"/>
+    </g>
+  </defs>
+  <rect width="1200" height="168" rx="18" fill="#09080d"/>
+  <use href="#trace" transform="scale(.91 1)"/>
+  <use href="#trace" transform="translate(1200 176) rotate(180) scale(.91 1)"/>
+  <!-- The initial uses the same folds as app/icon.svg. -->
+  <g transform="translate(422 20)">
+    <path fill="url(#silk)" d="M39 43 54 26H104L89 43H79L66 85H89L74 102H24L39 85H49L62 43Z"/>
+    <path id="lip" fill="url(#fold)" d="M39 43 54 26H84L62 43Z"/>
+    <use href="#lip" transform="rotate(180 64 64)"/>
+  </g>
+  <g transform="translate(-15 0)" fill="#f6f1e7" fill-rule="evenodd">
+    <path d="M589 82L576 89Q572 79 562 79Q548 79 548 95T562 111Q572 111 576 101L589 108Q582 124 562 124Q532 124 532 95T562 66Q582 66 589 82Z"/>
+    <path d="M596 44H612V74Q618 66 630 66Q651 66 651 90V122H635V92Q635 79 625 79Q612 79 612 94V122H596Z"/>
+    <path d="M688 66C728 66 728 124 688 124C648 124 648 66 688 66ZM688 79C669 79 669 111 688 111C707 111 707 79 688 79Z"/>
+    <path d="M725 68H740V79Q745 66 761 67V83Q741 81 741 99V122H725Z"/>
+  </g>
+</svg>

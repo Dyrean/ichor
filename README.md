@@ -1,13 +1,17 @@
-# Ichor
+# ![Ichor](docs/ichor-banner.svg)
+
+**Ichor is a local-first coding harness for Pi, written in [Blood](https://blood-lang.org).** Run it on your machine and connect from your own devices over Tailscale.
 
 > [!WARNING]
 > **Ichor is in early development.** Expect bugs and breaking changes between releases. Agents can edit files and run commands on your machine. Commit or back up your work before starting a session, and review changes before merging them.
 
 ![A porcelain ring shatters against a red background and reforms with gold seams around the Ichor wordmark.](docs/ichor-mend.webp)
 
-**A local-first, durable Pi coding harness written in [Blood](https://blood-lang.org) — backed by Blood SQLite, reachable from your own devices over Tailscale.**
+**Why the ring breaks.** In *Mend*, the porcelain ring represents a coding session. It shatters in a flash of Blood’s signature red. The camera never cuts, so you can watch the same pieces find their way back. The gold seams borrow from kintsugi and give a visible form to ichor, the blood of the Greek gods.
 
-Ichor wraps **Pi Durable** inside a single static **Blood** server binary and a lightweight **1.9 MB Blood + WebKitGTK** desktop app on Linux. Sessions survive crashes and restarts, code runs with granular permissions and file-level undo, and your projects stay on your own machine.
+That continuity is what **Pi Durable** gives Ichor. After a restart, Ichor resends unfinished prompts with their original request IDs. Pi checks its journal to avoid submitting the same prompt twice.
+
+The static Blood server stores session history in **Blood SQLite**. Use it from a browser or the **1.9 MB Blood + WebKitGTK** desktop app on Linux, with granular permissions and file-level undo.
 
 ---
 

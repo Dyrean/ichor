@@ -1,17 +1,11 @@
 .blood/
 target/
 /ichor
-/ichor
 *.db
 *.db-wal
 *.db-shm
 .ichor/
 node_modules/
 docs/*.mp4
-docs/*.bloodshot-tmp.mp4
 docs/*.excalidraw
-docs/ichor-hero-still.png
-docs/ichor-moodboard.png
-docs/ichor-video-storyboard.md
 tools/video/
-docs/ichor-trailer-still.png
