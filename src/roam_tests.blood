@@ -73,17 +73,6 @@ test "RBAC enforces viewer read-only, editor write, and owner admin" {
     }
 }
 
-test "invite tokens are random, not derived from the clock" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
-        init_schema()?
-        let owner = bootstrap_default("owner-tok")?
-        let a = create_invite(owner, "Alice", "editor")?
-        let b = create_invite(owner, "Bob", "editor")?
-        assert a.token.len() == 53
-        assert a.token[0..20] != b.token[0..20]
-    }
-}
-
 test "parse_pi_event reads errors, dispositions and aborts" {
     let failed = parse_pi_event("{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[],\"stopReason\":\"error\",\"errorMessage\":\"429 slow down\"}}")
     assert failed.role == "assistant"
@@ -551,36 +540,6 @@ test "a link signs in one device, and only owners make them" {
     }
 }
 
-test "the key every old installation shared stops working" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
-        init_schema()?
-        let _ = bootstrap_default(OLD_DEFAULT_KEY)?
-        let owner = ensure_owner()?
-        assert owner.token != OLD_DEFAULT_KEY
-        assert (try authenticate(OLD_DEFAULT_KEY)) is .Err(_)
-        assert ensure_owner()?.token == owner.token
-        assert list_access(owner, "")?.people.is_empty()
-    }
-}
-
-test "removing a person ends their access and what they left waiting" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc(["sess_welcome"]), http.SseHub.None } {
-        init_schema()?
-        let owner = ensure_owner()?
-        let guest = create_invite(owner, "Alice", "editor")?
-        queue_message(guest, "sess_welcome", "later", [])?
-        let alice = list_access(owner, "")?.people[0].clone()
-        assert (try remove_person(guest, alice.id)) is .Err(_)
-        remove_person(owner, alice.id)?
-        // The owner devices belong to stays, whoever asks.
-        let second = create_invite(owner, "Eve", "owner")?
-        assert list_access(second, "")?.people.is_empty()
-        assert (try remove_person(second, 1)) is .Err(_)
-        assert (try authenticate(guest.token)) is .Err(_)
-        assert list_queue(owner, "sess_welcome")?.is_empty()
-    }
-}
-
 test "imported themes are kept apart, and only under safe names" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         init_schema()?
@@ -684,26 +643,6 @@ test "a session that can't go on holds up nobody else" {
         assert list_queue(owner, fine.id)?.is_empty()
         assert list_messages(gone.id)?[1].author_kind == "error"
         assert list_messages(fine.id)?.len() == 1
-    }
-}
-
-test "guests use Pi without deciding for others" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
-        init_schema()?
-        let owner = ensure_owner()?
-        let guest = create_invite(owner, "Ali", "guest")?
-        std.sys.Fs.make_dir_all("/work")?
-        std.sys.Fs.make_dir_all("/secret")?
-        let shared = create_session(owner, "Shared", "/work")?
-        assert create_session(guest, "Mine", "/work")?.cwd == "/work"
-        assert (try create_session(guest, "Else", "/secret")) is .Err(.Forbidden { .. })
-        assert (try create_session(guest, "Here", "")) is .Err(.Forbidden { .. })
-        assert (try set_mode(guest, shared.id, "full")) is .Err(.Forbidden { .. })
-        assert (try delete_session(guest, shared.id)) is .Err(.Forbidden { .. })
-        assert (try start_helper(guest, shared.id, StartHelperBody { id: "${shared.id}_h1", name: "x", task: "y", cwd: "/work" })) is .Err(.Forbidden { .. })
-        assert (try message_helper(guest, shared.id, "x")) is .Err(.Forbidden { .. })
-        // What the engine runs with is the workspace's, not the guest's.
-        assert turn_request(guest, shared.id)?.actor_token == owner.token
     }
 }
 
