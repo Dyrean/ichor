@@ -1,0 +1,426 @@
+namespace ichor
+
+// A thread as simple blocks that a client can draw as they are. Everything that needs to know how agents
+// speak, or how Markdown works, happens here and not in the client.
+
+/// One thing to draw. `kind` is `you`, `text`, `heading`, `item`, `quote`, `code`, `rule`, `steps`, `note` or `error`.
+@derive(std.Json, Eq, Show)
+pub struct Block {
+    pub kind: str
+    pub text: str = ""
+    /// An `item`'s bullet or number, or the language of `code`.
+    pub mark: str = ""
+    /// How deep an `item` is, or how big a `heading` is, from 1.
+    pub level: i64 = 0
+}
+
+/// Something the agent may only do once a person allows it.
+@derive(std.Json, Eq, Show)
+pub struct Ask {
+    pub id: i64
+    pub text: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ThreadView {
+    /// Changes whenever anything else here does.
+    pub rev: str
+    pub title: str = ""
+    pub folder: str = ""
+    pub harness: str = "pi"
+    pub model: str = ""
+    pub level: str = ""
+    pub mode: str = "edit"
+    pub busy: bool = false
+    /// What the agent is doing right now, in a few words.
+    pub doing: str = ""
+    pub asks: Vec<Ask> = []
+    pub blocks: Vec<Block> = []
+    /// Whether the thread began before the first block.
+    pub cut: bool = false
+    pub usage: ThreadUsage = ThreadUsage {}
+    /// The limit of the plan that would stop this thread first.
+    pub limit: Option<Limit> = .None
+}
+
+/// What an agent has said and done since its last finished message.
+@derive(Eq, Show)
+pub struct LiveTurn {
+    pub busy: bool = false
+    /// Goes up with every change.
+    pub seq: u64 = 0
+    pub parts: Vec<LivePart> = []
+    pub doing: str = ""
+    pub asks: Vec<Ask> = []
+    pub model: str = ""
+    pub level: str = ""
+}
+
+@derive(Eq, Show)
+pub struct LivePart {
+    pub index: i64
+    pub thinking: bool
+    pub text: str
+}
+
+/// Messages of a thread that are sent; the rest is only said to exist.
+priv const SHOWN_MESSAGES: u64 = 160
+
+priv fn field(cur: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    cur.opt_field(key) catch { std.json.Bad { .. } => .None }
+}
+
+/// The first of `args` that says what a tool call is about: a path, a command, or what it looks for.
+priv fn call_subject(args: Option<std.json.Cursor>) -> str {
+    let .Some(a) = args else { return "" }
+    for key in ["path", "command", "pattern", "query", "title", "action", "file_path", "url", "name"] {
+        let said = json_str(a, key).trim()
+        if !said.is_empty() {
+            let line = (said.split("\n"))[0].trim()
+            return if line.len() > 140 { "${line[0..line.floor_char_boundary(140)]}…" } else { line.clone() }
+        }
+    }
+    ""
+}
+
+/// Follows one record of an agent.
+pub fn note_live(mut live: LiveTurn, record: str) {
+    if !record.starts_with("{") {
+        return
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(record))
+    let kind = json_str(cur, "type")
+    if kind == "message_update" {
+        let .Some(ev) = field(cur, "assistantMessageEvent") else { return }
+        let what = json_str(ev, "type")
+        let thinking = what.starts_with("thinking")
+        if !thinking && !what.starts_with("text") {
+            return
+        }
+        let index = (ev.opt_i64("contentIndex") catch { std.json.Bad { .. } => .None }) ?? 0
+        let at: Option<u64> = .None
+        for i in 0..live.parts.len() {
+            if live.parts[i].index == index {
+                at = .Some(i)
+            }
+        }
+        let i = match at {
+            .Some(found) => found
+            .None => {
+                live.parts.push(LivePart { index, thinking, text: "" })
+                live.parts.len() - 1
+            }
+        }
+        if what.ends_with("_start") {
+            live.parts[i].text = ""
+            live.parts[i].thinking = thinking
+        } else if what.ends_with("_delta") {
+            live.parts[i].text.push(json_str(ev, "delta"))
+        } else {
+            live.parts[i].text = json_str(ev, "content")
+        }
+    } else if kind == "message_start" || kind == "message_end" {
+        // A finished message is in the thread itself by now.
+        live.parts.clear()
+    } else if kind == "tool_execution_start" {
+        live.doing = "${json_str(cur, "toolName")} ${json_str(cur, "detail")}".trim().clone()
+    } else if kind == "agent_changed" {
+        live.level = json_str(cur, "thinkingLevel")
+        live.model = match field(cur, "model") {
+            .Some(m) => json_str(m, "name")
+            .None => ""
+        }
+    } else if kind == "permission_request" {
+        let .Some(req) = field(cur, "request") else { return }
+        let id = (req.opt_i64("id") catch { std.json.Bad { .. } => .None }) ?? 0
+        let tool = json_str(req, "tool").replace("acp:", "")
+        live.asks.push(Ask { id, text: "$tool ${call_subject(field(req, "args"))}".trim().clone() })
+    } else if kind == "permission_done" {
+        let id = (cur.opt_i64("id") catch { std.json.Bad { .. } => .None }) ?? 0
+        let left: Vec<Ask> = []
+        for a in live.asks {
+            if a.id != id {
+                left.push(a.clone())
+            }
+        }
+        live.asks = move left
+    } else if kind == "agent_start" || kind == "agent_settled" {
+        live.parts.clear()
+        live.asks.clear()
+        live.doing = ""
+    } else {
+        return
+    }
+    live.seq += 1
+}
+
+/// Takes the marks out of a line of Markdown: a client draws one style per block.
+priv fn plain(line: str) -> str {
+    let text = line.replace("**", "").replace("`", "")
+    // [words](address) becomes the words.
+    let out = ""
+    let rest = text
+    while (try rest.find("[")).ok() is .Some(open) {
+        let after = rest[open..rest.len()].clone()
+        let .Some(close) = (try after.find("](")).ok() else { break }
+        let tail = after[close + 2..after.len()].clone()
+        let .Some(end) = (try tail.find(")")).ok() else { break }
+        out.push(rest[0..open])
+        out.push(after[1..close])
+        rest = tail[end + 1..tail.len()].clone()
+    }
+    out.push(rest)
+    out
+}
+
+/// A list line's depth, mark and words.
+priv fn list_item(line: str) -> Option<Block> {
+    let body = line.trim_start()
+    let depth = ((line.len() - body.len()) / 2 + 1).to_i64()
+    if body.starts_with("- ") || body.starts_with("* ") || body.starts_with("+ ") {
+        return .Some(Block { kind: "item", mark: "•", level: depth, text: plain(body[2..body.len()].trim()) })
+    }
+    let .Some(dot) = (try body.find(". ")).ok() else { return .None }
+    if dot == 0 || dot > 3 {
+        return .None
+    }
+    for b in std.bytes.of_str(body[0..dot]) {
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+    }
+    .Some(Block { kind: "item", mark: "${body[0..dot]}.", level: depth, text: plain(body[dot + 2..body.len()].trim()) })
+}
+
+priv fn end_paragraph(mut words: Vec<str>, mut out: Vec<Block>) {
+    if !words.is_empty() {
+        out.push(Block { kind: "text", text: plain(std.text.join(words, " ")) })
+        words.clear()
+    }
+}
+
+/// Splits Markdown into blocks. One that is still being written works too: open code is code.
+pub fn markdown_blocks(text: str) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let words: Vec<str> = []
+    // Within code, `lang` names its language.
+    let in_code = false
+    let lang = ""
+    let lines: Vec<str> = []
+    for line in text.split("\n") {
+        let bare = line.trim()
+        if in_code {
+            if bare.starts_with("```") {
+                out.push(Block { kind: "code", mark: lang.clone(), text: std.text.join(lines, "\n") })
+                lines.clear()
+                in_code = false
+            } else {
+                lines.push(line.clone())
+            }
+            continue
+        }
+        if bare.starts_with("```") {
+            end_paragraph(mut words, mut out)
+            in_code = true
+            lang = bare[3..bare.len()].trim().clone()
+            continue
+        }
+        if bare.is_empty() {
+            end_paragraph(mut words, mut out)
+            continue
+        }
+        if bare.starts_with("|") {
+            end_paragraph(mut words, mut out)
+            // Tables keep their columns as they were written.
+            let last = out.len()
+            if last > 0 && out[last - 1].mark == "table" {
+                out[last - 1].text.push("\n$bare")
+            } else {
+                out.push(Block { kind: "code", mark: "table", text: bare.clone() })
+            }
+            continue
+        }
+        if bare == "---" || bare == "***" || bare == "___" {
+            end_paragraph(mut words, mut out)
+            out.push(Block { kind: "rule" })
+            continue
+        }
+        let hashes: u64 = 0
+        for b in std.bytes.of_str(bare) {
+            if b != 35u8 {
+                break
+            }
+            hashes += 1
+        }
+        if hashes > 0 && hashes < 7 && bare.len() > hashes && bare[hashes..bare.len()].starts_with(" ") {
+            end_paragraph(mut words, mut out)
+            out.push(Block { kind: "heading", level: hashes.to_i64(), text: plain(bare[hashes..bare.len()].trim()) })
+            continue
+        }
+        if bare.starts_with("> ") {
+            end_paragraph(mut words, mut out)
+            out.push(Block { kind: "quote", text: plain(bare[2..bare.len()].trim()) })
+            continue
+        }
+        if list_item(line) is .Some(item) {
+            end_paragraph(mut words, mut out)
+            out.push(item)
+            continue
+        }
+        // A line right under a list item goes on with it.
+        let n = out.len()
+        if words.is_empty() && n > 0 && out[n - 1].kind == "item" && line.starts_with("  ") {
+            out[n - 1].text.push(" ${plain(bare)}")
+            continue
+        }
+        words.push(bare.clone())
+    }
+    end_paragraph(mut words, mut out)
+    if in_code {
+        out.push(Block { kind: "code", mark: lang.clone(), text: std.text.join(lines, "\n") })
+    }
+    out
+}
+
+/// Adds a step. Steps in a row are one block that names the newest; `level` counts them.
+priv fn add_step(mut out: Vec<Block>, text: str) {
+    let n = out.len()
+    if n > 0 && out[n - 1].kind == "steps" {
+        out[n - 1].level += 1
+        out[n - 1].text = text.clone()
+    } else {
+        out.push(Block { kind: "steps", level: 1, text: text.clone() })
+    }
+}
+
+/// The blocks of messages as they are stored.
+pub fn message_blocks(msgs: Vec<Message>) -> Vec<Block> {
+    let out: Vec<Block> = []
+    for m in msgs {
+        if m.author_kind == "human" {
+            out.push(Block { kind: "you", text: without_mentions(m.body) })
+        } else if m.author_kind == "error" {
+            out.push(Block { kind: "error", text: m.body.clone() })
+        } else if m.author_kind == "switch" || m.author_kind == "output" {
+            out.push(Block { kind: "note", text: m.body.clone() })
+        } else if m.author_kind == "report" {
+            let said = match try std.json.decode<HelperReport>(m.body) {
+                .Ok(r) => "${r.name}: ${r.text}"
+                .Err(_) => ""
+            }
+            out.push(Block { kind: "note", text: said })
+        } else if m.author_kind == "agent" {
+            for b in markdown_blocks(m.body) {
+                out.push(b.clone())
+            }
+        } else if m.author_kind == "pi" {
+            let .Some(msg) = field(std.json.Cursor.new(std.bytes.of_str(m.body)), "message") else { continue }
+            if json_str(msg, "role") != "assistant" {
+                continue
+            }
+            if field(msg, "content") is .Some(content) {
+                let c = content
+                while true {
+                    let next = c.next_elem() catch { std.json.Bad { .. } => .None }
+                    let .Some(part) = next else { break }
+                    let kind = json_str(part, "type")
+                    if kind == "text" {
+                        for b in markdown_blocks(json_str(part, "text")) {
+                            out.push(b.clone())
+                        }
+                    } else if kind == "toolCall" {
+                        add_step(mut out, "${json_str(part, "name")} ${call_subject(field(part, "arguments"))}".trim())
+                    }
+                }
+            }
+            let failure = json_str(msg, "errorMessage")
+            if json_str(msg, "stopReason") == "error" {
+                out.push(Block { kind: "error", text: if failure.is_empty() { "The model provider returned an error." } else { failure } })
+            }
+        }
+    }
+    out
+}
+
+/// The thread, or only its `rev` when that is the one the client has.
+pub fn thread_view(actor: Participant, session_id: str, have: str) -> str needs { sql.Db, PiRpc, std.sys.Env, std.sys.Fs } fails { RoamError } {
+    let session = get_session(actor, session_id)?
+    let usage = thread_usage(session_id, session.harness)?
+    let live = PiRpc.live(session_id)
+    let msgs = list_messages(session_id)?
+    let newest: i64 = if msgs.is_empty() { 0 } else { msgs[msgs.len() - 1].id }
+    // What is left of a plan belongs to whoever can use it.
+    let limit: Option<Limit> = if participant_role(actor).can_write() { tightest(plan_limits()?, session.harness, live.model) } else { .None }
+    let left = match limit {
+        .Some(l) => l.used
+        .None => -1
+    }
+    let rev = "$left.${usage.total}.${usage.used}.$newest.${msgs.len()}.${live.seq}.${live.busy}.${session.harness}.${session.mode}.${session.run_status}"
+    if rev == have {
+        return "{\"rev\":${std.json.encode(rev)},\"same\":true}"
+    }
+    let first: u64 = if msgs.len() > SHOWN_MESSAGES { msgs.len() - SHOWN_MESSAGES } else { 0 }
+    let shown: Vec<Message> = []
+    for i in first..msgs.len() {
+        shown.push(msgs[i].clone())
+    }
+    let blocks = message_blocks(shown)
+    for p in live.parts {
+        if !p.thinking {
+            for b in markdown_blocks(p.text) {
+                blocks.push(b.clone())
+            }
+        }
+    }
+    let thinking = !live.parts.is_empty() && live.parts[live.parts.len() - 1].thinking
+    std.json.encode(ThreadView {
+        rev
+        title: session.title.clone()
+        folder: session.cwd.clone()
+        harness: session.harness.clone()
+        model: live.model.clone()
+        level: live.level.clone()
+        mode: session.mode.clone()
+        busy: live.busy
+        doing: if !live.busy { "" } else if thinking || live.doing.is_empty() { "Thinking" } else { live.doing.clone() }
+        asks: live.asks.clone()
+        blocks
+        cut: first > 0
+        usage
+        limit
+    })
+}
+
+test "markdown becomes blocks, also while it is being written" {
+    let b = markdown_blocks("# Title\nOne **bold**\nline with `code` and [a link](http://x).\n\n- first\n  goes on\n  - deeper\n2. second\n\n> said\n---\n| a | b |\n| 1 | 2 |\n```rust\nfn x() {}\n\n  y")
+    assert b[0] == Block { kind: "heading", level: 1, text: "Title" }
+    assert b[1].text == "One bold line with code and a link."
+    assert b[2] == Block { kind: "item", mark: "•", level: 1, text: "first goes on" }
+    assert b[3].level == 2 && b[4].mark == "2."
+    assert b[5].kind == "quote" && b[6].kind == "rule"
+    assert b[7].text == "| a | b |\n| 1 | 2 |"
+    assert b[8] == Block { kind: "code", mark: "rust", text: "fn x() {}\n\n  y" }
+    assert markdown_blocks("a [b and (c)").len() == 1
+    assert markdown_blocks("#hash 3.5 rocks")[0].kind == "text"
+}
+
+test "live records add up to what the agent is saying" {
+    let live = LiveTurn {}
+    note_live(mut live, r#"{"type":"agent_start"}"#)
+    note_live(mut live, r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"hm"}}"#)
+    note_live(mut live, r#"{"type":"message_update","assistantMessageEvent":{"type":"text_start","contentIndex":1}}"#)
+    note_live(mut live, r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"Hel"}}"#)
+    note_live(mut live, r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"lo"}}"#)
+    assert live.parts.len() == 2 && live.parts[1].text == "Hello"
+    note_live(mut live, r#"{"type":"permission_request","request":{"id":4,"tool":"bash","args":{"command":"rm x\nls"}}}"#)
+    assert live.asks == [Ask { id: 4, text: "bash rm x" }]
+    note_live(mut live, r#"{"type":"permission_done","id":4}"#)
+    note_live(mut live, r#"{"type":"message_end","entryId":3}"#)
+    assert live.asks.is_empty() && live.parts.is_empty()
+}
+
+test "tool calls in a row are one block" {
+    let record = r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","name":"read","arguments":{"path":"a"}},{"type":"toolCall","name":"edit","arguments":{"path":"b"}},{"type":"text","text":"Done"}]}}"#
+    let blocks = message_blocks([Message { id: 1, session_id: "s", author: "Pi", author_kind: "pi", body: record, created_at: "", run_id: "", images: "" }])
+    assert blocks == [Block { kind: "steps", level: 2, text: "edit b" }, Block { kind: "text", text: "Done" }]
+}

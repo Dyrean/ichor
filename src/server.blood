@@ -65,6 +65,7 @@ priv const ROUTE_MCP_DELETE: u32 = 74
 priv const ROUTE_CATALOG: u32 = 75
 priv const ROUTE_CATALOG_REFRESH: u32 = 76
 priv const ROUTE_SWITCH: u32 = 77
+priv const ROUTE_VIEW: u32 = 78
 priv const ROUTE_USAGE: u32 = 79
 priv const ROUTE_LIMITS: u32 = 80
 priv const ROUTE_LIMITS_REFRESH: u32 = 81
@@ -571,6 +572,10 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         }
         return .Reply(http.Response.json(202, "ok"))
     }
+    if rid == ROUTE_VIEW {
+        let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
+        return .Reply(http.Response.text(200, thread_view(actor, session_id, query_param(req, "rev") ?? "")?).with_content_type("application/json"))
+    }
     if rid == ROUTE_SWITCH {
         let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
         switch_harness(actor, session_id, decode_json_body<SetHarnessBody>(req)?.harness)?
@@ -734,6 +739,7 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Post, "/api/sessions/{id}/captain", ROUTE_CAPTAIN)?
         b.add(.Post, "/api/sessions/{id}/mode", ROUTE_MODE)?
         b.add(.Post, "/api/sessions/{id}/harness", ROUTE_SWITCH)?
+        b.add(.Get, "/api/sessions/{id}/view", ROUTE_VIEW)?
         b.add(.Get, "/api/sessions/{id}/usage", ROUTE_USAGE)?
         b.add(.Get, "/api/limits", ROUTE_LIMITS)?
         b.add(.Get, "/api/history", ROUTE_HISTORY)?

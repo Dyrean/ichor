@@ -1,0 +1,586 @@
+namespace native
+
+// Ichor in a window drawn by Blood, with no browser in it. The server says what a thread looks like, and this
+// draws it: `GET /api/sessions/{id}/view` gives blocks that need no thinking about here.
+
+pub enum Msg {
+    Tick
+    Open { id: str }
+    New
+    Draft { change: ui.FieldChange }
+    Send
+    Stop
+    Answer { id: i64, allow: bool }
+    Picking
+    Choose { harness: str, model: str }
+    Level { level: str }
+    Dismiss
+}
+
+/// The model the next message asks for. Empty until someone picks one, which leaves the choice to the agent.
+@derive(Eq)
+struct Choice {
+    harness: str = "pi"
+    model: Model = Model { id: "" }
+    level: str = ""
+}
+
+struct App {
+    base: str
+    key: str
+    folder: str
+    threads: Vec<Thread> = []
+    catalog: Catalog = Catalog {}
+    /// The open thread, or empty on the page for a new one.
+    open: str = ""
+    view: ThreadView = ThreadView { rev: "" }
+    draft: ui.TextField = ui.TextField {}
+    choice: Choice = Choice {}
+    picking: bool = false
+    trouble: str = ""
+    ticks: u64 = 0
+    /// There are new words. The window moves to them, unless someone scrolled up to read.
+    follow: bool = false
+    /// Move to the end wherever it is now: the thread was just opened, or its reader wrote in it.
+    to_end: bool = false
+}
+
+fn harness_name(s: App, id: str) -> str {
+    for h in s.catalog.harnesses {
+        if h.id == id {
+            return h.name.clone()
+        }
+    }
+    if id == "pi" { "Pi" } else { id.clone() }
+}
+
+fn agent_of(s: App) -> str {
+    if s.open.is_empty() || !s.choice.model.id.is_empty() { s.choice.harness.clone() } else { s.view.harness.clone() }
+}
+
+fn level_name(level: str) -> str {
+    if level == "xhigh" { return "Extra" }
+    if level.is_empty() { return "Default" }
+    "${level[0..1].upper()}${level[1..level.len()]}"
+}
+
+// ---- What happens ----
+
+fn load_view(mut s: App) needs { http.Client } fails { Trouble } {
+    if s.open.is_empty() {
+        return
+    }
+    let got = thread_view(s.base, s.key, s.open, s.view.rev)?
+    if !got.same {
+        s.follow = s.follow || got.blocks != s.view.blocks
+        s.to_end = s.to_end || s.view.rev.is_empty()
+        s.view = got
+    }
+}
+
+fn open_thread(mut s: App, id: str) needs { http.Client } fails { Trouble } {
+    s.open = id.clone()
+    s.view = ThreadView { rev: "" }
+    s.choice = Choice {}
+    s.picking = false
+    load_view(mut s)?
+}
+
+fn send_draft(mut s: App) needs { http.Client } fails { Trouble } {
+    let text = s.draft.value.trim().clone()
+    if text.is_empty() {
+        return
+    }
+    let c = s.choice.clone()
+    if s.open.is_empty() {
+        let made = create(s.base, s.key, s.folder, c.harness)?
+        s.open = made.id
+        s.view = ThreadView { rev: "", harness: c.harness.clone() }
+    } else if !c.model.id.is_empty() && c.harness != s.view.harness {
+        switch_to(s.base, s.key, s.open, c.harness)?
+    }
+    let model = if c.model.id.is_empty() { "" } else { "${c.model.provider}/${c.model.id}" }
+    say(s.base, s.key, s.open, text, model, c.level)?
+    // Only now: a message that didn't arrive stays in the field.
+    s.draft.set("")
+    s.to_end = true
+    s.threads = threads(s.base, s.key)?
+    load_view(mut s)?
+}
+
+fn tick(mut s: App) needs { http.Client } fails { Trouble } {
+    // Often while an agent works, and now and then for what others do.
+    if s.view.busy || s.ticks % 5 == 0 {
+        load_view(mut s)?
+    }
+    if s.ticks % 20 == 0 {
+        s.threads = threads(s.base, s.key)?
+        if s.catalog.harnesses.is_empty() || s.ticks % 200 == 0 {
+            s.catalog = catalog(s.base, s.key)?
+        }
+    }
+    s.ticks += 1
+    s.trouble = ""
+}
+
+fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
+    match move msg {
+        .Tick => tick(mut s)?
+        .Open { id } => open_thread(mut s, id)?
+        .New => {
+            s.open = ""
+            s.view = ThreadView { rev: "" }
+            s.choice = Choice {}
+            s.picking = false
+        }
+        .Draft { change } => {
+            let _ = s.draft.apply_change(change)
+        }
+        .Send => send_draft(mut s)?
+        .Stop => stop(s.base, s.key, s.open)?
+        .Answer { id, allow } => {
+            answer(s.base, s.key, s.open, id, allow)?
+            load_view(mut s)?
+        }
+        .Picking => s.picking = !s.picking
+        .Choose { harness, model } => {
+            for h in s.catalog.harnesses {
+                if h.id == harness {
+                    let found = Model { id: "" }
+                    for m in h.models {
+                        if m.id == model {
+                            found = m.clone()
+                        }
+                    }
+                    s.choice = Choice { harness: harness.clone(), model: found, level: "" }
+                }
+            }
+            if s.choice.model.levels.len() < 2 {
+                s.picking = false
+            }
+        }
+        .Level { level } => {
+            s.choice.level = level
+            s.picking = false
+        }
+        .Dismiss => s.picking = false
+    }
+}
+
+// ---- What it looks like ----
+
+fn button_style(mut v: ui.View<Msg>, on: bool) -> ui.StyleId {
+    v.style(ui.Style { pad: ui.Insets.xy(9.0, 5.0), radius: 7.0, bg: if on { .Some(ink(CHOSEN)) } else { .None }, hover_bg: .Some(ink(HOVER)) })
+}
+
+fn thread_row(s: App, t: Thread, i: u64, mut v: ui.View<Msg>) {
+    let on = t.id == s.open
+    let box = v.style(ui.Style { pad: ui.Insets.xy(9.0, 7.0), radius: 8.0, bg: if on { .Some(ink(CHOSEN)) } else { .None }, hover_bg: .Some(ink(if on { CHOSEN } else { HOVER })) })
+    let title = v.style(words(FG, font(13.5)))
+    let small = v.style(words(MUTED, font(12.0)))
+    let live = v.style(words(BLOOD, font(12.0)))
+    v.col("t${t.id}", ui.Box { style: box, gap: 3.0 }) { mut v =>
+        v.on_click(.Open { id: t.id.clone() })
+        v.text_box("title", if t.title.is_empty() { "New thread" } else { short(t.title, 30) }, .Fill, .Fixed { pt: 20.0 }, title)
+        v.row("where", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            let name = folder_name(t.cwd)
+            tag(mut v, name)
+            v.text("n", "$name  ·  ${harness_name(s, t.harness)}", small)
+            // The list is read less often than the open thread.
+            if if on { s.view.busy } else { t.run_status == "running" } {
+                v.text("live", "working", live)
+            }
+        }
+    }
+    let _ = i
+}
+
+fn sidebar(s: App, mut v: ui.View<Msg>) {
+    let side = v.style(ui.Style { bg: .Some(ink(PANEL)), pad: ui.Insets.xy(10.0, 12.0) })
+    let head = v.style(words(FG, font(13.0, ui.FACE_SEMIBOLD)))
+    let plus = button_style(mut v, false)
+    let sign = v.style(words(MUTED, font(16.0)))
+    v.col("side", ui.Box { style: side, w: .Fixed { pt: 262.0 }, h: .Fill, gap: 8.0 }) { mut v =>
+        v.row("brand", ui.Box { align: .Center, gap: 9.0, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
+            drop(mut v, "drop", 1.4, BLOOD)
+            let name = v.style(words(FG, font(14.5, ui.FACE_SEMIBOLD)))
+            v.text("name", "Ichor", name)
+        }
+        v.row("head", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.text("threads", "Threads", head)
+            v.row("new", ui.Box { style: plus, w: .Hug }) { mut v =>
+                v.on_click(.New)
+                v.text("plus", "+", sign)
+            }
+        }
+        v.scroll("list", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            let shown: u64 = 0
+            for t in s.threads {
+                if t.archived == 0 && shown < 60 {
+                    thread_row(s, t, shown, mut v)
+                    shown += 1
+                }
+            }
+        }
+    }
+}
+
+fn block(b: Block, i: u64, mut v: ui.View<Msg>) {
+    let key = "b$i"
+    if b.kind == "you" {
+        let bubble = v.style(ui.Style { bg: .Some(ink(CHOSEN)), radius: 11.0, pad: ui.Insets.xy(13.0, 9.0) })
+        let said = v.style(words(FG, font(14.5, ui.FACE_REGULAR, 21.0)))
+        v.row(key, ui.Box { justify: .End, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+            v.col("bubble", ui.Box { style: bubble, w: .Hug, max_w: 560.0 }) { mut v => v.text("t", b.text, said) }
+        }
+    } else if b.kind == "heading" {
+        let style = v.style(words(FG, font(if b.level == 1 { 20.0 } else if b.level == 2 { 17.0 } else { 15.0 }, ui.FACE_SEMIBOLD)))
+        v.text_box(key, b.text, .Fill, .Hug, style)
+    } else if b.kind == "item" {
+        let mark = v.style(words(MUTED, font(14.5, ui.FACE_REGULAR, 22.0)))
+        let text = v.style(words(FG, font(14.5, ui.FACE_REGULAR, 22.0)))
+        v.row(key, ui.Box { gap: 8.0, pad: ui.Insets { left: 6.0 + 18.0 * (b.level - 1).to_f32(), top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.text("m", b.mark, mark)
+            v.text_box("t", b.text, .Fill, .Hug, text)
+        }
+    } else if b.kind == "code" {
+        let box = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(LINE)), border_w: 1.0, radius: 9.0, pad: ui.Insets.xy(13.0, 10.0) })
+        let code = v.style(words(SOFT, font(12.5, ui.FACE_MONO, 18.5)))
+        let lang = v.style(words(MUTED, font(11.0)))
+        v.col(key, ui.Box { style: box, gap: 6.0 }) { mut v =>
+            if !b.mark.is_empty() && b.mark != "table" {
+                v.text("lang", b.mark, lang)
+            }
+            v.text_box("t", b.text, .Fill, .Hug, code)
+        }
+    } else if b.kind == "rule" {
+        let line = v.style(ui.Style { bg: .Some(ink(LINE)) })
+        v.rect(key, ui.Box { style: line, h: .Fixed { pt: 1.0 } })
+    } else if b.kind == "steps" {
+        let style = v.style(words(MUTED, font(13.0)))
+        v.text_box(key, if b.level > 1 { "${b.level} steps  ·  ${short(b.text, 84)}" } else { short(b.text, 96) }, .Fill, .Fixed { pt: 20.0 }, style)
+    } else {
+        let color = if b.kind == "error" { BLOOD } else if b.kind == "note" { MUTED } else if b.kind == "quote" { SOFT } else { FG }
+        let style = v.style(words(color, font(14.5, ui.FACE_REGULAR, 22.0)))
+        v.text_box(key, b.text, .Fill, .Hug, style)
+    }
+}
+
+fn transcript(s: App, mut v: ui.View<Msg>) {
+    v.scroll("log", ui.Box { h: .Fill }) { mut v =>
+        v.row("middle", ui.Box { justify: .Center, pad: ui.Insets.xy(24.0, 22.0) }) { mut v =>
+            v.col("lines", ui.Box { max_w: 740.0, gap: 11.0 }) { mut v =>
+                if s.view.cut {
+                    let old = v.style(words(MUTED, font(12.5)))
+                    v.text("cut", "Older messages are in the browser version.", old)
+                }
+                for i in 0..s.view.blocks.len() {
+                    block(s.view.blocks[i], i, mut v)
+                }
+                if s.view.busy {
+                    working(s, mut v)
+                }
+            }
+        }
+    }
+}
+
+/// The line under a thread that is being worked on, with a drop that beats.
+fn working(s: App, mut v: ui.View<Msg>) {
+    let style = v.style(words(MUTED, font(13.0)))
+    v.row("working", ui.Box { gap: 9.0, align: .Center, h: .Fixed { pt: 24.0 } }) { mut v =>
+        drop(mut v, "beat", if s.ticks % 6 < 3 { 1.0 } else { 0.85 }, BLOOD)
+        v.text_box("doing", short(s.view.doing, 90), .Fill, .Hug, style)
+    }
+}
+
+fn welcome(s: App, mut v: ui.View<Msg>) {
+    let big = v.style(words(FG, font(27.0, ui.FACE_LIGHT)))
+    let small = v.style(words(MUTED, font(13.5)))
+    v.col("welcome", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
+        drop(mut v, "drop", 4.0, BLOOD)
+        v.text("ask", "What should ${harness_name(s, s.choice.harness)} work on?", big)
+        v.text("where", "In ${s.folder}", small)
+    }
+}
+
+fn picker(s: App, mut v: ui.View<Msg>) {
+    let box = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(LINE)), border_w: 1.0, radius: 11.0, pad: ui.Insets.all(6.0) })
+    let head = v.style(words(MUTED, font(12.0, ui.FACE_MEDIUM)))
+    let name = v.style(words(FG, font(13.5)))
+    v.row("picker", ui.Box { style: box, h: .Fixed { pt: 330.0 }, gap: 6.0 }) { mut v =>
+        v.scroll("models", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+            for h in s.catalog.harnesses {
+                if !h.available {
+                    continue
+                }
+                v.row("h${h.id}", ui.Box { pad: ui.Insets.xy(9.0, 7.0) }) { mut v => v.text("n", h.name, head) }
+                if h.models.is_empty() {
+                    let row = button_style(mut v, s.choice.harness == h.id)
+                    v.row("d${h.id}", ui.Box { style: row }) { mut v =>
+                        v.on_click(.Choose { harness: h.id.clone(), model: "" })
+                        v.text("n", if h.id == "pi" { "The model Pi used last" } else { "Default model" }, name)
+                    }
+                }
+                for m in h.models {
+                    let row = button_style(mut v, s.choice.harness == h.id && s.choice.model.id == m.id)
+                    v.row("m${h.id}/${m.id}", ui.Box { style: row }) { mut v =>
+                        v.on_click(.Choose { harness: h.id.clone(), model: m.id.clone() })
+                        v.text("n", m.name, name)
+                    }
+                }
+            }
+        }
+        if s.choice.model.levels.len() > 1 {
+            v.col("levels", ui.Box { w: .Fixed { pt: 170.0 }, gap: 1.0 }) { mut v =>
+                v.row("head", ui.Box { pad: ui.Insets.xy(9.0, 7.0) }) { mut v => v.text("n", "Effort", head) }
+                for l in s.choice.model.levels {
+                    let row = button_style(mut v, s.choice.level == l)
+                    v.row("l$l", ui.Box { style: row }) { mut v =>
+                        v.on_click(.Level { level: l.clone() })
+                        v.text("n", level_name(l), name)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn asks(s: App, mut v: ui.View<Msg>) {
+    let box = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(BLOOD)), border_w: 1.0, radius: 11.0, pad: ui.Insets.xy(13.0, 9.0) })
+    let text = v.style(words(FG, font(13.5)))
+    let yes = v.style(ui.Style { bg: .Some(ink(BLOOD)), hover_bg: .Some(ink(0xf0666f)), radius: 7.0, pad: ui.Insets.xy(12.0, 5.0) })
+    let no = button_style(mut v, true)
+    let dark = v.style(words(0x190506, font(13.0, ui.FACE_SEMIBOLD)))
+    for a in s.view.asks {
+        v.row("ask${a.id}", ui.Box { style: box, gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("what", "May it: ${a.text}?", .Fill, .Hug, text)
+            v.row("no", ui.Box { style: no, w: .Hug }) { mut v =>
+                v.on_click(.Answer { id: a.id, allow: false })
+                v.text("t", "No", text)
+            }
+            v.row("yes", ui.Box { style: yes, w: .Hug }) { mut v =>
+                v.on_click(.Answer { id: a.id, allow: true })
+                v.text("t", "Allow once", dark)
+            }
+        }
+    }
+}
+
+fn composer(s: App, mut v: ui.View<Msg>) {
+    let box = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(LINE)), border_w: 1.0, radius: 11.0, pad: ui.Insets.xy(8.0, 6.0) })
+    let field = v.style(ui.Style { bg: .Some(ink(RAISE)), font: font(14.5) })
+    let ready = !s.draft.value.trim().is_empty()
+    let go = v.style(ui.Style { bg: .Some(ink(if ready { BLOOD } else { CHOSEN })), radius: 8.0, animate: true })
+    let arrow = v.style(words(if ready { 0x190506 } else { MUTED }, font(15.0, ui.FACE_BOLD)))
+    let chip = button_style(mut v, s.picking)
+    let model = v.style(words(FG, font(13.0, ui.FACE_MEDIUM)))
+    let quiet = v.style(words(MUTED, font(13.0)))
+    let bad = v.style(words(BLOOD, font(13.0)))
+    let agent = harness_name(s, agent_of(s))
+    v.row("foot", ui.Box { justify: .Center, pad: ui.Insets { left: 24.0, top: 4.0, right: 24.0, bottom: 12.0 } }) { mut v =>
+        v.col("composer", ui.Box { max_w: 740.0, gap: 6.0 }) { mut v =>
+            if s.picking {
+                picker(s, mut v)
+            }
+            asks(s, mut v)
+            v.row("box", ui.Box { style: box, align: .Center, gap: 6.0 }) { mut v =>
+                v.text_field("draft", if s.view.busy { "Steer $agent while it works" } else { "Ask $agent anything" }, s.draft, ui.FieldSpec { style: field }) { move change => .Draft { change: move change } }
+                v.on_key(.Enter, ui.Mods {}, .Send)
+                if s.view.busy {
+                    v.row("stop", ui.Box { style: button_style(mut v, true), w: .Hug }) { mut v =>
+                        v.on_click(.Stop)
+                        v.text("t", "Stop", quiet)
+                    }
+                }
+                v.row("send", ui.Box { style: go, w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
+                    v.on_click(.Send)
+                    v.text("t", "↑", arrow)
+                }
+            }
+            v.row("status", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+                v.row("model", ui.Box { style: chip, w: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                    v.on_click(.Picking)
+                    let picked = !s.choice.model.id.is_empty()
+                    v.text("n", if picked { s.choice.model.name } else if s.view.model.is_empty() { agent } else { s.view.model }, model)
+                    let level = if picked { s.choice.level } else { s.view.level }
+                    if !level.is_empty() {
+                        v.text("l", level_name(level), quiet)
+                    }
+                }
+                if !s.open.is_empty() {
+                    v.text("mode", if s.view.mode == "ask" { "Asks first" } else if s.view.mode == "full" { "Full access" } else { "Edits freely" }, quiet)
+                }
+                if !s.trouble.is_empty() {
+                    v.text("trouble", s.trouble, bad)
+                }
+                v.row("rest", ui.Box { justify: .End, align: .Center, gap: 8.0 }) { mut v =>
+                    if s.view.usage.total > 0 {
+                        v.text("tokens", "${short_count(s.view.usage.total)} tokens", quiet)
+                    }
+                    if s.view.usage.cost_micros > 0 {
+                        v.text("cost", money(s.view.usage.cost_micros), model)
+                    }
+                    if s.view.limit is .Some(l) {
+                        vial(mut v, 100 - l.used)
+                        v.text("left", "${100 - l.used}% left", if l.used >= 90 { bad } else { quiet })
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw(s: App, mut v: ui.View<Msg>) {
+    let page = v.style(ui.Style { bg: .Some(ink(BG)) })
+    let bar = v.style(ui.Style { pad: ui.Insets.xy(20.0, 13.0) })
+    let title = v.style(words(FG, font(14.5, ui.FACE_SEMIBOLD)))
+    let where_ = v.style(words(MUTED, font(13.0)))
+    v.row("root", ui.Box { style: page, h: .Fill }) { mut v =>
+        sidebar(s, mut v)
+        v.col("main", ui.Box { h: .Fill }) { mut v =>
+            if s.open.is_empty() {
+                welcome(s, mut v)
+            } else {
+                v.row("bar", ui.Box { style: bar, gap: 10.0, align: .Center }) { mut v =>
+                    v.text("title", if s.view.title.is_empty() { "New thread" } else { s.view.title }, title)
+                    v.text("where", folder_name(s.view.folder), where_)
+                }
+                transcript(s, mut v)
+            }
+            composer(s, mut v)
+        }
+    }
+    v.key(.Escape, ui.Mods {}, .Dismiss)
+    v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .New)
+}
+
+// ---- Starting ----
+
+struct Started {
+    base: str = HERE
+    key: str = ""
+    folder: str = ""
+    open: str = ""
+}
+
+fn key_path(home: str) -> str { std.path.join(home, ".config/ichor/native.key") }
+
+/// Asks the server's own program for a sign-in link, which only who can run it here may do.
+fn sign_in(base: str, folder: str, home: str) -> str needs { std.sys.Process, std.sys.Fs, http.Client } fails { Trouble } {
+    let cmd = std.sys.command(std.path.join(folder, "target/ichor"))
+    cmd.cwd = folder.clone()
+    cmd.stderr = .Null
+    cmd.args.push("link")
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail Trouble { say: "Start this from Ichor's folder once, so that it can sign in." } }
+    for word in out.stdout.replace("\n", " ").split(" ") {
+        if (try word.find("#join=")).ok() is .Some(at) {
+            let key = claim(base, word[at + 6..word.len()].clone())?
+            let path = key_path(home)
+            let dir = std.path.join(home, ".config/ichor")
+            std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail Trouble { say: "Could not make $dir." } }
+            // An empty file that only this person can read comes first, so the key is never open to others.
+            let guard = std.sys.command("install")
+            for a in ["-m", "600", "/dev/null", path.clone()] {
+                guard.args.push(a.clone())
+            }
+            let made = std.sys.Process.run_status(guard) catch { std.sys.IoError { .. } => fail Trouble { say: "Could not make $path." } }
+            if !(made.status is .Code { code: 0 }) {
+                fail Trouble { say: "Could not make $path." }
+            }
+            std.sys.write_text(path, key) catch { std.sys.IoError { .. } => fail Trouble { say: "Could not save the key in $path." } }
+            return key
+        }
+    }
+    fail Trouble { say: "Ichor didn't give a sign-in link." }
+}
+
+/// How far down the thread is scrolled.
+fn scrolled(mut r: ui.app.Runner<ui.app.Main, Msg>, log: ui.Id) -> f32 {
+    let at: f32 = 0.0
+    if r.find_slot(ui.app.MAIN) is .Some(ix) {
+        let leased = r.take_slot(ix)
+        if move leased is .Some(slot) {
+            defer r.restore_slot(ix, move slot)
+            at = slot.session.scene.scroll_of(log)
+        }
+    }
+    at
+}
+
+/// Scrolls the thread to its end the way a wheel does, and returns where that is.
+fn to_newest(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, log: ui.Id) -> f32 {
+    let at: f32 = 0.0
+    if r.find_slot(ui.app.MAIN) is .Some(ix) {
+        let leased = r.take_slot(ix)
+        if move leased is .Some(slot) {
+            defer r.restore_slot(ix, move slot)
+            slot.session.scene.input_with(mut s, .Wheel { x: 700.0, y: 200.0, dy: 1000000.0 }, draw, { mut _s, move _m, move c => move c })
+            at = slot.session.scene.scroll_of(log)
+        }
+    }
+    r.invalidate(ui.app.MAIN)
+    at
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let start = Started { key: std.sys.Env.var("ICHOR_KEY") ?? "" }
+        let args = std.os.args()
+        let i: u64 = 0
+        while i + 1 < args.len() {
+            if args[i] == "--url" { start.base = args[i + 1].clone() }
+            if args[i] == "--folder" { start.folder = args[i + 1].clone() }
+            if args[i] == "--open" { start.open = args[i + 1].clone() }
+            i += 2
+        }
+        let here = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "." }
+        let home = std.sys.Env.var("HOME") ?? "."
+        let config = http.ClientFetchConfig.default()
+        config.allow_http = true
+        config.allow_private_ips = true
+        provide { OnlyHere } {
+            provide { http.ClientFetch(config) } {
+                let s = App { base: start.base.clone(), key: start.key.clone(), folder: if start.folder.is_empty() { here.clone() } else { start.folder.clone() }, open: start.open.clone() }
+                if s.key.is_empty() {
+                    s.key = (std.sys.Fs.read_text(key_path(home)) catch { _ => "" }).trim().clone()
+                }
+                if s.key.is_empty() {
+                    match try sign_in(s.base, here, home) {
+                        .Ok(key) => s.key = key
+                        .Err(t) => s.trouble = t.say
+                    }
+                }
+                let end: f32 = 0.0
+                let pins: u64 = 0
+                let r = ui.app.Runner.open<ui.app.Main, Msg>()
+                defer r.close()
+                while r.next(mut s,
+                    { s, mut sh =>
+                        sh.window(ui.app.MAIN, "Ichor", 1180.0, 780.0)
+                        sh.every("tick", std.time.millis(if s.view.busy { 120 } else { 400 }), .Tick)
+                    },
+                    { _, s, mut v => draw(s, mut v) },
+                    { mut s, move msg, mut _cmds =>
+                        match try act(mut s, move msg) {
+                            .Ok(_) => ()
+                            .Err(t) => s.trouble = t.say
+                        }
+                    },
+                ) {
+                    let log = ui.key("root").child("main").child("log")
+                    if s.follow || s.to_end {
+                        // A moment later, once the new words have a place; and again, for what grew meanwhile.
+                        if s.to_end || scrolled(mut r, log) >= end - 60.0 { pins = 3 }
+                        s.follow = false
+                        s.to_end = false
+                    } else if pins > 0 {
+                        pins -= 1
+                        end = to_newest(mut r, mut s, log)
+                    }
+                }
+            }
+        }
+        0
+    }
+}

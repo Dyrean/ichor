@@ -1,0 +1,88 @@
+namespace native
+
+fn sample() -> App {
+    App {
+        base: "http://here"
+        key: "k"
+        folder: "/x/site"
+        threads: [Thread { id: "s1", title: "One", cwd: "/x/site" }, Thread { id: "s2", title: "Two", cwd: "/x/site", harness: "codex" }]
+        catalog: Catalog { harnesses: [
+            Harness { id: "pi", name: "Pi", available: true }
+            Harness { id: "codex", name: "Codex", available: true, models: [Model { provider: "codex", id: "astra", name: "Astra", levels: ["low", "high"] }] }
+        ] }
+    }
+}
+
+/// What pressing the thing with this id asks for.
+fn pressed(s: App, id: ui.Id) -> Vec<Msg> {
+    let heard: Vec<Msg> = []
+    let w = ui.Scene.open<Msg>(512, 1180.0, 780.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut heard, .Activate { id }, { _, mut v => draw(s, mut v) }, { mut heard, move m, move c =>
+        heard.push(move m)
+        move c
+    })
+    heard
+}
+
+test "threads, the picker and the answers to a question can be pressed" {
+    let s = sample()
+    let side = ui.key("root").child("side")
+    assert pressed(s, side.child("list").child("ts2"))[0] is .Open { id: "s2" }
+    assert pressed(s, side.child("head").child("new"))[0] is .New
+
+    s.open = "s1"
+    s.view = ThreadView { rev: "1", busy: true, asks: [Ask { id: 7, text: "bash rm x" }] }
+    s.picking = true
+    let foot = ui.key("root").child("main").child("foot").child("composer")
+    assert pressed(s, foot.child("ask7").child("no"))[0] is .Answer { id: 7, allow: false }
+    assert pressed(s, foot.child("box").child("stop"))[0] is .Stop
+    let row = foot.child("picker").child("models").child("mcodex/astra")
+    assert pressed(s, row)[0] is .Choose { harness: "codex", model: "astra" }
+}
+
+test "picking another agent's model moves the thread there before the message" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/sessions/s1/harness", 200, "\"ok\"")
+        http.ClientStubCtrl.on_post("/api/sessions/s1/messages", 202, "null")
+        http.ClientStubCtrl.on_get("/api/sessions", 200, r#"[{"id":"s1","title":"One","mode":"edit"}]"#)
+        http.ClientStubCtrl.on_get("/api/sessions/s1/view", 200, r#"{"rev":"2","harness":"codex","busy":true,"blocks":[{"kind":"you","text":"hi"}]}"#)
+        let s = sample()
+        s.open = "s1"
+        s.view = ThreadView { rev: "1" }
+        act(mut s, .Choose { harness: "codex", model: "astra" })?
+        act(mut s, .Level { level: "high" })?
+        s.draft.set("  hi ")
+        act(mut s, .Send)?
+        assert s.draft.value.is_empty() && s.view.busy && s.to_end
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url.ends_with("/api/sessions/s1/harness")
+        let said = if sent[1].body is .Json { data } { data.clone() } else { "" }
+        assert said.contains("codex/astra") && said.contains("high") && !said.contains("  hi")
+    }
+}
+
+test "a message that doesn't arrive stays in the field" {
+    provide { http.Client.Stub(.empty()) } {
+        let s = sample()
+        s.open = "s1"
+        s.draft.set("hi")
+        let sent = try act(mut s, .Send)
+        assert sent.is_err() && s.draft.value == "hi"
+    }
+}
+
+test "a long thread can be moved to its end" {
+    let s = sample()
+    s.open = "s1"
+    s.view = ThreadView { rev: "1" }
+    for i in 0..80u64 {
+        s.view.blocks.push(Block { kind: "text", text: "Line $i" })
+    }
+    let w = ui.Scene.open<Msg>(2048, 1180.0, 780.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Wheel { x: 700.0, y: 200.0, dy: 1000000.0 }, draw, { mut _s, move _m, move c => move c })
+    assert w.scroll_of(ui.key("root").child("main").child("log")) > 400.0
+}

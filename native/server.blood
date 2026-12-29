@@ -1,0 +1,213 @@
+namespace native
+
+// Talking to the Ichor server on this computer. Answers come at once: the server never makes anyone wait.
+
+pub const HERE: str = "http://127.0.0.1:7777"
+
+/// This program only ever talks to this computer.
+pub layer OnlyHere: http.HostLookup {
+    fn resolve(_host: str) -> Vec<str> fails { http.FetchError } { ["127.0.0.1"] }
+}
+
+/// Why something didn't work, in words for a person.
+@derive(Eq, Show)
+pub struct Trouble {
+    pub say: str
+    /// The server wants to know who this is.
+    pub sign_in: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Thread {
+    pub id: str
+    pub title: str = ""
+    pub cwd: str = ""
+    pub active_at: str = ""
+    pub harness: str = "pi"
+    pub run_status: str = ""
+    pub captain_id: str = ""
+    pub archived: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Block {
+    pub kind: str
+    pub text: str = ""
+    pub mark: str = ""
+    pub level: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Ask {
+    pub id: i64
+    pub text: str
+}
+
+/// What a thread used. A cost of -1 means that its agent doesn't say.
+@derive(std.Json, Eq, Show)
+pub struct Usage {
+    pub total: i64 = 0
+    pub cost_micros: i64 = -1
+}
+
+/// The limit of a plan that would stop the thread first.
+@derive(std.Json, Eq, Show)
+pub struct Limit {
+    pub name: str
+    /// In percent.
+    pub used: i64
+}
+
+/// `GET /api/sessions/{id}/view`. With `same`, nothing changed and the rest is empty.
+@derive(std.Json, Eq, Show)
+pub struct ThreadView {
+    pub rev: str
+    pub same: bool = false
+    pub title: str = ""
+    pub folder: str = ""
+    pub harness: str = "pi"
+    pub model: str = ""
+    pub level: str = ""
+    pub mode: str = "edit"
+    pub busy: bool = false
+    pub doing: str = ""
+    pub asks: Vec<Ask> = []
+    pub blocks: Vec<Block> = []
+    pub cut: bool = false
+    pub usage: Usage = Usage {}
+    pub limit: Option<Limit> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Model {
+    pub provider: str = ""
+    pub id: str
+    pub name: str = ""
+    pub levels: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Harness {
+    pub id: str
+    pub name: str
+    pub available: bool = false
+    pub models: Vec<Model> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Catalog {
+    pub harnesses: Vec<Harness> = []
+}
+
+@derive(std.Json)
+struct NewThread {
+    cwd: str
+    harness: str
+}
+
+@derive(std.Json)
+struct NewMessage {
+    body: str
+    model: str
+    thinking: str
+}
+
+@derive(std.Json)
+struct Switch {
+    harness: str
+}
+
+@derive(std.Json)
+struct Answer {
+    id: str
+    r#type: str
+    permissionId: i64
+    allow: bool
+    always: bool
+    message: str
+}
+
+@derive(std.Json)
+struct Claim {
+    secret: str
+    name: str
+}
+
+@derive(std.Json)
+struct Claimed {
+    key: str = ""
+}
+
+@derive(std.Json)
+struct Failure {
+    message: str = ""
+}
+
+fn call(req: http.ClientRequest, key: str) -> str needs { http.Client } fails { Trouble } {
+    let signed = req.clone().with_bearer(key) catch { _ => fail Trouble { say: "The saved key is damaged.", sign_in: true } }
+    let timed = signed.with_timeout(http.ClientTimeout { connect_ms: 500, headers_ms: 4000, total_ms: 6000, idle_ms: 4000 })
+    let answer = http.Client.execute(timed) catch { _ => fail Trouble { say: "Ichor isn't running. Start it with `ichor web`." } }
+    let text = std.text.from_utf8_lossy(answer.body.view_of())
+    if answer.status == 401 {
+        fail Trouble { say: "This app isn't signed in yet.", sign_in: true }
+    }
+    if answer.status >= 300 {
+        let told = (try std.json.decode<Failure>(text)).ok()
+        let say = match told {
+            .Some(f) => f.message.replace("bad request: ", "")
+            .None => ""
+        }
+        fail Trouble { say: if say.is_empty() { "Ichor answered with an error (${answer.status})." } else { say } }
+    }
+    text
+}
+
+fn read<T: std.Json>(base: str, path: str, key: str) -> T needs { http.Client } fails { Trouble } {
+    let text = call(http.ClientRequest.get("$base$path"), key)?
+    std.json.decode<T>(text) catch { std.json.Bad { .. } => fail Trouble { say: "This app and the Ichor server don't match. Update both." } }
+}
+
+fn send<T: std.Json>(base: str, path: str, key: str, body: T) -> str needs { http.Client } fails { Trouble } {
+    call(http.ClientRequest.post("$base$path").with_json<T>(body), key)?
+}
+
+pub fn threads(base: str, key: str) -> Vec<Thread> needs { http.Client } fails { Trouble } {
+    read<Vec<Thread>>(base, "/api/sessions", key)?
+}
+
+pub fn catalog(base: str, key: str) -> Catalog needs { http.Client } fails { Trouble } {
+    read<Catalog>(base, "/api/catalog", key)?
+}
+
+pub fn thread_view(base: str, key: str, id: str, rev: str) -> ThreadView needs { http.Client } fails { Trouble } {
+    read<ThreadView>(base, "/api/sessions/$id/view?rev=$rev", key)?
+}
+
+pub fn create(base: str, key: str, cwd: str, harness: str) -> Thread needs { http.Client } fails { Trouble } {
+    let made = send<NewThread>(base, "/api/sessions", key, NewThread { cwd: cwd.clone(), harness: harness.clone() })?
+    std.json.decode<Thread>(made) catch { std.json.Bad { .. } => fail Trouble { say: "This app and the Ichor server don't match. Update both." } }
+}
+
+pub fn switch_to(base: str, key: str, id: str, harness: str) needs { http.Client } fails { Trouble } {
+    let _ = send<Switch>(base, "/api/sessions/$id/harness", key, Switch { harness: harness.clone() })?
+}
+
+/// `model` is `provider/id`; empty keeps what the thread has.
+pub fn say(base: str, key: str, id: str, body: str, model: str, level: str) needs { http.Client } fails { Trouble } {
+    let _ = send<NewMessage>(base, "/api/sessions/$id/messages", key, NewMessage { body: body.clone(), model: model.clone(), thinking: level.clone() })?
+}
+
+pub fn stop(base: str, key: str, id: str) needs { http.Client } fails { Trouble } {
+    let _ = call(http.ClientRequest.post("$base/api/sessions/$id/abort"), key)?
+}
+
+pub fn answer(base: str, key: str, id: str, ask: i64, allow: bool) needs { http.Client } fails { Trouble } {
+    let _ = send<Answer>(base, "/api/sessions/$id/command", key, Answer { id: "native-$ask", r#type: "answer_permission", permissionId: ask, allow, always: false, message: "" })?
+}
+
+/// Turns the secret of a sign-in link into this app's own key.
+pub fn claim(base: str, secret: str) -> str needs { http.Client } fails { Trouble } {
+    let got = send<Claim>(base, "/api/pair/claim", "none", Claim { secret: secret.clone(), name: "Ichor native" })?
+    let claimed = std.json.decode<Claimed>(got) catch { std.json.Bad { .. } => fail Trouble { say: "Ichor didn't accept the sign-in." } }
+    claimed.key
+}

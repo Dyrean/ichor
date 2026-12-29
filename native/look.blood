@@ -1,0 +1,138 @@
+namespace native
+
+// Colours and small drawing helpers. The colours are those of Ichor's dark theme.
+
+pub fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+pub const BG: u32 = 0x121212
+pub const PANEL: u32 = 0x171717
+pub const RAISE: u32 = 0x1c1c1c
+pub const HOVER: u32 = 0x232323
+pub const CHOSEN: u32 = 0x2a2a2a
+pub const LINE: u32 = 0x2b2b2b
+pub const FG: u32 = 0xeaeaea
+pub const SOFT: u32 = 0xb9b9b9
+pub const MUTED: u32 = 0x8a8a8a
+pub const BLOOD: u32 = 0xe4505a
+
+pub fn font(size: f32, face: u8 = ui.FACE_REGULAR, line: f32 = 0.0) -> ui.Font {
+    ui.Font { size_pt: size, face, explicit_face: true, line_height: line }
+}
+
+pub fn words(color: u32, f: ui.Font) -> ui.Style {
+    ui.Style { color: .Some(ink(color)), font: f }
+}
+
+/// Widths of a drop of blood, row by row.
+priv const DROP: [f32; 13] = [2.0, 2.0, 4.0, 4.0, 6.0, 8.0, 8.0, 10.0, 10.0, 10.0, 8.0, 6.0, 2.0]
+
+/// Ichor's drop in pixels of `px` points.
+pub fn drop(mut v: ui.View<Msg>, key: str, px: f32, color: u32) {
+    let fill = v.style(ui.Style { bg: .Some(ink(color)) })
+    v.col(key, ui.Box { w: .Fixed { pt: 10.0 * px }, align: .Center }) { mut v =>
+        for i in 0..DROP.len() {
+            v.rect("r$i", ui.Box { style: fill, w: .Fixed { pt: DROP[i] * px }, h: .Fixed { pt: px } })
+        }
+    }
+}
+
+/// A glass tube with `left` percent of its blood in it.
+pub fn vial(mut v: ui.View<Msg>, left: i64) {
+    let glass = v.style(ui.Style { border: .Some(ink(0x5a5a5a)), border_w: 1.0, radius: 3.0, pad: ui.Insets.all(2.0) })
+    let blood = v.style(ui.Style { bg: .Some(ink(BLOOD)), radius: 1.5 })
+    v.row("vial", ui.Box { style: glass, w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 9.0 } }) { mut v =>
+        if left > 0 {
+            v.rect("blood", ui.Box { style: blood, w: .Fixed { pt: 30.0 * left.to_f32() / 100.0 }, h: .Fixed { pt: 5.0 } })
+        }
+    }
+}
+
+/// `1234` as `1.2K`.
+pub fn short_count(n: i64) -> str {
+    if n < 1000 { return "$n" }
+    let (unit, name): (i64, str) = if n < 1000000 { (1000, "K") } else { (1000000, "M") }
+    let tenths = (n * 10 + unit / 2) / unit
+    if tenths >= 100 { return "${(n + unit / 2) / unit}$name" }
+    if tenths % 10 == 0 { "${tenths / 10}$name" } else { "${tenths / 10}.${tenths % 10}$name" }
+}
+
+/// Millionths of a dollar as dollars and cents.
+pub fn money(micros: i64) -> str {
+    if micros > 0 && micros < 10000 { return "<$$0.01" }
+    let cents = (micros + 5000) / 10000
+    let rest = cents % 100
+    "$$${cents / 100}.${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+/// A project's two letters on a colour of its own.
+pub fn tag(mut v: ui.View<Msg>, name: str) {
+    let hues: [u32; 6] = [0x3a2430, 0x233a36, 0x2a2850, 0x40321e, 0x1f3448, 0x39243f]
+    let inks: [u32; 6] = [0xf0a0b8, 0x8fe0cf, 0xb0a8ff, 0xf0c98a, 0x93c9f5, 0xe0a4ef]
+    let sum: u64 = 7
+    for b in std.bytes.of_str(name) {
+        sum = (sum * 31 + b.to_u64()) % 100003
+    }
+    let i = sum % 6
+    let box = v.style(ui.Style { bg: .Some(ink(hues[i])), radius: 4.0 })
+    let text = v.style(ui.Style { font: font(8.0, ui.FACE_BOLD), color: .Some(ink(inks[i])) })
+    v.row("tag", ui.Box { style: box, w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.text("t", letters(name), text)
+    }
+}
+
+/// Two letters that stand for a name: the first of two words, or the first two of one.
+pub fn letters(name: str) -> str {
+    let out = ""
+    let start = true
+    for c in name.chars() {
+        if c == '-' || c == '_' || c == ' ' || c == '.' {
+            start = true
+            continue
+        }
+        if start && out.str_width() < 2 {
+            out.push_char(c)
+        }
+        start = false
+    }
+    if out.str_width() < 2 {
+        out = ""
+        for c in name.chars() {
+            if out.str_width() < 2 {
+                out.push_char(c)
+            }
+        }
+    }
+    out.upper()
+}
+
+/// At most `most` letters of a text, for places with room for one line.
+pub fn short(text: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == most {
+            return "${out.trim()}…"
+        }
+        if c == '\n' { out.push(" ") } else { out.push_char(c) }
+        n += 1
+    }
+    out
+}
+
+/// The last part of a path.
+pub fn folder_name(path: str) -> str {
+    let name = ""
+    for part in path.split("/") {
+        if !part.is_empty() {
+            name = part.clone()
+        }
+    }
+    if name.is_empty() { "Ichor" } else { name }
+}
+
+test "names of projects" {
+    assert folder_name("/home/x/evlog-rust/") == "evlog-rust"
+    assert folder_name("") == "Ichor"
+    assert short("abc def", 4) == "abc…" && short("ab", 4) == "ab"
+    assert short_count(412000) == "412K" && money(370000) == "$$0.37"
+    assert letters("evlog-rust") == "ER" && letters("site") == "SI"
+}
