@@ -198,8 +198,6 @@ pub fn fetch_plugin(actor: Participant, source: str) -> str needs { std.sys.Fs, 
     if from.is_empty() || from.len() > 500 || from.starts_with("-") {
         fail .BadRequest { message: "say where the plugin is: a git address or a folder" }
     }
-    // Whatever was looked at before and not installed.
-    std.sys.Fs.remove_tree(FETCHED_DIR) catch { std.sys.IoError { .. } => fail .Storage { message: "could not clear $FETCHED_DIR" } }
     let token = std.enc.hex_str(std.sys.Random.bytes(16) catch { _ => fail .Storage { message: "no system randomness available" } })
     let dest = fetched_dir(token)?
     std.sys.Fs.make_dir_all(dest) catch { std.sys.IoError { .. } => fail .Storage { message: "could not create $dest" } }

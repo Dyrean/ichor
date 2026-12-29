@@ -53,6 +53,10 @@ pub fn save_project_file(root: str, path: str, text: str, replace: bool) needs {
         fail .Forbidden { message: "that is outside this session's folder" }
     }
     let full = std.path.join(folder, name)
+    // Reject dangling or live symlinks before exists() so a dangling link can't create files outside root.
+    if (try std.sys.Fs.read_link(full)).is_ok() {
+        fail .Forbidden { message: "that is a link, not a file" }
+    }
     if std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false } {
         // Follows a link only to refuse it, so nothing outside is written.
         let real = std.sys.Fs.resolve(full) catch { std.sys.IoError { .. } => fail .Forbidden { message: "that is a link, not a file" } }

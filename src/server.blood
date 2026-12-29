@@ -160,6 +160,36 @@ priv fn is_allowed_command(raw: str) -> bool {
     allowed.contains(parse_pi_event(raw).event_type)
 }
 
+priv fn is_local_origin(origin: str) -> bool {
+    origin == "http://127.0.0.1"
+        || origin.starts_with("http://127.0.0.1:")
+        || origin == "http://localhost"
+        || origin.starts_with("http://localhost:")
+        || origin == "http://[::1]"
+        || origin.starts_with("http://[::1]:")
+}
+
+priv fn require_decide(actor: Participant, what: str) fails { RoamError } {
+    if !(Role.parse(actor.role) ?? .Viewer).can_decide() {
+        fail .Forbidden { message: "guests can't $what" }
+    }
+}
+
+priv fn is_decide_command(cmd_type: str) -> bool {
+    let guarded: Vec<str> = [
+        "answer_permission"
+        "extension_ui_response"
+        "approve_plan"
+        "git_commit"
+        "undo"
+        "redo"
+        "review"
+        "git_commit_message"
+        "run_checks"
+    ]
+    guarded.contains(cmd_type)
+}
+
 priv fn is_local_slash_command(body: str) -> bool {
     let trimmed = body.trim()
     trimmed.starts_with("/kanban ") || trimmed.starts_with("/note ")
@@ -239,11 +269,8 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     if rid == ROUTE_MCP {
         // Protect localhost MCP endpoint against browser DNS-rebinding (MCP Streamable HTTP spec).
         let origin_hdr = req.header("Origin") ?? (req.header("origin") ?? "")
-        if !origin_hdr.is_empty() {
-            let local_origin = origin_hdr.starts_with("http://127.0.0.1") || origin_hdr.starts_with("http://localhost") || origin_hdr.starts_with("http://[::1]")
-            if !local_origin {
-                fail .Forbidden { message: "disallowed Origin for MCP endpoint" }
-            }
+        if !origin_hdr.is_empty() && !is_local_origin(origin_hdr) {
+            fail .Forbidden { message: "disallowed Origin for MCP endpoint" }
         }
         let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
         let mcp_actor = authenticate_mcp_token(key, session_id)?
@@ -251,7 +278,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
             .Some(a) => a
             .None => {
                 let a = authenticate(key)?
-                require_write(a)?
+                require_decide(a, "call MCP directly")?
                 a
             }
         }
@@ -499,7 +526,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         return .Reply(http.Response.json(200, pull_of(get_session(actor, req.param(0) ?? "")?.id)?))
     }
     if rid == ROUTE_PULL_WATCH {
-        require_write(actor)?
+        require_decide(actor, "watch pull requests")?
         watch_pull(get_session(actor, req.param(0) ?? "")?.id, decode_json_body<WatchBody>(req)?.url)?
         publish_sync(actor.workspace_id, "session.updated")
         return .Reply(http.Response.json(200, "ok"))
@@ -529,7 +556,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         return .Reply(http.Response.json(200, copy_work(get_session(actor, req.param(0) ?? "")?.id)?))
     }
     if rid == ROUTE_COPY_BRING {
-        require_write(actor)?
+        require_decide(actor, "bring in thread changes")?
         let child = get_session(actor, req.param(0) ?? "")?
         if PiRpc.busy_sessions().contains(child.id) {
             fail .Conflict { message: "wait until it is done" }
@@ -550,7 +577,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         return .Reply(http.Response.no_content())
     }
     if rid == ROUTE_AUTOMATION_RUN {
-        require_write(actor)?
+        require_decide(actor, "run automations")?
         let session_id = run_automation(actor.workspace_id, req.param(0) ?? "", "by hand", "")?
         publish_sync(actor.workspace_id, "message.created")
         return .Reply(http.Response.json(202, session_id))
@@ -615,6 +642,13 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         }
         if !is_allowed_command(raw) {
             fail .BadRequest { message: "that command is not available here" }
+        }
+        let cmd_type = parse_pi_event(raw).event_type
+        if cmd_type == "set_project_settings" && !(Role.parse(actor.role) ?? .Viewer).can_admin() {
+            fail .Forbidden { message: "only the owner can change project checks and settings" }
+        }
+        if is_decide_command(cmd_type) {
+            require_decide(actor, "run '$cmd_type'")?
         }
         PiRpc.ensure_started(turn_request(actor, session_id)?)?
         PiRpc.send_command(session_id, raw)?
