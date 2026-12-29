@@ -203,7 +203,7 @@ export function usagePage(host, io) {
     const is = `${what()} ${days} ${io.owner()}`;
     if (is !== barIs) {
       barIs = is;
-      top.replaceChildren(el("h2", { textContent: "Usage" }),
+      top.replaceChildren(
         ...(io.owner() ? [choices("Show", [["cost", "Cost"], ["tokens", "Tokens"], ["limits", "Limits"]], show, (v) => set(() => { show = v; })())] : []),
         ...(what() === "limits" ? [] : [choices("Time", RANGES, days, (v) => set(() => { days = v; localStorage.setItem("ichor_usage_days", v); })())]),
         el("span", { className: "grow" }), again);

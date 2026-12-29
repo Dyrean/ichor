@@ -1463,7 +1463,7 @@ function drawAutomations() {
   const page = $("automations").firstElementChild;
   const body = (a, more) => { const { id, name, prompt, cwd, harness, model, model_name, effort, mode, cron, max_per_day } = a; return { id, name, prompt, cwd, harness, model, model_name, effort, mode, cron, max_per_day, enabled: a.enabled === 1, single: a.single === 1, ...more }; };
   page.replaceChildren(
-    el("div", { className: "a-head" }, el("h2", { textContent: "Automations" }), el("button", { type: "button", className: "primary", textContent: "New automation", onclick: () => editAutomation() })),
+    el("div", { className: "a-head" }, el("span", { className: "grow" }), el("button", { type: "button", className: "primary", textContent: "New automation", onclick: () => editAutomation() })),
     el("p", { className: "a-lead", textContent: "Prompts that start by themselves: on a schedule, when an address is called, or when you press play. They run while Ichor runs." }),
     ...automations.map(({ automation: a, next_at, runs }) => {
       const on = el("input", { type: "checkbox", checked: a.enabled === 1, ariaLabel: `${a.name} is on` });
@@ -1715,7 +1715,8 @@ function drawHeader() {
   const s = view.kind === "chat" && meta(view.id);
   const app = view.kind === "app" && apps.find((p) => p.id === view.id);
   document.body.classList.toggle("is-home", view.kind === "home");
-  const title = s ? titleOf(s) : app ? app.title : view.kind === "home" ? "Home" : { automations: "Automations", usage: "Usage", settings: "Settings" }[view.kind] ?? "";
+  const settingsPart = view.kind === "settings" ? (SETTINGS.find(([id]) => id === view.id) ?? SETTINGS[0])?.[1] : "";
+  const title = s ? titleOf(s) : app ? app.title : view.kind === "home" ? "Home" : view.kind === "settings" ? (settingsPart ? `Settings / ${settingsPart}` : "Settings") : { automations: "Automations", usage: "Usage" }[view.kind] ?? "";
   $("title").textContent = title;
   $("face").replaceChildren(...(s ? [faceOf(s.id)] : []));
   document.title = title && title !== "Home" ? `${title} · Ichor` : "Ichor";
@@ -3227,7 +3228,7 @@ function drawSettings() {
   const parts = SETTINGS.filter(([, , allowed]) => allowed());
   const part = parts.find(([id]) => id === view.id) ?? parts[0];
   const box = el("div", { className: "set-box" });
-  $("settings-page").firstElementChild.replaceChildren(el("h2", { textContent: "Settings" }), el("div", { className: "set-in" },
+  $("settings-page").firstElementChild.replaceChildren(el("div", { className: "set-in" },
     el("nav", { ariaLabel: "Settings" }, ...parts.map(([id, name]) => { const a = el("a", { href: `#/settings/${id}`, textContent: name }); if (id === part[0]) a.setAttribute("aria-current", "page"); return a; })), box));
   guard(() => part[3](box))();
 }
