@@ -74,11 +74,8 @@ input{background:var(--raise);border:1px solid var(--line);border-radius:6px;pad
 .grip:focus-visible{outline:0}
 #side .grip{right:-5px}#files .grip{left:-5px}
 body.sizing{cursor:col-resize;user-select:none}
-.side-scroll{flex:1;overflow-y:auto;min-height:0;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
-.side-scroll::-webkit-scrollbar{width:5px}
-.side-scroll::-webkit-scrollbar-track{background:transparent}
-.side-scroll::-webkit-scrollbar-thumb{background:transparent;border-radius:4px}
-.side-scroll:hover::-webkit-scrollbar-thumb{background:var(--line)}
+.side-scroll{flex:1;overflow-y:auto;min-height:0;scrollbar-width:none;-ms-overflow-style:none}
+.side-scroll::-webkit-scrollbar{display:none;width:0;height:0}
 .group{color:var(--muted);opacity:.72;font-size:11.5px;font-weight:500;padding:12px 10px 3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .link{position:relative;display:flex;align-items:center;gap:8px;padding:5px 10px;border-radius:7px;color:var(--muted);text-decoration:none;font-size:13.5px;transition:background-color .12s,color .12s}
 .link span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
