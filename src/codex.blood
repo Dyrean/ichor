@@ -1,0 +1,678 @@
+namespace ichor
+
+// Native Blood driver for OpenAI Codex (`codex app-server`, JSON-RPC 2.0 over stdio — zero npx/Node).
+// Reuses `AcpSession` / `AcpStep` just like `src/pi.blood`, translating Codex's native protocol into
+// Ichor's canonical SSE stream, permission cards, model catalog, and token usage.
+
+pub struct CodexState {
+    pub models_rpc_id: Option<i64> = .None
+    pub turn_id: str = ""
+    pub active_turn: bool = false
+}
+
+/// Creates a new native Codex app-server session and returns the initial `initialize` JSON-RPC request.
+pub fn codex_new(cwd: str, mode: str, resume_session_id: str, after_entry: i64, session_id: str = "", workspace_id: str = "", mcp_url: str = "", mcp_token: str = "", seed_context: str = "") -> (AcpSession, str) {
+    let state = AcpSession {
+        session_id: session_id.clone()
+        workspace_id: workspace_id.clone()
+        harness: "codex"
+        cwd: cwd.clone()
+        mode: mode.clone()
+        mcp_url: mcp_url.clone()
+        mcp_token: mcp_token.clone()
+        http_mcp_supported: !mcp_url.is_empty() && !mcp_token.is_empty()
+        image_supported: true
+        quota_supported: true
+        seed_context: seed_context.clone()
+        next_rpc_id: 2
+        init_rpc_id: .Some(1)
+        resume_session_id: resume_session_id.clone()
+        next_entry_id: after_entry + 1
+    }
+    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"ichor\",\"version\":\"$VERSION\"},\"capabilities\":{}}}"
+    (move state, init_req)
+}
+
+priv fn codex_approval_policy(mode: str) -> str {
+    if mode == "full" { "never" } else { "on-request" }
+}
+
+priv fn codex_sandbox_mode(mode: str) -> str {
+    if mode == "ask" { "read-only" } else if mode == "full" { "danger-full-access" } else { "workspace-write" }
+}
+
+priv fn codex_mcp_config_field(s: AcpSession) -> str {
+    if s.mcp_url.is_empty() || s.mcp_token.is_empty() {
+        return ""
+    }
+    let url = json_quote(s.mcp_url)
+    let auth = json_quote("Bearer ${s.mcp_token}")
+    ",\"config\":{\"mcp_servers\":{\"ichor\":{\"url\":$url,\"http_headers\":{\"Authorization\":$auth}}}}"
+}
+
+priv fn codex_thread_req(mut s: AcpSession) -> str {
+    let id = acp_alloc_id(mut s)
+    s.session_rpc_id = .Some(id)
+    let cwd = json_quote(s.cwd)
+    let ap = json_quote(codex_approval_policy(s.mode))
+    let sb = json_quote(codex_sandbox_mode(s.mode))
+    let mcp = codex_mcp_config_field(s)
+    if !s.resume_session_id.is_empty() {
+        let tid = json_quote(s.resume_session_id)
+        return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"thread/resume\",\"params\":{\"threadId\":$tid,\"cwd\":$cwd,\"approvalPolicy\":$ap,\"sandbox\":$sb$mcp}}"
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"thread/start\",\"params\":{\"cwd\":$cwd,\"approvalPolicy\":$ap,\"sandbox\":$sb$mcp}}"
+}
+
+priv fn codex_build_turn_req(mut s: AcpSession, text: str, images: Vec<AcpImage>) -> str {
+    let id = acp_alloc_id(mut s)
+    s.prompt_rpc_id = .Some(id)
+    s.codex.active_turn = true
+    s.codex.turn_id = ""
+    s.turn_started = false
+    s.next_block_idx = 0
+    s.text_block_idx = .None
+    s.thinking_block_idx = .None
+    s.turn_text = ""
+    s.turn_thinking = ""
+    s.turn_tools.clear()
+    let full_text = if !s.seed_context.is_empty() {
+        let seed = std.mem.replace(mut s.seed_context, "")
+        "Earlier in this conversation:\n\n$seed\n\n---\n\n$text"
+    } else {
+        text.clone()
+    }
+    let items: Vec<str> = ["{\"type\":\"text\",\"text\":${json_quote(full_text)}}"]
+    for img in images {
+        let data_url = "data:${img.mime_type};base64,${img.data}"
+        items.push("{\"type\":\"image\",\"url\":${json_quote(data_url)}}")
+    }
+    let input_arr = "[${std.text.join(items, ",")}]"
+    let tid = json_quote(s.external_session_id)
+    let model_part = if s.current_model_id.is_empty() { "" } else { ",\"model\":${json_quote(s.current_model_id)}" }
+    let effort_part = if s.current_level.is_empty() { "" } else { ",\"effort\":${json_quote(s.current_level)}" }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"turn/start\",\"params\":{\"threadId\":$tid,\"input\":$input_arr$model_part$effort_part}}"
+}
+
+priv fn codex_dispatch_prompt(mut s: AcpSession, p: AcpPendingPrompt, mut step: AcpStep) {
+    if !p.model.is_empty() {
+        let bare = strip_provider_prefix(p.model, "codex")
+        if !bare.is_empty() {
+            s.current_model_id = bare
+        }
+    }
+    if !p.level.is_empty() {
+        s.current_level = p.level.clone()
+    }
+    step.outgoing.push(codex_build_turn_req(mut s, p.text, p.images))
+    step.events.push("{\"type\":\"agent_start\"}")
+}
+
+/// Queues or immediately dispatches a user prompt over `codex app-server`.
+pub fn codex_send_prompt(mut s: AcpSession, text: str, model: str, request_id: str, images: Vec<AcpImage>, level: str) -> AcpStep {
+    let step = AcpStep {}
+    let pending = AcpPendingPrompt {
+        text: text.clone()
+        model: model.clone()
+        request_id: request_id.clone()
+        images: images.clone()
+        level: level.clone()
+    }
+    if s.external_session_id.is_empty() || s.codex.active_turn || s.holding {
+        s.pending_prompts.push(move pending)
+        return step
+    }
+    codex_dispatch_prompt(mut s, pending, mut step)
+    step
+}
+
+/// Releases a held prompt after undo snapshot finishes.
+pub fn codex_release(mut s: AcpSession) -> AcpStep {
+    let step = AcpStep {}
+    s.holding = false
+    if !s.external_session_id.is_empty() && !s.codex.active_turn {
+        if pop_front_prompt(mut s.pending_prompts) is .Some(p) {
+            codex_dispatch_prompt(mut s, p, mut step)
+        }
+    }
+    step
+}
+
+/// Asks Codex app-server for current plan rate limits.
+pub fn codex_ask_limits(mut s: AcpSession, mut step: AcpStep) {
+    if s.quota_rpc_id.is_some() {
+        return
+    }
+    let id = acp_alloc_id(mut s)
+    s.quota_rpc_id = .Some(id)
+    step.outgoing.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"account/rateLimits/read\",\"params\":{}}")
+}
+
+priv fn codex_window_label(mins: i64, fallback: str) -> str {
+    if mins == 300 { "5 hours" } else if mins == 10080 { "Week" } else if mins > 0 && mins % 1440 == 0 { "${mins / 1440} days" } else if mins > 0 && mins % 60 == 0 { "${mins / 60} hours" } else { fallback.clone() }
+}
+
+priv fn parse_codex_limit_window(w: std.json.Cursor, fallback: str) -> Option<Limit> {
+    let used_opt = opt_cursor_i64(w, "usedPercent")
+    let .Some(used_raw) = used_opt else { return .None }
+    let used = if used_raw < 0 { 0 } else if used_raw > 100 { 100 } else { used_raw }
+    let mins = opt_cursor_i64(w, "windowDurationMins") ?? 0
+    let resets_secs = opt_cursor_i64(w, "resetsAt") ?? 0
+    let resets = if resets_secs > 0 { std.time.format_rfc3339(std.time.Timestamp { ns: resets_secs * 1000000000 }) } else { "" }
+    .Some(Limit { name: codex_window_label(mins, fallback), used, resets })
+}
+
+priv fn parse_codex_rate_limits(res: std.json.Cursor) -> Vec<Limit> {
+    let out: Vec<Limit> = []
+    let rl = res.opt_field("rateLimits") catch { std.json.Bad { .. } => .None }
+    let .Some(box) = rl else { return out }
+    let primary = box.opt_field("primary") catch { std.json.Bad { .. } => .None }
+    if primary is .Some(p) {
+        if parse_codex_limit_window(p, "5 hours") is .Some(l) {
+            out.push(l)
+        }
+    }
+    let secondary = box.opt_field("secondary") catch { std.json.Bad { .. } => .None }
+    if secondary is .Some(sec) {
+        if parse_codex_limit_window(sec, "Week") is .Some(l) {
+            out.push(l)
+        }
+    }
+    out
+}
+
+/// Aborts the current Codex turn, declines pending approvals, and drops queued prompts.
+pub fn codex_abort(mut s: AcpSession) -> AcpStep {
+    let step = AcpStep {}
+    let had_queued = !s.pending_prompts.is_empty()
+    s.pending_prompts.clear()
+    let perms = std.mem.replace(mut s.pending_permissions, [])
+    for p in perms {
+        step.outgoing.push("{\"jsonrpc\":\"2.0\",\"id\":${p.rpc_id_raw},\"result\":{\"decision\":\"decline\"}}")
+        step.events.push("{\"type\":\"permission_done\",\"id\":${p.id}}")
+    }
+    if s.external_session_id.is_empty() || (s.holding && !s.codex.active_turn) {
+        s.holding = false
+        if had_queued {
+            step.events.push("{\"type\":\"agent_settled\",\"aborted\":true,\"error\":\"\"}")
+        }
+        return step
+    }
+    if !s.codex.turn_id.is_empty() {
+        let id = acp_alloc_id(mut s)
+        let tid = json_quote(s.external_session_id)
+        let turn = json_quote(s.codex.turn_id)
+        step.outgoing.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"turn/interrupt\",\"params\":{\"threadId\":$tid,\"turnId\":$turn}}")
+    } else if !s.codex.active_turn && had_queued {
+        step.events.push("{\"type\":\"agent_settled\",\"aborted\":true,\"error\":\"\"}")
+    }
+    step
+}
+
+priv fn parse_codex_models(mut s: AcpSession, res: std.json.Cursor) -> bool {
+    let data = res.opt_field("data") catch { std.json.Bad { .. } => .None }
+    let .Some(arr) = data else { return false }
+    let parsed: Vec<AcpModelInfo> = []
+    let default_id = ""
+    let default_effort = ""
+    let c = arr
+    while true {
+        let next = c.next_elem() catch { std.json.Bad { .. } => .None }
+        let .Some(item) = next else { break }
+        if json_bool(item, "hidden", false) {
+            continue
+        }
+        let mid = json_str(item, "id")
+        if mid.is_empty() {
+            mid = json_str(item, "model")
+        }
+        if mid.is_empty() {
+            continue
+        }
+        let name = json_str(item, "displayName")
+        let levels: Vec<str> = []
+        let eff_arr = item.opt_field("supportedReasoningEfforts") catch { std.json.Bad { .. } => .None }
+        if eff_arr is .Some(ea) {
+            let ec = ea
+            while true {
+                let en = ec.next_elem() catch { std.json.Bad { .. } => .None }
+                let .Some(ei) = en else { break }
+                let lv = json_str(ei, "reasoningEffort")
+                if !lv.is_empty() && !levels.contains(lv) {
+                    levels.push(move lv)
+                }
+            }
+        }
+        if json_bool(item, "isDefault", false) && default_id.is_empty() {
+            default_id = mid.clone()
+            default_effort = json_str(item, "defaultReasoningEffort")
+        }
+        parsed.push(AcpModelInfo {
+            provider: "codex"
+            id: mid.clone()
+            name: if name.is_empty() { mid } else { name }
+            levels
+        })
+    }
+    if parsed.is_empty() {
+        return false
+    }
+    if s.current_model_id.is_empty() {
+        s.current_model_id = if default_id.is_empty() { parsed[0].id.clone() } else { default_id }
+    }
+    if s.current_level.is_empty() && !default_effort.is_empty() {
+        s.current_level = default_effort
+    }
+    s.models = move parsed
+    true
+}
+
+priv fn codex_handle_approval(mut s: AcpSession, rpc_id_raw: str, method: str, params: std.json.Cursor, mut step: AcpStep) {
+    if s.mode == "full" {
+        step.outgoing.push("{\"jsonrpc\":\"2.0\",\"id\":$rpc_id_raw,\"result\":{\"decision\":\"accept\"}}")
+        return
+    }
+    let tool_name = if method.contains("fileChange") { "edit" } else { "command" }
+    let title = json_str(params, "reason")
+    if title.is_empty() {
+        let cmd = json_str(params, "command")
+        title = if !cmd.is_empty() { cmd } else if tool_name == "edit" { "Apply file changes" } else { "Run command" }
+    }
+    let raw_input = raw_str(params)
+    let req_id = s.next_rpc_id
+    s.next_rpc_id += 1
+    s.pending_permissions.push(AcpPendingPermission {
+        id: req_id
+        rpc_id_raw: rpc_id_raw.clone()
+        tool_name: tool_name.clone()
+        title: title.clone()
+        raw_input_json: raw_input.clone()
+        options: [
+            AcpPermOption { option_id: "accept", name: "Allow", kind: "allow_once" }
+            AcpPermOption { option_id: "acceptForSession", name: "Always allow", kind: "allow_always" }
+            AcpPermOption { option_id: "decline", name: "Deny", kind: "reject_once" }
+        ]
+    })
+    let req_json = format_permission_request_json("codex", req_id, tool_name, title, raw_input)
+    step.events.push("{\"type\":\"permission_request\",\"request\":$req_json}")
+}
+
+/// Handles one JSON-RPC line from `codex app-server`'s stdout.
+pub fn codex_handle_line(mut s: AcpSession, line: str) -> AcpStep {
+    let step = AcpStep {}
+    if !line.starts_with("{") {
+        return step
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(line))
+    let method = json_str(cur, "method")
+
+    // Server -> Client notification or approval request
+    if !method.is_empty() {
+        let params = cur.opt_field("params") catch { std.json.Bad { .. } => .None }
+        if method == "item/commandExecution/requestApproval" || method == "item/fileChange/requestApproval" {
+            let id_field = cur.opt_field("id") catch { std.json.Bad { .. } => .None }
+            if id_field is .Some(idf) {
+                if params is .Some(p) {
+                    codex_handle_approval(mut s, raw_str(idf), method, p, mut step)
+                }
+            }
+            return step
+        }
+        if method == "turn/started" {
+            if params is .Some(p) {
+                let turn = p.opt_field("turn") catch { std.json.Bad { .. } => .None }
+                if turn is .Some(t) {
+                    let tid = json_str(t, "id")
+                    if !tid.is_empty() {
+                        s.codex.turn_id = tid
+                    }
+                }
+            }
+            return step
+        }
+        if method == "item/agentMessage/delta" {
+            if params is .Some(p) {
+                let delta = json_str(p, "delta")
+                if !delta.is_empty() {
+                    ensure_turn_started(mut s, mut step)
+                    let idx = match s.text_block_idx {
+                        .Some(i) => i
+                        .None => {
+                            let i = s.next_block_idx
+                            s.next_block_idx += 1
+                            s.text_block_idx = .Some(i)
+                            step.events.push("{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_start\",\"contentIndex\":$i}}")
+                            i
+                        }
+                    }
+                    s.turn_text.push(delta.clone())
+                    step.events.push("{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"contentIndex\":$idx,\"delta\":${json_quote(delta)}}}")
+                }
+            }
+            return step
+        }
+        if method == "item/reasoning/textDelta" || method == "item/reasoning/summaryTextDelta" {
+            if params is .Some(p) {
+                let delta = json_str(p, "delta")
+                if !delta.is_empty() {
+                    ensure_turn_started(mut s, mut step)
+                    let idx = match s.thinking_block_idx {
+                        .Some(i) => i
+                        .None => {
+                            let i = s.next_block_idx
+                            s.next_block_idx += 1
+                            s.thinking_block_idx = .Some(i)
+                            step.events.push("{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"thinking_start\",\"contentIndex\":$i}}")
+                            i
+                        }
+                    }
+                    s.turn_thinking.push(delta.clone())
+                    step.events.push("{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"thinking_delta\",\"contentIndex\":$idx,\"delta\":${json_quote(delta)}}}")
+                }
+            }
+            return step
+        }
+        if method == "item/started" {
+            if params is .Some(p) {
+                let item = p.opt_field("item") catch { std.json.Bad { .. } => .None }
+                if item is .Some(it) {
+                    let kind = json_str(it, "type")
+                    if kind == "commandExecution" || kind == "fileChange" || kind == "mcpToolCall" {
+                        let call_id = json_str(it, "id")
+                        let cmd = json_str(it, "command")
+                        let tool = json_str(it, "tool")
+                        let name = if !tool.is_empty() { tool } else if kind == "commandExecution" { "bash" } else if kind == "fileChange" { "edit" } else { kind }
+                        let title = if !cmd.is_empty() { cmd } else { name.clone() }
+                        if !call_id.is_empty() {
+                            s.turn_tools.push(AcpToolBlock { id: call_id.clone(), name: name.clone(), title: title.clone() })
+                            step.events.push("{\"type\":\"tool_execution_start\",\"toolCallId\":${json_quote(call_id)},\"toolName\":${json_quote(name)},\"detail\":${json_quote(title)}}")
+                        }
+                    }
+                }
+            }
+            return step
+        }
+        if method == "item/commandExecution/outputDelta" {
+            if params is .Some(p) {
+                let call_id = json_str(p, "itemId")
+                let delta = json_str(p, "delta")
+                if !call_id.is_empty() && !delta.is_empty() {
+                    step.events.push("{\"type\":\"tool_execution_update\",\"toolCallId\":${json_quote(call_id)},\"partialResult\":{\"content\":[{\"type\":\"text\",\"text\":${json_quote(delta)}}]}}")
+                }
+            }
+            return step
+        }
+        if method == "thread/tokenUsage/updated" {
+            if params is .Some(p) {
+                let tu = p.opt_field("tokenUsage") catch { std.json.Bad { .. } => .None }
+                if tu is .Some(u) {
+                    let last = u.opt_field("last") catch { std.json.Bad { .. } => .None }
+                    if last is .Some(l) {
+                        let inp = opt_cursor_i64(l, "inputTokens") ?? 0
+                        let cached = opt_cursor_i64(l, "cachedInputTokens") ?? 0
+                        let out = opt_cursor_i64(l, "outputTokens") ?? 0
+                        let total = opt_cursor_i64(l, "totalTokens") ?? (inp + out)
+                        let ctx = opt_cursor_i64(u, "modelContextWindow") ?? 0
+                        step.events.push(std.json.encode(UsageEvent {
+                            adds: true
+                            total
+                            input: inp
+                            output: out
+                            cached
+                            used: total
+                            size: ctx
+                        }))
+                    }
+                }
+            }
+            return step
+        }
+        if method == "account/rateLimits/updated" {
+            if params is .Some(p) {
+                let lims = parse_codex_rate_limits(p)
+                if !lims.is_empty() {
+                    step.events.push("{\"type\":\"limits\",\"limits\":${std.json.encode(lims)}}")
+                }
+            }
+            return step
+        }
+        if method == "turn/completed" {
+            s.codex.active_turn = false
+            s.codex.turn_id = ""
+            s.prompt_rpc_id = .None
+            let status = ""
+            let err_msg = ""
+            if params is .Some(p) {
+                let turn = p.opt_field("turn") catch { std.json.Bad { .. } => .None }
+                if turn is .Some(t) {
+                    status = json_str(t, "status")
+                    let err = t.opt_field("error") catch { std.json.Bad { .. } => .None }
+                    if err is .Some(e) {
+                        err_msg = json_str(e, "message")
+                    }
+                }
+            }
+            let aborted = status == "interrupted"
+            if !s.turn_text.is_empty() || !s.turn_thinking.is_empty() || !s.turn_tools.is_empty() {
+                let sr = if aborted { "aborted" } else if !err_msg.is_empty() { "error" } else { "stop" }
+                step.events.push(build_message_end_event(mut s, sr, err_msg.clone()))
+                s.turn_text = ""
+                s.turn_thinking = ""
+                s.turn_tools.clear()
+            }
+            if !aborted && err_msg.is_empty() {
+                if pop_front_prompt(mut s.pending_prompts) is .Some(next_p) {
+                    codex_dispatch_prompt(mut s, next_p, mut step)
+                    return step
+                }
+            } else {
+                s.pending_prompts.clear()
+            }
+            step.events.push("{\"type\":\"agent_settled\",\"aborted\":$aborted,\"error\":${json_quote(err_msg)}}")
+            return step
+        }
+        // Unknown server->client request with an id: reply with method not found so it never hangs.
+        let id_field = cur.opt_field("id") catch { std.json.Bad { .. } => .None }
+        if id_field is .Some(idf) {
+            step.outgoing.push("{\"jsonrpc\":\"2.0\",\"id\":${raw_str(idf)},\"error\":{\"code\":-32601,\"message\":\"Method not supported by Ichor Codex client\"}}")
+        }
+        return step
+    }
+
+    // Response to one of our JSON-RPC requests
+    let resp_id = opt_cursor_i64(cur, "id")
+    if resp_id == s.quota_rpc_id && s.quota_rpc_id.is_some() {
+        s.quota_rpc_id = .None
+        let lims = match cur.opt_field("result") catch { std.json.Bad { .. } => .None } {
+            .Some(r) => parse_codex_rate_limits(r)
+            .None => []
+        }
+        step.events.push("{\"type\":\"limits\",\"limits\":${std.json.encode(lims)}}")
+        return step
+    }
+    let err_field = cur.opt_field("error") catch { std.json.Bad { .. } => .None }
+    if err_field is .Some(ef) {
+        let err_msg = json_str(ef, "message")
+        if err_msg.is_empty() {
+            err_msg = "Codex request failed"
+        }
+        if resp_id == s.session_rpc_id && s.session_rpc_id.is_some() && !s.resume_session_id.is_empty() {
+            s.resume_session_id = ""
+            let note = "Could not resume previous session in Codex; started a fresh session."
+            step.events.push("{\"type\":\"command_output\",\"level\":\"warning\",\"message\":${json_quote(note)}}")
+            step.outgoing.push(codex_thread_req(mut s))
+            return step
+        }
+        if (resp_id == s.init_rpc_id && s.init_rpc_id.is_some()) || (resp_id == s.codex.models_rpc_id && s.codex.models_rpc_id.is_some()) || (resp_id == s.session_rpc_id && s.session_rpc_id.is_some()) {
+            s.init_rpc_id = .None
+            s.codex.models_rpc_id = .None
+            s.session_rpc_id = .None
+            let had_pending = !s.pending_prompts.is_empty()
+            s.pending_prompts.clear()
+            if had_pending {
+                step.events.push("{\"type\":\"agent_settled\",\"aborted\":false,\"error\":${json_quote(err_msg)}}")
+            } else {
+                step.events.push("{\"type\":\"server_error\",\"message\":${json_quote(err_msg)}}")
+            }
+            return step
+        }
+        if resp_id == s.prompt_rpc_id && s.prompt_rpc_id.is_some() {
+            s.prompt_rpc_id = .None
+            s.codex.active_turn = false
+            step.events.push("{\"type\":\"agent_settled\",\"aborted\":false,\"error\":${json_quote(err_msg)}}")
+            return step
+        }
+        step.events.push("{\"type\":\"server_error\",\"message\":${json_quote(err_msg)}}")
+        return step
+    }
+
+    let result_field = cur.opt_field("result") catch { std.json.Bad { .. } => .None }
+    let .Some(res) = result_field else { return step }
+
+    if resp_id == s.init_rpc_id && s.init_rpc_id.is_some() {
+        s.init_rpc_id = .None
+        s.initialized = true
+        let mid = acp_alloc_id(mut s)
+        s.codex.models_rpc_id = .Some(mid)
+        step.outgoing.push("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}")
+        step.outgoing.push("{\"jsonrpc\":\"2.0\",\"id\":$mid,\"method\":\"model/list\",\"params\":{}}")
+        return step
+    }
+
+    if resp_id == s.codex.models_rpc_id && s.codex.models_rpc_id.is_some() {
+        s.codex.models_rpc_id = .None
+        if parse_codex_models(mut s, res) {
+            step.models_json = std.json.encode(s.models)
+            step.events.push("{\"type\":\"models_changed\"}")
+        }
+        // In model-scan mode (empty session_id), finish immediately without opening a thread.
+        if s.session_id.is_empty() {
+            s.external_session_id = "scan"
+            step.bound_external_id = "scan"
+            codex_ask_limits(mut s, mut step)
+            return step
+        }
+        codex_ask_limits(mut s, mut step)
+        step.outgoing.push(codex_thread_req(mut s))
+        return step
+    }
+
+    if resp_id == s.session_rpc_id && s.session_rpc_id.is_some() {
+        s.session_rpc_id = .None
+        let thread = res.opt_field("thread") catch { std.json.Bad { .. } => .None }
+        if thread is .Some(t) {
+            let tid = json_str(t, "id")
+            if !tid.is_empty() {
+                s.external_session_id = tid.clone()
+                step.bound_external_id = tid
+            }
+        }
+        if s.external_session_id.is_empty() && !s.resume_session_id.is_empty() {
+            s.external_session_id = s.resume_session_id.clone()
+        }
+        if !s.holding {
+            if pop_front_prompt(mut s.pending_prompts) is .Some(p) {
+                codex_dispatch_prompt(mut s, p, mut step)
+            }
+        }
+        return step
+    }
+
+    step
+}
+
+/// Handles Codex-specific permission/model/effort commands inside `acp_handle_command`.
+/// Returns `true` if handled.
+pub fn codex_command(mut s: AcpSession, cmd_type: str, cur: std.json.Cursor, qid: str, mut step: AcpStep) -> bool {
+    let qcmd = json_quote(cmd_type)
+    if cmd_type == "set_model" {
+        let mid = json_str(cur, "modelId")
+        if !mid.is_empty() {
+            s.current_model_id = mid
+            let model_json = current_model_json(s)
+            step.events.push("{\"type\":\"agent_changed\",\"model\":$model_json,\"thinkingLevel\":${json_quote(s.current_level)}}")
+            step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":$model_json}")
+            return true
+        }
+        step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":false,\"error\":\"Missing modelId\"}")
+        return true
+    }
+    if cmd_type == "set_thinking_level" {
+        let lv = json_str(cur, "level")
+        s.current_level = lv
+        let model_json = current_model_json(s)
+        step.events.push("{\"type\":\"agent_changed\",\"model\":$model_json,\"thinkingLevel\":${json_quote(s.current_level)}}")
+        step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":{}}")
+        return true
+    }
+    if cmd_type == "set_mode" {
+        let mode = json_str(cur, "mode")
+        if !mode.is_empty() {
+            s.mode = mode.clone()
+            if mode == "full" {
+                let perms = std.mem.replace(mut s.pending_permissions, [])
+                for p in perms {
+                    step.outgoing.push("{\"jsonrpc\":\"2.0\",\"id\":${p.rpc_id_raw},\"result\":{\"decision\":\"accept\"}}")
+                    step.events.push("{\"type\":\"permission_done\",\"id\":${p.id}}")
+                }
+            }
+        }
+        step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":{}}")
+        return true
+    }
+    if cmd_type == "answer_permission" {
+        let perm_id = opt_cursor_i64(cur, "permissionId") ?? (opt_cursor_i64(cur, "id") ?? 0)
+        let allow = json_bool(cur, "allow", false)
+        let always = json_bool(cur, "always", false)
+        let found_idx: Option<u64> = .None
+        for i in 0..s.pending_permissions.len() {
+            if s.pending_permissions[i].id == perm_id {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        if found_idx is .Some(i) {
+            let taken = try s.pending_permissions.swap_remove(i)
+            if taken is .Ok(perm) {
+                let dec = if !allow { "decline" } else if always { "acceptForSession" } else { "accept" }
+                step.outgoing.push("{\"jsonrpc\":\"2.0\",\"id\":${perm.rpc_id_raw},\"result\":{\"decision\":\"$dec\"}}")
+                step.events.push("{\"type\":\"permission_done\",\"id\":$perm_id}")
+            }
+        }
+        step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":{}}")
+        return true
+    }
+    false
+}
+
+test "codex app-server handshake, model/list, thread/start, streaming, and turn completion" {
+    let (s, init_req) = codex_new("/tmp/proj", "edit", "", 0, "sess_1", "ws_1", "http://127.0.0.1:7777/api/sessions/sess_1/mcp", "mcp_tok")
+    assert init_req.contains("\"method\":\"initialize\"")
+    let _ = codex_send_prompt(mut s, "hello codex", "", "run_1", [], "high")
+
+    let st1 = codex_handle_line(mut s, "{\"id\":1,\"result\":{\"userAgent\":\"ichor/0.180.0\"}}")
+    assert st1.outgoing.len() == 2
+    assert st1.outgoing[0].contains("\"method\":\"initialized\"")
+    assert st1.outgoing[1].contains("\"method\":\"model/list\"")
+
+    let st2 = codex_handle_line(mut s, "{\"id\":2,\"result\":{\"data\":[{\"id\":\"gpt-6.3-astra\",\"displayName\":\"GPT-6.3-Astra\",\"isDefault\":true,\"defaultReasoningEffort\":\"medium\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"low\"},{\"reasoningEffort\":\"medium\"},{\"reasoningEffort\":\"high\"}]}]}}")
+    assert s.models.len() == 1 && s.models[0].id == "gpt-6.3-astra" && s.models[0].levels.len() == 3
+    assert st2.outgoing.len() == 2
+    assert st2.outgoing[0].contains("\"method\":\"account/rateLimits/read\"")
+    assert st2.outgoing[1].contains("\"method\":\"thread/start\"")
+
+    let st_lim = codex_handle_line(mut s, "{\"id\":3,\"result\":{\"rateLimits\":{\"primary\":{\"usedPercent\":5,\"windowDurationMins\":300,\"resetsAt\":1798598946},\"secondary\":{\"usedPercent\":12,\"windowDurationMins\":10080,\"resetsAt\":1799107042}}}}")
+    assert st_lim.events.len() == 1 && st_lim.events[0].contains("\"type\":\"limits\"") && st_lim.events[0].contains("\"name\":\"5 hours\"") && st_lim.events[0].contains("\"name\":\"Week\"")
+
+    let st3 = codex_handle_line(mut s, "{\"id\":4,\"result\":{\"thread\":{\"id\":\"thr_99\"}}}")
+    assert st3.bound_external_id == "thr_99"
+    assert st3.outgoing.len() == 1 && st3.outgoing[0].contains("\"method\":\"turn/start\"") && st3.outgoing[0].contains("\"effort\":\"high\"")
+
+    let st4 = codex_handle_line(mut s, "{\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":\"Hi!\"}}")
+    assert st4.events.len() == 3 && st4.events[2].contains("\"delta\":\"Hi!\"")
+
+    let st5 = codex_handle_line(mut s, "{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"t1\",\"status\":\"completed\"}}}")
+    assert st5.events.len() == 2
+    assert st5.events[0].contains("\"type\":\"message_end\"")
+    assert st5.events[1].contains("\"type\":\"agent_settled\"")
+}

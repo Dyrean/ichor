@@ -83,25 +83,19 @@ priv fn presets() -> Vec<Preset> {
             id: "claude"
             name: "Claude Code"
             cli: "claude"
-            adapters: ["claude-agent-acp", "claude-code-acp"]
-            package: "@agentclientprotocol/claude-agent-acp"
-            path_env: "CLAUDE_CODE_EXECUTABLE"
-            // The one that is installed and signed in, not the copy that comes with the adapter.
-            prefers_own: true
+            args: ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio"]
             has_logs: true
-            description: "Anthropic Claude Code via official ACP adapter (@agentclientprotocol/claude-agent-acp)."
-            install_hint: "Install Claude Code ('claude') or 'claude-agent-acp' and sign in."
+            description: "Anthropic Claude Code directly via native stream-json stdio (zero npx/Node)."
+            install_hint: "Install Claude Code ('claude') and sign in."
         }
         Preset {
             id: "codex"
             name: "Codex"
             cli: "codex"
-            adapters: ["codex-acp"]
-            package: "@agentclientprotocol/codex-acp"
-            path_env: "CODEX_PATH"
+            args: ["app-server"]
             has_logs: true
-            description: "OpenAI Codex via official ACP adapter (codex-acp)."
-            install_hint: "Install Codex CLI ('codex') or 'codex-acp' and sign in."
+            description: "OpenAI Codex directly via native 'codex app-server' JSON-RPC (zero npx/Node)."
+            install_hint: "Install Codex CLI ('codex') and sign in."
         }
         Preset {
             id: "opencode"
@@ -418,7 +412,7 @@ pub fn harnesses_with(rows: Vec<ProviderRow>) -> Vec<HarnessInfo> needs { std.sy
         out.push(HarnessInfo {
             id: p.id.clone()
             name: p.name.clone()
-            protocol: if p.id == PI { "rpc" } else { "acp" }
+            protocol: if p.id == PI { "rpc" } else if p.id == "codex" { "app-server" } else if p.id == "claude" { "stream-json" } else { "acp" }
             available: launch.is_some()
             binary: match launch { .Some(l) => own ?? l.bin.clone(), .None => "" }
             description: p.description.clone()

@@ -387,6 +387,27 @@ pub fn pi_session_file(dir: str, session_id: str) -> str needs { std.sys.Fs } {
     ""
 }
 
+/// Starts Claude Code directly in native stream-json stdio mode (zero npx/Node).
+priv fn spawn_claude(config: PiConfig, req: AgentTurnRequest, mcp_url: str, mcp_token: str) -> std.sys.IoChild needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Env } fails { RoamError } {
+    let launch = resolve_launch("claude")?
+    launch.args.push("--permission-mode")
+    launch.args.push(claude_permission_mode(req.mode))
+    if !mcp_url.is_empty() && !mcp_token.is_empty() {
+        let mcp_cfg = "{\"mcpServers\":{\"ichor\":{\"type\":\"http\",\"url\":${std.json.encode(mcp_url)},\"headers\":{\"Authorization\":${std.json.encode("Bearer $mcp_token")}}}}}"
+        launch.args.push("--mcp-config")
+        launch.args.push(move mcp_cfg)
+    }
+    if !req.external_session_id.is_empty() {
+        launch.args.push("--resume")
+        launch.args.push(req.external_session_id.clone())
+    }
+    if !req.system_context.is_empty() {
+        launch.args.push("--append-system-prompt")
+        launch.args.push(req.system_context.clone())
+    }
+    spawn_in(config, req, launch, req.cwd)?
+}
+
 /// Starts Pi for a session, with what Ichor adds to it.
 priv fn spawn_pi(config: PiConfig, req: AgentTurnRequest, extensions: Vec<str>, mcp_url: str, mcp_token: str) -> std.sys.IoChild needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Env } fails { RoamError } {
     std.sys.Fs.make_dir_all(config.pi_dir) catch { std.sys.IoError { .. } => fail .Storage { message: "failed to create ${config.pi_dir}" } }
@@ -542,9 +563,19 @@ priv fn ensure_proc(mut pool: PiPool, config: PiConfig, req: AgentTurnRequest) -
     }
     let seed_ctx = read_history(seed_path)
     let allowed = session_rules(req.session_id)?
-    let child = if harness == "pi" { spawn_pi(config, req, extensions, mcp_url, mcp_token)? } else { spawn_in(config, req, resolve_launch(harness)?, config.durable_dir)? }
+    let child = if harness == "pi" {
+        spawn_pi(config, req, extensions, mcp_url, mcp_token)?
+    } else if harness == "claude" {
+        spawn_claude(config, req, mcp_url, mcp_token)?
+    } else {
+        spawn_in(config, req, resolve_launch(harness)?, config.durable_dir)?
+    }
     let (session, first) = if harness == "pi" {
         pi_new(req.cwd, req.mode, req.after_entry, req.session_id, req.workspace_id, seed_ctx, allowed)
+    } else if harness == "codex" {
+        codex_new(req.cwd.clone(), req.mode.clone(), req.external_session_id.clone(), req.after_entry, req.session_id.clone(), req.workspace_id.clone(), mcp_url, mcp_token, seed_ctx)
+    } else if harness == "claude" {
+        claude_new(req.cwd.clone(), req.mode.clone(), req.external_session_id.clone(), req.after_entry, req.session_id.clone(), req.workspace_id.clone(), mcp_url, mcp_token, seed_ctx)
     } else {
         acp_new(harness.clone(), req.cwd.clone(), req.mode.clone(), req.external_session_id.clone(), req.after_entry, req.session_id.clone(), req.workspace_id.clone(), mcp_url, mcp_token, seed_ctx)
     }
@@ -671,7 +702,15 @@ priv fn poll_proc(mut proc: PiProc) -> PolledSession needs { std.sys.Process, st
         .Some(acp) => {
             let outgoing: Vec<str> = []
             for line in raw_lines {
-                let step = if acp.harness == "pi" { pi_handle_line(mut acp, line) } else { acp_handle_line(mut acp, line) }
+                let step = if acp.harness == "pi" {
+                    pi_handle_line(mut acp, line)
+                } else if acp.harness == "codex" {
+                    codex_handle_line(mut acp, line)
+                } else if acp.harness == "claude" {
+                    claude_handle_line(mut acp, line)
+                } else {
+                    acp_handle_line(mut acp, line)
+                }
                 if !step.bound_external_id.is_empty() {
                     bound_ext = step.bound_external_id.clone()
                 }
@@ -779,7 +818,15 @@ priv fn run_acp_git_outside_lock(req: AcpGitRequest, session_id: str, cmd_json: 
 
 /// Starts an agent only to ask what it has: its models, and what is left of its plan.
 priv fn start_scan(mu: std.sync.Mutex<PiPool>, config: PiConfig, harness: str) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
-    let (acp, init_req) = if harness == "pi" { pi_new(config.durable_dir, "ask", 0, "", "", "", []) } else { acp_new(harness.clone(), config.durable_dir.clone(), "ask", "", 0) }
+    let (acp, init_req) = if harness == "pi" {
+        pi_new(config.durable_dir, "ask", 0, "", "", "", [])
+    } else if harness == "codex" {
+        codex_new(config.durable_dir.clone(), "ask", "", 0)
+    } else if harness == "claude" {
+        claude_new(config.durable_dir.clone(), "ask", "", 0)
+    } else {
+        acp_new(harness.clone(), config.durable_dir.clone(), "ask", "", 0)
+    }
     let launch = try resolve_launch(harness)
     if harness == "pi" && launch is .Ok(l) {
         let quiet = l.clone()

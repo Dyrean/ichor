@@ -103,8 +103,10 @@ pub struct AcpSession {
     pub budget_usd: f64 = 0.0
     pub review_json: str = "null"
     pub reviewing: bool = false
-    /// Only for Pi, which speaks its own protocol: see `pi.blood`.
+    /// Only for Pi, Codex, and Claude, which speak their own native protocols.
     pub pi: PiState = PiState {}
+    pub codex: CodexState = CodexState {}
+    pub claude: ClaudeState = ClaudeState {}
     /// Accumulated assistant blocks for the current turn, flushed as `message_end` on completion or exit.
     pub turn_started: bool = false
     pub next_block_idx: i64 = 0
@@ -273,6 +275,12 @@ pub fn acp_send_prompt(mut s: AcpSession, text: str, model: str, request_id: str
     if s.harness == "pi" {
         return pi_send_prompt(mut s, AcpPendingPrompt { text: text.clone(), model: model.clone(), request_id: request_id.clone(), images: images.clone(), level: level.clone() })
     }
+    if s.harness == "codex" {
+        return codex_send_prompt(mut s, text, model, request_id, images, level)
+    }
+    if s.harness == "claude" {
+        return claude_send_prompt(mut s, text, model, request_id, images, level)
+    }
     let step = AcpStep {}
     if s.external_session_id.is_empty() || s.prompt_rpc_id.is_some() || s.holding {
         s.pending_prompts.push(AcpPendingPrompt { text: text.clone(), model: model.clone(), request_id: request_id.clone(), images: images.clone(), level: level.clone() })
@@ -286,6 +294,12 @@ pub fn acp_send_prompt(mut s: AcpSession, text: str, model: str, request_id: str
 pub fn acp_release(mut s: AcpSession) -> AcpStep {
     if s.harness == "pi" {
         return pi_release(mut s)
+    }
+    if s.harness == "codex" {
+        return codex_release(mut s)
+    }
+    if s.harness == "claude" {
+        return claude_release(mut s)
     }
     let step = AcpStep {}
     s.holding = false
@@ -314,6 +328,12 @@ priv fn pop_front_prompt(mut q: Vec<AcpPendingPrompt>) -> Option<AcpPendingPromp
 pub fn acp_abort(mut s: AcpSession) -> AcpStep {
     if s.harness == "pi" {
         return pi_abort(mut s)
+    }
+    if s.harness == "codex" {
+        return codex_abort(mut s)
+    }
+    if s.harness == "claude" {
+        return claude_abort(mut s)
     }
     let step = AcpStep {}
     let had_queued = !s.pending_prompts.is_empty()
@@ -812,6 +832,10 @@ priv fn handle_permission_request(mut s: AcpSession, rpc_id_raw: str, params: st
 
 /// Asks how much of the plan is left, unless that is being answered already.
 pub fn ask_limits(mut s: AcpSession, mut step: AcpStep) {
+    if s.harness == "codex" {
+        codex_ask_limits(mut s, mut step)
+        return
+    }
     if !s.quota_supported || s.quota_rpc_id.is_some() {
         return
     }
@@ -1063,6 +1087,12 @@ pub fn acp_handle_command(mut s: AcpSession, cmd_json: str) -> AcpStep needs { s
     if s.harness == "pi" && pi_command(mut s, cmd_type, cur, cmd_json, qid, mut step) {
         return step
     }
+    if s.harness == "codex" && codex_command(mut s, cmd_type, cur, qid, mut step) {
+        return step
+    }
+    if s.harness == "claude" && claude_command(mut s, cmd_type, cur, qid, mut step) {
+        return step
+    }
 
     if cmd_type == "get_state" {
         let model_json = current_model_json(s)
@@ -1080,7 +1110,8 @@ pub fn acp_handle_command(mut s: AcpSession, cmd_json: str) -> AcpStep needs { s
             let ps = (try get_session_plan(s.session_id)).ok() ?? SessionPlanState {}
             std.json.encode(ps)
         }
-        let data = "{\"model\":$model_json,\"thinkingLevel\":${json_quote(s.current_level)},\"questions\":${pi_questions_json(s)},\"permissions\":$perms_json,\"canRedo\":${s.can_redo},\"review\":${s.review_json},\"reviewing\":${s.reviewing},\"plan\":$plan_json,\"checks\":${s.checks_json},\"project\":${s.project_json},\"artifacts\":$arts_json,\"capabilities\":{\"harness\":$h,\"protocol\":\"${if s.harness == "pi" { "rpc" } else { "acp" }}\",\"undo\":true,\"compact\":${s.harness == "pi"},\"costTracking\":false,\"mcp\":${s.http_mcp_supported || s.harness == "pi"}}}"
+        let proto = if s.harness == "pi" { "rpc" } else if s.harness == "codex" { "app-server" } else if s.harness == "claude" { "stream-json" } else { "acp" }
+        let data = "{\"model\":$model_json,\"thinkingLevel\":${json_quote(s.current_level)},\"questions\":${pi_questions_json(s)},\"permissions\":$perms_json,\"canRedo\":${s.can_redo},\"review\":${s.review_json},\"reviewing\":${s.reviewing},\"plan\":$plan_json,\"checks\":${s.checks_json},\"project\":${s.project_json},\"artifacts\":$arts_json,\"capabilities\":{\"harness\":$h,\"protocol\":\"$proto\",\"undo\":true,\"compact\":${s.harness == "pi"},\"costTracking\":${s.harness == "claude"},\"mcp\":${s.http_mcp_supported || s.harness == "pi"}}}"
         step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":$data}")
         return step
     }
@@ -1309,7 +1340,7 @@ test "acp session/load ignores replayed history until load completes" {
 
 test "acp permission never escalates on plain Allow and abort cancels pending permissions" {
     provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Live, sql.sqlite.Memory, http.SseHub.None } {
-        let (s_edit, _) = acp_new("claude", "/tmp/proj", "edit", "", 0)
+        let (s_edit, _) = acp_new("antigravity", "/tmp/proj", "edit", "", 0)
         // allow_always appears BEFORE allow_once (like Claude exit-plan prompt): plain Allow must pick allow_once (H1).
         let ask = acp_handle_line(mut s_edit, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"ext_1\",\"toolCall\":{\"toolCallId\":\"t2\",\"title\":\"Edit file\",\"kind\":\"edit\"},\"options\":[{\"optionId\":\"bypass\",\"name\":\"Bypass\",\"kind\":\"allow_always\"},{\"optionId\":\"once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"}]}}")
         assert ask.events[0].contains("\"tool\":\"acp:edit\"")

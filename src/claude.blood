@@ -1,0 +1,514 @@
+namespace ichor
+
+// Native Blood driver for Anthropic Claude Code (`claude -p --input-format stream-json --output-format stream-json
+// --verbose --include-partial-messages --permission-prompt-tool stdio` — zero npx/Node).
+// Reuses `AcpSession` / `AcpStep` just like `src/pi.blood` and `src/codex.blood`.
+
+pub struct ClaudeState {
+    pub active_turn: bool = false
+}
+
+/// Creates a new native Claude Code stream-json session and returns the initial `initialize` control_request.
+pub fn claude_new(cwd: str, mode: str, resume_session_id: str, after_entry: i64, session_id: str = "", workspace_id: str = "", mcp_url: str = "", mcp_token: str = "", seed_context: str = "") -> (AcpSession, str) {
+    let state = AcpSession {
+        session_id: session_id.clone()
+        workspace_id: workspace_id.clone()
+        harness: "claude"
+        cwd: cwd.clone()
+        mode: mode.clone()
+        mcp_url: mcp_url.clone()
+        mcp_token: mcp_token.clone()
+        http_mcp_supported: !mcp_url.is_empty() && !mcp_token.is_empty()
+        image_supported: true
+        seed_context: seed_context.clone()
+        next_rpc_id: 2
+        resume_session_id: resume_session_id.clone()
+        next_entry_id: after_entry + 1
+    }
+    let init_req = "{\"type\":\"control_request\",\"request_id\":\"ichor_init\",\"request\":{\"subtype\":\"initialize\"}}"
+    (move state, init_req)
+}
+
+/// Maps Ichor's mode (`ask` / `edit` / `full`) to Claude Code's `--permission-mode`.
+pub fn claude_permission_mode(mode: str) -> str {
+    if mode == "full" { "bypassPermissions" } else if mode == "edit" { "acceptEdits" } else { "default" }
+}
+
+priv fn claude_build_user_msg(mut s: AcpSession, text: str, images: Vec<AcpImage>) -> str {
+    s.claude.active_turn = true
+    s.turn_started = false
+    s.next_block_idx = 0
+    s.text_block_idx = .None
+    s.thinking_block_idx = .None
+    s.turn_text = ""
+    s.turn_thinking = ""
+    s.turn_tools.clear()
+    let full_text = if !s.seed_context.is_empty() {
+        let seed = std.mem.replace(mut s.seed_context, "")
+        "Earlier in this conversation:\n\n$seed\n\n---\n\n$text"
+    } else {
+        text.clone()
+    }
+    if images.is_empty() {
+        return "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":${json_quote(full_text)}}}"
+    }
+    let blocks: Vec<str> = ["{\"type\":\"text\",\"text\":${json_quote(full_text)}}"]
+    for img in images {
+        blocks.push("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":${json_quote(img.mime_type)},\"data\":${json_quote(img.data)}}}")
+    }
+    "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[${std.text.join(blocks, ",")}]}}"
+}
+
+priv fn claude_dispatch_prompt(mut s: AcpSession, p: AcpPendingPrompt, mut step: AcpStep) {
+    if !p.model.is_empty() {
+        let bare = strip_provider_prefix(p.model, "claude")
+        if !bare.is_empty() && bare != s.current_model_id {
+            s.current_model_id = bare.clone()
+            let rid = acp_alloc_id(mut s)
+            step.outgoing.push("{\"type\":\"control_request\",\"request_id\":\"ichor_$rid\",\"request\":{\"subtype\":\"set_model\",\"model\":${json_quote(bare)}}}")
+        }
+    }
+    if !p.level.is_empty() {
+        s.current_level = p.level.clone()
+    }
+    step.outgoing.push(claude_build_user_msg(mut s, p.text, p.images))
+    step.events.push("{\"type\":\"agent_start\"}")
+}
+
+/// Queues or immediately dispatches a user prompt over Claude Code stream-json.
+pub fn claude_send_prompt(mut s: AcpSession, text: str, model: str, request_id: str, images: Vec<AcpImage>, level: str) -> AcpStep {
+    let step = AcpStep {}
+    let pending = AcpPendingPrompt {
+        text: text.clone()
+        model: model.clone()
+        request_id: request_id.clone()
+        images: images.clone()
+        level: level.clone()
+    }
+    if !s.initialized || s.claude.active_turn || s.holding {
+        s.pending_prompts.push(move pending)
+        return step
+    }
+    claude_dispatch_prompt(mut s, pending, mut step)
+    step
+}
+
+/// Releases a held prompt after undo snapshot finishes.
+pub fn claude_release(mut s: AcpSession) -> AcpStep {
+    let step = AcpStep {}
+    s.holding = false
+    if s.initialized && !s.claude.active_turn {
+        if pop_front_prompt(mut s.pending_prompts) is .Some(p) {
+            claude_dispatch_prompt(mut s, p, mut step)
+        }
+    }
+    step
+}
+
+/// Interrupts the current Claude Code turn, denies pending permissions, and drops queued prompts.
+pub fn claude_abort(mut s: AcpSession) -> AcpStep {
+    let step = AcpStep {}
+    let had_queued = !s.pending_prompts.is_empty()
+    s.pending_prompts.clear()
+    let perms = std.mem.replace(mut s.pending_permissions, [])
+    for p in perms {
+        step.outgoing.push("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":${p.rpc_id_raw},\"response\":{\"behavior\":\"deny\",\"message\":\"Aborted by user\"}}}")
+        step.events.push("{\"type\":\"permission_done\",\"id\":${p.id}}")
+    }
+    if !s.initialized || (s.holding && !s.claude.active_turn) {
+        s.holding = false
+        if had_queued {
+            step.events.push("{\"type\":\"agent_settled\",\"aborted\":true,\"error\":\"\"}")
+        }
+        return step
+    }
+    let rid = acp_alloc_id(mut s)
+    step.outgoing.push("{\"type\":\"control_request\",\"request_id\":\"ichor_$rid\",\"request\":{\"subtype\":\"interrupt\"}}")
+    step
+}
+
+priv fn parse_claude_init(mut s: AcpSession, resp: std.json.Cursor) -> bool {
+    let changed = false
+    let models = resp.opt_field("models") catch { std.json.Bad { .. } => .None }
+    if models is .Some(arr) {
+        let parsed: Vec<AcpModelInfo> = []
+        let c = arr
+        while true {
+            let next = c.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(item) = next else { break }
+            let val = json_str(item, "value")
+            if val == "default" || val.is_empty() {
+                if val == "default" && s.current_model_id.is_empty() {
+                    let rm = json_str(item, "resolvedModel")
+                    if !rm.is_empty() {
+                        s.current_model_id = rm
+                    }
+                }
+                continue
+            }
+            let mid = json_str(item, "resolvedModel")
+            if mid.is_empty() {
+                mid = val.clone()
+            }
+            let name = json_str(item, "displayName")
+            let levels: Vec<str> = []
+            let eff = item.opt_field("supportedEffortLevels") catch { std.json.Bad { .. } => .None }
+            if eff is .Some(ea) {
+                let ec = ea
+                while true {
+                    let en = ec.next_elem() catch { std.json.Bad { .. } => .None }
+                    let .Some(ei) = en else { break }
+                    let lv = ei.as_str() catch { std.json.Bad { .. } => "" }
+                    if !lv.is_empty() && !levels.contains(lv) {
+                        levels.push(move lv)
+                    }
+                }
+            }
+            parsed.push(AcpModelInfo {
+                provider: "claude"
+                id: mid.clone()
+                name: if name.is_empty() { mid } else { name }
+                levels
+            })
+        }
+        if !parsed.is_empty() {
+            if s.current_model_id.is_empty() {
+                s.current_model_id = parsed[0].id.clone()
+            }
+            s.models = move parsed
+            changed = true
+        }
+    }
+    let commands = resp.opt_field("commands") catch { std.json.Bad { .. } => .None }
+    if commands is .Some(arr) {
+        let cmds: Vec<AcpCommandInfo> = []
+        let c = arr
+        while true {
+            let next = c.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(item) = next else { break }
+            let name = json_str(item, "name")
+            if !name.is_empty() {
+                cmds.push(AcpCommandInfo {
+                    name
+                    description: json_str(item, "description")
+                    source: "claude"
+                })
+            }
+        }
+        if !cmds.is_empty() {
+            s.commands = move cmds
+        }
+    }
+    changed
+}
+
+priv fn claude_handle_permission(mut s: AcpSession, req_id_json: str, req: std.json.Cursor, mut step: AcpStep) {
+    let tool_name = json_str(req, "tool_name")
+    if tool_name.is_empty() {
+        tool_name = "tool"
+    }
+    let input_raw = "{}"
+    let inp = req.opt_field("input") catch { std.json.Bad { .. } => .None }
+    if inp is .Some(i) {
+        let r = raw_str(i)
+        if !r.is_empty() {
+            input_raw = r
+        }
+    }
+    if s.mode == "full" {
+        step.outgoing.push("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":$req_id_json,\"response\":{\"behavior\":\"allow\",\"updatedInput\":$input_raw}}}")
+        return
+    }
+    let perm_id = s.next_rpc_id
+    s.next_rpc_id += 1
+    s.pending_permissions.push(AcpPendingPermission {
+        id: perm_id
+        rpc_id_raw: req_id_json.clone()
+        tool_name: tool_name.clone()
+        title: tool_name.clone()
+        raw_input_json: input_raw.clone()
+        options: []
+    })
+    let req_json = format_permission_request_json("claude", perm_id, tool_name, tool_name, input_raw)
+    step.events.push("{\"type\":\"permission_request\",\"request\":$req_json}")
+}
+
+/// Handles one NDJSON line from Claude Code's `--output-format stream-json` stdout.
+pub fn claude_handle_line(mut s: AcpSession, line: str) -> AcpStep {
+    let step = AcpStep {}
+    if !line.starts_with("{") {
+        return step
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(line))
+    let kind = json_str(cur, "type")
+
+    if kind == "system" {
+        let sid = json_str(cur, "session_id")
+        if !sid.is_empty() && s.external_session_id.is_empty() && !s.session_id.is_empty() {
+            s.external_session_id = sid.clone()
+            step.bound_external_id = sid
+        }
+        return step
+    }
+
+    if kind == "control_response" {
+        let resp = cur.opt_field("response") catch { std.json.Bad { .. } => .None }
+        let .Some(r) = resp else { return step }
+        let req_id = json_str(r, "request_id")
+        let sub = json_str(r, "subtype")
+        if req_id == "ichor_init" {
+            if sub == "error" {
+                let err_msg = json_str(r, "error")
+                if err_msg.is_empty() {
+                    err_msg = "Claude Code failed to initialize"
+                }
+                let had_pending = !s.pending_prompts.is_empty()
+                s.pending_prompts.clear()
+                if had_pending {
+                    step.events.push("{\"type\":\"agent_settled\",\"aborted\":false,\"error\":${json_quote(err_msg)}}")
+                } else {
+                    step.events.push("{\"type\":\"server_error\",\"message\":${json_quote(err_msg)}}")
+                }
+                return step
+            }
+            s.initialized = true
+            let inner = r.opt_field("response") catch { std.json.Bad { .. } => .None }
+            if inner is .Some(inn) {
+                if parse_claude_init(mut s, inn) {
+                    step.models_json = std.json.encode(s.models)
+                    step.events.push("{\"type\":\"models_changed\"}")
+                }
+            }
+            if s.session_id.is_empty() {
+                s.external_session_id = "scan"
+                step.bound_external_id = "scan"
+                return step
+            }
+            if !s.holding {
+                if pop_front_prompt(mut s.pending_prompts) is .Some(p) {
+                    claude_dispatch_prompt(mut s, p, mut step)
+                }
+            }
+        }
+        return step
+    }
+
+    if kind == "control_request" {
+        let req_id_field = cur.opt_field("request_id") catch { std.json.Bad { .. } => .None }
+        let req = cur.opt_field("request") catch { std.json.Bad { .. } => .None }
+        if req_id_field is .Some(rid) {
+            if req is .Some(r) {
+                let sub = json_str(r, "subtype")
+                let rid_raw = raw_str(rid)
+                if sub == "can_use_tool" {
+                    claude_handle_permission(mut s, rid_raw, r, mut step)
+                } else {
+                    step.outgoing.push("{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":$rid_raw,\"error\":\"Unsupported control request\"}}")
+                }
+            }
+        }
+        return step
+    }
+
+    if kind == "stream_event" {
+        let ev = cur.opt_field("event") catch { std.json.Bad { .. } => .None }
+        let .Some(e) = ev else { return step }
+        let etype = json_str(e, "type")
+        if etype == "content_block_start" {
+            let cb = e.opt_field("content_block") catch { std.json.Bad { .. } => .None }
+            if cb is .Some(b) {
+                if json_str(b, "type") == "tool_use" {
+                    let call_id = json_str(b, "id")
+                    let name = json_str(b, "name")
+                    if !call_id.is_empty() && !name.is_empty() {
+                        s.turn_tools.push(AcpToolBlock { id: call_id.clone(), name: name.clone(), title: name.clone() })
+                        step.events.push("{\"type\":\"tool_execution_start\",\"toolCallId\":${json_quote(call_id)},\"toolName\":${json_quote(name)},\"detail\":${json_quote(name)}}")
+                    }
+                }
+            }
+            return step
+        }
+        if etype == "content_block_delta" {
+            let delta = e.opt_field("delta") catch { std.json.Bad { .. } => .None }
+            let .Some(d) = delta else { return step }
+            let dtype = json_str(d, "type")
+            if dtype == "text_delta" {
+                let text = json_str(d, "text")
+                if !text.is_empty() {
+                    ensure_turn_started(mut s, mut step)
+                    let idx = match s.text_block_idx {
+                        .Some(i) => i
+                        .None => {
+                            let i = s.next_block_idx
+                            s.next_block_idx += 1
+                            s.text_block_idx = .Some(i)
+                            step.events.push("{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_start\",\"contentIndex\":$i}}")
+                            i
+                        }
+                    }
+                    s.turn_text.push(text.clone())
+                    step.events.push("{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"contentIndex\":$idx,\"delta\":${json_quote(text)}}}")
+                }
+            } else if dtype == "thinking_delta" {
+                let text = json_str(d, "thinking")
+                if !text.is_empty() {
+                    ensure_turn_started(mut s, mut step)
+                    let idx = match s.thinking_block_idx {
+                        .Some(i) => i
+                        .None => {
+                            let i = s.next_block_idx
+                            s.next_block_idx += 1
+                            s.thinking_block_idx = .Some(i)
+                            step.events.push("{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"thinking_start\",\"contentIndex\":$i}}")
+                            i
+                        }
+                    }
+                    s.turn_thinking.push(text.clone())
+                    step.events.push("{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"thinking_delta\",\"contentIndex\":$idx,\"delta\":${json_quote(text)}}}")
+                }
+            }
+        }
+        return step
+    }
+
+    if kind == "result" {
+        s.claude.active_turn = false
+        let sid = json_str(cur, "session_id")
+        if !sid.is_empty() && s.external_session_id != sid && !s.session_id.is_empty() {
+            s.external_session_id = sid.clone()
+            step.bound_external_id = sid
+        }
+        let usage = cur.opt_field("usage") catch { std.json.Bad { .. } => .None }
+        let cost_usd = (cur.opt_f64("total_cost_usd") catch { std.json.Bad { .. } => .None }) ?? 0.0
+        if usage is .Some(u) {
+            let inp = opt_cursor_i64(u, "input_tokens") ?? 0
+            let cached = opt_cursor_i64(u, "cache_read_input_tokens") ?? 0
+            let written = opt_cursor_i64(u, "cache_creation_input_tokens") ?? 0
+            let out = opt_cursor_i64(u, "output_tokens") ?? 0
+            step.events.push(std.json.encode(UsageEvent {
+                adds: true
+                total: inp + cached + written + out
+                input: inp + written
+                output: out
+                cached
+                cost_micros: (cost_usd * 1000000.0).to_i64()
+            }))
+        }
+        let is_err = json_bool(cur, "is_error", false)
+        let sub = json_str(cur, "subtype")
+        let aborted = sub == "interrupted" || sub == "error_during_execution" && s.turn_text.is_empty() && !is_err
+        let err_msg = if is_err { json_str(cur, "result") } else { "" }
+        if !s.turn_text.is_empty() || !s.turn_thinking.is_empty() || !s.turn_tools.is_empty() {
+            let sr = if aborted { "aborted" } else if !err_msg.is_empty() { "error" } else { "stop" }
+            step.events.push(build_message_end_event(mut s, sr, err_msg.clone()))
+            s.turn_text = ""
+            s.turn_thinking = ""
+            s.turn_tools.clear()
+        }
+        if !aborted && err_msg.is_empty() {
+            if pop_front_prompt(mut s.pending_prompts) is .Some(next_p) {
+                claude_dispatch_prompt(mut s, next_p, mut step)
+                return step
+            }
+        } else {
+            s.pending_prompts.clear()
+        }
+        step.events.push("{\"type\":\"agent_settled\",\"aborted\":$aborted,\"error\":${json_quote(err_msg)}}")
+        return step
+    }
+
+    step
+}
+
+/// Handles Claude-specific permission/model/mode commands inside `acp_handle_command`.
+pub fn claude_command(mut s: AcpSession, cmd_type: str, cur: std.json.Cursor, qid: str, mut step: AcpStep) -> bool {
+    let qcmd = json_quote(cmd_type)
+    if cmd_type == "set_model" {
+        let mid = json_str(cur, "modelId")
+        if !mid.is_empty() {
+            s.current_model_id = mid.clone()
+            let rid = acp_alloc_id(mut s)
+            step.outgoing.push("{\"type\":\"control_request\",\"request_id\":\"ichor_$rid\",\"request\":{\"subtype\":\"set_model\",\"model\":${json_quote(mid)}}}")
+            let model_json = current_model_json(s)
+            step.events.push("{\"type\":\"agent_changed\",\"model\":$model_json,\"thinkingLevel\":${json_quote(s.current_level)}}")
+            step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":$model_json}")
+            return true
+        }
+        step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":false,\"error\":\"Missing modelId\"}")
+        return true
+    }
+    if cmd_type == "set_thinking_level" {
+        s.current_level = json_str(cur, "level")
+        let model_json = current_model_json(s)
+        step.events.push("{\"type\":\"agent_changed\",\"model\":$model_json,\"thinkingLevel\":${json_quote(s.current_level)}}")
+        step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":{}}")
+        return true
+    }
+    if cmd_type == "set_mode" {
+        let mode = json_str(cur, "mode")
+        if !mode.is_empty() {
+            s.mode = mode.clone()
+            let rid = acp_alloc_id(mut s)
+            let pm = json_quote(claude_permission_mode(mode))
+            step.outgoing.push("{\"type\":\"control_request\",\"request_id\":\"ichor_$rid\",\"request\":{\"subtype\":\"set_permission_mode\",\"mode\":$pm}}")
+            if mode == "full" {
+                let perms = std.mem.replace(mut s.pending_permissions, [])
+                for p in perms {
+                    let inp = if p.raw_input_json.is_empty() { "{}" } else { p.raw_input_json.clone() }
+                    step.outgoing.push("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":${p.rpc_id_raw},\"response\":{\"behavior\":\"allow\",\"updatedInput\":$inp}}}")
+                    step.events.push("{\"type\":\"permission_done\",\"id\":${p.id}}")
+                }
+            }
+        }
+        step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":{}}")
+        return true
+    }
+    if cmd_type == "answer_permission" {
+        let perm_id = opt_cursor_i64(cur, "permissionId") ?? (opt_cursor_i64(cur, "id") ?? 0)
+        let allow = json_bool(cur, "allow", false)
+        let msg = json_str(cur, "message")
+        let found_idx: Option<u64> = .None
+        for i in 0..s.pending_permissions.len() {
+            if s.pending_permissions[i].id == perm_id {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        if found_idx is .Some(i) {
+            let taken = try s.pending_permissions.swap_remove(i)
+            if taken is .Ok(perm) {
+                let resp = if allow {
+                    let inp = if perm.raw_input_json.is_empty() { "{}" } else { perm.raw_input_json.clone() }
+                    "{\"behavior\":\"allow\",\"updatedInput\":$inp}"
+                } else {
+                    let why = if msg.trim().is_empty() { "Denied by user" } else { msg.trim() }
+                    "{\"behavior\":\"deny\",\"message\":${json_quote(why)}}"
+                }
+                step.outgoing.push("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":${perm.rpc_id_raw},\"response\":$resp}}")
+                step.events.push("{\"type\":\"permission_done\",\"id\":$perm_id}")
+            }
+        }
+        step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":{}}")
+        return true
+    }
+    false
+}
+
+test "claude stream-json handshake, streaming deltas, permissions, and result" {
+    let (s, init_req) = claude_new("/tmp/proj", "edit", "", 0, "sess_1", "ws_1", "http://127.0.0.1:7777/api/sessions/sess_1/mcp", "mcp_tok")
+    assert init_req.contains("\"subtype\":\"initialize\"")
+    let _ = claude_send_prompt(mut s, "hello claude", "", "run_1", [], "medium")
+
+    let st1 = claude_handle_line(mut s, "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"ichor_init\",\"response\":{\"models\":[{\"value\":\"opus\",\"resolvedModel\":\"claude-opus-5-6\",\"displayName\":\"Opus\",\"supportedEffortLevels\":[\"low\",\"medium\",\"high\"]}],\"commands\":[{\"name\":\"compact\",\"description\":\"Compact\"}]}}}")
+    assert s.initialized && s.models.len() == 1 && s.models[0].id == "claude-opus-5-6"
+    assert st1.outgoing.len() == 1 && st1.outgoing[0].contains("\"hello claude\"")
+
+    let st2 = claude_handle_line(mut s, "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi!\"}}}")
+    assert st2.events.len() == 3 && st2.events[2].contains("\"delta\":\"Hi!\"")
+
+    let st3 = claude_handle_line(mut s, "{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl_77\",\"is_error\":false,\"total_cost_usd\":0.05,\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":20,\"cache_creation_input_tokens\":10,\"output_tokens\":50}}")
+    assert st3.bound_external_id == "cl_77"
+    assert st3.events[0].contains("\"type\":\"usage\"") && st3.events[0].contains("50000")
+    assert st3.events[1].contains("\"type\":\"message_end\"")
+    assert st3.events[2].contains("\"type\":\"agent_settled\"")
+}

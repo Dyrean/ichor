@@ -31,7 +31,7 @@ The static Blood server stores session history in **Blood SQLite**. Use it from 
                              └── ichor history: reads the agents' logs for the Usage page
 ```
 
-- **Your own agents, driven by Blood.** Ichor starts the agents you installed, with your settings, and has no Node.js of its own. Pi runs as `pi --mode rpc` ([`src/pi.blood`](src/pi.blood)), so your extensions, MCP servers, Code Mode and models are all there. The others speak the [Agent Client Protocol](https://agentclientprotocol.com) ([`src/acp.blood`](src/acp.blood)). Antigravity, OpenCode, Grok Build and Muse Code speak it themselves; Claude Code and Codex do through their adapters, which `npx` fetches. Each agent keeps its own sign-in and plan.
+- **Your own agents, driven by Blood.** Ichor starts the agents you installed, with your settings, and has no Node.js or `npx` of its own. Pi runs as `pi --mode rpc` ([`src/pi.blood`](src/pi.blood)), Codex runs natively via `codex app-server` ([`src/codex.blood`](src/codex.blood)), Claude Code runs natively via `claude` stream-json ([`src/claude.blood`](src/claude.blood)), and Antigravity, OpenCode, Grok Build, Muse Code, and custom agents speak the [Agent Client Protocol](https://agentclientprotocol.com) ([`src/acp.blood`](src/acp.blood)). Each agent keeps its own sign-in and plan.
 - **One set of tools.** Ichor serves its tools over local Streamable HTTP MCP, so any agent can start threads, read others, set timers, make artifacts and propose plans. Each thread has a key of its own.
 - **Nothing blocks the server.** Models, plan limits, pull requests and logs are read by processes in the background.
 
@@ -86,7 +86,7 @@ The static Blood server stores session history in **Blood SQLite**. Use it from 
 
 ### One-Line Install
 
-Requires [Blood](https://blood-lang.org) and `git`. Then install and sign in to at least one agent: Pi 1.12 or newer (`npm install -g @earendil-works/pi-coding-agent`), Claude Code (`claude`), Codex (`codex`), Antigravity (`agy`), OpenCode (`opencode`), Grok Build (`grok`) or Muse Code (`muse`). Claude Code and Codex also need `npx` for their adapters.
+Requires [Blood](https://blood-lang.org) and `git`. Then install and sign in to at least one agent: Pi 1.12 or newer (`npm install -g @earendil-works/pi-coding-agent`), Claude Code (`claude`), Codex (`codex`), Antigravity (`agy`), OpenCode (`opencode`), Grok Build (`grok`) or Muse Code (`muse`). None of them require `npx` adapters.
 
 **Linux & macOS:**
 ```sh
