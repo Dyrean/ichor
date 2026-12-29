@@ -2079,12 +2079,27 @@ function openUsage(button, only) {
   picker.open(button, usageMenu(only), { kind: "usage" });
   freshLimits(3).catch((err) => toast(err.message));
 }
-/** What a thread used and what is left of every plan, or of the one `only` names. Built once and kept while nothing
-    changes, so the blood flows on. */
+/** What a thread used and what is left of every plan, or of the one `only` names. Agents answer one after the other, so
+    parts that didn't change stay, and in the others the blood flows on to its new level. */
 function usageMenu(only = "") {
   let was = "", kids = [];
   const fact = (name, value) => el("div", { className: "u-fact" }, el("span", { textContent: name }), el("b", { textContent: value }));
-  const bar = (name, share, says, low) => el("div", { className: `u-bar${low ? " low" : ""}` }, el("div", { className: "mp-fact" }, el("span", { textContent: name }), el("b", { textContent: says })), picker.gauge(share, `${name}: ${says}`));
+  function newBar(name) {
+    const text = el("b"), tube = picker.gauge(0, "");
+    const node = el("div", { className: "u-bar" }, el("div", { className: "mp-fact" }, el("span", { textContent: name }), text), tube);
+    return { node, set(share, says, low) { text.textContent = says; node.classList.toggle("low", Boolean(low)); tube.set(share, `${name}: ${says}`); } };
+  }
+  const parts = new Map(); // by name: what each was drawn from, its node and its bars
+  /** The part `id`, built anew only when `from` changed, and then with the bars it had. */
+  function part(id, from, build) {
+    const old = parts.get(id), is = JSON.stringify(from);
+    if (old?.is === is) return old.node;
+    const bars = new Map();
+    const bar = (name, share, says, low, key = name) => { const b = old?.bars.get(key) ?? newBar(name); b.set(share, says, low); bars.set(key, b); return b.node; };
+    const node = build(bar);
+    parts.set(id, { is, node, bars });
+    return node;
+  }
   return () => {
     const s = view.kind === "chat" ? session(view.id) : null, u = s?.usage;
     const shown = plans.filter((p) => p.limits.length && (!only || p.id === only));
@@ -2094,7 +2109,7 @@ function usageMenu(only = "") {
     if (is === was) return kids;
     was = is;
     kids = [];
-    if (u?.total || u?.size) {
+    if (u?.total || u?.size) kids.push(part(`thread ${view.id}`, [u, harness, budget], (bar) => {
       const box = el("section", { className: "u-thread" }, picker.heading("This thread"),
         el("div", { className: "u-big" }, el("b", { textContent: tokens(u.total) }), el("span", { textContent: "tokens" }), ...(u.cost_micros >= 0 ? [el("b", { textContent: money(u.cost_micros) }), el("span", { textContent: "at API prices" })] : [])),
         el("div", { className: "u-facts" }, fact("Read", tokens(u.input)), fact("From cache", tokens(u.cached)), fact("Written", tokens(u.output))));
@@ -2102,10 +2117,10 @@ function usageMenu(only = "") {
       else if (u.total && u.cost_micros < 0) box.append(el("p", { textContent: `${harnessInfo(harness).name} doesn't say what this costs.` }));
       if (u.size > 0 && u.used >= 0) { const full = Math.min(1, u.used / u.size); box.append(bar("Memory", full, `${Math.round(full * 100)}% of ${tokens(u.size)}`, full > 0.9)); }
       if (budget > 0) { const spent = Math.min(1, Math.max(0, u.cost_micros) / (budget * 1e6)); box.append(bar("Spending limit", spent, `${money(Math.max(0, u.cost_micros))} of $${budget.toFixed(2)}`, spent >= 0.8)); }
-      kids.push(box);
-    }
+      return box;
+    }));
     // The plan in use comes first.
-    for (const p of shown.sort((a, b) => (b.id === harness) - (a.id === harness))) {
+    for (const p of shown.sort((a, b) => (b.id === harness) - (a.id === harness))) kids.push(part(`plan ${p.id}`, [p.name, p.limits], (bar) => {
       const head = picker.heading("");
       head.innerHTML = harnessIcon(p.id);
       head.append(p.name);
@@ -2114,15 +2129,16 @@ function usageMenu(only = "") {
       for (const l of p.limits) {
         if (l.group !== group) { group = l.group; box.append(el("small", { textContent: group })); }
         const n = left(l), again = n < 100 && until(l.resets);
-        box.append(bar(l.name, n / 100, `${n}% left${again ? ` · back in ${again}` : ""}`, n <= 10));
+        box.append(bar(l.name, n / 100, `${n}% left${again ? ` · back in ${again}` : ""}`, n <= 10, `${l.group}/${l.name}`));
       }
-      kids.push(box);
-    }
+      return box;
+    }));
     if (!shown.length && canWrite()) kids.push(el("p", { textContent: "Asking your agents what is left of their plans…" }));
-    if (canWrite()) kids.push(el("section", { className: "u-do" }, el("button", { type: "button", className: "pick plain", textContent: "All usage…", onclick: () => { picker.close(); location.hash = "#/usage"; } })));
-    if (s?.pi) kids.push(el("section", { className: "u-do" },
+    if (canWrite()) kids.push(part("all", 0, () => el("section", { className: "u-do" }, el("button", { type: "button", className: "pick plain", textContent: "All usage…", onclick: () => { picker.close(); location.hash = "#/usage"; } }))));
+    if (s?.pi) kids.push(part("do", harness, () => el("section", { className: "u-do" },
       ...(harness === "pi" ? [el("button", { type: "button", className: "pick plain", textContent: "Sum up older messages now", onclick: () => { picker.close(); makeRoom(); } })] : []),
-      el("button", { type: "button", className: "pick plain", textContent: "Project checks, memory & budget…", onclick: () => { picker.close(); openProjectSettings(view.id); } })));
+      el("button", { type: "button", className: "pick plain", textContent: "Project checks, memory & budget…", onclick: () => { picker.close(); openProjectSettings(view.id); } }))));
+    for (const [id, { node }] of parts) if (!kids.includes(node)) parts.delete(id); // its blood stops when it is gone
     return kids;
   };
 }

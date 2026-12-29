@@ -77,8 +77,9 @@ function place() {
 }
 function fill() {
   const kids = build().filter(Boolean);
-  // A menu that changes in place returns the nodes it already shows. Putting them back in would lose focus and scroll.
-  if (kids.length !== pop.childNodes.length || kids.some((k, i) => k !== pop.childNodes[i])) pop.replaceChildren(...kids);
+  // A menu that changes in place returns nodes it already shows. Those stay where they are, or focus and scroll are lost.
+  for (const old of [...pop.childNodes]) if (!kids.includes(old)) old.remove();
+  kids.forEach((k, i) => { if (pop.childNodes[i] !== k) pop.insertBefore(k, pop.childNodes[i] ?? null); });
   place();
 }
 /** Opens the menu over `button`. `make()` returns what goes in it, and runs again on `refresh()`. */
@@ -242,11 +243,13 @@ export function pool(stir) {
   requestAnimationFrame(frame);
   return canvas;
 }
-/** A tube with blood in it up to `share` (0 to 1). `says` is for who can't see it. */
+/** A tube with blood in it up to `share` (0 to 1). `says` is for who can't see it. After `set(share, says)` it flows on
+    from where it is. */
 export function gauge(share, says) {
   const tube = node("div", { className: "gauge" }, blood(() => share, { pour: true }));
   tube.setAttribute("role", "img");
-  tube.setAttribute("aria-label", says);
+  tube.set = (to, now) => { share = to; tube.setAttribute("aria-label", now); };
+  tube.set(share, says);
   return tube;
 }
 /** A bar that blood fills up to the level. No level is the harness's own default. */
