@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { applyEdits } from "./documents.mjs";
-import { contentHash, describe, filesIn, loadPlugins } from "./plugins.mjs";
+import { contentHash, filesIn, loadPlugins } from "./plugins.mjs";
 
 function plugin(manifest, files = {}) {
   const dir = mkdtempSync(join(tmpdir(), "ichor-plugin-"));
@@ -13,15 +13,7 @@ function plugin(manifest, files = {}) {
   return dir;
 }
 
-test("says what is in a plugin", () => {
-  const found = describe(plugin({ id: "a", title: " A ", needs: ["read-files"] }, { "panel.html": "", "roles/poet.md": "", "extension.ts": "" }));
-  assert.deepEqual([found.title, found.panel, found.app, found.code, found.roles], ["A", true, false, true, ["poet"]]);
-});
-
-test("refuses what it can't trust, in plain words", () => {
-  assert.throws(() => describe(plugin("{")), /isn't valid JSON/);
-  assert.throws(() => describe(plugin({ id: "../x", title: "X" })), /small letters/);
-  assert.throws(() => describe(plugin({ id: "x", title: "X", needs: ["everything"] })), /doesn't know: everything/);
+test("refuses links, which could lead anywhere", () => {
   const linked = plugin({ id: "x", title: "X" });
   symlinkSync("/etc", join(linked, "etc"));
   assert.throws(() => filesIn(linked), /contains a link/);

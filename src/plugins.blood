@@ -181,8 +181,239 @@ pub fn fetch_plugin(actor: Participant, source: str) -> str needs { std.sys.Fs, 
     let dest = fetched_dir(token)?
     std.sys.Fs.make_dir_all(dest) catch { std.sys.IoError { .. } => fail .Storage { message: "could not create $dest" } }
     // In the background: downloading must not hold up everyone else.
-    PiRpc.run_script(["engine/plugins.mjs", "fetch", from, dest])?
+    PiRpc.run_self(["job-plugin", from, dest])?
     token
+}
+
+// ---- Getting one: `ichor job-plugin SOURCE DEST` ----
+
+priv const MAX_PLUGIN_FILES: u64 = 2000
+priv const MAX_PLUGIN_BYTES: u64 = 30000000
+/// What a panel or app may ask for besides its own data.
+priv const PLUGIN_NEED: str = "read-files"
+
+/// What is in a plugin that was downloaded, for its owner to look at. Written to `state.json`.
+@derive(std.Json, Eq, Show)
+priv struct FetchedPlugin {
+    status: str
+    source: str = ""
+    error: str = ""
+    id: str = ""
+    title: str = ""
+    description: str = ""
+    version: str = ""
+    needs: Vec<str> = []
+    app: bool = false
+    panel: bool = false
+    guide: bool = false
+    code: bool = false
+    roles: Vec<str> = []
+    themes: Vec<str> = []
+    commit: str = ""
+    hash: str = ""
+}
+
+/// Every file in `dir`, by its path from there, in a fixed order. Links are refused: they could lead anywhere. With
+/// `to_copy`, those are left out that a copy of someone's own folder does without.
+priv fn plugin_files(dir: str, to_copy: bool = false) -> Vec<str> needs { std.sys.Fs } fails { RoamError } {
+    let out: Vec<str> = []
+    let bytes: u64 = 0
+    walk_plugin(dir, "", to_copy, mut out, mut bytes)?
+    out
+}
+
+priv fn walk_plugin(dir: str, inside: str, to_copy: bool, mut out: Vec<str>, mut bytes: u64) needs { std.sys.Fs } fails { RoamError } {
+    let entries = std.sys.Fs.list(if inside.is_empty() { dir } else { std.path.join(dir, inside) }) catch { std.sys.IoError { .. } => fail .Storage { message: "It could not be read." } }
+    let names: Vec<str> = []
+    for e in entries {
+        if !to_copy || (e.name != ".git" && e.name != "node_modules") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    for name in names {
+        let path = if inside.is_empty() { name.clone() } else { "$inside/$name" }
+        let info = std.sys.Fs.lstat(std.path.join(dir, path)) catch { std.sys.IoError { .. } => fail .Storage { message: "It could not be read." } }
+        if info.kind == .Dir {
+            walk_plugin(dir, path, to_copy, mut out, mut bytes)?
+        } else if info.kind == .File {
+            out.push(path)
+            bytes += info.len
+        } else {
+            fail .BadRequest { message: "It contains a link ($path), which plugins may not have." }
+        }
+        if out.len() > MAX_PLUGIN_FILES || bytes > MAX_PLUGIN_BYTES {
+            fail .BadRequest { message: "It is too large for a plugin (30 MB and 2000 files at most)." }
+        }
+    }
+}
+
+/// Changes whenever any file of the plugin does. Pi's engine works out the same before it runs a plugin's code.
+priv fn plugin_hash(dir: str) -> str needs { std.sys.Fs } fails { RoamError } {
+    let all = std.bytes.Bytes.new()
+    for file in plugin_files(dir)? {
+        let data = std.sys.Fs.read(std.path.join(dir, file)) catch { std.sys.IoError { .. } => fail .Storage { message: "$file could not be read." } }
+        all.push_bytes(std.bytes.of_str("$file\0${data.len()}\0"))
+        all.push_bytes(data)
+    }
+    std.enc.hex_str(std.crypto.sha256(all.view_of()))
+}
+
+/// Names of the files in a folder of the plugin that end so, without that.
+priv fn plugin_names(dir: str, folder: str, ending: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(std.path.join(dir, folder)) catch { std.sys.IoError { .. } => [] } {
+        if e.name.ends_with(ending) {
+            out.push(e.name[0..e.name.len() - ending.len()].clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+/// What is in a plugin's folder. Fails in plain words when it isn't a plugin.
+priv fn describe_plugin(dir: str) -> FetchedPlugin needs { std.sys.Fs } fails { RoamError } {
+    let raw = std.sys.Fs.read_text(std.path.join(dir, "plugin.json")) catch { std.sys.IoError { .. } | std.Malformed { .. } => fail .BadRequest { message: "There is no plugin.json in it, so it isn't an Ichor plugin." } }
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let whole: Option<[u8]> = try cur.raw()
+    if whole.is_none() || !raw.trim().starts_with("{") {
+        fail .BadRequest { message: "Its plugin.json isn't valid JSON." }
+    }
+    let out = FetchedPlugin { status: "ready", id: json_str(cur, "id"), title: json_str(cur, "title").trim().clone(), description: cut(json_str(cur, "description"), 300), version: cut(json_str(cur, "version"), 30) }
+    if !is_plugin_id(out.id) {
+        fail .BadRequest { message: "Its id must be small letters, digits and dashes." }
+    }
+    if out.title.is_empty() || out.title.str_width() > 60 {
+        fail .BadRequest { message: "It needs a title of at most 60 letters." }
+    }
+    if field(cur, "needs") is .Some(needs) {
+        out.needs = needs.decode<Vec<str>>() catch { std.json.Bad { .. } => fail .BadRequest { message: "It asks for something Ichor doesn't know." } }
+        for n in out.needs {
+            if n != PLUGIN_NEED {
+                fail .BadRequest { message: "It asks for something Ichor doesn't know: $n." }
+            }
+        }
+    }
+    out.app = has_file(dir, "index.html")
+    out.panel = has_file(dir, "panel.html")
+    out.guide = has_file(dir, "guide.md")
+    out.code = has_file(dir, "extension.ts") || has_file(dir, "extension.mjs") || has_file(dir, "extension.js")
+    out.roles = plugin_names(dir, "roles", ".md")
+    out.themes = plugin_names(dir, "themes", ".json")
+    out
+}
+
+/// Splits `address#branch`, and refuses anything git could take for something else.
+priv fn git_source(source: str) -> (str, str) fails { RoamError } {
+    let parts = source.split("#")
+    let address = parts[0].clone()
+    let branch = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let known = address.starts_with("https://") || address.starts_with("ssh://") || address.starts_with("git@")
+    let plain = parts.len() <= 2 && !branch.starts_with("-") && (parts.len() == 1 || !branch.is_empty())
+    for b in std.bytes.of_str(address) {
+        plain = plain && b > 32u8
+    }
+    for b in std.bytes.of_str(branch) {
+        plain = plain && ((b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 46u8 || b == 47u8 || b == 45u8)
+    }
+    if !known || !plain {
+        fail .BadRequest { message: "Use a git address that starts with https://, or a full folder path." }
+    }
+    (address, branch)
+}
+
+priv fn cut(text: str, most: u64) -> str {
+    let t = text.trim()
+    if t.len() > most { t[0..t.floor_char_boundary(most)].clone() } else { t.clone() }
+}
+
+/// Copies a plugin from a folder or a git address to DEST/files. Nothing of it runs here: no hooks, and no install.
+priv fn get_plugin(source: str, dest: str) -> FetchedPlugin needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { RoamError } {
+    let files = std.path.join(dest, "files")
+    let local = if source.starts_with("~/") { std.path.join(std.sys.Env.var_non_empty("HOME") ?? "/", source[2..source.len()].clone()) } else { source.clone() }
+    let commit = ""
+    if local.starts_with("/") {
+        if (try std.sys.Fs.list(local)).is_err() {
+            fail .NotFound { message: "There is no such folder on this computer." }
+        }
+        // Refuses links and very large folders before anything is copied.
+        for file in plugin_files(local, true)? {
+            let to = std.path.join(files, file)
+            let parts = to.split("/")
+            std.sys.Fs.make_dir_all(to[0..to.len() - parts[parts.len() - 1].len() - 1]) catch { std.sys.IoError { .. } => fail .Storage { message: "It could not be copied." } }
+            let _ = std.sys.Fs.copy_file(std.path.join(local, file), to) catch { std.sys.IoError { .. } => fail .Storage { message: "$file could not be copied." } }
+        }
+    } else {
+        let (address, branch) = git_source(source)?
+        let args: Vec<str> = ["clone", "--quiet", "--depth", "1"]
+        if !branch.is_empty() {
+            args.push("--branch")
+            args.push(branch)
+        }
+        args.push("--")
+        args.push(address)
+        // Git runs in `dest`, which may be a path from here.
+        args.push("files")
+        // Only these ways of fetching, no questions on a terminal nobody sees, and no hooks from a template.
+        let env: Vec<str> = ["GIT_ALLOW_PROTOCOL=https:ssh", "GIT_SSH_COMMAND=ssh -oBatchMode=yes", "GIT_TEMPLATE_DIR="]
+        let _ = git_env(dest, args, env, 60000000000) catch {
+            err => {
+                let lines = err.plain().trim().split("\n")
+                fail .BadRequest { message: "git couldn't download it: ${lines[lines.len() - 1]}" }
+            }
+        }
+        commit = run_git_str(files, ["rev-parse", "HEAD"])?.trim().clone()
+        std.sys.Fs.rename(std.path.join(files, ".git"), std.path.join(dest, "git")) catch { std.sys.IoError { .. } => fail .Storage { message: "It could not be unpacked." } }
+    }
+    let out = describe_plugin(files)?
+    out.source = source.clone()
+    out.commit = commit
+    out.hash = plugin_hash(files)?
+    out
+}
+
+pub fn run_plugin_job(source: str, dest: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let state = get_plugin(source, dest) catch {
+        err => FetchedPlugin { status: "failed", error: err.plain() }
+    }
+    // Put in place whole, so nobody reads half of it.
+    let _ = try std.sys.Fs.write_atomic(std.path.join(dest, "state.json"), std.bytes.of_str(std.json.encode(state)))
+}
+
+test "getting a plugin from a folder" {
+    provide { std.sys.Host } {
+        let dir = std.path.join(std.sys.temp_dir(), "ichor-plugin-test-${std.sys.Clock.wall().ns}")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let from = std.path.join(dir, "from")
+        for sub in ["from/roles", "from/node_modules/x", "from/.git", "to", "bad", "to2"] {
+            std.sys.Fs.make_dir_all(std.path.join(dir, sub))?
+        }
+        std.sys.write_text(std.path.join(from, "plugin.json"), "{\"id\":\"board\",\"title\":\" Board \",\"needs\":[\"read-files\"]}")?
+        std.sys.write_text(std.path.join(from, "panel.html"), "<p>é</p>")?
+        std.sys.write_text(std.path.join(from, "roles/critic.md"), "# Critic")?
+        std.sys.write_text(std.path.join(from, "node_modules/x/y.js"), "no")?
+        let got = get_plugin(from, std.path.join(dir, "to"))?
+        assert got.id == "board" && got.title == "Board" && got.panel && !got.app && !got.code && got.roles == ["critic"] && got.commit.is_empty()
+        // What Pi's engine works out for the same files.
+        assert got.hash == std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("panel.html\09\0<p>é</p>plugin.json\055\0{\"id\":\"board\",\"title\":\" Board \",\"needs\":[\"read-files\"]}roles/critic.md\08\0# Critic")))
+        assert !has_file(std.path.join(dir, "to/files"), "node_modules") && has_file(std.path.join(dir, "to/files"), "roles/critic.md")
+
+        std.sys.Fs.symlink("/etc/passwd", std.path.join(from, "link"))?
+        let linked = try get_plugin(from, std.path.join(dir, "to2"))
+        assert linked is .Err(err) && err.plain().contains("a link (link)")
+        let empty = try get_plugin(std.path.join(dir, "bad"), std.path.join(dir, "to2"))
+        assert empty is .Err(why) && why.plain().contains("plugin.json")
+        run_plugin_job("/no/such/folder", std.path.join(dir, "to2"))
+        assert std.sys.Fs.read_text(std.path.join(dir, "to2/state.json"))?.contains("\"failed\"")
+    }
+}
+
+test "addresses of plugins" {
+    assert git_source("https://github.com/a/b#v1.2")? == ("https://github.com/a/b", "v1.2") && git_source("git@x.org:a/b")? == ("git@x.org:a/b", "")
+    for bad in ["file:///etc", "http://x", "ext::sh -c id", "https://x y", "https://x#--upload-pack=id", "https://x#a#b", "https://x#", "relative/dir"] {
+        let r = try git_source(bad)
+        assert r.is_err()
+    }
 }
 
 /// What `fetch_plugin` found, as JSON. `status` is `working`, `ready` or `failed`.

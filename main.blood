@@ -147,6 +147,11 @@ pub fn main() -> u8 {
             if cmd == "help" || cmd == "--help" || cmd == "-h" {
                 return write_out_line(help_text(place_here().color))
             }
+            // Work that would hold up the server, in a process of its own.
+            if cmd == "job-plugin" && args.len() == 3 {
+                run_plugin_job(args[1], args[2])
+                return 0
+            }
             if cmd == "history" {
                 read_logs(if args.len() > 2 && args[1] == "--db" { args[2].clone() } else { "ichor.db" })
                 return 0

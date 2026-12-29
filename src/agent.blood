@@ -217,8 +217,8 @@ pub service PiRpc default PiRpc.Disabled {
     fn forget(session_id: str)
     /// Restarts agents before their next work, idle ones now, because what they load has changed.
     fn refresh()
-    /// Runs a script of the engine in the background. It reports through files.
-    fn run_script(args: Vec<str>) fails { RoamError }
+    /// Runs a command of Ichor itself in the background. It reports through files.
+    fn run_self(args: Vec<str>) fails { RoamError }
     /// Sessions whose agent is working right now.
     fn busy_sessions() -> Vec<str>
     /// What the session's agent is saying and doing now.
@@ -260,7 +260,7 @@ pub layer PiRpc.Disabled: PiRpc {
     fn stop(_session_id: str) { () }
     fn forget(_session_id: str) { () }
     fn refresh() { () }
-    fn run_script(_args: Vec<str>) fails { RoamError } { () }
+    fn run_self(_args: Vec<str>) fails { RoamError } { () }
     fn busy_sessions() -> Vec<str> { [] }
     fn live(_session_id: str) -> LiveTurn { LiveTurn {} }
     fn poll_events() -> u64 { 0 }
@@ -1198,15 +1198,15 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
         }
     }
 
-    fn run_script(args: Vec<str>) fails { RoamError } {
+    fn run_self(args: Vec<str>) fails { RoamError } {
         let cmd = std.sys.command("sh")
-        for a in ["-c", r#""$@" >/dev/null 2>&1 </dev/null &"#, "sh", config.node_bin.clone()] {
+        for a in ["-c", r#""$@" >/dev/null 2>&1 </dev/null &"#, "sh", config.program.clone()] {
             cmd.args.push(a.clone())
         }
         for a in args {
             cmd.args.push(a.clone())
         }
-        let _ = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail .Storage { message: "could not start node" } }
+        let _ = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail .Storage { message: "could not start ${config.program}" } }
     }
 
     fn forget(session_id: str) {

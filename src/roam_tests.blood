@@ -9,7 +9,7 @@ priv layer FakePiRpc(busy: Vec<str>): PiRpc {
     fn forget(_session_id: str) { () }
     fn refresh() { () }
     fn tell_all(_cmd_json: str) { () }
-    fn run_script(_args: Vec<str>) fails { RoamError } { () }
+    fn run_self(_args: Vec<str>) fails { RoamError } { () }
     fn busy_sessions() -> Vec<str> { busy.clone() }
     fn live(_session_id: str) -> LiveTurn { LiveTurn {} }
     fn poll_events() -> u64 { 0 }
