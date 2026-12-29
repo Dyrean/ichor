@@ -1,6 +1,6 @@
 # ![Ichor](docs/ichor-banner.svg)
 
-**Ichor is a local-first coding harness for Pi, written in [Blood](https://blood-lang.org).** Run it on your machine and connect from your own devices over Tailscale.
+**Ichor is a local-first home for coding agents, written in [Blood](https://blood-lang.org).** Pi, Claude Code, Codex, Antigravity and OpenCode work in one place, on your machine and with your own sign-ins. Connect from your other devices over Tailscale.
 
 > [!WARNING]
 > **Ichor is in early development.** Expect bugs and breaking changes between releases. Agents can edit files and run commands on your machine. Commit or back up your work before starting a session, and review changes before merging them.
@@ -9,7 +9,7 @@
 
 **Why the ring breaks.** In *Mend*, the porcelain ring represents a coding session. It shatters in a flash of Blood’s signature red. The camera never cuts, so you can watch the same pieces find their way back. The gold seams borrow from kintsugi and give a visible form to ichor, the blood of the Greek gods.
 
-That continuity is what **Pi Durable** gives Ichor. After a restart, Ichor resends unfinished prompts with their original request IDs. Pi checks its journal to avoid submitting the same prompt twice.
+That continuity is what **Pi Durable** gives Pi in Ichor. After a restart, Ichor resends unfinished prompts with their original request IDs. Pi checks its journal to avoid submitting the same prompt twice.
 
 The static Blood server stores session history in **Blood SQLite**. Use it from a browser or the **1.9 MB Blood + WebKitGTK** desktop app on Linux, with granular permissions and file-level undo.
 
@@ -18,38 +18,58 @@ The static Blood server stores session history in **Blood SQLite**. Use it from 
 ## Architecture
 
 ```text
-  Ichor Desktop App (Blood + WebKitGTK, 1.9 MB)   or   Browser (local / Tailscale HTTPS)
-                                     │
-                           HTTP / SSE (127.0.0.1:7777)
-                                     │
-                     Ichor Server (Blood + Blood SQLite)
-                     ├── ichor.db (sessions, messages, devices, archive, plugins)
-                     ├── Folder Browser API (/api/folders, owner-only)
-                     └── Pi Durable Engine (Node.js per session)
-                         ├── QuickJS Code Mode (@earendil-works/pi-codemode)
-                         ├── Auto-Checks before "done" + Project Memory + /shortcuts
-                         ├── Plan Mode (propose_plan → approve → update_plan_step)
-                         ├── Live Artifacts (HTML / SVG / Markdown in sealed iframe)
-                         └── Team Mode (Lead + up to 4 helpers in isolated git worktrees)
+   Browser (local or Tailscale)   Desktop app (Blood + WebKitGTK)   Native app (Blood on the GPU, early)
+                                              │
+                                 HTTP / SSE (127.0.0.1:7777)
+                                              │
+                             Ichor server (Blood + Blood SQLite)
+                             ├── ichor.db: threads, messages, devices, automations, usage counts
+                             ├── /api/sessions/{id}/mcp: Ichor's tools for every agent
+                             ├── Pi: Pi Durable engine (Node.js, one per thread)
+                             ├── Claude Code · Codex · Antigravity · OpenCode: Agent Client Protocol
+                             ├── gh: pull requests that threads watch
+                             └── ichor history: reads the agents' logs for the Usage page
 ```
+
+- **Two kinds of agents.** Pi runs in Ichor's own engine, with a journal that survives a crash. The others speak the [Agent Client Protocol](https://agentclientprotocol.com), and the client for it is written in Blood ([`src/acp.blood`](src/acp.blood)). Antigravity and OpenCode speak it themselves; Claude Code and Codex do through their adapters, which `npx` fetches. Each agent keeps its own sign-in and plan.
+- **One set of tools.** Ichor serves its tools over local Streamable HTTP MCP, so any agent can start threads, read others, set timers, make artifacts and propose plans. Each thread has a key of its own.
+- **Nothing blocks the server.** Models, plan limits, pull requests and logs are read by processes in the background.
 
 ---
 
 ## Features
 
-### Durable Agent Harness
-- **Pi Durable + Code Mode:** SQLite-backed session journals resume cleanly after crashes or restarts, with `@earendil-works/pi-codemode` (QuickJS sandbox, forwarding `codemode.inlineBudget` from your Pi settings).
-- **Checks before "done":** Configure per-project verification commands (with 1-click auto-detection for `package.blood`, `package.json`, `Cargo.toml`, `go.mod`, and `pyproject.toml`). Automatically runs when Pi finishes a turn that modified files, feeds failures back to Pi (up to 3 retries), and lets you inspect logs or send failures straight to Pi.
-- **Plan mode:** Toggle **Plan** from Home or inside a session. Pi inspects the codebase, proposes an editable step-by-step plan, pauses for your approval, and ticks off steps (`○` → `●` → `✓`) as it works.
-- **Project memory & `/commands`:** Keep per-project notes (editable in **Project** and updatable by Pi via `save_project_memory`) and reusable `/shortcuts` that appear in `/` autocomplete and expand automatically.
-- **Model routing & session budget:** Route **Scouts** and the **Reviewer** to dedicated models, and set an optional per-session USD spending limit with an 80% warning on the usage ring.
+### Agents
+- **Pick an agent and a model:** One picker lists every installed agent and its models, with favorites, search and how hard each one thinks. The lists come from the agents themselves.
+- **Switch in the middle of a thread:** Go on with another agent. It hears what was said so far, and Pi picks up where it left off when you return.
+- **Permissions:** *Ask first*, *Edit freely* or *Full access*, for each thread.
 
-### Workspace, Git & Extensibility
-- **Live Artifacts:** Ask Pi for an interactive HTML/CSS/JS dashboard, SVG diagram, or Markdown report (`create_artifact` / `update_artifact`) — rendered live in a sealed sandboxed iframe beside the chat with theme variables, wide view, and one-click save to project.
-- **Team mode & Threads panel:** Split larger tasks across up to 4 helpers working in parallel in isolated git worktrees, monitor their status in the **Threads** panel, and bring changes back in.
-- **Git Changes, Review & Draft Commit Messages:** Browse diffs, leave inline line-level notes, run an independent Reviewer agent, and click **Draft message** to generate a commit message from only your selected files.
-- **Undo, Redo & Session Forking:** Roll back messages and file edits, or **Fork** any message into a parallel session to explore an alternative approach without losing your current thread.
-- **Plugins & Themes:** Sealed sandboxed plugin panels (including offline Excalidraw co-drawing) and VS Code theme import (`open-vsx.org` or `.json`/`.vsix`).
+### Threads that work together
+- **Subagents:** Ask any agent for another one, such as "have Codex review this" or "start three threads for the three parts". Threads that change files can get their own Git worktree, uncommitted work included, and the one that started them reviews and brings in their changes. A started thread may never do more than the one that started it.
+- **Captains:** A Captain is a thread that lasts and runs others. It starts crew threads on any agent and model, is woken when they are done, and tells you what needs a decision. It keeps its rules (`AGENTS.md`), the rules of its crew (`CREW.md`) and its plan (`NOTES.md`) in Ichor.
+- **Goals, swarms and budgets:** Type `/goal faster tests` to a Captain and it proposes something to reach, with a way to prove it. You launch it, with a limit in dollars or tokens and in threads at once. `/swarm` plans waves of threads for one goal. At the limit nothing new starts; turns that already run finish. Codex and Antigravity don't report prices, so limit tokens for those.
+- **GitHub:** A thread can watch a pull request through [`gh`](https://cli.github.com) (install it and run `gh auth login`). It wakes when checks fail or pass, when a member of the repository reviews or comments, and on merge conflicts. Comments by anyone else and by bots are left out. **Open pull request** is in the Changes panel.
+- **Automations and timers:** Prompts that start by themselves on a schedule, by webhook, or when you press play, while Ichor runs. Those an agent makes are off until you switch them on. An agent can also set a timer to look at something later.
+- **Mentions:** Type `#` to mention another thread, and the agent can read it. Right-click a thread to pin, rename, fork or mention it, or to put it in a crew.
+
+### Usage and settings
+- **Home:** What needs you, what works now and what is left of each plan, under the message box.
+- **Usage:** What each agent used, by hour or day and by model, at API prices. Ichor counts it from the logs that Claude Code, Codex, Antigravity, Pi and OpenCode keep on this computer, also of work outside Ichor, such as in T3 Code. Only the counts are stored, and they stay when an agent deletes its logs.
+- **Limits:** What is left of your Claude, Codex and Antigravity plans, and whether it lasts at your pace.
+- **Settings:** The agent and permissions for new threads, themes, notifications, agents, plugins and devices.
+
+### Pi's engine
+- **Durable, with Code Mode:** SQLite-backed journals resume cleanly after crashes and restarts, with `@earendil-works/pi-codemode` (a QuickJS sandbox that takes `codemode.inlineBudget` from your Pi settings).
+- **Checks before "done":** Commands that run when Pi finishes a turn that changed files, found for you in `package.blood`, `package.json`, `Cargo.toml`, `go.mod` and `pyproject.toml`. Failures go back to Pi, up to 3 times.
+- **Plan mode:** Pi proposes steps you can edit, waits for your approval, and ticks them off as it works.
+- **Project memory and shortcuts:** Notes for each project, which Pi can add to, and your own `/commands`.
+- **Scouts, Reviewer and a spending limit:** Give each its own model, and set a limit in dollars for a session.
+
+### Workspace
+- **Live artifacts:** Dashboards, diagrams and reports, shown in a sealed frame beside the chat.
+- **Changes:** Browse diffs, leave notes on lines, commit chosen files, and with Pi have them reviewed or a commit message drafted.
+- **Undo, redo and fork:** With Pi, take back messages and file edits. Fork any message into a new thread.
+- **Plugins and themes:** Sealed plugin panels, including offline Excalidraw drawing, and themes from VS Code (`open-vsx.org`, `.json` or `.vsix`).
 
 ### Solo + Your Own Devices over Tailscale
 - Runs locally on `127.0.0.1:7777` with zero cloud lock-in.
@@ -65,7 +85,7 @@ The static Blood server stores session history in **Blood SQLite**. Use it from 
 
 ### One-Line Install
 
-Requires [Blood](https://blood-lang.org), Node.js 22+, `npm`, and `git`.
+Requires [Blood](https://blood-lang.org), Node.js 22+, `npm`, and `git`. Pi comes with Ichor. Install and sign in to any of Claude Code (`claude`), Codex (`codex`), Antigravity (`agy`) and OpenCode (`opencode`) to use them too.
 
 **Linux & macOS:**
 ```sh
@@ -94,10 +114,28 @@ irm https://raw.githubusercontent.com/Dyrean/ichor/main/install.ps1 | iex
 | `ichor` / `ichor app` | Open the desktop app (Linux) or browser (macOS / Windows) |
 | `ichor web` | Start the local server if needed and open in your browser |
 | `ichor .` / `ichor <dir>` | Open a new session rooted in the current (or given) folder |
-| `ichor update` | Pull latest changes, rebuild server & app, restart |
+| `ichor native [dir]` | Open the native app (early, see below) |
+| `ichor status` | Whether Ichor runs, how many threads are working, which agents are installed |
+| `ichor threads [N]` | List the newest threads |
+| `ichor usage` | What is left of your Claude, Codex and Antigravity plans, and the tokens and cost of your threads in Ichor |
+| `ichor logs [-f]` | Show what the server says; `-f` follows it |
+| `ichor start` / `stop` / `restart` | Control the server |
+| `ichor update` | Get the latest version, build it, and restart, while a vial of blood shows how far it is. If a step fails, the version you have stays |
 | `ichor uninstall` | Remove the CLI and desktop app (keeps settings) |
 | `ichor uninstall --all` | Remove everything including config, cache, and managed install |
 | `ichor serve` / `link` / `approve` | Direct server & device-pairing commands |
+
+### Native client (early)
+
+`native/` is a desktop client written only in Blood: no browser engine and no JavaScript. It lists threads, shows answers as they arrive, sends messages, switches agents and models, and answers permission requests. Everything else is still in the browser version.
+
+```sh
+blood build -o target/ichor
+(cd native && blood build -o ../target/ichor-native)
+./target/ichor-native   # from this folder, while Ichor runs
+```
+
+On Linux it needs a Vulkan driver, `wgpu-native` v29, and the development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig.
 
 ### Manual Build from Source
 
