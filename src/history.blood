@@ -4,11 +4,13 @@ namespace ichor
 // a log of their own, also of work done outside of Ichor, and `ichor history` reads those: in a process of its own,
 // as there can be gigabytes. Only counts leave the logs. What was read stays known after an agent deletes a log.
 //
-// Costs are what the same tokens cost through the API, by the price list that comes with Pi. A plan costs less.
+// Costs are what the same tokens cost through the API, by the price list of the Pi that is installed, and beside it by
+// the one in `data/prices.json`. A plan costs less.
 
 /// Raised when logs have to be read again because something here counts differently.
 priv const COUNTING: str = "1"
-priv const PRICES_DIR: str = "engine/node_modules/@earendil-works/pi-ai/dist/providers/data"
+/// Where that is in Pi's package.
+priv const PRICES_DIR: str = "node_modules/@earendil-works/pi-ai/dist/providers/data"
 /// Logs that are larger are left out.
 priv const MAX_LOG: u64 = 2000000000
 priv const HOUR_NS: i64 = 3600000000000
@@ -180,6 +182,14 @@ priv fn add_prices(mut into: std.Map<str, Prices>, text: str) {
             into.insert(id, known)
         }
     }
+}
+
+/// The folder of the Pi that is installed, or one that isn't there.
+priv fn pi_package() -> str needs { std.sys.Env, std.sys.Fs } {
+    let bin = find_in_path("pi") ?? return "/nowhere"
+    let real = std.sys.Fs.resolve(bin) catch { std.sys.IoError { .. } => return "/nowhere" }
+    let parts = real.split("/pi-coding-agent/")
+    if parts.len() < 2 { "/nowhere" } else { "${parts[0]}/pi-coding-agent" }
 }
 
 // ---- Logs of JSON lines ----
@@ -520,10 +530,13 @@ pub fn read_logs(db_path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
     let prices: std.Map<str, Prices> = std.Map.new<str, Prices>()
     let sums = COUNTING
     for name in ["anthropic", "openai", "google", "openai-codex", "opencode"] {
-        let text = std.sys.Fs.read_text(std.path.join(PRICES_DIR, "$name.json")) catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+        let text = std.sys.Fs.read_text(std.path.join(pi_package(), "$PRICES_DIR/$name.json")) catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
         add_prices(mut prices, text)
         sums = key_hash("$sums $text")
     }
+    let ours = std.sys.Fs.read_text("data/prices.json") catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    add_prices(mut prices, ours)
+    sums = key_hash("$sums $ours")
     sums = sums[0..12].clone()
 
     let known: std.Map<str, str> = std.Map.new<str, str>()

@@ -161,14 +161,12 @@ const faceOf = (id) => { const t = document.createElement("template"); t.innerHT
 const titleOf = (s) => s.title || "New session";
 const folderName = (cwd) => (cwd ? cwd.split("/").filter(Boolean).pop() ?? "/" : "Ichor");
 // A session that exists only in Pi's files: shown from there, and copied here by the first message.
-const helpersOf = (id) => sessions.filter((s) => s.captain_id === id);
 /** The title of a thread that a tool call names, by ID or title. */
 const threadNamed = (who) => (meta(who) ? titleOf(meta(who)) : who);
-/** The threads that work for one: its crew, those it started, or a team's helpers. */
-const crewOf = (id) => sessions.filter((s) => s.parent_id === id || s.captain_id === id);
-const workingHelpers = (id) => helpersOf(id).filter((h) => busy.has(h.id));
+/** The threads that work for one: its crew, or those it started. */
+const crewOf = (id) => sessions.filter((s) => s.parent_id === id);
 /** The folder of a thread's project, also when it works in a copy of it. */
-const projectOf = (s) => (ownCopy(s.id) && meta(s.parent_id || s.captain_id)?.cwd) || s.cwd;
+const projectOf = (s) => (ownCopy(s.id) && meta(s.parent_id)?.cwd) || s.cwd;
 const ownCopy = (id) => /\/\.ichor\/worktrees\/[^/]+/.test(meta(id)?.cwd ?? "");
 /** What a session wants from a person, in a few words, or "". */
 function needs(id) {
@@ -177,7 +175,7 @@ function needs(id) {
   const p = s?.permissions.values().next().value;
   const goals = meta(id)?.proposed;
   if (!p && goals) return goals === 1 ? "a goal to launch" : `${goals} goals to launch`;
-  return p ? `may it ${{ bash: `run ${(p.args.command ?? "").replace(/^export GIT_EDITOR.*\n/, "").split("\n")[0]}`, edit: `edit ${p.args.path}`, write: `write ${p.args.path}` }[p.tool] ?? `use ${p.tool.replace(/^mcp__/, "").replace(/_+/g, " ")}`}?` : "";
+  return p ? `may it ${{ bash: `run ${(p.args.command ?? "").replace(/^export GIT_EDITOR.*\n/, "").split("\n")[0]}`, edit: `edit ${p.args.path}`, write: `write ${p.args.path}` }[p.tool] ?? `use ${toolName(p.tool).replace(/^mcp__/, "").replace(/_+/g, " ")}`}?` : "";
 }
 const inPi = (id) => meta(id)?.source === "pi";
 const readOnly = (id) => !canWrite() || Boolean(meta(id)?.folder_gone);
@@ -190,7 +188,7 @@ async function loadSessions() {
   for (const s of sessions) if (before.has(s.id) && before.get(s.id) !== s.harness && store.has(s.id)) meetAgent(s.id);
   drawSide();
   drawHeader();
-  if (view.kind === "chat") draw(view.id); // helper cards show how their sessions went
+  if (view.kind === "chat") draw(view.id); // it says which threads it waits for
 }
 /** Another agent took over a session, here or in another browser: what is known of the last one is out of date. */
 function meetAgent(id) {
@@ -272,7 +270,7 @@ async function pi(id, type, args = {}, ms = 20000) {
   const key = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
   const reply = new Promise((resolve, reject) => {
     waiting.set(key, { resolve, reject });
-    setTimeout(() => { if (waiting.delete(key)) reject(new Error("Pi didn't answer in time.")); }, ms);
+    setTimeout(() => { if (waiting.delete(key)) reject(new Error("The agent didn't answer in time.")); }, ms);
   });
   reply.catch(() => {});
   try {
@@ -286,9 +284,8 @@ async function pi(id, type, args = {}, ms = 20000) {
 
 /** The models of a session again, after someone's computer came or went. */
 async function loadModels(id) {
-  const isPi = (meta(id)?.harness || "pi") === "pi";
-  // Another harness only knows its model once it has started, which is when this runs.
-  const [{ models }, state] = await Promise.all([pi(id, "get_available_models"), isPi ? null : pi(id, "get_state")]);
+  // An agent only knows its model once it has started, which is when this runs.
+  const [{ models }, state] = await Promise.all([pi(id, "get_available_models"), pi(id, "get_state")]);
   const p = session(id).pi;
   Object.assign(p, { models }, state?.model && { model: state.model, level: state.thinkingLevel });
   keepModels(p);
@@ -306,7 +303,7 @@ function keepModels(p, id = view.id) {
   const now = find(p.model);
   p.foreign = Boolean(p.model) && !now; // someone else's answered last
   if (now) return;
-  const own = find(mine?.model) ?? (() => { try { return find(JSON.parse(localStorage.getItem("ichor_models")).model); } catch { return undefined; } })() ?? p.models[0];
+  const own = find(mine?.model) ?? p.models[0];
   p.model = own;
   p.level = own && (own.levels.includes(mine?.level) ? mine.level : own.levels.includes("medium") ? "medium" : own.levels.at(-1));
 }
@@ -324,7 +321,6 @@ async function loadPi(id) {
   if (state.checks !== undefined) s.checks = state.checks;
   if (Array.isArray(state.artifacts)) { s.artifacts = state.artifacts; s.activeArtifact ??= s.artifacts.at(-1)?.id ?? null; }
   keepModels(s.pi, id);
-  if (s.pi.model && (meta(id)?.harness || "pi") === "pi") localStorage.setItem("ichor_models", JSON.stringify({ models: usable, model: { provider: s.pi.model.provider, id: s.pi.model.id, name: s.pi.model.name }, level: s.pi.level }));
   s.pi.levels = levelsOf(s.pi);
   await setWanted(id, usable);
   drawBar();
@@ -449,19 +445,18 @@ const textOf = (result) => (result?.content ?? []).filter((c) => c.type === "tex
 
 async function onPi(id, ev) {
   const s = session(id);
-  // A Captain's cards show what its helpers are doing.
-  if (meta(id)?.captain_id === view.id) queueMicrotask(() => draw(view.id));
   switch (ev.type) {
     case "response": {
       const w = waiting.get(ev.id);
       waiting.delete(ev.id);
       // Taken in right here, in its place among the other events: a permission asked for a moment later must not be lost.
       if (w && ev.success && ev.command === "get_state") takeState(id, ev.data);
-      if (w) ev.success ? w.resolve(ev.data) : w.reject(new Error(ev.error || "Pi refused that command."));
+      if (w) ev.success ? w.resolve(ev.data) : w.reject(new Error(ev.error || "The agent refused that command."));
       if (ev.command === "prompt" && (!ev.success || ["handled", "finished"].includes(ev.data?.disposition))) await settled(id);
       return;
     }
     case "command_start": s.status = `Running ${ev.message.split(/\s/)[0]}…`; break;
+    case "messages_changed":
     case "command_output":
       if (view.kind === "chat" && view.id === id) await sync(id);
       return;
@@ -528,7 +523,7 @@ async function onPi(id, ev) {
       return;
     case "tool_execution_start": {
       s.tools.set(ev.toolCallId, "");
-      const verb = TOOLS[ev.toolName]?.[0];
+      const verb = TOOLS[toolName(ev.toolName)]?.[0];
       s.doing = `${NOW[verb] ?? verb ?? `Using ${/^mcp__(.+?)__/.exec(ev.toolName)?.[1] ?? ev.toolName}`} ${ev.detail ?? ""}`.trim();
       drawWorking();
       break;
@@ -540,8 +535,7 @@ async function onPi(id, ev) {
     case "auto_retry_end": s.status = ""; break;
     case "agent_settled":
       await settled(id);
-      // A helper's Captain hears from it; you hear from the Captain when all is done.
-      if (meta(id) && !meta(id).captain_id && !ev.aborted && !workingHelpers(id).length) tell(id, titleOf(meta(id)), ev.error ? `Didn't finish: ${ev.error}` : "Pi is done.");
+      if (meta(id) && !ev.aborted) tell(id, titleOf(meta(id)), ev.error ? `Didn't finish: ${ev.error}` : `${agentName(id)} is done.`);
       return;
     case "review":
       s.reviewing = false;
@@ -622,9 +616,11 @@ const TOOLS = {
   review_thread: ["Reviewed", (a) => threadNamed(a.thread)], bring_in_thread: ["Brought in", (a) => threadNamed(a.thread)], list_threads: ["Looked for threads", (a) => a.query], list_agents: ["Looked at", () => "the agents"],
   watch_pull_request: ["Watches", (a) => (a.url ? `pull request #${a.url.split("/").pop()}` : "no pull request any more")], list_goals: ["Read its goals", () => ""], propose_goal: ["Proposed a goal", (a) => a.title], update_goal: ["Noted progress", (a) => a.progress ?? ""],
   set_timer: ["Set a timer", (a) => (a.minutes ? `${a.minutes} minutes` : "")], read_note: ["Read", (a) => a.name], write_note: ["Wrote", (a) => a.name], create_captain: ["Made a Captain", (a) => a.name], create_automation: ["Saved an automation", (a) => a.name],
-  start_helper: ["Started", (a) => a.name], review_helper: ["Reviewed", (a) => a.helper], bring_in_helper: ["Brought in", (a) => a.helper],
-  message_helper: ["Messaged", (a) => a.helper], stop_helper: ["Stopped", (a) => a.helper], list_helpers: ["Checked on helpers", () => ""],
+  render_widget: ["Showed a card", (a) => a.title ?? ""], propose_plan: ["Proposed a plan", (a) => a.title], update_plan_step: ["Noted progress", () => ""], save_project_memory: ["Noted", (a) => a.note],
+  create_artifact: ["Made", (a) => a.title], update_artifact: ["Updated", (a) => a.title ?? a.id],
 };
+/** The name of a tool, without what Pi puts before those of Ichor. */
+const toolName = (name) => name.replace(/^mcp__ichor__/, "");
 const NOW = { Read: "Reading", Wrote: "Writing", Edited: "Editing", Ran: "Running", Searched: "Searching", "Found files": "Finding files", Listed: "Listing", "Ran script": "Running script", Started: "Starting", Scouted: "Scouting", Drew: "Drawing", Changed: "Changing", "Looked at": "Looking at", "Looked for boards": "Looking for boards", Reviewed: "Reviewing", "Brought in": "Bringing in", Messaged: "Messaging", Stopped: "Stopping", "Checked on helpers": "Checking on helpers" };
 
 // A finished step never changes, so long sessions don't rebuild it on every streamed word.
@@ -646,7 +642,7 @@ function blockHtml(block, text) {
 
 function buildToolParts(call, s, live) {
   const args = call.arguments ?? {};
-  const known = TOOLS[call.name];
+  const known = TOOLS[toolName(call.name)];
   const result = s.results.get(call.id);
   const running = !result && live;
   let verb = known?.[0] ?? call.name.replace(/^mcp__/, "").replace(/_+/g, " ");
@@ -679,7 +675,7 @@ function buildToolParts(call, s, live) {
     if (out && !(call.name === "write" && result && !result.isError)) body += `<pre>${call.name === "read" && !result?.isError ? codeHtml(out, { path: args.path ?? "" }) : esc(out)}</pre>`;
   }
   return {
-    did: { tool: call.name, name: /^mcp__(.+?)__/.exec(call.name)?.[1] ?? verb, path: args.path, add, del, failed: result?.isError === true },
+    did: { tool: call.name, known: Boolean(known), name: known ? verb : /^mcp__(.+?)__/.exec(call.name)?.[1] ?? verb, path: args.path, add, del, failed: result?.isError === true },
     cls: `step${result?.isError ? " bad" : ""}${running ? " run" : ""}`,
     summary: `<span class="verb">${esc(verb)}</span><span class="arg">${esc(arg)}</span><span class="stat">${stat}</span>`,
     body: body || `<p class="empty">No output</p>`,
@@ -692,7 +688,7 @@ function sumUp(steps) {
   const kinds = new Map();
   for (const { did } of steps) {
     if (!did) continue;
-    const kind = ["read", "edit", "write", "bash", "codemode"].includes(did.tool) ? did.tool : ["grep", "find", "ls"].includes(did.tool) ? "look" : /_helpers?$/.test(did.tool) ? "crew" : did.tool === "scout" ? "scout" : "other";
+    const kind = ["read", "edit", "write", "bash", "codemode"].includes(did.tool) ? did.tool : ["grep", "find", "ls"].includes(did.tool) ? "look" : did.tool === "scout" ? "scout" : "other";
     if (!kinds.has(kind)) kinds.set(kind, []);
     kinds.get(kind).push(did);
   }
@@ -700,8 +696,8 @@ function sumUp(steps) {
   const say = {
     read: (l) => `read ${files(l)}`, edit: (l) => `edited ${files(l)}`, write: (l) => `wrote ${files(l)}`,
     bash: (l) => `ran ${count(l.length, ["a", "command"], "commands")}`, codemode: (l) => `ran ${count(l.length, ["a", "script"], "scripts")}`,
-    look: () => "looked through files", crew: () => "worked with helpers", scout: (l) => `sent ${count(l.length, ["a", "scout"], "scouts")}`,
-    other: (l) => (new Set(l.map((d) => d.name)).size === 1 ? `used ${l[0].name}` : `used ${l.length} other tools`),
+    look: () => "looked through files", scout: (l) => `sent ${count(l.length, ["a", "scout"], "scouts")}`,
+    other: (l) => (new Set(l.map((d) => d.name)).size === 1 ? (l[0].known ? l[0].name.toLowerCase() : `used ${l[0].name}`) : `used ${l.length} other tools`),
   };
   const text = [...kinds].map(([kind, list]) => say[kind](list)).join(", ") || "thought";
   return text[0].toUpperCase() + text.slice(1);
@@ -747,13 +743,13 @@ function answeredBy(items, n) {
 }
 function permissionPart(id, p, who) {
   const a = p.args;
-  const what = { bash: "run this command", edit: `change ${a.path}`, write: `write ${a.path}` }[p.tool] ?? `use ${p.tool.replace(/^mcp__/, "").replace(/_+/g, " ")}`;
+  const what = { bash: "run this command", edit: `change ${a.path}`, write: `write ${a.path}` }[p.tool] ?? `use ${toolName(p.tool).replace(/^mcp__/, "").replace(/_+/g, " ")}`;
   const edits = p.tool === "edit" ? (a.edits ?? [{ oldText: a.oldText ?? "", newText: a.newText ?? "" }]) : [];
   const shown = p.tool === "bash" ? `<pre>${codeHtml(a.command.replace(/^export GIT_EDITOR=.*\n/, ""), { lang: "bash" })}</pre>`
     : p.tool === "write" ? `<pre>${codeHtml(a.content ?? "", { path: a.path })}</pre>`
     : p.tool === "edit" ? `<pre class="diff">${edits.map((e) => diffLines([...e.oldText.split("\n").map((l) => `-${l}`), ...e.newText.split("\n").map((l) => `+${l}`)], a.path)).join("")}</pre>`
     : `<pre>${codeHtml(JSON.stringify(a, null, 2), { lang: "json" })}</pre>`;
-  const always = p.rules?.map((r) => r.replace(/^tool mcp__/, "").replace(/^tool /, "").replace(/__/g, " ")).join(" and ");
+  const always = p.rules?.map((r) => r.replace(/^tool mcp__(ichor__)?/, "").replace(/^tool /, "").replace(/__/g, " ")).join(" and ");
   const acts = canWrite() ? `<div class="acts" data-permission="${p.id}" data-session="${id}"><button class="primary" data-answer="yes">Allow</button>${always ? `<button data-answer="always">Always allow ${esc(always)} here</button>` : ""}<button data-answer="no">Don't allow</button><input placeholder="Or say what to do instead" aria-label="What to do instead"></div>` : "";
   return { key: `permission.${id}.${p.id}`, cls: "permission", html: `<h3>${face(id, "asking")}<span>${esc(who ?? "Pi")} wants to ${esc(what)}</span></h3>${shown}<p>It asks because this ${esc(p.why)}.</p>${acts}` };
 }
@@ -787,15 +783,6 @@ async function undoMessage(rowId) {
   await loadChanges(id);
 }
 
-const ENDED = { completed: "Done", aborted: "Stopped", failed: "Failed", interrupted: "Failed" };
-function helperCard(id, name) {
-  const h = meta(id);
-  if (!h) return `<a><span></span><b>${esc(name)}</b><small>This helper was deleted.</small></a>`;
-  const s = store.get(id);
-  const need = needs(id);
-  const now = need ? `Needs you: ${need}` : busy.has(id) ? s?.doing || "Thinking" : "";
-  return `<a href="#/s/${id}">${face(id, mood(id))}<b>${esc(titleOf(h))}</b><i class="${["failed", "interrupted"].includes(h.run_status) || need ? "bad" : ""}">${need ? "Waiting" : now ? "Working" : ENDED[h.run_status] ?? ""}</i><small>${esc(now || (ownCopy(id) ? "In its own copy of the project" : "Only looking"))}</small></a>`;
-}
 function reportPart(key, row) {
   const r = JSON.parse(row.body);
   if (r.status === "timer") return { key, step: true, alone: true, cls: "step", summary: `<span class="verb">Timer</span><span class="arg">${esc(r.text || "The time is up.")}</span>`, body: "" };
@@ -834,10 +821,8 @@ function parts(id) {
       out.push({ key: `${key}.${n}`, step: true, cls: `step${streaming && n === content.length - 1 ? " run" : ""}`, summary: `<span class="verb">${streaming && n === content.length - 1 ? "Thinking" : "Thought"}</span>`, body: `<div class="thought md">${blockHtml(c, c.thinking)}</div>` });
     } else if (c.type === "toolCall") {
       const res = s.results.get(c.id);
-      const started = c.name === "start_helper" && res?.details?.helper;
       const widget = c.name === "render_widget" && res?.details?.widget;
-      if (started) out.push({ key: `helper.${c.id}`, cls: "helper-card", html: helperCard(started, c.arguments.name) });
-      else if (widget) out.push({ key: `widget.${c.id}`, cls: "widget-card", html: widgetCard(widget, c.id) });
+      if (widget) out.push({ key: `widget.${c.id}`, cls: "widget-card", html: widgetCard(widget, c.id) });
       else out.push({ key: `tool.${c.id}`, step: true, ...toolParts(c, s, live) });
     }
   });
@@ -866,6 +851,8 @@ function parts(id) {
     } else if (row.author_kind === "switch") {
       const to = harnesses.find((h) => row.body.endsWith(` ${h.name}`));
       out.push({ key, cls: "switched", html: `<span>${to ? harnessIcon(to.id) : ""}${esc(row.body)}</span>` });
+    } else if (row.author_kind === "widget") {
+      out.push({ key, cls: "widget-card", html: widgetCard(JSON.parse(row.body), key) });
     } else if (row.author_kind === "report") {
       out.push(reportPart(key, row));
     } else if (row.author_kind === "error") out.push({ key, cls: "note err", html: esc(row.body) });
@@ -875,7 +862,6 @@ function parts(id) {
   if (s.status) out.push({ key: "status", cls: "working", html: `${face(id, "working")}<span>${esc(s.status)}</span>` });
   else if (live && !s.tools.size && !s.partial?.some(Boolean)) out.push({ key: "working", cls: "working", html: `${face(id, "working")}<span>Working…</span>` });
   for (const p of s.permissions.values()) out.push(permissionPart(id, p));
-  for (const h of helpersOf(id)) for (const p of store.get(h.id)?.permissions.values() ?? []) out.push(permissionPart(h.id, p, titleOf(h)));
   if (s.canRedo && !live) out.push({ key: "redo", cls: "note", html: `<span>You undid your message and what followed.</span>${canWrite() ? "<button data-redo>Put it back</button>" : ""}` });
   const helping = live ? [] : crewOf(id).filter((h) => busy.has(h.id));
   if (helping.length) out.push({ key: "helping", cls: "working", html: `${face(id, "awake")}<span>Waiting for ${esc(helping.map((h) => titleOf(h)).join(", "))}</span>` });
@@ -1075,12 +1061,12 @@ function dotClass(id) {
 function helperGrid(id) {
   const hs = crewOf(id);
   if (!hs.length) return null;
-  return el("span", { className: "h-grid", title: `${hs.length} helper ${hs.length === 1 ? "thread" : "threads"}` },
+  return el("span", { className: "h-grid", title: `${hs.length} ${hs.length === 1 ? "thread" : "threads"} of its own` },
     ...hs.slice(0, 9).map((h) => el("i", { className: mood(h.id) })));
 }
 function harnessInfo(id) {
   const key = id || "pi";
-  return harnesses.find((h) => h.id === key) ?? { id: key, name: key === "pi" ? "Pi" : key, protocol: key === "pi" ? "pi-durable" : "acp", available: key === "pi", description: "", install_hint: "" };
+  return harnesses.find((h) => h.id === key) ?? { id: key, name: key === "pi" ? "Pi" : key, protocol: key === "pi" ? "rpc" : "acp", available: key === "pi", description: "", install_hint: "" };
 }
 /** Two letters and a colour that stand for a project. */
 function projectTag(cwd) {
@@ -1104,7 +1090,7 @@ function subLine(s) {
   if (waits || wakes) return el("span", { className: "s-sub waits", textContent: waits ? `Waiting for ${waits} ${waits === 1 ? "thread" : "threads"}` : `Wakes in ${wakes}` });
   if (s.goal) return el("span", { className: "s-sub goal", title: s.goal, innerHTML: `${s.goal_share < 0 ? picker.SIGNS.goal : picker.vial(s.goal_share)}<span class="s-where">${esc(s.goal)}</span>${pullTag(s)}` });
   if (s.is_lead && s.about) return el("span", { className: "s-sub about", textContent: s.about, title: s.about });
-  const agent = harnessInfo(s.harness), lead = meta(s.parent_id || s.captain_id);
+  const agent = harnessInfo(s.harness), lead = meta(s.parent_id);
   // The project is only worth a word where nothing above the row says it. Then the agent is just its mark.
   const where = sideBy !== "project" && !(lead && projectOf(lead) === projectOf(s));
   const who = el("span", { className: "s-who", title: `Runs in ${agent.name}`, innerHTML: harnessIcon(agent.id) });
@@ -1222,9 +1208,9 @@ function drawSide() {
   $("me").textContent = me.name;
   $("apps").replaceChildren(...(apps.length ? [el("div", { className: "side-sec" }, el("h2", { textContent: "Apps" }))] : []),
     ...apps.map((p) => link(`#/app/${encodeURIComponent(p.id)}`, p.title, view.kind === "app" && view.id === p.id)));
-  const own = sessions.filter((s) => !s.captain_id && !s.archived);
-  const archived = sessions.filter((s) => !s.captain_id && s.archived);
-  const leads = (s) => s.is_lead === 1 || s.is_captain === 1 || helpersOf(s.id).length > 0;
+  const own = sessions.filter((s) => !s.archived);
+  const archived = sessions.filter((s) => s.archived);
+  const leads = (s) => s.is_lead === 1;
   const first = (list) => [...list].sort((a, b) => (b.pinned ?? 0) - (a.pinned ?? 0));
   const teams = first(own.filter(leads));
   // One that works for another is shown with it, as long as that one is in the list.
@@ -1287,7 +1273,7 @@ function threadActions(id) {
     if (!canWrite()) return open;
     const captains = sessions.filter((c) => c.is_lead && !c.archived && c.id !== id);
     if (page === "crew") return [picker.heading("Join the crew of"), ...captains.map((c) => act(picker.SIGNS.crown, titleOf(c), post("crew", { captain: c.id })))];
-    const own = !inPi(id) && !s.captain_id, plain = own && s.is_captain !== 1;
+    const own = !inPi(id);
     const here = view.kind === "home" || (view.kind === "chat" && view.id !== id && !readOnly(view.id));
     return [
       act(picker.SIGNS.pin, s.pinned ? "Unpin" : "Pin", post("pin", { on: !s.pinned })),
@@ -1298,9 +1284,9 @@ function threadActions(id) {
         act(picker.SIGNS.rename, "Rename…", () => renameThread(id)),
         act(picker.SIGNS.fork, "Fork", async () => { const made = await api(`/api/sessions/${id}/fork`, { method: "POST", body: { message_id: 0 } }); await loadSessions(); location.hash = `#/s/${made.id}`; }),
       ] : []),
-      ...(plain && s.is_lead ? [act(picker.SIGNS.crown, "Captain's rules and notes…", () => editCaptain(id)), act(picker.SIGNS.crown, "Turn back into a thread", post("lead", { on: false }))]
-        : plain && s.parent_id ? [act(picker.SIGNS.crown, meta(s.parent_id)?.is_lead ? "Remove from the crew" : "Separate from its thread", post("crew", { captain: "" }))]
-        : plain ? [act(picker.SIGNS.crown, "Make it a Captain…", () => newCaptain(id)), ...(captains.length ? [picker.action({ sign: picker.SIGNS.crown, title: "Add to a crew", more: true, pick: () => { page = "crew"; picker.refresh(); } })] : [])] : []),
+      ...(own && s.is_lead ? [act(picker.SIGNS.crown, "Captain's rules and notes…", () => editCaptain(id)), act(picker.SIGNS.crown, "Turn back into a thread", post("lead", { on: false }))]
+        : own && s.parent_id ? [act(picker.SIGNS.crown, meta(s.parent_id)?.is_lead ? "Remove from the crew" : "Separate from its thread", post("crew", { captain: "" }))]
+        : own ? [act(picker.SIGNS.crown, "Make it a Captain…", () => newCaptain(id)), ...(captains.length ? [picker.action({ sign: picker.SIGNS.crown, title: "Add to a crew", more: true, pick: () => { page = "crew"; picker.refresh(); } })] : [])] : []),
       picker.rule(), ...open, picker.rule(),
       act(s.archived ? picker.SIGNS.restore : picker.SIGNS.archive, s.archived ? "Restore" : "Archive", post("archive", { on: !s.archived })),
       ...(inPi(id) ? [] : [act(picker.SIGNS.trash, "Delete…", () => deleteThread(id), { danger: true })]),
@@ -1314,7 +1300,7 @@ function threadActions(id) {
 function agentChoice(value) {
   const agent = el("select", { ariaLabel: "Agent" }, ...harnesses.filter((h) => h.available).map((h) => el("option", { value: h.id, textContent: h.name })));
   const model = el("select", { ariaLabel: "Model" }), effort = el("select", { ariaLabel: "Effort" });
-  const modelsOf = () => (agent.value === "pi" ? fresh()?.models ?? [] : harnesses.find((h) => h.id === agent.value)?.models ?? []);
+  const modelsOf = () => harnesses.find((h) => h.id === agent.value)?.models ?? [];
   const drawEffort = () => {
     const levels = modelsOf().find((m) => modelKey(m) === model.value)?.levels ?? [];
     effort.replaceChildren(el("option", { value: "", textContent: "Usual effort" }), ...levels.map((l) => el("option", { value: l, textContent: picker.levelName(l) })));
@@ -1358,7 +1344,7 @@ const newCaptain = guard(async (from = "") => {
   await loadSessions();
   // The model is chosen in the thread, as for any other.
   const chosen = pick?.read();
-  if (chosen?.model) { const [provider, ...rest] = chosen.model.split("/"); const known = (chosen.harness === "pi" ? fresh()?.models : harnesses.find((h) => h.id === chosen.harness)?.models)?.find((m) => modelKey(m) === chosen.model); session(id).want = { harness: chosen.harness, provider, id: rest.join("/"), name: chosen.model_name, levels: known?.levels ?? [], level: chosen.effort }; }
+  if (chosen?.model) { const [provider, ...rest] = chosen.model.split("/"); const known = harnesses.find((h) => h.id === chosen.harness)?.models?.find((m) => modelKey(m) === chosen.model); session(id).want = { harness: chosen.harness, provider, id: rest.join("/"), name: chosen.model_name, levels: known?.levels ?? [], level: chosen.effort }; }
   location.hash = `#/s/${id}`;
 });
 const NOTES = { "AGENTS.md": ["Its rules", "What it must keep to, such as what needs your word first."], "CREW.md": ["Rules for its crew", "Every thread it starts reads these."], "NOTES.md": ["Its plan", "It keeps this itself."] };
@@ -1531,14 +1517,14 @@ const editAutomation = guard(async (a) => {
 const OTHER = "\u0000other";
 let newFolder = null;
 function drawHome() {
-  const known = [...new Set(sessions.filter((s) => !s.folder_gone && !s.captain_id).map((s) => s.cwd))];
+  const known = [...new Set(sessions.filter((s) => !s.folder_gone).map((s) => s.cwd))];
   const saved = localStorage.getItem("ichor_folder");
   newFolder ??= (saved || known[0]) ?? "";
   const folders = newFolder && !known.includes(newFolder) ? [newFolder, ...known] : known;
   const names = folders.map(folderName);
   const nameOf = (f) => (names.indexOf(folderName(f)) === names.lastIndexOf(folderName(f)) ? folderName(f) : f);
   chip("folder-pick", { sign: picker.SIGNS.folder, text: nameOf(newFolder), title: newFolder }, () => [
-    picker.heading("Where Pi works"),
+    picker.heading("Where the agent works"),
     ...[...folders, ...(folders.length ? [] : [""])].map((f) => picker.choice({ value: f, title: nameOf(f), text: f, on: f === newFolder, pick: () => {
       newFolder = f;
       localStorage.setItem("ichor_folder", f);
@@ -1576,7 +1562,7 @@ function drawNow() {
   const waits = (s) => needs(s.id) || (!busy.has(s.id) && ["ready", "changes", "failing", "conflict"].includes(s.pull_status));
   const asking = open.filter(waits).slice(0, 6);
   const working = open.filter((s) => busy.has(s.id) && !asking.includes(s)).slice(0, 8);
-  const rest = open.filter((s) => !s.captain_id && !s.parent_id && !asking.includes(s) && !working.includes(s)).slice(0, Math.max(3, 6 - asking.length - working.length));
+  const rest = open.filter((s) => !s.parent_id && !asking.includes(s) && !working.includes(s)).slice(0, Math.max(3, 6 - asking.length - working.length));
   const row = (s) => el("a", { href: `#/s/${s.id}`, oncontextmenu: (e) => { e.preventDefault(); const show = () => picker.openAt(e.target.closest("a") ?? document.body, e.clientX, e.clientY, threadActions(s.id)); if (e.buttons) addEventListener("pointerup", () => setTimeout(show), { once: true }); else show(); } }, faceOf(s.id),
     el("span", { className: "n-what" }, el("b", { textContent: titleOf(s) }), el("small", { textContent: said(s) }), ...(s.goal && s.goal_share >= 0 ? [html(picker.vial(s.goal_share))] : [])), el("span", { className: "where-pill", textContent: folderName(projectOf(s)), title: s.cwd }), el("time", { dateTime: s.active_at, textContent: timeOf(s).textContent }));
   const part = (title, list, kind) => (list.length ? [el("section", { className: kind }, el("h3", { textContent: title }), ...list.map(row))] : []);
@@ -1725,7 +1711,7 @@ function drawHeader() {
   $("folder").textContent = s?.cwd ? folderName(s.cwd) : "";
   $("folder").title = s ? s.cwd : "";
   if (s?.parent_id && meta(s.parent_id)) $("folder").replaceChildren(meta(s.parent_id).is_lead ? "in the crew of " : "started by ", el("a", { href: `#/s/${s.parent_id}`, textContent: titleOf(meta(s.parent_id)) }));
-  if (s?.captain_id && meta(s.captain_id)) $("folder").replaceChildren("helper of ", el("a", { href: `#/s/${s.captain_id}`, textContent: titleOf(meta(s.captain_id)) }));
+
   $("files-toggle").hidden = !s || readOnly(view.id);
   const changed = s ? session(view.id).changes : null;
   const panels = s ? plugins.filter((p) => p.enabled && p.panel) : [];
@@ -1739,9 +1725,6 @@ function drawHeader() {
   const arts = s ? session(view.id).artifacts : [];
   $("artifacts-toggle").hidden = !s || !arts.length;
   $("artifacts-toggle").textContent = arts.length ? `Artifacts ${arts.length}` : "Artifacts";
-  const hs = s ? helpersOf(view.id) : [];
-  $("threads-toggle").hidden = !s || !hs.length;
-  $("threads-toggle").textContent = hs.length ? `Threads ${hs.length}` : "Threads";
   $("dock-artifacts").hidden = $("dock-panel").hidden = !s;
   $("dock-artifacts").classList.toggle("has-dot", arts.length > 0);
   $("dock-files").hidden = !s || readOnly(view.id);
@@ -1749,7 +1732,7 @@ function drawHeader() {
   drawPull(s || null);
   $("captain-btn").hidden = !s || !s.is_lead || !canWrite();
   $("captain-btn").onclick = () => editCaptain(view.id);
-  $("project-btn").hidden = !s || readOnly(view.id) || Boolean(s.captain_id);
+  $("project-btn").hidden = !s || readOnly(view.id);
   $("project-btn").textContent = proj?.checks?.length ? `Project (${proj.checks.length})` : "Project";
   $("project-btn").onclick = () => openProjectSettings(view.id);
   $("delete").hidden = !s || !canWrite() || inPi(view.id);
@@ -1931,13 +1914,12 @@ const openProjectSettings = guard(async (id) => {
       if (current && !models.some((m) => modelKey(m) === current)) sel.append(el("option", { value: current, textContent: current, selected: true }));
       return sel;
     };
-    const scoutSel = modelSelect(cfg.scoutModel ?? "");
     const reviewSel = modelSelect(cfg.reviewModel ?? "");
     const budgetIn = el("input", { type: "number", min: "0", step: "0.25", value: cfg.budgetUsd ? String(cfg.budgetUsd) : "", placeholder: "0 (no limit)" });
     const paneModels = el("div", { className: "dlg-pane", hidden: true },
       el("div", { className: "proj-grid" },
-        // Only Pi has scouts and a reviewer.
-        ...(isPi(id) ? [el("label", {}, "Scout model", scoutSel), el("label", {}, "Reviewer model", reviewSel)] : []),
+        // Pi reviews changes, with any of its models.
+        ...(isPi(id) ? [el("label", {}, "Reviewer model", reviewSel)] : []),
         el("label", {}, "Spending limit ($ / session)", budgetIn),
       ),
     );
@@ -1959,7 +1941,7 @@ const openProjectSettings = guard(async (id) => {
       checks: checks.filter((c) => c.command.trim()).map((c) => ({ name: c.name.trim() || c.command.trim(), command: c.command.trim() })),
       memory: memArea.value,
       shortcuts: shortcuts.filter((x) => x.name.trim() && x.prompt.trim()).map((x) => ({ name: x.name.trim().replace(/^\/+/, ""), prompt: x.prompt.trim() })),
-      ...(isPi(id) && { scoutModel: scoutSel.value, reviewModel: reviewSel.value }),
+      ...(isPi(id) && { reviewModel: reviewSel.value }),
       budgetUsd: Number(budgetIn.value) || 0,
     });
   });
@@ -1983,22 +1965,17 @@ function chip(id, { sign = "", text, more = "", title = "", loud = false, wide =
   b.onclick = () => picker.open(b, menu, { wide });
 }
 const MODE = {
-  ask: ["Ask first", "Pi looks around freely, and asks before it changes or runs anything."],
-  edit: ["Edit freely", "Pi edits this project and runs everyday commands. It asks before anything risky."],
-  full: ["Full access", "Pi never asks. Only where you can afford to lose things."],
-};
-const TEAM = {
-  solo: ["Solo", "Pi does all of the work itself."],
-  team: ["Team", "Pi leads. It can split big work between up to 4 helpers that work at the same time, each on its own copy of the project. It checks what they did and brings it in."],
+  ask: ["Ask first", "It looks around freely, and asks before it changes or runs anything."],
+  edit: ["Edit freely", "It edits this project and runs everyday commands. It asks before anything risky."],
+  full: ["Full access", "It never asks. Only where you can afford to lose things."],
 };
 function drawBar() {
   const s = view.kind === "chat" ? session(view.id) : null;
   const working = s && busy.has(view.id);
-  $("stop").hidden = !working && !(s && workingHelpers(view.id).length);
+  $("stop").hidden = !working;
   const m = s && meta(view.id);
   const activeHarness = s ? (m?.harness || "pi") : newHarness;
   const hInfo = harnessInfo(activeHarness);
-  const isPi = activeHarness === "pi";
   const settled = !canWrite() || Boolean(s && (!m || readOnly(view.id) || inPi(view.id)));
   const mode = s ? m?.mode ?? "edit" : newMode;
   $("mode").hidden = settled;
@@ -2006,19 +1983,13 @@ function drawBar() {
     picker.heading(`What ${hInfo.name} may do`),
     ...Object.entries(MODE).map(([value, [title, text]]) => picker.choice({ value, sign: picker.SIGNS[value], title, text, on: value === mode, pick: () => setMode(value) })),
   ]);
-  const team = (s ? m?.is_captain === 1 : newTeam) ? "team" : "solo";
-  $("team").hidden = settled || !s || team === "solo" || Boolean(m?.captain_id); // teams from before Captains keep their switch
-  chip("team", { sign: picker.SIGNS[team], text: TEAM[team][0], title: TEAM[team][1] }, () => [
-    picker.heading("Who does the work"),
-    ...Object.entries(TEAM).map(([value, [title, text]]) => picker.choice({ value, sign: picker.SIGNS[value], title, text, on: value === team, pick: () => setTeam(value === "team") })),
-  ]);
   const planOn = s ? Boolean(s.plan?.mode) : newPlan;
-  $("plan-toggle").hidden = settled || Boolean(m?.captain_id);
+  $("plan-toggle").hidden = settled;
   if (!$("plan-toggle").hidden) {
     const pHtml = `${picker.SIGNS.plan}<span>Plan</span>`;
     if ($("plan-toggle").dataset.html !== pHtml) $("plan-toggle").innerHTML = $("plan-toggle").dataset.html = pHtml;
     $("plan-toggle").classList.toggle("loud", planOn);
-    $("plan-toggle").title = planOn ? "Plan mode is ON: Pi proposes a step-by-step plan for approval before editing" : "Turn on Plan mode: Pi proposes a plan before changing files";
+    $("plan-toggle").title = planOn ? "Plan mode is ON: it proposes a step-by-step plan for approval before editing" : "Turn on Plan mode: it proposes a plan before changing files";
     $("plan-toggle").ariaLabel = "Plan mode";
     $("plan-toggle").ariaPressed = planOn;
     $("plan-toggle").onclick = guard(() => {
@@ -2034,7 +2005,7 @@ function drawBar() {
   $("attach").hidden = !canWrite() || Boolean(s && readOnly(view.id));
   $("input").placeholder = !canWrite() ? "You can watch this session" : s && readOnly(view.id) ? "This session can only be read" : working ? `Steer ${hInfo.name} while it works` : s ? `Ask ${hInfo.name} anything. @ files, # threads, / commands` : `Ask ${hInfo.name} anything. # mentions a thread`;
   $("input").disabled = s ? readOnly(view.id) : !canWrite();
-  const p = s ? s.pi : canWrite() ? (fresh() ?? { model: null, models: [], levels: [], level: "" }) : null;
+  const p = s ? s.pi : canWrite() ? { model: null, models: [], levels: [], level: "" } : null;
   $("folder-pick").hidden = Boolean(s) || !canWrite();
   $("model").hidden = !p;
   drawUsage(s, activeHarness, p ? chosenModel(p, activeHarness, Boolean(s)).name : "");
@@ -2084,7 +2055,7 @@ function drawUsage(s, harness, model) {
   const rest = least(limits);
   const full = u?.size > 0 && u.used >= 0 ? Math.min(100, (u.used / u.size) * 100) : null;
   const budget = s?.pi?.budgetUsd ?? 0;
-  const overBudget = harness === "pi" && budget > 0 && u?.cost_micros >= budget * 800000;
+  const overBudget = budget > 0 && u?.cost_micros >= budget * 800000;
   const b = $("usage");
   b.hidden = !s || !u?.total && full === null && rest === null;
   if (b.hidden) return;
@@ -2120,7 +2091,7 @@ function usageMenu(only = "") {
       if (u.cost_partial) box.append(el("p", { textContent: "Some of it ran in an agent that doesn't say what it costs." }));
       else if (u.total && u.cost_micros < 0) box.append(el("p", { textContent: `${harnessInfo(harness).name} doesn't say what this costs.` }));
       if (u.size > 0 && u.used >= 0) { const full = Math.min(1, u.used / u.size); box.append(bar("Memory", full, `${Math.round(full * 100)}% of ${tokens(u.size)}`, full > 0.9)); }
-      if (harness === "pi" && budget > 0) { const spent = Math.min(1, Math.max(0, u.cost_micros) / (budget * 1e6)); box.append(bar("Spending limit", spent, `${money(Math.max(0, u.cost_micros))} of $${budget.toFixed(2)}`, spent >= 0.8)); }
+      if (budget > 0) { const spent = Math.min(1, Math.max(0, u.cost_micros) / (budget * 1e6)); box.append(bar("Spending limit", spent, `${money(Math.max(0, u.cost_micros))} of $${budget.toFixed(2)}`, spent >= 0.8)); }
       kids.push(box);
     }
     // The plan in use comes first.
@@ -2139,8 +2110,8 @@ function usageMenu(only = "") {
     }
     if (!shown.length && canWrite()) kids.push(el("p", { textContent: "Asking your agents what is left of their plans…" }));
     if (canWrite()) kids.push(el("section", { className: "u-do" }, el("button", { type: "button", className: "pick plain", textContent: "All usage…", onclick: () => { picker.close(); location.hash = "#/usage"; } })));
-    if (s && harness === "pi" && s.pi) kids.push(el("section", { className: "u-do" },
-      el("button", { type: "button", className: "pick plain", textContent: "Sum up older messages now", onclick: () => { picker.close(); makeRoom(); } }),
+    if (s?.pi) kids.push(el("section", { className: "u-do" },
+      ...(harness === "pi" ? [el("button", { type: "button", className: "pick plain", textContent: "Sum up older messages now", onclick: () => { picker.close(); makeRoom(); } })] : []),
       el("button", { type: "button", className: "pick plain", textContent: "Project checks, memory & budget…", onclick: () => { picker.close(); openProjectSettings(view.id); } })));
     return kids;
   };
@@ -2153,8 +2124,8 @@ let mpFilter = "all";
 let mpGroupBy = localStorage.getItem("ichor_mp_group") ?? "harness";
 let mpHoverKey = null;
 const stored = (key, otherwise) => { try { return JSON.parse(localStorage.getItem(key)) ?? otherwise; } catch { return otherwise; } };
-let newAcpModel = stored("ichor_acp_model", null); // { harness, provider, id, name, level } for a new session that isn't Pi's
-const setAcpModel = (m) => { newAcpModel = m; localStorage.setItem("ichor_acp_model", JSON.stringify(m)); };
+let newModel = stored("ichor_acp_model", null); // { harness, provider, id, name, level } for a new session
+const setNewModel = (m) => { newModel = m; localStorage.setItem("ichor_acp_model", JSON.stringify(m)); };
 const favorites = new Set(stored("ichor_favorites", []));
 const toggleFavorite = (key) => {
   if (!favorites.delete(key)) favorites.add(key);
@@ -2189,8 +2160,7 @@ function modelEntries(p, activeHarness, inChat) {
   // The open session's agent knows best what it has, once it runs.
   const live = (h) => (inChat && h === activeHarness && p.models?.length ? p.models : null);
   return [
-    ...(shownHarnesses(activeHarness).some((h) => h.id === "pi") ? live("pi") ?? fresh()?.models ?? [] : []).map((m) => entry(harnessInfo("pi"), m)),
-    ...shownHarnesses(activeHarness).filter((h) => h.id !== "pi").flatMap((h) => (live(h.id) ?? h.models)?.length
+    ...shownHarnesses(activeHarness).flatMap((h) => (live(h.id) ?? h.models)?.length
       ? (live(h.id) ?? h.models).map((m) => entry(h, m))
       : [{ ...entry(h, { id: "", name: h.available ? "Default model" : "Not installed" }), isDefault: true, installHint: h.install_hint, scanning: h.scanning, error: h.error }]),
   ];
@@ -2239,7 +2209,7 @@ const DAY = 86400000;
 function scanStale() {
   if (!canWrite()) return;
   for (const h of harnesses) {
-    if (h.protocol !== "acp" || !h.available || h.error || h.scanning) continue;
+    if (!h.available || h.error || h.scanning) continue;
     // Models saved before efforts were kept apart from them have no description field.
     const fresh = h.models?.length && h.models.every((m) => m.description !== undefined) && Date.now() - Date.parse(h.updated_at) < DAY;
     if (!fresh) scanModels(h.id).catch(() => {});
@@ -2253,7 +2223,7 @@ function pickModel(e) {
     if (e.harness === now.id && s.pi?.models.length && !s.want) return e.isDefault ? undefined : setModel(e);
     if (e.harness !== now.id && busy.has(id)) { toast(`Wait for ${now.name} to finish, then switch.`); return false; }
     const usual = usualLevels()[modelKey(e)];
-    const level = e.levels.includes(usual) ? usual : e.harness !== "pi" ? "" : e.levels.includes("medium") ? "medium" : e.levels.at(-1) ?? "";
+    const level = e.levels.includes(usual) ? usual : "";
     s.want = e.isDefault ? null : { harness: e.harness, provider: e.provider, id: e.id, name: e.name, levels: e.levels, contextWindow: e.contextWindow, level };
     // At once, so that a message sent while the switch is under way doesn't ask for the last agent's model.
     if (s.pi && !s.want) s.pi.model = undefined;
@@ -2264,15 +2234,13 @@ function pickModel(e) {
   }
   newHarness = e.harness;
   localStorage.setItem("ichor_harness", e.harness);
-  if (e.harness === "pi") return setModel({ provider: e.provider, id: e.id, name: e.name, levels: e.levels });
-  newTeam = newPlan = false;
   const usual = usualLevels()[modelKey(e)];
-  setAcpModel(e.isDefault ? null : { harness: e.harness, provider: e.provider, id: e.id, name: e.name, level: e.levels.includes(usual) ? usual : "" });
+  setNewModel(e.isDefault ? null : { harness: e.harness, provider: e.provider, id: e.id, name: e.name, level: e.levels.includes(usual) ? usual : "" });
   drawBar();
   picker.refresh();
 }
-/** Whether another agent may take over a session. Teams are Pi's, and Pi's own files stay as they are. */
-const canSwitch = (id) => { const m = meta(id); return Boolean(m) && !readOnly(id) && !inPi(id) && !m.captain_id && m.is_captain !== 1; };
+/** Whether another agent may take over a session. Pi's own files stay as they are. */
+const canSwitch = (id) => { const m = meta(id); return Boolean(m) && !readOnly(id) && !inPi(id); };
 const switchAgent = guard(async (id, harness) => {
   try { await api(`/api/sessions/${id}/harness`, { method: "POST", body: { harness } }); } catch (err) { session(id).want = null; await loadPi(id); throw err; }
   await loadSessions();
@@ -2280,20 +2248,18 @@ const switchAgent = guard(async (id, harness) => {
 });
 /** What is chosen now: `{ harness, key, level }`. */
 function chosenModel(p, activeHarness, inChat) {
-  if (!inChat && activeHarness !== "pi") {
-    const m = newAcpModel?.harness === activeHarness ? newAcpModel : null;
+  if (!inChat) {
+    const m = newModel?.harness === activeHarness ? newModel : null;
     return { key: catalogKey({ harness: activeHarness, provider: m?.provider ?? activeHarness, id: m?.id ?? "" }), level: m?.level ?? "", name: m?.name };
   }
   return { key: p.model ? `${activeHarness}:${modelKey(p.model)}` : "", level: p.level ?? "", name: p.model?.name ?? p.model?.id };
 }
 function drawModel(p, activeHarness = "pi", inChat = false) {
-  const isPi = activeHarness === "pi";
   const now = chosenModel(p, activeHarness, inChat);
-  const levels = isPi && p.levels.length > 1 ? p.levels : [];
   chip("model", {
     sign: harnessIcon(activeHarness),
-    text: now.name ?? (isPi ? "Choose a model" : harnessInfo(activeHarness).name),
-    more: levels.length || (!isPi && now.level && now.level !== "default") ? picker.levelName(now.level) : !isPi && !now.name ? "default model" : "",
+    text: now.name ?? harnessInfo(activeHarness).name,
+    more: now.level && !["default", "off"].includes(now.level) ? picker.levelName(now.level) : now.name ? "" : "default model",
     title: "Model, and how hard it thinks",
     wide: true,
   }, modelMenu(inChat));
@@ -2301,7 +2267,7 @@ function drawModel(p, activeHarness = "pi", inChat = false) {
 /** The model picker: what to list, the models, and the details of one. Built once each time it
     opens and then changed in place, so that it can move smoothly and keeps its scroll position. */
 function modelMenu(inChat) {
-  let shell = null, rail, list, detail, group, rows = [], listed = "", detailed = "", entries = [], shown = [], now, piLevel = "", wait;
+  let shell = null, rail, list, detail, group, rows = [], listed = "", detailed = "", entries = [], shown = [], now, wait;
   const button = (className, title, html, onclick) => { const b = el("button", { type: "button", className, title, innerHTML: html, onclick }); b.setAttribute("aria-label", title); return b; };
   const current = () => shown.find((e) => e.key === mpHoverKey) ?? shown.find((e) => e.key === now.key) ?? shown[0] ?? null;
   const pick = (e) => { if (pickModel(e) !== false) picker.close(); };
@@ -2387,7 +2353,7 @@ function modelMenu(inChat) {
       const [icon, title, text] = modelQuery ? [picker.SIGNS.search, "No match", "Try another name."]
         : mpFilter === "favorites" ? [picker.SIGNS.star, "No favorites yet", "Add the models you use most, and find them here."]
         : inChat && !entries.length ? [picker.SIGNS.refresh, `Waiting for ${harnessInfo(meta(view.id)?.harness).name}`, "Its models show up once it has started."]
-        : [picker.BRANDS.pi, "No models yet", "Pi's models show up after your first session with it."];
+        : [picker.BRANDS.pi, "No models yet", "They show up once an agent is installed and signed in."];
       parts.push(el("div", { className: "mp-empty", innerHTML: `${icon}<b>${esc(title)}</b><p>${esc(text)}</p>` }));
     }
     list.replaceChildren(...parts);
@@ -2401,8 +2367,7 @@ function modelMenu(inChat) {
   function drawDetail() {
     const e = current();
     const last = e && usualLevels()[modelKey(e)];
-    // Picking another of Pi's models keeps the effort, unless that model was used with one before.
-    const level = !e ? "" : e.key === now.key ? now.level : e.levels.includes(last) ? last : e.harness === "pi" ? piLevel : "";
+    const level = !e ? "" : e.key === now.key ? now.level : e.levels.includes(last) ? last : "";
     const is = JSON.stringify([e, favorites.has(e?.key)]);
     if (is === detailed) return slider?.set(level); // only the effort moved, so let it slide
     detailed = is;
@@ -2440,10 +2405,9 @@ function modelMenu(inChat) {
   }
   return () => {
     if (!shell?.isConnected) build();
-    const p = (inChat ? session(view.id).pi : fresh()) ?? { model: null, models: [], levels: [], level: "" };
+    const p = (inChat ? session(view.id).pi : null) ?? { model: null, models: [], levels: [], level: "" };
     const harness = inChat ? meta(view.id)?.harness || "pi" : newHarness;
     now = chosenModel(p, harness, inChat);
-    piLevel = p.level ?? "";
     entries = modelEntries(p, harness, inChat);
     for (const b of rail.querySelectorAll("[data-filter]")) { b.classList.toggle("on", b.dataset.filter === mpFilter); b.setAttribute("aria-pressed", b.dataset.filter === mpFilter); }
     const scan = rail.querySelector(".mp-scan");
@@ -2455,7 +2419,6 @@ function modelMenu(inChat) {
     return [shell];
   };
 }
-let newTeam = false;
 let newPlan = false;
 let newHarness = localStorage.getItem("ichor_harness") ?? "pi";
 let newMode = localStorage.getItem("ichor_mode") ?? "edit";
@@ -2465,41 +2428,22 @@ const setMode = guard(async (mode) => {
   if (view.kind === "home") { newMode = mode; localStorage.setItem("ichor_mode", mode); return drawBar(); }
   try { await api(`/api/sessions/${view.id}/mode`, { method: "POST", body: { mode } }); } finally { await loadSessions(); drawBar(); }
 });
-const setTeam = guard(async (on) => {
-  picker.close();
-  if (view.kind === "home") { newTeam = on; return drawBar(); }
-  await api(`/api/sessions/${view.id}/captain`, { method: "POST", body: { on } });
-  await loadSessions();
-  drawBar();
-});
-/** What a new session will use: the models last seen, starting from the ones last used. */
-let newChoice = null;
-function fresh() {
-  if (!newChoice) { try { newChoice = JSON.parse(localStorage.getItem("ichor_models")); } catch {} }
-  if (!newChoice?.models?.length || !newChoice.model) return null;
-  const levels = levelsOf(newChoice);
-  if (levels.length && !levels.includes(newChoice.level)) newChoice.level = levels.includes("medium") ? "medium" : levels.at(-1);
-  return { ...newChoice, levels };
-}
 /** The effort last used with each model, so switching back and forth keeps it. */
 const usualLevels = () => { try { return JSON.parse(localStorage.getItem("ichor_levels")) ?? {}; } catch { return {}; } };
 const setModel = guard(async (m) => {
   const usual = usualLevels()[modelKey(m)];
-  if (view.kind === "home") newChoice = { ...newChoice, model: m, level: m.levels?.includes(usual) ? usual : newChoice.level };
-  else {
-    const id = view.id;
-    localStorage.removeItem(mineKey(id));
-    await pi(id, "set_model", { provider: m.provider, modelId: m.id });
-    if (m.levels?.includes(usual)) await pi(id, "set_thinking_level", { level: usual });
-  }
+  const id = view.id;
+  localStorage.removeItem(mineKey(id));
+  await pi(id, "set_model", { provider: m.provider, modelId: m.id });
+  if (m.levels?.includes(usual)) await pi(id, "set_thinking_level", { level: usual });
   drawBar();
   picker.refresh();
 });
 const setLevel = guard(async (level) => {
-  if (view.kind === "home" && newHarness !== "pi") {
-    if (!newAcpModel) return;
-    setAcpModel({ ...newAcpModel, level });
-    localStorage.setItem("ichor_levels", JSON.stringify({ ...usualLevels(), [modelKey(newAcpModel)]: level }));
+  if (view.kind === "home") {
+    if (!newModel) return;
+    setNewModel({ ...newModel, level });
+    localStorage.setItem("ichor_levels", JSON.stringify({ ...usualLevels(), [modelKey(newModel)]: level }));
     drawBar();
     return picker.refresh();
   }
@@ -2511,8 +2455,8 @@ const setLevel = guard(async (level) => {
     drawBar();
     return picker.refresh();
   }
-  const p = view.kind === "home" ? newChoice : session(view.id).pi;
-  if (view.kind === "chat") await pi(view.id, "set_thinking_level", { level });
+  const p = session(view.id).pi;
+  await pi(view.id, "set_thinking_level", { level });
   p.level = level;
   localStorage.setItem("ichor_levels", JSON.stringify({ ...usualLevels(), [modelKey(p.model)]: level }));
   drawBar();
@@ -2520,10 +2464,10 @@ const setLevel = guard(async (level) => {
 });
 const makeRoom = guard(async () => {
   const id = view.id;
-  if (busy.has(id)) return toast("Wait for Pi to finish first.");
+  if (busy.has(id)) return toast(`Wait for ${agentName(id)} to finish first.`);
   toast("Summing up the older messages…");
   await pi(id, "compact", {}, 180000);
-  toast("Done. Pi remembers the summary.");
+  toast("Done. The summary is remembered.");
   const stats = await pi(id, "get_session_stats");
   session(id).pi.context = stats.contextUsage;
   drawBar();
@@ -2714,18 +2658,15 @@ $("composer").onsubmit = guard(async (e) => {
     if (from.kind === "home") {
       const cwd = newFolder || "";
       const chosenHarness = newHarness || "pi";
-      const made = await api("/api/sessions", { method: "POST", body: { cwd, captain: chosenHarness === "pi" && newTeam, mode: newMode, harness: chosenHarness } });
+      const made = await api("/api/sessions", { method: "POST", body: { cwd, mode: newMode, harness: chosenHarness } });
       id = made.id;
-      newTeam = false;
-      if (chosenHarness === "pi" && newPlan) {
+      if (newPlan) {
         newPlan = false;
         await pi(id, "set_plan_mode", { on: true }).catch(() => {});
       }
       localStorage.setItem("ichor_folder", made.cwd);
-      const p = chosenHarness === "pi" ? fresh() : null;
-      const acp = newAcpModel?.harness === chosenHarness ? newAcpModel : null;
-      if (p) { body.model = `${p.model.provider}/${p.model.id}`; body.thinking = p.level ?? ""; }
-      else if (acp) { body.model = modelKey(acp); body.thinking = acp.level; }
+      const first = newModel?.harness === chosenHarness ? newModel : null;
+      if (first) { body.model = modelKey(first); body.thinking = first.level; }
       newFolder = null;
     }
     const chosen = from.kind === "chat" ? session(id).pi : null;
@@ -2767,16 +2708,13 @@ function showPanel(which) {
   $("files").hidden = !which;
   $("changes").hidden = which !== "changes";
   $("file-panel").hidden = which !== "files";
-  $("threads-panel").hidden = which !== "threads";
   $("artifacts-panel").hidden = which !== "artifacts";
   $("plugin-panel").hidden = !panelPlugin();
   if (!panelPlugin() && which !== "artifacts") { $("plugin-frame").replaceChildren(); document.body.classList.remove("wide"); }
   if (which === "artifacts" && view.kind === "chat") drawArtifacts(view.id);
-  if (which === "threads" && view.kind === "chat") drawThreads(view.id);
   for (const b of $("panel-toggles").children) b.setAttribute("aria-expanded", false);
   $("changes-toggle").setAttribute("aria-expanded", which === "changes");
   $("files-toggle").setAttribute("aria-expanded", which === "files");
-  $("threads-toggle").setAttribute("aria-expanded", which === "threads");
   $("artifacts-toggle").setAttribute("aria-expanded", which === "artifacts");
 }
 
@@ -2795,7 +2733,7 @@ function drawArtifacts(id) {
     onclick: () => { s.activeArtifact = a.id; drawArtifacts(id); },
   })));
   if (!active) {
-    $("artifact-body").replaceChildren(el("p", { className: "empty art-empty", textContent: "Ask Pi for a dashboard, chart, diagram, or prototype and it will appear live here." }));
+    $("artifact-body").replaceChildren(el("p", { className: "empty art-empty", textContent: "Ask for a dashboard, chart, diagram, or prototype and it will appear live here." }));
     return;
   }
   if (active.kind === "markdown") {
@@ -2834,44 +2772,10 @@ function drawArtifacts(id) {
   });
 }
 
-function drawThreads(id) {
-  const hs = helpersOf(id);
-  $("threads-title").textContent = `Threads (${hs.length})`;
-  if (!hs.length) {
-    $("threads-list").replaceChildren(el("p", { className: "empty art-empty", textContent: "No helper threads yet. Switch to Team mode and give Pi a multi-part task." }));
-    return;
-  }
-  $("threads-list").replaceChildren(...hs.map((h) => {
-    const st = busy.has(h.id) ? (needs(h.id) ? "Waiting on you" : "Working…") : h.run_status === "failed" ? "Failed" : "Ready";
-    const card = el("div", { className: "thread-card" });
-    const head = el("a", { href: `#/s/${h.id}`, className: "thread-go" },
-      el("span", { className: dotClass(h.id) }),
-      el("strong", { textContent: titleOf(h) }),
-      el("span", { className: `thread-st ${mood(h.id)}`, textContent: st }),
-    );
-    card.append(head);
-    if (!busy.has(h.id)) {
-      const bring = el("button", {
-        type: "button",
-        className: "quiet",
-        textContent: "Bring changes in",
-        onclick: guard(async () => {
-          const { files } = await pi(id, "crew_bring_in", { helper: h.id }, 60000);
-          toast(files.length ? `Brought in ${files.length} ${files.length === 1 ? "file" : "files"}.` : "Nothing new to bring in.");
-          await loadChanges(id);
-        }),
-      });
-      card.append(el("div", { className: "thread-acts" }, bring));
-    }
-    return card;
-  }));
-}
-
 $("artifacts-toggle").onclick = () => showPanel(panel === "artifacts" ? null : "artifacts");
 $("artifacts-close").onclick = () => showPanel(null);
 $("artifact-wide").onclick = () => { const wide = document.body.classList.toggle("wide"); $("artifact-wide").textContent = wide ? "Beside chat" : "Wide"; };
-$("threads-toggle").onclick = () => showPanel(panel === "threads" ? null : "threads");
-$("threads-close").onclick = () => showPanel(null);
+
 $("dock-artifacts").onclick = () => showPanel(panel === "artifacts" ? null : "artifacts");
 $("dock-files").onclick = () => showPanel(panel === "changes" || panel === "files" ? null : ($("changes-toggle").hidden ? "files" : "changes"));
 $("dock-panel").onclick = () => {
@@ -2896,7 +2800,6 @@ function touchedBy(id) {
   for (const { msg } of session(id).items) {
     if (msg?.role !== "assistant") continue;
     for (const c of msg.content ?? []) {
-      if (c.type === "toolCall" && c.name === "bring_in_helper") for (const f of session(id).results.get(c.id)?.details?.files ?? []) paths.add(f);
       if (c.type === "toolCall" && ["edit", "write"].includes(c.name) && typeof c.arguments?.path === "string") paths.add(c.arguments.path.replace(/^@/, "").replace(root, "").replace(/^\.\//, ""));
     }
   }
@@ -2935,10 +2838,10 @@ function drawChanges() {
     const all = list.every(picked);
     return [el("h3", {}, title, el("button", { type: "button", className: "quiet", textContent: all ? "Select none" : "Select all", onclick: () => { for (const f of list) if (f.status !== "conflict") s.picked.set(f.path, !all); drawChanges(); } })), ...list.map(rowOf)];
   };
-  $("change-list").replaceChildren(...part("Edited by Pi here", mine), ...part(mine.length ? "Other changes in this folder" : "Changes in this folder", rest),
+  $("change-list").replaceChildren(...part("Edited here", mine), ...part(mine.length ? "Other changes in this folder" : "Changes in this folder", rest),
     ...(files.length ? [] : [el("p", { className: "empty", textContent: "Everything is committed." })]));
   for (const node of $("change-list").querySelectorAll(".change")) if (open.includes(node.dataset.path)) guard(() => toggleDiff(node, files.find((f) => f.path === node.dataset.path)))();
-  const copy = (meta(id)?.captain_id || meta(id)?.parent_id) && ownCopy(id);
+  const copy = meta(id)?.parent_id && ownCopy(id);
   $("changes").classList.toggle("copy", Boolean(copy));
   if (copy) $("branch").textContent = "Its own copy";
   $("bring").hidden = !copy || !files.length;
@@ -2963,10 +2866,10 @@ function chosen(touched = touchedBy(view.id)) {
   return s.changes.files.filter((f) => f.status !== "conflict" && isPicked(s, touched, f)).map((f) => f.path);
 }
 function drawCommit(touched) {
-  $("bring-go").textContent = busy.has(view.id) ? "Still working" : `Bring into ${folderName(meta(meta(view.id)?.captain_id || meta(view.id)?.parent_id)?.cwd)}`;
+  $("bring-go").textContent = busy.has(view.id) ? "Still working" : `Bring into ${folderName(meta(meta(view.id)?.parent_id)?.cwd)}`;
   $("bring-go").disabled = busy.has(view.id);
   const n = chosen(touched).length;
-  $("commit-go").textContent = busy.has(view.id) ? "Pi is still working" : n ? `Commit ${n} ${n === 1 ? "file" : "files"}` : "Choose files to commit";
+  $("commit-go").textContent = busy.has(view.id) ? "Still working" : n ? `Commit ${n} ${n === 1 ? "file" : "files"}` : "Choose files to commit";
   $("commit-go").disabled = !n || busy.has(view.id);
   $("commit-gen").disabled = !n || busy.has(view.id);
 }
@@ -3019,7 +2922,7 @@ $("review").onclick = guard(async () => {
 function drawNotes() {
   const n = notesOf(view.id).length;
   $("notes").hidden = !n;
-  $("notes-go").textContent = `Send ${n} ${n === 1 ? "note" : "notes"} to Pi`;
+  $("notes-go").textContent = `Send ${n} ${n === 1 ? "note" : "notes"} to ${agentName(view.id)}`;
 }
 /** Lets every line of an open diff take a note. */
 function takeNotes(pre, path, text) {
@@ -3076,7 +2979,7 @@ async function toggleDiff(node, f) {
   const { diff, cut } = await pi(view.id, "git_diff", { path: f.path });
   if (!node.dataset.open || node.children.length > 1) return;
   node.append(el("pre", { className: "diff", innerHTML: diffHtml(diff, f.path) + (cut ? `<div class="h">The rest is too long to show.</div>` : "") }),
-    el("button", { type: "button", className: "ask", textContent: "Ask Pi about this file", onclick: () => mention(f.path) }));
+    el("button", { type: "button", className: "ask", textContent: "Ask about this file", onclick: () => mention(f.path) }));
   takeNotes(node.querySelector("pre"), f.path, diff);
 }
 function mention(path) {
@@ -3094,10 +2997,10 @@ $("changes-toggle").onclick = guard(async () => {
 $("changes-close").onclick = () => showPanel(null);
 $("bring-go").onclick = guard(async () => {
   const id = view.id;
-  const captain = meta(id).captain_id || meta(id).parent_id;
+  const captain = meta(id).parent_id;
   $("bring-go").disabled = true;
   try {
-    const files = meta(id).captain_id ? (await pi(captain, "crew_bring_in", { helper: id }, 60000)).files : await api(`/api/sessions/${id}/copy`, { method: "POST" });
+    const files = await api(`/api/sessions/${id}/copy`, { method: "POST" });
     for (const f of files) session(captain).picked.set(f, true);
     toast(files.length ? `Brought in ${files.length} ${files.length === 1 ? "file" : "files"}. Commit them from ${titleOf(meta(captain))}.` : "Nothing new to bring in.");
     await loadChanges(id);
@@ -3172,7 +3075,7 @@ const lookUp = guard(async () => {
   const q = $("query").value.trim();
   const mine = ++asked;
   const low = q.toLowerCase();
-  const place = (s) => (s.captain_id ? `helper · ${folderName(s.cwd)}` : folderName(s.cwd));
+  const place = (s) => folderName(s.cwd);
   const named = sessions.filter((s) => !q || `${titleOf(s)} ${folderName(s.cwd)}`.toLowerCase().includes(low)).slice(0, q ? 12 : 8).map((s) => ({ id: s.id, href: `#/s/${s.id}`, title: titleOf(s), where: place(s) }));
   const places = [{ href: "#/", title: "New session", where: "" }, ...apps.map((a) => ({ href: `#/app/${encodeURIComponent(a.id)}`, title: a.title, where: "App" }))].filter((p) => q && p.title.toLowerCase().includes(low));
   hits = [...named, ...places];
@@ -3276,7 +3179,7 @@ async function drawAgents(box) {
   box.replaceChildren(el("div", { className: "ag-panes" }, list, side), el("p", { className: "dlg-hint", textContent: "Each agent uses its own sign-in. When one says it isn't signed in, start it once in a terminal." }));
   let configs = owner ? await api("/api/providers") : [];
   const save = async (body) => { const id = await api("/api/providers", { method: "POST", body }); configs = await api("/api/providers"); await loadCatalog(); draw(); return id; };
-  const says = (h) => (!h.installed ? "Not installed" : !h.enabled ? "Switched off" : h.scanning ? "Asking for its models…" : h.error ? "Needs a look" : h.id === "pi" ? "Ready" : h.models.length ? `Ready · ${h.models.length} ${h.models.length === 1 ? "model" : "models"}` : "Ready");
+  const says = (h) => (!h.installed ? "Not installed" : !h.enabled ? "Switched off" : h.scanning ? "Asking for its models…" : h.error ? "Needs a look" : h.models.length ? `Ready · ${h.models.length} ${h.models.length === 1 ? "model" : "models"}` : "Ready");
   const test = guard(async (h) => {
     await scanModels(h.id);
     draw();
@@ -3313,14 +3216,14 @@ async function drawAgents(box) {
     again.setAttribute("aria-label", again.title);
     again.classList.toggle("turning", Boolean(h.scanning));
     const head = el("div", { className: "ag-head", innerHTML: `<span class="set-mark">${harnessIcon(h.id)}</span>` }, el("h3", { textContent: h.name }), el("code", { textContent: h.version ? `v${h.version}` : "" }), again);
-    const about = !h.installed ? h.install_hint : h.error && h.enabled ? h.error : h.id === "pi" ? "Comes with Ichor, and uses the models you signed in to with Pi." : `${says(h)}${rest === null ? "" : ` · ${rest}% of its plan left`}`;
+    const about = !h.installed ? h.install_hint : h.error && h.enabled ? h.error : `${says(h)}${rest === null ? "" : ` · ${rest}% of its plan left`}`;
     side.replaceChildren(head,
       el("div", { className: "ag-status" }, el("b", { textContent: "Status" }), el("small", { className: h.installed && h.error && h.enabled ? "bad" : "", textContent: about })),
       ...(owner ? [text(h, "Name", "What Ichor calls it.", c.name || (h.custom ? h.name : ""), h.name, "name")] : []),
       h.has_logs
         ? setting("Usage access", "Ichor counts tokens from its logs for the Usage page. What was counted before stays.", onOff("Usage access", h.usage_access, (on) => save({ id: h.id, usage_access: on }), !owner))
         : setting("Usage access", "Ichor can't read this agent's logs. It still counts what the agent reports in your threads.", el("span", {})),
-      ...(!owner ? [] : h.id === "pi" ? [setting("Program", "Pi runs in Ichor's own engine.", el("code", { textContent: "engine/main.mjs" }))] : [
+      ...(!owner ? [] : [
         text(h, "Program", h.custom ? "Its whole path, or a name in your PATH." : "Leave it empty for the one in your PATH.", c.bin, h.binary || "Not found", "bin"),
         ...(h.custom ? [lines(h, "Arguments", "One on each line, exactly as the program gets them.", c.args, "args"), lines(h, "Environment", "NAME=value, one on each line. Values are never shown again.", c.env, "env"), lines(h, "Notes", "", c.notes ? c.notes.split("\n") : [], "notes")] : []),
         ...(c.command.length ? [el("div", { className: "ag-status" }, el("b", { textContent: "Starts with" }), el("code", { textContent: c.command.join(" ") }))] : []),
@@ -3503,7 +3406,7 @@ async function askUser(id, req) {
   s.question = null;
   drawSide();
   const answer = await dialog((form) => {
-    form.append(el("h3", { textContent: req.title ?? "Pi has a question" }));
+    form.append(el("h3", { textContent: req.title ?? "A question for you" }));
     if (req.message) form.append(el("p", { textContent: req.message }));
     if (req.method === "select") form.append(...req.options.map((o, n) => el("button", { className: "choice", value: `o${n}`, textContent: o })), row(cancel()));
     else if (req.method === "confirm") form.append(row(el("button", { value: "no", textContent: "No" }), el("button", { value: "yes", className: "primary", textContent: "Yes" })));
@@ -3518,8 +3421,8 @@ async function askUser(id, req) {
 
 $("delete").onclick = () => deleteThread(view.id);
 const deleteThread = guard(async (id) => {
-  const captain = meta(id).captain_id || meta(id).parent_id;
-  const yes = await dialog((form) => form.append(el("h3", { textContent: `Delete “${titleOf(meta(id))}”?` }), el("p", { textContent: meta(id).is_lead ? "Its rules and notes go with it. Its crew stays, as threads of their own." : helpersOf(id).length ? "Its helpers and their copies of the project are deleted too, including work that was not brought in. Files in your project stay as they are." : ownCopy(id) ? "Its copy of the project is deleted too, including work that was not brought in. Files in your project stay as they are." : "Its messages and boards are removed for everyone. Files Pi changed stay as they are." }), row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Delete" }))));
+  const captain = meta(id).parent_id;
+  const yes = await dialog((form) => form.append(el("h3", { textContent: `Delete “${titleOf(meta(id))}”?` }), el("p", { textContent: meta(id).is_lead ? "Its rules and notes go with it. Its crew stays, as threads of their own." : ownCopy(id) ? "Its copy of the project is deleted too, including work that was not brought in. Files in your project stay as they are." : "Its messages and boards are removed for everyone. Files it changed stay as they are." }), row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Delete" }))));
   if (!yes) return;
   await api(`/api/sessions/${id}`, { method: "DELETE" });
   store.delete(id);
@@ -3643,7 +3546,7 @@ function contents(p) {
   const some = (l, one, many) => (l?.length ? [`${l.length} ${l.length === 1 ? one : many}: ${l.join(", ")}`] : []);
   return [
     ...(p.app ? ["An app in the sidebar"] : []), ...(p.panel ? ["A panel beside each session"] : []), ...(p.guide ? ["Instructions for Pi"] : []),
-    ...some(p.roles, "role for helpers", "roles for helpers"), ...some(p.themes, "theme", "themes"), ...p.needs.map((n) => CAN[n] ?? n),
+    ...some(p.roles, "role for threads", "roles for threads"), ...some(p.themes, "theme", "themes"), ...p.needs.map((n) => CAN[n] ?? n),
   ];
 }
 async function drawPlugins(box) {

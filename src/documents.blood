@@ -91,3 +91,68 @@ pub fn delete_document(actor: Participant, session_id: str, plugin: str, name: s
     let _ = get_session(actor, session_id)?
     let _ = sql.exec("DELETE FROM documents WHERE session_id = ? AND plugin = ? AND name = ?", [sql.text(session_id), sql.text(plugin), sql.text(name)]) catch { err => fail map_sql_err(err) }
 }
+
+// ---- For agents ----
+
+/// The documents of a thread, and what the plugins they belong to want in them.
+pub fn documents_text(actor: Participant, session_id: str) -> str needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    let lines: Vec<str> = []
+    for d in list_documents(actor, session_id)? {
+        lines.push("${d.plugin}: \"${d.name}\", last changed by ${d.updated_by} at ${d.updated_at}")
+    }
+    let guides = plugin_guides()?
+    "${if lines.is_empty() { "No documents yet." } else { std.text.join(lines, "\n") }}\n\nPanels: ${std.text.join(panels()?, ", ")}\n\n$guides"
+}
+
+priv fn panels() -> Vec<str> needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    let out: Vec<str> = []
+    for p in all_plugins()? {
+        if p.enabled && p.panel {
+            out.push(p.id.clone())
+        }
+    }
+    out
+}
+
+pub fn write_as_agent(actor: Participant, session_id: str, args: std.json.Cursor) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock, http.SseHub } fails { RoamError } {
+    let plugin = json_str(args, "plugin")
+    let name = json_str(args, "name")
+    let known = panels()?
+    if !known.contains(plugin) {
+        fail .BadRequest { message: "no panel called $plugin. There are: ${std.text.join(known, ", ")}" }
+    }
+    let old: Option<Document> = try read_document(actor, session_id, plugin, name.trim())
+    save_as_agent(actor, session_id, plugin, name, json_str(args, "text"), match old { .Some(d) => d.version, .None => 0 })?
+    "Saved \"$name\"."
+}
+
+/// Replaces exact text, each part of which must be there once. All of it or nothing.
+pub fn edit_as_agent(actor: Participant, session_id: str, args: std.json.Cursor) -> str needs { sql.Db, std.sys.Clock, http.SseHub } fails { RoamError } {
+    let doc = read_document(actor, session_id, json_str(args, "plugin"), json_str(args, "name"))?
+    let text = doc.text.clone()
+    let .Some(list) = field(args, "edits") else { fail .BadRequest { message: "edits are missing" } }
+    let edits = list
+    while true {
+        let next = edits.next_elem() catch { std.json.Bad { .. } => .None }
+        let .Some(e) = next else { break }
+        let before = json_str(e, "oldText")
+        if before.is_empty() {
+            fail .BadRequest { message: "oldText is empty, so nothing was changed" }
+        }
+        let parts = text.split(before)
+        if parts.len() < 2 {
+            fail .BadRequest { message: "Not found, so nothing was changed: ${cut(before, 200)}" }
+        }
+        if parts.len() > 2 {
+            fail .BadRequest { message: "Found more than once, so nothing was changed. Include more around it: ${cut(before, 200)}" }
+        }
+        text = "${parts[0]}${json_str(e, "newText")}${parts[1]}"
+    }
+    save_as_agent(actor, session_id, doc.plugin, doc.name, text, doc.version)?
+    "Changed \"${doc.name}\"."
+}
+
+priv fn save_as_agent(actor: Participant, session_id: str, plugin: str, name: str, text: str, version: i64) needs { sql.Db, std.sys.Clock, http.SseHub } fails { RoamError } {
+    let now = write_document(actor, session_id, WriteDocumentBody { plugin: plugin.clone(), name: name.clone(), text: text.clone(), version })?
+    publish_document(actor.workspace_id, DocumentNews { session_id: session_id.clone(), plugin: plugin.clone(), name: name.trim(), version: now })
+}

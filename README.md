@@ -9,7 +9,7 @@
 
 **Why the ring breaks.** In *Mend*, the porcelain ring represents a coding session. It shatters in a flash of Blood’s signature red. The camera never cuts, so you can watch the same pieces find their way back. The gold seams borrow from kintsugi and give a visible form to ichor, the blood of the Greek gods.
 
-That continuity is what **Pi Durable** gives Pi in Ichor. After a restart, Ichor resends unfinished prompts with their original request IDs. Pi checks its journal to avoid submitting the same prompt twice.
+That is what threads do in Ichor. They outlive a restart, a crash and even their agent: another one can go on with what was said so far. A turn that was cut off says so, and you can run it again.
 
 The static Blood server stores session history in **Blood SQLite**. Use it from a browser or the **1.9 MB Blood + WebKitGTK** desktop app on Linux, with granular permissions and file-level undo.
 
@@ -25,13 +25,13 @@ The static Blood server stores session history in **Blood SQLite**. Use it from 
                              Ichor server (Blood + Blood SQLite)
                              ├── ichor.db: threads, messages, devices, automations, usage counts
                              ├── /api/sessions/{id}/mcp: Ichor's tools for every agent
-                             ├── Pi: Pi Durable engine (Node.js, one per thread)
+                             ├── Pi: your own, through its RPC mode
                              ├── Every other agent: Agent Client Protocol (ACP)
                              ├── gh: pull requests that threads watch
                              └── ichor history: reads the agents' logs for the Usage page
 ```
 
-- **Two kinds of agents.** Pi runs in Ichor's own engine, with a journal that survives a crash. The others speak the [Agent Client Protocol](https://agentclientprotocol.com), and the client for it is written in Blood ([`src/acp.blood`](src/acp.blood)). Antigravity, OpenCode, Grok Build and Muse Code speak it themselves; Claude Code and Codex do through their adapters, which `npx` fetches. Each agent keeps its own sign-in and plan.
+- **Your own agents, driven by Blood.** Ichor starts the agents you installed, with your settings, and has no Node.js of its own. Pi runs as `pi --mode rpc` ([`src/pi.blood`](src/pi.blood)), so your extensions, MCP servers, Code Mode and models are all there. The others speak the [Agent Client Protocol](https://agentclientprotocol.com) ([`src/acp.blood`](src/acp.blood)). Antigravity, OpenCode, Grok Build and Muse Code speak it themselves; Claude Code and Codex do through their adapters, which `npx` fetches. Each agent keeps its own sign-in and plan.
 - **One set of tools.** Ichor serves its tools over local Streamable HTTP MCP, so any agent can start threads, read others, set timers, make artifacts and propose plans. Each thread has a key of its own.
 - **Nothing blocks the server.** Models, plan limits, pull requests and logs are read by processes in the background.
 
@@ -43,10 +43,10 @@ The static Blood server stores session history in **Blood SQLite**. Use it from 
 - **Pick an agent and a model:** One picker lists every installed agent and its models, with favorites, search and how hard each one thinks. The lists come from the agents themselves.
 - **Switch in the middle of a thread:** Go on with another agent. It hears what was said so far, and Pi picks up where it left off when you return.
 - **Set up agents:** Under **Settings → Agents** you can switch each one on or off, choose which program it runs, and decide whether Ichor may count tokens from its logs. **Add agent** takes any program that speaks ACP, with its arguments and environment. Only the owner can, since that program runs with all of your rights.
-- **Permissions:** *Ask first*, *Edit freely* or *Full access*, for each thread.
+- **Permissions:** *Ask first*, *Edit freely* or *Full access*, for each thread. Pi has no permissions of its own, so Ichor judges each of its tool calls, also those inside Code Mode scripts ([`src/permissions.blood`](src/permissions.blood)). This guards against accidents, not against a program that means harm.
 
 ### Threads that work together
-- **Subagents:** Ask any agent for another one, such as "have Codex review this" or "start three threads for the three parts". Threads that change files can get their own Git worktree, uncommitted work included, and the one that started them reviews and brings in their changes. A started thread may never do more than the one that started it.
+- **Subagents:** Ask any agent for another one, such as "have Codex review this" or "start three threads for the three parts". Threads that change files can get their own Git worktree, uncommitted work included, and the one that started them reviews and brings in their changes. They can have a role, such as reviewer, scout or tester, or one of yours from `~/.config/ichor/roles` or a project's `.ichor/roles`. A started thread may never do more than the one that started it.
 - **Captains:** A Captain is a thread that lasts and runs others. It starts crew threads on any agent and model, is woken when they are done, and tells you what needs a decision. It keeps its rules (`AGENTS.md`), the rules of its crew (`CREW.md`) and its plan (`NOTES.md`) in Ichor.
 - **Goals, swarms and budgets:** Type `/goal faster tests` to a Captain and it proposes something to reach, with a way to prove it. You launch it, with a limit in dollars or tokens and in threads at once. `/swarm` plans waves of threads for one goal. At the limit nothing new starts; turns that already run finish. Codex and Antigravity don't report prices, so limit tokens for those.
 - **GitHub:** A thread can watch a pull request through [`gh`](https://cli.github.com) (install it and run `gh auth login`). It wakes when checks fail or pass, when a member of the repository reviews or comments, and on merge conflicts. Comments by anyone else and by bots are left out. **Open pull request** is in the Changes panel.
@@ -56,6 +56,7 @@ The static Blood server stores session history in **Blood SQLite**. Use it from 
 ### Your project, with any agent
 - **Checks before "done":** Commands that run when an agent finishes a turn that changed files, found for you in `package.blood`, `package.json`, `Cargo.toml`, `go.mod` and `pyproject.toml`. Failures go back to the agent, up to 3 times.
 - **Undo and redo:** Take back messages and the file edits that came with them, in a Git repository. Other agents than Pi can't forget what was said, so Ichor tells them with your next message.
+- **Plan mode:** The agent proposes steps you can edit, waits for your approval, and ticks them off as it works.
 - **Project notes and shortcuts:** Notes for each project, which agents can add to, and your own `/commands`.
 - **Spending limit:** A limit in dollars for a thread, for agents that report what they cost.
 
@@ -65,14 +66,9 @@ The static Blood server stores session history in **Blood SQLite**. Use it from 
 - **Limits:** What is left of your Claude, Codex and Antigravity plans, and whether it lasts at your pace.
 - **Settings:** The agent and permissions for new threads, themes, notifications, agents, plugins and devices.
 
-### Pi's engine
-- **Durable, with Code Mode:** SQLite-backed journals resume cleanly after crashes and restarts, with `@earendil-works/pi-codemode` (a QuickJS sandbox that takes `codemode.inlineBudget` from your Pi settings).
-- **Plan mode:** Pi proposes steps you can edit, waits for your approval, and ticks them off as it works.
-- **Scouts and Reviewer:** Give each its own model.
-
 ### Workspace
-- **Live artifacts:** Dashboards, diagrams and reports, shown in a sealed frame beside the chat.
-- **Changes:** Browse diffs, leave notes on lines, commit chosen files, and with Pi have them reviewed or a commit message drafted.
+- **Live artifacts and cards:** Dashboards, diagrams and reports in a sealed frame beside the chat, and small charts, tables and choices inside it. From any agent.
+- **Changes:** Browse diffs, leave notes on lines, commit chosen files, and with Pi have them reviewed (with a model you choose) or a commit message drafted.
 - **Fork:** Go on from any message in a new thread.
 - **Plugins and themes:** Sealed plugin panels, including offline Excalidraw drawing, and themes from VS Code (`open-vsx.org`, `.json` or `.vsix`).
 
@@ -90,7 +86,7 @@ The static Blood server stores session history in **Blood SQLite**. Use it from 
 
 ### One-Line Install
 
-Requires [Blood](https://blood-lang.org), Node.js 22+, `npm`, and `git`. Pi comes with Ichor. Install and sign in to any of Claude Code (`claude`), Codex (`codex`), Antigravity (`agy`), OpenCode (`opencode`), Grok Build (`grok`) and Muse Code (`muse`) to use them too.
+Requires [Blood](https://blood-lang.org) and `git`. Then install and sign in to at least one agent: Pi 1.12 or newer (`npm install -g @earendil-works/pi-coding-agent`), Claude Code (`claude`), Codex (`codex`), Antigravity (`agy`), OpenCode (`opencode`), Grok Build (`grok`) or Muse Code (`muse`). Claude Code and Codex also need `npx` for their adapters.
 
 **Linux & macOS:**
 ```sh

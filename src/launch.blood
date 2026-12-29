@@ -126,8 +126,7 @@ priv fn start_server(p: Place) needs { std.sys.Fs, std.sys.Env, std.sys.Process,
     }
     std.sys.Fs.make_dir_all(std.path.join(p.home, ".ichor")) catch { std.sys.IoError { .. } => fail .Storage { message: "Ichor's folder can't be written to: ${p.home}" } }
     let log = std.path.join(p.home, ".ichor/server.log")
-    let node = find_in_path("node") ?? find_in_path("/opt/homebrew/bin/node") ?? find_in_path("/usr/local/bin/node") ?? "node"
-    let pid = launch([program, "serve", "--port", p.port.clone(), "--node-bin", node], log)
+    let pid = launch([program, "serve", "--port", p.port.clone()], log)
     for _ in 0..120 {
         pause(100)
         if !running_version(p).is_empty() {

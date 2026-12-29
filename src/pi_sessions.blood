@@ -262,8 +262,8 @@ priv fn read_pi_transcript(actor: Participant, session: Session) -> Vec<Message>
     pi_transcript(text, session.id, actor.name)
 }
 
-/// Copies a Pi session into Ichor so it can be continued here. The engine copies the model's
-/// side of it into Pi Durable from the same file. Does nothing for a session that is already here.
+/// Copies a Pi session into Ichor so it can be continued here. Pi copies its
+/// side of it from the same file: see `spawn_pi`. Does nothing for a session that is already here.
 pub fn adopt_pi_session(actor: Participant, session: Session) needs { sql.Db, std.sys.Fs } fails { RoamError } {
     if session.source != "pi" {
         return

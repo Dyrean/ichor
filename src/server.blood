@@ -22,10 +22,6 @@ priv const ROUTE_RPC_ABORT: u32 = 19
 priv const ROUTE_RPC_COMMAND: u32 = 20
 priv const ROUTE_FILES_LIST: u32 = 21
 priv const ROUTE_FILE_READ: u32 = 22
-priv const ROUTE_CAPTAIN: u32 = 28
-priv const ROUTE_HELPERS_LIST: u32 = 29
-priv const ROUTE_HELPERS_START: u32 = 30
-priv const ROUTE_HELPER_MESSAGE: u32 = 31
 priv const ROUTE_MODE: u32 = 32
 priv const ROUTE_IMAGE_SAVE: u32 = 33
 priv const ROUTE_IMAGE: u32 = 34
@@ -147,7 +143,6 @@ priv fn is_allowed_command(raw: str) -> bool {
         "git_diff"
         "git_commit"
         "git_commit_message"
-        "crew_bring_in"
         "answer_permission"
         "undo_preview"
         "undo"
@@ -209,7 +204,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         return .Reply(http.Response.json(200, HealthResponse {
             status: "ok"
             version: VERSION
-            engine: "blood-0.0.25+pi-durable-1.12.0+acp"
+            engine: "ichor"
         }))
     }
 
@@ -358,9 +353,6 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         if (Role.parse(actor.role) ?? .Viewer).can_decide() {
             set_mode(actor, created.id, body.mode)?
         }
-        if body.captain {
-            set_captain(actor, created.id, true)?
-        }
         publish_sync(actor.workspace_id, "session.created")
         return .Reply(http.Response.json(201, created))
     }
@@ -400,7 +392,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         require_write(actor)?
         let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
         let _ = get_session(actor, session_id)?
-        stop_session(session_id)?
+        PiRpc.abort(session_id)?
         return .Reply(http.Response.json(202, "ok"))
     }
     if rid == ROUTE_ARCHIVE {
@@ -582,7 +574,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     if rid == ROUTE_LIMITS_REFRESH {
         require_write(actor)?
         for h in list_harnesses()? {
-            if h.available && h.id != "pi" {
+            if h.available {
                 PiRpc.scan_limits(h.id)
             }
         }
@@ -603,29 +595,6 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         set_mode(actor, session_id, decode_json_body<SetModeBody>(req)?.mode)?
         publish_sync(actor.workspace_id, "session.updated")
         return .Reply(http.Response.json(200, "ok"))
-    }
-    if rid == ROUTE_CAPTAIN {
-        let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
-        set_captain(actor, session_id, decode_json_body<SetCaptainBody>(req)?.on)?
-        publish_sync(actor.workspace_id, "session.updated")
-        return .Reply(http.Response.json(200, "ok"))
-    }
-    if rid == ROUTE_HELPERS_LIST {
-        let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
-        return .Reply(http.Response.json(200, list_helpers(actor, session_id)?))
-    }
-    if rid == ROUTE_HELPERS_START {
-        let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
-        start_helper(actor, session_id, decode_json_body<StartHelperBody>(req)?)?
-        publish_sync(actor.workspace_id, "session.created")
-        return .Reply(http.Response.json(201, "ok"))
-    }
-    if rid == ROUTE_HELPER_MESSAGE {
-        let helper_id = req.param(0) ?? fail .BadRequest { message: "missing helper id" }
-        let told = decode_json_body<PostMessageBody>(req)?
-        message_helper(actor, helper_id, told.body)?
-        publish_sync(actor.workspace_id, "message.created")
-        return .Reply(http.Response.json(201, "ok"))
     }
     if rid == ROUTE_RPC_COMMAND {
         require_write(actor)?
@@ -752,7 +721,6 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Get, "/", ROUTE_INDEX)?
         b.add(.Get, "/{name}", ROUTE_ASSET)?
         b.add(.Get, "/vendor/{name}", ROUTE_VENDOR)?
-        b.add(.Post, "/api/sessions/{id}/captain", ROUTE_CAPTAIN)?
         b.add(.Post, "/api/sessions/{id}/mode", ROUTE_MODE)?
         b.add(.Post, "/api/sessions/{id}/harness", ROUTE_SWITCH)?
         b.add(.Get, "/api/sessions/{id}/view", ROUTE_VIEW)?
@@ -811,9 +779,6 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Post, "/api/devices/approve", ROUTE_DEVICE_APPROVE)?
         b.add(.Post, "/api/devices/link", ROUTE_DEVICE_LINK)?
         b.add(.Delete, "/api/devices/{id}", ROUTE_DEVICE_REMOVE)?
-        b.add(.Get, "/api/sessions/{id}/helpers", ROUTE_HELPERS_LIST)?
-        b.add(.Post, "/api/sessions/{id}/helpers", ROUTE_HELPERS_START)?
-        b.add(.Post, "/api/helpers/{id}/messages", ROUTE_HELPER_MESSAGE)?
         b.add(.Get, "/api/health", ROUTE_HEALTH)?
         b.add(.Get, "/api/harnesses", ROUTE_HARNESSES)?
         b.add(.Get, "/api/catalog", ROUTE_CATALOG)?
@@ -865,18 +830,12 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
 /// networks can't tell otherwise.
 priv const PING_MS: u64 = 20000
 
-/// How long reports of helpers wait for each other.
+/// How long answers of threads wait for each other.
 priv const GATHER_NS: i64 = 4000000000
 
-/// Does what finished work makes due: passes helpers' reports on to their Captains and starts queued
+/// Does what finished work makes due: passes answers on to the threads that wait for them and starts queued
 /// messages. Returns whether something still waits and needs another look soon.
 pub fn follow_up() -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, http.SseHub, PiRpc } {
-    let delivery = deliver_reports(GATHER_NS) catch {
-        err => {
-            std.sys.Stdio.eprintln("could not deliver a helper's report: ${err.format()}")
-            Delivery {}
-        }
-    }
     let started = start_queued() catch {
         err => {
             std.sys.Stdio.eprintln("could not start a queued message: ${err.format()}")
@@ -892,13 +851,10 @@ pub fn follow_up() -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.St
     for workspace_id in answers.news {
         publish_sync(workspace_id, "message.created")
     }
-    for workspace_id in delivery.news {
-        publish_sync(workspace_id, "message.created")
-    }
     for workspace_id in started {
         publish_sync(workspace_id, "message.created")
     }
-    delivery.waiting || answers.waiting
+    answers.waiting
 }
 
 /// Starts what the clock makes due: timers of threads, automations and a look at pull requests.

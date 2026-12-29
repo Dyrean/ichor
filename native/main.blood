@@ -385,7 +385,7 @@ fn picker(s: App, mut v: ui.View<Msg>) {
                     let row = button_style(mut v, s.choice.harness == h.id)
                     v.row("d${h.id}", ui.Box { style: row }) { mut v =>
                         v.on_click(.Choose { harness: h.id.clone(), model: "" })
-                        v.text("n", if h.id == "pi" { "The model Pi used last" } else { "Default model" }, name)
+                        v.text("n", "Default model", name)
                     }
                 }
                 for m in h.models {

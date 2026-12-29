@@ -20,7 +20,7 @@ button.quiet{border-color:transparent;background:none;color:var(--muted);padding
 button.quiet:hover{color:var(--fg);background:var(--panel)}
 :focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 /* Lists that scroll cut off what is drawn outside of them, so there the ring goes inside. */
-:is(#side,#change-list,#file-list,#threads-list) :focus-visible{outline-offset:-2px}
+:is(#side,#change-list,#file-list) :focus-visible{outline-offset:-2px}
 input{background:var(--raise);border:1px solid var(--line);border-radius:6px;padding:6px 10px;min-width:0}
 ::placeholder{color:var(--muted);opacity:1}
 
@@ -200,14 +200,6 @@ dialog label.tick input{width:auto;margin:0}
 .line-note button{font-size:13px}
 #notes{border-top:1px solid var(--line);padding:12px 14px;display:grid}
 .link.helper{margin-left:20px;color:var(--muted)}
-.helper-card{margin:8px 0}
-.helper-card a{display:grid;grid-template-columns:36px 1fr auto;gap:0 12px;align-items:center;border:1px solid var(--line);border-radius:10px;padding:9px 13px;color:var(--fg);text-decoration:none;line-height:1.4}
-.helper-card a:hover{border-color:var(--muted)}
-.helper-card .face{width:36px;height:36px;border-radius:8px;grid-row:span 2}
-.helper-card b{font-weight:600}
-.helper-card small{color:var(--muted);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;grid-column:2}
-.helper-card i{font-style:normal;font-size:13px;color:var(--muted);grid-row:1/3;grid-column:3}
-.helper-card .bad{color:var(--accent)}
 details.step.report>summary{align-items:center}
 details.report .face{width:22px;height:22px}
 details.report .md{border-left:2px solid var(--line);padding:2px 0 2px 14px;margin:4px 0 12px 3px}
@@ -862,8 +854,8 @@ select,dialog select{appearance:none;padding-right:26px!important;background-ima
 /* Commit actions + Artifacts & Threads panels */
 .commit-acts{display:flex;align-items:center;gap:8px;justify-content:space-between}
 .commit-acts #commit-go{flex:1}
-#artifacts-panel,#threads-panel{flex:1;min-height:0;display:flex;flex-direction:column}
-#artifact-title,#threads-title{font-weight:600;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#artifacts-panel{flex:1;min-height:0;display:flex;flex-direction:column}
+#artifact-title{font-weight:600;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #artifact-tabs{display:flex;gap:4px;padding:6px 10px;border-bottom:1px solid var(--line);overflow-x:auto;flex:none}
 #artifact-tabs:empty{display:none}
 .art-tab{border:1px solid transparent;background:none;color:var(--muted);border-radius:7px;padding:3px 10px;font-size:13px;white-space:nowrap}
@@ -873,14 +865,6 @@ select,dialog select{appearance:none;padding-right:26px!important;background-ima
 #artifact-body iframe{border:0;width:100%;height:100%;display:block;flex:1}
 .art-md{padding:16px 18px;overflow:auto;flex:1}
 .art-empty{padding:24px 18px;margin:0;font-size:14px}
-#threads-list{flex:1;overflow-y:auto;padding:10px 12px;display:grid;gap:8px;align-content:start}
-.thread-card{border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:var(--raise)}
-.thread-go{display:flex;align-items:center;gap:9px;color:var(--fg);text-decoration:none;font-size:14px}
-.thread-go strong{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
-.thread-st{font-size:12px;color:var(--muted);white-space:nowrap}
-.thread-st.asking{color:#e5a93b;font-weight:500}
-.thread-st.working{color:var(--accent)}
-.thread-acts{margin-top:8px;display:flex;justify-content:flex-end}
 /* Inline chat widgets */
 .widget-card{background:var(--raise);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin:12px 0}
 .w-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}

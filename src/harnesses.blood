@@ -1,7 +1,7 @@
 namespace ichor
 
-// The agents Ichor can work with. Pi runs in Ichor's own engine. The others speak the Agent Client Protocol: those in
-// `presets`, with the commands their makers publish for it, and any the owner adds. What the owner chose for each is in
+// The agents Ichor can work with: Pi through its RPC mode, others through the Agent Client Protocol. Those in
+// `presets` start with the commands their makers publish for it, beside any the owner adds. What the owner chose for each is in
 // `provider_configs`; an agent without a row there is as it comes.
 
 /// Metadata for a supported coding-agent harness, returned by `GET /api/harnesses`.
@@ -61,6 +61,15 @@ priv const CUSTOM: str = "custom-"
 
 priv fn presets() -> Vec<Preset> {
     [
+        Preset {
+            id: "pi"
+            name: "Pi"
+            cli: "pi"
+            args: ["--mode", "rpc"]
+            has_logs: true
+            description: "Pi as you set it up, with your extensions, MCP servers and models (pi --mode rpc)."
+            install_hint: "Install Pi ('npm install -g @earendil-works/pi-coding-agent'), run 'pi' once and sign in."
+        }
         Preset {
             id: "antigravity"
             name: "Antigravity"
@@ -236,14 +245,8 @@ priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
     stat.mode == 0u16 || (stat.mode & 73u16) != 0u16
 }
 
-/// Searches `PATH` and common user bin directories for an executable file named `bin`.
-pub fn find_in_path(bin: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if bin.is_empty() {
-        return .None
-    }
-    if bin.contains("/") {
-        return if is_executable_file(bin) { .Some(bin.clone()) } else { .None }
-    }
+/// Where programs are: `PATH`, and the usual places of a person's own.
+priv fn program_dirs() -> Vec<str> needs { std.sys.Env } {
     let dirs: Vec<str> = []
     let path_env = std.sys.Env.var_non_empty("PATH") ?? ""
     for dir in path_env.split(":") {
@@ -254,14 +257,46 @@ pub fn find_in_path(bin: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     }
     // Desktop app launches often miss interactive shell PATH additions (npm-global, pnpm, bun, .local/bin).
     if std.sys.Env.var_non_empty("HOME") is .Some(home) {
-        for sub in [".local/bin", ".npm-global/bin", ".local/share/pnpm", ".bun/bin", ".cargo/bin", ".local/share/vite-plus/bin"] {
-            let extra = std.path.join(home, sub)
+        for sub in [".local/bin", ".npm-global/bin", ".local/share/pnpm", ".bun/bin", ".cargo/bin", ".local/share/vite-plus/bin", "/opt/homebrew/bin", "/usr/local/bin"] {
+            let extra = if sub.starts_with("/") { sub.clone() } else { std.path.join(home, sub) }
             if !dirs.contains(extra) {
                 dirs.push(move extra)
             }
         }
     }
-    for dir in dirs {
+    dirs
+}
+
+/// The environment of an agent: that of Ichor without Ichor's own settings, and with every place programs are in, as
+/// agents start others such as `node`.
+pub fn agent_env(extra: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["PATH=${std.text.join(program_dirs(), ":")}"]
+    for entry in std.sys.Env.vars_bytes() {
+        let name = try std.text.from_utf8_slice(entry.key.view_of())
+        let value = try std.text.from_utf8_slice(entry.value.view_of())
+        if name is .Ok(n) {
+            if value is .Ok(v) {
+                if !n.starts_with("ICHOR_") && n != "PATH" {
+                    env.push("$n=$v")
+                }
+            }
+        }
+    }
+    for e in extra {
+        env.push(e.clone())
+    }
+    env
+}
+
+/// Searches `PATH` and common user bin directories for an executable file named `bin`.
+pub fn find_in_path(bin: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if bin.is_empty() {
+        return .None
+    }
+    if bin.contains("/") {
+        return if is_executable_file(bin) { .Some(bin.clone()) } else { .None }
+    }
+    for dir in program_dirs() {
         let candidate = std.path.join(dir, bin)
         if is_executable_file(candidate) {
             return .Some(candidate)
@@ -314,17 +349,17 @@ priv fn custom_launch(r: ProviderRow) -> Option<HarnessLaunch> needs { std.sys.E
     .Some(HarnessLaunch { bin, args: words_in(r.args_json), env: words_in(r.env_json) })
 }
 
-/// Resolves the ACP launch command for a non-Pi harness. Its parts are never put through a shell.
-pub fn resolve_acp_launch(harness: str) -> HarnessLaunch needs { sql.Db, std.sys.Env, std.sys.Fs } fails { RoamError } {
+/// Resolves the command that starts a harness. Its parts are never put through a shell.
+pub fn resolve_launch(harness: str) -> HarnessLaunch needs { sql.Db, std.sys.Env, std.sys.Fs } fails { RoamError } {
     let row = row_of(provider_rows()?, harness)
     if preset(harness) is .Some(p) {
         let chosen = match row { .Some(r) => r.bin.clone(), .None => "" }
         return preset_launch(p, chosen) ?? fail .BadRequest { message: if chosen.is_empty() { "${p.name} is not installed. ${p.install_hint}" } else { "${p.name} can't be started: there is no program at $chosen" } }
     }
-    if harness != PI && row is .Some(r) {
+    if row is .Some(r) {
         return custom_launch(r) ?? fail .BadRequest { message: "${r.name} can't be started: there is no program at ${r.bin}" }
     }
-    fail .BadRequest { message: "there is no agent '$harness' here that speaks ACP" }
+    fail .BadRequest { message: "there is no agent '$harness' here" }
 }
 
 /// The command that says which version of an agent is installed. None for those it isn't known of.
@@ -359,13 +394,7 @@ pub fn save_version(harness: str, version: str) needs { sql.Db } fails { RoamErr
     let _ = sql.exec("INSERT OR REPLACE INTO harness_versions(harness, version) VALUES(?, ?)", [sql.text(harness), sql.text(version)]) catch { err => fail map_sql_err(err) }
 }
 
-/// Pi comes with Ichor, so its version is that of the package.
-priv fn pi_version() -> str needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text("engine/node_modules/@earendil-works/pi-coding-agent/package.json") catch { std.sys.IoError { .. } => return "", std.Malformed { .. } => return "" }
-    json_str(std.json.Cursor.new(std.bytes.of_str(text)), "version")
-}
-
-/// Every agent there is: Pi, the known ones, and those the owner added.
+/// Every agent there is: the known ones, and those the owner added.
 pub fn list_harnesses() -> Vec<HarnessInfo> needs { sql.Db, std.sys.Env, std.sys.Fs } fails { RoamError } {
     let versions = sql.query_as<VersionRow>("SELECT harness, version FROM harness_versions", []) catch { err => fail map_sql_err(err) }
     let out = harnesses_with(provider_rows()?)
@@ -381,17 +410,7 @@ pub fn list_harnesses() -> Vec<HarnessInfo> needs { sql.Db, std.sys.Env, std.sys
 
 /// The same for what the owner chose, without a database: nothing chosen is `[]`.
 pub fn harnesses_with(rows: Vec<ProviderRow>) -> Vec<HarnessInfo> needs { std.sys.Env, std.sys.Fs } {
-    let out: Vec<HarnessInfo> = [HarnessInfo {
-        id: PI.clone()
-        name: "Pi"
-        protocol: "pi-durable"
-        available: true
-        binary: "node"
-        description: "Built-in Pi Durable harness with Code Mode, Undo, Plan Mode, Artifacts, and Team helpers."
-        install_hint: "Built in"
-        version: pi_version()
-        has_logs: true
-    }]
+    let out: Vec<HarnessInfo> = []
     for p in presets() {
         let chosen = match row_of(rows, p.id) { .Some(r) => r.bin.clone(), .None => "" }
         let launch = preset_launch(p, chosen)
@@ -399,7 +418,7 @@ pub fn harnesses_with(rows: Vec<ProviderRow>) -> Vec<HarnessInfo> needs { std.sy
         out.push(HarnessInfo {
             id: p.id.clone()
             name: p.name.clone()
-            protocol: "acp"
+            protocol: if p.id == PI { "rpc" } else { "acp" }
             available: launch.is_some()
             binary: match launch { .Some(l) => own ?? l.bin.clone(), .None => "" }
             description: p.description.clone()
@@ -455,7 +474,7 @@ pub fn list_providers(actor: Participant) -> Vec<ProviderConfig> needs { sql.Db,
                 c.env.push("${e.split("=")[0]}=$HIDDEN")
             }
         }
-        let launch: Option<HarnessLaunch> = try resolve_acp_launch(h.id)
+        let launch: Option<HarnessLaunch> = try resolve_launch(h.id)
         if launch is .Some(l) {
             c.command.push(l.bin.clone())
             for a in l.args {
@@ -580,9 +599,6 @@ pub fn save_provider(actor: Participant, body: ProviderBody) -> str needs { sql.
     }
     if body.bin is .Some(bin) {
         r.bin = bin.trim().clone()
-        if r.id == PI && !r.bin.is_empty() {
-            fail .BadRequest { message: "Pi runs in Ichor's own engine, which has no other program" }
-        }
         if !r.bin.is_empty() {
             check_program(r.bin)?
         }
@@ -656,11 +672,11 @@ pub fn build_catalog_json(can_admin: bool) -> str needs { sql.Db, std.sys.Env, s
     "{\"harnesses\":[${std.text.join(entries, ",")}]}"
 }
 
-/// Starts reading the models of `only`, or of every installed ACP harness when it is empty.
+/// Starts reading the models of `only`, or of every installed harness when it is empty.
 pub fn refresh_catalog(only: str) needs { sql.Db, std.sys.Env, std.sys.Fs, PiRpc } fails { RoamError } {
     let wanted = if only.is_empty() { "" } else { normalize_harness(only)? }
     for h in list_harnesses()? {
-        if h.protocol == "acp" && h.available && (wanted.is_empty() || h.id == wanted) {
+        if h.available && (wanted.is_empty() || h.id == wanted) {
             PiRpc.scan_models(h.id)
         }
     }
@@ -683,9 +699,11 @@ test "agents can be switched off, and given another program" {
         let bad = try normalize_harness("unsupported")
         assert bad.is_err()
         let hs = list_harnesses()?
-        assert hs.len() == 7 && hs[0].id == "pi" && hs[0].available && hs[0].has_logs
+        assert hs.len() == 7 && hs[0].id == "pi" && hs[0].has_logs
 
-        // Pi is like any other.
+        // Pi is like any other, and here for sure.
+        let _ = save_provider(owner, ProviderBody { id: "pi", bin: .Some("/bin/sh") })?
+        assert resolve_launch("pi")? == HarnessLaunch { bin: "/bin/sh", args: ["--mode", "rpc"] } && info_of("pi")?.protocol == "rpc"
         assert save_provider(owner, ProviderBody { id: "pi", enabled: .Some(false), usage_access: .Some(false) })? == "pi"
         let pi = info_of("pi")?
         assert !pi.available && !pi.enabled && pi.installed && !pi.usage_access
@@ -693,16 +711,14 @@ test "agents can be switched off, and given another program" {
         assert refused is .Err(err) && err.format().contains("switched off")
         let _ = save_provider(owner, ProviderBody { id: "pi", enabled: .Some(true) })?
         assert info_of("pi")?.available && !info_of("pi")?.usage_access
-        let no_program = try save_provider(owner, ProviderBody { id: "pi", bin: .Some("/bin/sh") })
-        assert no_program.is_err()
 
         // The makers' own commands, with another program in front.
         let _ = save_provider(owner, ProviderBody { id: "grok", bin: .Some("/bin/sh"), name: .Some("My Grok") })?
         let grok = info_of("grok")?
         assert grok.available && grok.added && grok.name == "My Grok" && grok.binary == "/bin/sh"
-        assert resolve_acp_launch("grok")? == HarnessLaunch { bin: "/bin/sh", args: ["agent", "stdio"] }
+        assert resolve_launch("grok")? == HarnessLaunch { bin: "/bin/sh", args: ["agent", "stdio"] }
         let _ = save_provider(owner, ProviderBody { id: "muse", bin: .Some("/bin/sh") })?
-        assert resolve_acp_launch("muse")? == HarnessLaunch { bin: "/bin/sh", args: ["acp"], env: ["MUSE_EXPERIMENTAL_ACP=on"] }
+        assert resolve_launch("muse")? == HarnessLaunch { bin: "/bin/sh", args: ["acp"], env: ["MUSE_EXPERIMENTAL_ACP=on"] }
         for wrong in ["./grok", "bin/grok", "/no/such/program", "/bin/sh\n-c"] {
             let r = try save_provider(owner, ProviderBody { id: "grok", bin: .Some(wrong.clone()) })
             assert r.is_err()
@@ -724,7 +740,7 @@ test "agents of the owner's own" {
         let id = save_provider(owner, body)?
         assert id == "custom-my-agent" && normalize_harness(id)? == id && harness_display_name(id) == "My agent"
         // Whatever is in an argument, it stays one.
-        assert resolve_acp_launch(id)? == HarnessLaunch { bin: "/bin/sh", args: ["--acp", "a b; $$(id)"], env: ["API_KEY=secret=1"] }
+        assert resolve_launch(id)? == HarnessLaunch { bin: "/bin/sh", args: ["--acp", "a b; $$(id)"], env: ["API_KEY=secret=1"] }
         let info = info_of(id)?
         assert info.custom && info.available && info.name == "My Agent!" && !info.has_logs
         assert save_provider(owner, body)? == "custom-my-agent-2"
@@ -733,7 +749,7 @@ test "agents of the owner's own" {
         assert shown.env == ["API_KEY=••••••"] && !std.json.encode(shown).contains("secret")
         // What was hidden comes back as it was.
         let _ = save_provider(owner, ProviderBody { id: id.clone(), env: .Some(["API_KEY=••••••", "MORE=1"]) })?
-        assert resolve_acp_launch(id)?.env == ["API_KEY=secret=1", "MORE=1"]
+        assert resolve_launch(id)?.env == ["API_KEY=secret=1", "MORE=1"]
         for wrong in ["NOVALUE", "1A=x", "A B=x", "ICHOR_TOKEN=x", "NEW=••••••"] {
             let r = try save_provider(owner, ProviderBody { id: id.clone(), env: .Some([wrong.clone()]) })
             assert r.is_err()
@@ -751,7 +767,7 @@ test "agents of the owner's own" {
 
         let s = create_session(owner, "With mine", "", id)?
         remove_provider(owner, id)?
-        let gone = try resolve_acp_launch(id)
+        let gone = try resolve_launch(id)
         assert gone.is_err() && get_session(owner, s.id)?.harness == id
     }
 }

@@ -79,7 +79,7 @@ pub fn help_text(color: bool) -> str {
         ichor link             a link that signs one device in, once
         ichor approve CODE     let in the device that shows CODE
 
-      ${p.dim("ichor serve [--port 7777] [--db ichor.db] [--node-bin node] [--model PROVIDER/ID]")}
+      ${p.dim("ichor serve [--port 7777] [--db ichor.db] [--model PROVIDER/ID]")}
       ${p.dim("                         run the server in this terminal; --token KEY also takes KEY as an owner's key")}
       ${p.dim("ichor version | help")}
 
@@ -255,7 +255,7 @@ test "usage in the terminal" {
 test "status says what to do when the server is stopped or old" {
     let l = Launcher { url: "http://here", folder: "/x" }
     let agents: Vec<HarnessInfo> = [HarnessInfo { id: "pi", name: "Pi", protocol: "", available: true, binary: "", description: "", install_hint: "" }]
-    let one = Session { id: "a", workspace_id: "", title: "One", created_by: "", created_at: "", cwd: "/x/site", active_at: "2026-01-01T00:00:00Z", source: "", folder_gone: 0, captain_id: "", is_captain: 0, run_status: "running", mode: "edit" }
+    let one = Session { id: "a", workspace_id: "", title: "One", created_by: "", created_at: "", cwd: "/x/site", active_at: "2026-01-01T00:00:00Z", source: "", folder_gone: 0, run_status: "running", mode: "edit" }
     let stopped = status_text(l, [one.clone()], agents)
     assert stopped.contains("ichor start") && stopped.contains("1 working") && !stopped.contains("\u{1b}")
     l.running = "0.1.0"

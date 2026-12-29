@@ -32,8 +32,6 @@ need() {
 
 need git "Install git first."
 need blood "Install the Blood compiler first: https://blood-lang.org"
-need node "Install Node.js 22+ first."
-need npm "Install npm first."
 
 if [ -d "$HOME_DIR/.git" ]; then
   echo "Updating Ichor in $HOME_DIR..."
@@ -45,9 +43,6 @@ elif [ ! -d "$HOME_DIR" ]; then
 fi
 
 cd "$HOME_DIR"
-echo "Installing Pi Durable engine dependencies..."
-npm ci --prefix engine --ignore-scripts
-
 echo "Building Ichor server..."
 mkdir -p target
 blood pkg fetch

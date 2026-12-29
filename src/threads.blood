@@ -162,6 +162,8 @@ pub fn transcript(msgs: Vec<Message>) -> Vec<str> {
                 .Ok(r) => ("report from ${r.name}", r.text)
                 .Err(_) => ("", "")
             }
+        } else if m.author_kind == "widget" {
+            ("card shown", m.body.clone())
         } else {
             ("", "")
         }
@@ -215,7 +217,7 @@ priv fn all_models() -> Vec<Pick> needs { sql.Db, std.sys.Env, std.sys.Fs } fail
     out
 }
 
-priv fn agents_text() -> str needs { sql.Db, std.sys.Env, std.sys.Fs } fails { RoamError } {
+priv fn agents_text(cwd: str = "") -> str needs { sql.Db, std.sys.Env, std.sys.Fs } fails { RoamError } {
     let models = all_models()?
     let lines: Vec<str> = []
     for h in list_harnesses()? {
@@ -223,13 +225,15 @@ priv fn agents_text() -> str needs { sql.Db, std.sys.Env, std.sys.Fs } fails { R
             continue
         }
         lines.push("${h.id} (${h.name})")
-        if h.id == "pi" {
-            lines.push("  any model Pi has, as provider/model-id; without one it uses its usual model")
-        }
         for m in models {
             if m.harness == h.id {
                 lines.push("  ${m.name}${if m.levels.is_empty() { "" } else { "  (effort: ${std.text.join(m.levels, ", ")})" }}")
             }
+        }
+    }
+    for r in all_roles(cwd)? {
+        if !cwd.is_empty() {
+            lines.push("role ${r.name}: ${r.description}")
         }
     }
     std.text.join(lines, "\n")
@@ -255,10 +259,6 @@ priv fn choose_model(own: str, agent: str, model: str) -> Pick needs { sql.Db, s
     let asked = model.trim().lower()
     if asked.is_empty() {
         return Pick { harness: if harness.is_empty() { own.clone() } else { harness } }
-    }
-    // Pi checks its own models, which only it knows.
-    if asked.contains("/") && (harness == "pi" || (harness.is_empty() && own == "pi")) {
-        return Pick { harness: "pi", model: model.trim().clone(), name: model.trim().clone() }
     }
     let exact: Vec<Pick> = []
     let close: Vec<Pick> = []
@@ -341,7 +341,9 @@ priv fn start_thread(actor: Participant, from: Session, args: std.json.Cursor) -
     if task.is_empty() {
         fail .BadRequest { message: "a thread needs a task" }
     }
-    if !from.captain_id.is_empty() || !from.parent_id.is_empty() {
+    let role = if json_str(args, "role").trim().is_empty() { AgentRole { name: "" } } else { role_named(from.cwd, json_str(args, "role"))? }
+    let asked_model = if json_str(args, "model").trim().is_empty() && json_str(args, "agent").trim().is_empty() { role.model.clone() } else { json_str(args, "model") }
+    if !from.parent_id.is_empty() {
         fail .BadRequest { message: "a thread that was started by another can't start more. Do this part yourself, or say in your answer that it is still open" }
     }
     may_go_on(from)?
@@ -356,9 +358,12 @@ priv fn start_thread(actor: Participant, from: Session, args: std.json.Cursor) -
     if working >= most {
         fail .BadRequest { message: "$most threads you started are still working. Start this one when one of them is done" }
     }
-    let pick = choose_model(from.harness, json_str(args, "agent"), json_str(args, "model"))?
+    let pick = choose_model(from.harness, json_str(args, "agent"), asked_model)?
     let effort = json_str(args, "effort").trim().lower()
-    if !effort.is_empty() && !pick.model.is_empty() && pick.harness != "pi" && !pick.levels.contains(effort) {
+    if effort.is_empty() && pick.levels.contains(role.thinking) {
+        effort = role.thinking.clone()
+    }
+    if !effort.is_empty() && !pick.model.is_empty() && !pick.levels.contains(effort) {
         fail .BadRequest { message: "${pick.name} has no effort '$effort'. It has: ${if pick.levels.is_empty() { "none to choose from" } else { std.text.join(pick.levels, ", ") }}" }
     }
     let place = json_str(args, "workspace").trim().lower()
@@ -382,7 +387,7 @@ priv fn start_thread(actor: Participant, from: Session, args: std.json.Cursor) -
         let _ = sql.exec("INSERT OR REPLACE INTO session_dirs(session_id, cwd) VALUES(?, ?)", [sql.text(made.id), sql.text(dir)]) catch { err => fail map_sql_err(err) }
     }
     let reply = json_bool(args, "report", true)
-    write_as_thread(actor, from, made.id, task, ModelChoice { model: pick.model.clone(), thinking: effort }, reply)?
+    write_as_thread(actor, from, made.id, if role.prompt.is_empty() { task } else { "${role.prompt}\n\nYour task:\n$task" }, ModelChoice { model: pick.model.clone(), thinking: effort }, reply)?
     let what = if pick.name.is_empty() { harness_display_name(pick.harness) } else { "${pick.name} in ${harness_display_name(pick.harness)}" }
     let then = if reply { "Its answer will arrive here as a message. Start others now if you need them, then end your turn; don't wait or check on it." } else { "It works on its own and won't report back." }
     "Started \"${made.title}\" (${made.id}) with $what, ${if place == "copy" { "in its own copy of the project. Look at its work with review_thread and take it over with bring_in_thread." } else { "in the same folder." }} $then"
@@ -397,9 +402,6 @@ priv fn message_thread(actor: Participant, from: Session, args: std.json.Cursor)
     if to.source == "pi" {
         fail .BadRequest { message: "that thread is still only in Pi's terminal app. The person has to continue it in Ichor first" }
     }
-    if !to.captain_id.is_empty() {
-        fail .BadRequest { message: "that is a helper of a team. Write to its lead: ${to.captain_id}" }
-    }
     if mode_rank(to.mode) > mode_rank(from.mode) {
         fail .Forbidden { message: "\"${thread_title(to)}\" may do more without asking than you may, so only the person can write to it" }
     }
@@ -409,9 +411,9 @@ priv fn message_thread(actor: Participant, from: Session, args: std.json.Cursor)
     "Sent to \"${thread_title(to)}\".${if reply { " Its answer will arrive here as a message. End your turn; don't wait or check on it." } else { "" }}"
 }
 
-/// The tools of this file, for `tools/list`. `ichor` says what Pi's engine has to know of each: `free` ones never need
+/// The tools of this file, for `tools/list`. `ichor` says how to treat each in Pi: `free` ones never need
 /// a person's word, `ask` ones do where Pi has to ask, and `change` ones change files as well.
-pub const THREAD_TOOLS: str = r#"{"name":"list_threads","_meta":{"ichor":"free"},"description":"List the threads in this Ichor workspace, newest first: id, title, agent, folder, age, and whether they work now.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Only those with this in their title or folder"}}}},{"name":"read_thread","_meta":{"ichor":"free"},"description":"Read what was said in another thread. Use it when the person mentions a thread or asks about earlier work.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"thread":{"type":"string","description":"Its id, or its exact title"}},"required":["thread"]}},{"name":"list_agents","_meta":{"ichor":"free"},"description":"List the agents and models that start_thread can use, with their effort levels.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{}}},{"name":"start_thread","_meta":{"ichor":"ask"},"description":"Start a new thread with its own agent, which can be another agent or model than you. Only when the person asks for another agent, model, subagent or thread: it uses up their plan. Threads that change files at the same time each need workspace copy.","inputSchema":{"type":"object","properties":{"task":{"type":"string","description":"Everything it needs: the goal, the files, what done means. It sees nothing of this conversation, but can read it with read_thread if you name this thread."},"title":{"type":"string"},"agent":{"type":"string","description":"pi, claude, codex, antigravity or opencode. Yours when left out."},"model":{"type":"string","description":"A name or part of one, such as Opus or Gemini Neon. The agent's own choice when left out."},"effort":{"type":"string"},"workspace":{"type":"string","enum":["same","copy"],"description":"same (when left out): this folder as it is, right for reading and review. copy: its own Git copy with everything uncommitted included, right for changing files beside others; you bring its work in."},"report":{"type":"boolean","description":"Get its answer as a message when it is done. True when left out; false for work that is the person's to follow up."}},"required":["task"]}},{"name":"message_thread","_meta":{"ichor":"ask"},"description":"Write to another thread, whose agent then goes on with it. Only when the person asks for it, or to a thread you started.","inputSchema":{"type":"object","properties":{"thread":{"type":"string","description":"Its id, or its exact title"},"message":{"type":"string"},"reply":{"type":"boolean","description":"Get its answer as a message. True when left out."}},"required":["thread","message"]}},{"name":"review_thread","_meta":{"ichor":"free"},"description":"See what a thread you started changed in its own copy of the project, as a diff.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"thread":{"type":"string"}},"required":["thread"]}},{"name":"bring_in_thread","_meta":{"ichor":"change"},"description":"Put the changes of a thread you started from its copy into this project, as uncommitted work. All of them or none.","inputSchema":{"type":"object","properties":{"thread":{"type":"string"}},"required":["thread"]}},{"name":"set_timer","_meta":{"ichor":"free"},"description":"Be woken with a message after some minutes, to look at something that needs time, such as a build or a deploy. End your turn after it. 0 minutes clears your timers.","inputSchema":{"type":"object","properties":{"minutes":{"type":"integer","description":"1 to 10080"},"note":{"type":"string","description":"What to do then"}},"required":["minutes"]}},{"name":"read_note","_meta":{"ichor":"free"},"description":"Read a file of the Captain: AGENTS.md (its rules), CREW.md (rules for its crew) or NOTES.md (its plan). For Captains and their crew.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}},{"name":"write_note","_meta":{"ichor":"free"},"description":"Replace a file of yours as a Captain: AGENTS.md, CREW.md or NOTES.md.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"text":{"type":"string"}},"required":["name","text"]}},{"name":"watch_pull_request","_meta":{"ichor":"free"},"description":"Be woken when a GitHub pull request of yours needs something: checks that failed or passed, reviews and comments, conflicts. Call it right after you opened one. An empty url stops it.","inputSchema":{"type":"object","properties":{"url":{"type":"string","description":"https://github.com/owner/repo/pull/12"}},"required":["url"]}},{"name":"list_goals","_meta":{"ichor":"free"},"description":"For Captains: your goals, how far they are, and what is left of your budget.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{}}},{"name":"propose_goal","_meta":{"ichor":"free"},"description":"For Captains: propose a goal, which the person then launches with a budget. Give baseline and target when it is a number.","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"proof":{"type":"string","description":"How anyone can tell that it is reached, such as the command that measures it"},"baseline":{"type":"number","description":"The number now"},"target":{"type":"number"},"unit":{"type":"string","description":"Such as %, or a word with a space before it"},"budget_dollars":{"type":"number","description":"What you ask for, at API prices"},"token_limit":{"type":"integer"},"crew":{"type":"integer","description":"Threads that may work at once, up to 16"}},"required":["title","proof"]}},{"name":"update_goal","_meta":{"ichor":"free"},"description":"For Captains: note progress on a launched goal, after you checked it yourself.","inputSchema":{"type":"object","properties":{"goal":{"type":"integer","description":"Its number in list_goals"},"value":{"type":"number","description":"The number now, measured"},"progress":{"type":"string","description":"One line on where it stands"},"reached":{"type":"boolean","description":"It is proven to be reached"}},"required":["goal"]}},{"name":"create_captain","_meta":{"ichor":"ask"},"description":"Make a Captain: a lasting thread that runs others for one area of work. Only when the person asks for one.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"about":{"type":"string","description":"What it is for"},"agent":{"type":"string"}},"required":["name","about"]}},{"name":"create_automation","_meta":{"ichor":"ask"},"description":"Save a prompt that starts by itself on a schedule. Only when the person asks for it. It is saved switched off, for them to check.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"prompt":{"type":"string"},"schedule":{"type":"string","description":"Five cron fields in the time of this computer, such as 0 9 * * 1-5"},"same_thread":{"type":"boolean","description":"Go on in one thread instead of a new one each time"}},"required":["name","prompt","schedule"]}}"#
+pub const THREAD_TOOLS: str = r#"{"name":"list_threads","_meta":{"ichor":"free"},"description":"List the threads in this Ichor workspace, newest first: id, title, agent, folder, age, and whether they work now.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Only those with this in their title or folder"}}}},{"name":"read_thread","_meta":{"ichor":"free"},"description":"Read what was said in another thread. Use it when the person mentions a thread or asks about earlier work.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"thread":{"type":"string","description":"Its id, or its exact title"}},"required":["thread"]}},{"name":"list_agents","_meta":{"ichor":"free"},"description":"List the agents and models that start_thread can use, with their effort levels.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{}}},{"name":"start_thread","_meta":{"ichor":"ask"},"description":"Start a new thread with its own agent, which can be another agent or model than you. Only when the person asks for another agent, model, subagent or thread: it uses up their plan. Threads that change files at the same time each need workspace copy.","inputSchema":{"type":"object","properties":{"task":{"type":"string","description":"Everything it needs: the goal, the files, what done means. It sees nothing of this conversation, but can read it with read_thread if you name this thread."},"title":{"type":"string"},"role":{"type":"string","description":"How it should work, such as reviewer, scout or tester. list_agents names them all."},"agent":{"type":"string","description":"pi, claude, codex, antigravity or opencode. Yours when left out."},"model":{"type":"string","description":"A name or part of one, such as Opus or Gemini Neon. The agent's own choice when left out."},"effort":{"type":"string"},"workspace":{"type":"string","enum":["same","copy"],"description":"same (when left out): this folder as it is, right for reading and review. copy: its own Git copy with everything uncommitted included, right for changing files beside others; you bring its work in."},"report":{"type":"boolean","description":"Get its answer as a message when it is done. True when left out; false for work that is the person's to follow up."}},"required":["task"]}},{"name":"message_thread","_meta":{"ichor":"ask"},"description":"Write to another thread, whose agent then goes on with it. Only when the person asks for it, or to a thread you started.","inputSchema":{"type":"object","properties":{"thread":{"type":"string","description":"Its id, or its exact title"},"message":{"type":"string"},"reply":{"type":"boolean","description":"Get its answer as a message. True when left out."}},"required":["thread","message"]}},{"name":"review_thread","_meta":{"ichor":"free"},"description":"See what a thread you started changed in its own copy of the project, as a diff.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"thread":{"type":"string"}},"required":["thread"]}},{"name":"bring_in_thread","_meta":{"ichor":"change"},"description":"Put the changes of a thread you started from its copy into this project, as uncommitted work. All of them or none.","inputSchema":{"type":"object","properties":{"thread":{"type":"string"}},"required":["thread"]}},{"name":"set_timer","_meta":{"ichor":"free"},"description":"Be woken with a message after some minutes, to look at something that needs time, such as a build or a deploy. End your turn after it. 0 minutes clears your timers.","inputSchema":{"type":"object","properties":{"minutes":{"type":"integer","description":"1 to 10080"},"note":{"type":"string","description":"What to do then"}},"required":["minutes"]}},{"name":"read_note","_meta":{"ichor":"free"},"description":"Read a file of the Captain: AGENTS.md (its rules), CREW.md (rules for its crew) or NOTES.md (its plan). For Captains and their crew.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}},{"name":"write_note","_meta":{"ichor":"free"},"description":"Replace a file of yours as a Captain: AGENTS.md, CREW.md or NOTES.md.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"text":{"type":"string"}},"required":["name","text"]}},{"name":"watch_pull_request","_meta":{"ichor":"free"},"description":"Be woken when a GitHub pull request of yours needs something: checks that failed or passed, reviews and comments, conflicts. Call it right after you opened one. An empty url stops it.","inputSchema":{"type":"object","properties":{"url":{"type":"string","description":"https://github.com/owner/repo/pull/12"}},"required":["url"]}},{"name":"list_goals","_meta":{"ichor":"free"},"description":"For Captains: your goals, how far they are, and what is left of your budget.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{}}},{"name":"propose_goal","_meta":{"ichor":"free"},"description":"For Captains: propose a goal, which the person then launches with a budget. Give baseline and target when it is a number.","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"proof":{"type":"string","description":"How anyone can tell that it is reached, such as the command that measures it"},"baseline":{"type":"number","description":"The number now"},"target":{"type":"number"},"unit":{"type":"string","description":"Such as %, or a word with a space before it"},"budget_dollars":{"type":"number","description":"What you ask for, at API prices"},"token_limit":{"type":"integer"},"crew":{"type":"integer","description":"Threads that may work at once, up to 16"}},"required":["title","proof"]}},{"name":"update_goal","_meta":{"ichor":"free"},"description":"For Captains: note progress on a launched goal, after you checked it yourself.","inputSchema":{"type":"object","properties":{"goal":{"type":"integer","description":"Its number in list_goals"},"value":{"type":"number","description":"The number now, measured"},"progress":{"type":"string","description":"One line on where it stands"},"reached":{"type":"boolean","description":"It is proven to be reached"}},"required":["goal"]}},{"name":"create_captain","_meta":{"ichor":"ask"},"description":"Make a Captain: a lasting thread that runs others for one area of work. Only when the person asks for one.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"about":{"type":"string","description":"What it is for"},"agent":{"type":"string"}},"required":["name","about"]}},{"name":"create_automation","_meta":{"ichor":"ask"},"description":"Save a prompt that starts by itself on a schedule. Only when the person asks for it. It is saved switched off, for them to check.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"prompt":{"type":"string"},"schedule":{"type":"string","description":"Five cron fields in the time of this computer, such as 0 9 * * 1-5"},"same_thread":{"type":"boolean","description":"Go on in one thread instead of a new one each time"}},"required":["name","prompt","schedule"]}}"#
 
 /// A thread that `from` started itself.
 priv fn own_thread(actor: Participant, from: Session, who: str) -> Session needs { sql.Db } fails { RoamError } {
@@ -528,7 +530,7 @@ priv fn read_note_text(from: Session, name: str) -> str needs { sql.Db } fails {
 }
 
 priv fn new_captain(actor: Participant, from: Session, args: std.json.Cursor) -> str needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { RoamError } {
-    if !from.parent_id.is_empty() || !from.captain_id.is_empty() {
+    if !from.parent_id.is_empty() {
         fail .BadRequest { message: "a thread that works for another can't make Captains" }
     }
     let name = json_str(args, "name").replace("\n", " ").trim().clone()
@@ -564,7 +566,7 @@ pub fn thread_tool(actor: Participant, from: Session, name: str, args: std.json.
     match name {
         "list_threads" => .Some(try list_text(actor, from, json_str(args, "query")))
         "read_thread" => .Some(try read_text(actor, from, json_str(args, "thread")))
-        "list_agents" => .Some(try agents_text())
+        "list_agents" => .Some(try agents_text(from.cwd))
         "start_thread" => .Some(try start_thread(actor, from, args))
         "message_thread" => .Some(try message_thread(actor, from, args))
         "review_thread" => .Some(try review_text(actor, from, json_str(args, "thread")))
@@ -594,6 +596,66 @@ pub fn thread_tool(actor: Participant, from: Session, name: str, args: std.json.
         "create_captain" => .Some(try new_captain(actor, from, args))
         "create_automation" => .Some(try propose_automation(actor, from, args))
         _ => .None
+    }
+}
+
+/// What a thread heard from another that ended its turn, or from Ichor, as kept in its conversation.
+@derive(std.Json, Eq, Show)
+pub struct HelperReport {
+    pub helper: str
+    pub name: str
+    pub status: str
+    pub text: str
+}
+
+/// What `deliver_answers` did: the workspaces that have news, and whether some reports still wait.
+@derive(Eq, Show)
+pub struct Delivery {
+    pub news: Vec<str> = []
+    pub waiting: bool = false
+}
+
+/// The text of the last thing a session's agent said.
+priv fn last_answer(session_id: str) -> str needs { sql.Db } fails { RoamError } {
+    let rows = sql.query_as<Message>(
+        "SELECT id, session_id, author, author_kind, body, created_at, '' AS run_id, '' AS images FROM messages WHERE session_id = ? AND author_kind = 'pi' ORDER BY id DESC LIMIT 20",
+        [sql.text(session_id)],
+    ) catch { err => fail map_sql_err(err) }
+    for row in rows {
+        let msg = std.json.Cursor.new(std.bytes.of_str(row.body)).opt_field("message") catch { std.json.Bad { .. } => .None }
+        if msg is .Some(m) {
+            if json_str(m, "role") == "assistant" {
+                let text = message_text(m)
+                if !text.trim().is_empty() {
+                    return text
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// Sets what a session's agent may do without asking.
+pub fn set_mode(actor: Participant, session_id: str, mode: str) needs { sql.Db, PiRpc } fails { RoamError } {
+    if !participant_role(actor).can_write() {
+        fail .Forbidden { message: "viewers cannot change sessions" }
+    }
+    if !participant_role(actor).can_decide() {
+        fail .Forbidden { message: "guests can't change what an agent may do" }
+    }
+    if mode != "ask" && mode != "edit" && mode != "full" {
+        fail .BadRequest { message: "unknown permission mode: $mode" }
+    }
+    if get_session(actor, session_id)?.source == "pi" {
+        fail .BadRequest { message: "send a message to continue this session here first" }
+    }
+    let _ = sql.exec("INSERT OR REPLACE INTO session_modes(session_id, mode) VALUES(?, ?)", [sql.text(session_id), sql.text(mode)]) catch { err => fail map_sql_err(err) }
+    let told = try PiRpc.send_command(session_id, "{\"type\":\"set_mode\",\"mode\":\"$mode\"}")
+    match told {
+        .Ok(_) => ()
+        // Not running: its agent learns the mode when it starts.
+        .Err(RoamError.BadRequest { .. }) => ()
+        .Err(err) => fail err
     }
 }
 

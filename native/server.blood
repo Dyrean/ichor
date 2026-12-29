@@ -25,7 +25,6 @@ pub struct Thread {
     pub active_at: str = ""
     pub harness: str = "pi"
     pub run_status: str = ""
-    pub captain_id: str = ""
     pub archived: i64 = 0
 }
 

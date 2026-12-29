@@ -44,10 +44,8 @@ function Ensure-Server($HomeDir) {
     }
     $StateDir = Join-Path $HomeDir ".ichor"
     New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
-    $NodeBin = (Get-Command node -ErrorAction SilentlyContinue).Source
-    if (-not $NodeBin) { $NodeBin = "node" }
     $Log = Join-Path $StateDir "server.log"
-    $Proc = Start-Process -FilePath $Bin -ArgumentList @("serve", "--port", $Port, "--node-bin", $NodeBin) -WorkingDirectory $HomeDir -WindowStyle Hidden -RedirectStandardOutput $Log -RedirectStandardError "$Log.err" -PassThru
+    $Proc = Start-Process -FilePath $Bin -ArgumentList @("serve", "--port", $Port) -WorkingDirectory $HomeDir -WindowStyle Hidden -RedirectStandardOutput $Log -RedirectStandardError "$Log.err" -PassThru
     Set-Content -Path (Join-Path $StateDir "server.pid") -Value $Proc.Id -NoNewline
     for ($i = 0; $i -lt 80; $i++) {
         if (Test-ServerUp) { return }
@@ -74,7 +72,7 @@ function Stop-ServerIn($HomeDir) {
 
 function Show-Usage {
     Write-Host @"
-ichor — local-first durable Pi coding harness
+ichor — local-first workspace for coding agents
 
 Usage:
   ichor [web|app]          Start Ichor if needed and open it in your browser
@@ -118,7 +116,6 @@ switch ($Command) {
         try {
             Write-Host "Updating Ichor in $HomeDir..."
             git pull --ff-only
-            if (-not (Test-Path "engine\node_modules")) { npm ci --prefix engine --ignore-scripts }
             New-Item -ItemType Directory -Force -Path "target" | Out-Null
             blood pkg fetch
             blood build -o "target\ichor-next.exe"

@@ -4,12 +4,12 @@ namespace ichor
 //   index.html   an app in the sidebar, in a sealed frame
 //   panel.html   a panel beside a session, in a sealed frame, with documents of its own
 //   guide.md     what Pi should know to work with it
-//   roles/       roles for scouts and helpers
+//   roles/       roles for threads that agents start
 //   themes/      colour themes
 //   extension.ts a Pi extension: real code, with all of the owner's rights
 //
 // `plugins/` holds the ones that come with Ichor and the apps Pi writes. Their code never runs.
-// Installed ones are in `.ichor/plugins/`, exactly as the owner approved them: the engine
+// Installed ones are in `.ichor/plugins/`, exactly as the owner approved them: Pi
 // compares a hash before it runs any code.
 
 pub const INSTALLED_DIR: str = ".ichor/plugins"
@@ -135,17 +135,40 @@ pub fn all_plugins() -> Vec<Plugin> needs { sql.Db, std.sys.Fs } fails { RoamErr
     out
 }
 
-/// What the engine needs of the plugins in use, as JSON with absolute folders.
-pub fn plugins_for_engine() -> str needs { sql.Db, std.sys.Fs } fails { RoamError } {
-    let out: Vec<Plugin> = []
+/// The code of plugins that Pi loads, and the titles of those that changed since the owner approved them.
+pub fn approved_extensions() -> (Vec<str>, Vec<str>) needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    let load: Vec<str> = []
+    let changed: Vec<str> = []
     for p in all_plugins()? {
-        if p.enabled {
-            let one = p.clone()
-            one.dir = std.sys.Fs.resolve(p.dir) catch { std.sys.IoError { .. } => continue }
-            out.push(one)
+        if !p.enabled || !p.code {
+            continue
+        }
+        // What was approved is exactly these files. Anything else, such as an edit made later, needs a new approval.
+        let now: Option<str> = try plugin_hash(p.dir)
+        if now != .Some(p.hash.clone()) {
+            changed.push(p.title.clone())
+            continue
+        }
+        for name in ["extension.ts", "extension.mjs", "extension.js"] {
+            if has_file(p.dir, name) {
+                load.push(std.sys.Fs.resolve(std.path.join(p.dir, name)) catch { std.sys.IoError { .. } => continue })
+                break
+            }
         }
     }
-    std.json.encode(out)
+    (load, changed)
+}
+
+/// What the plugins in use say an agent should know to work with them.
+pub fn plugin_guides() -> str needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    let out: Vec<str> = []
+    for p in all_plugins()? {
+        if p.enabled && has_file(p.dir, "guide.md") {
+            let text = std.sys.Fs.read_text(std.path.join(p.dir, "guide.md")) catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+            out.push("## ${p.title} (plugin \"${p.id}\")\n${cut(text, 12000)}")
+        }
+    }
+    std.text.join(out, "\n\n")
 }
 
 /// The page of a plugin's panel.
@@ -248,7 +271,7 @@ priv fn walk_plugin(dir: str, inside: str, to_copy: bool, mut out: Vec<str>, mut
     }
 }
 
-/// Changes whenever any file of the plugin does. Pi's engine works out the same before it runs a plugin's code.
+/// Changes whenever any file of the plugin does. It is worked out again each time before Pi gets a plugin's code.
 priv fn plugin_hash(dir: str) -> str needs { std.sys.Fs } fails { RoamError } {
     let all = std.bytes.Bytes.new()
     for file in plugin_files(dir)? {
@@ -394,7 +417,7 @@ test "getting a plugin from a folder" {
         std.sys.write_text(std.path.join(from, "node_modules/x/y.js"), "no")?
         let got = get_plugin(from, std.path.join(dir, "to"))?
         assert got.id == "board" && got.title == "Board" && got.panel && !got.app && !got.code && got.roles == ["critic"] && got.commit.is_empty()
-        // What Pi's engine works out for the same files.
+        // As every version worked it out for the same files.
         assert got.hash == std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("panel.html\09\0<p>é</p>plugin.json\055\0{\"id\":\"board\",\"title\":\" Board \",\"needs\":[\"read-files\"]}roles/critic.md\08\0# Critic")))
         assert !has_file(std.path.join(dir, "to/files"), "node_modules") && has_file(std.path.join(dir, "to/files"), "roles/critic.md")
 

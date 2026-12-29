@@ -19,13 +19,13 @@ priv fn running_version() -> Option<str> needs { std.sys.Net, std.sys.Clock, std
         let answer = http.Client.get("$HERE/api/health", options) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None }
         let cur = std.json.Cursor.new(answer.body)
         let engine = (cur.opt_str("engine") catch { std.json.Bad { .. } => return .None }) ?? ""
-        if engine.contains("pi-durable") { cur.opt_str("version") catch { std.json.Bad { .. } => .None } } else { .None }
+        if engine == "ichor" || engine.contains("pi-durable") { cur.opt_str("version") catch { std.json.Bad { .. } => .None } } else { .None }
     }
 }
 
 /// The program in Ichor's folder, whether it was built there or unpacked.
 pub fn program_in(folder: str) -> Option<str> needs { std.sys.Fs } {
-    if !is_there(std.path.join(folder, "engine/main.mjs")) {
+    if !is_there(std.path.join(folder, "extensions/ichor.js")) {
         return .None
     }
     for name in ["ichor", "target/ichor"] {
@@ -167,7 +167,7 @@ pub fn start_server(folder: str, ours: u64) -> Started needs { std.sys.Fs, std.s
         std.sys.Fs.make_dir_all(std.path.join(folder, ".ichor")) catch { std.sys.IoError { .. } => return Started { error: "Ichor's folder can't be written to." } }
         let log = std.path.join(folder, ".ichor/server.log")
         let node = find_node()
-        pid = launch([program.clone(), "serve", "--node-bin", node.clone()], folder, log, path_with(node))
+        pid = launch([program.clone(), "serve"], folder, log, path_with(node))
         let up = for _ in 0..160 {
             std.time.sleep(std.time.Duration { ns: 120000000 })
             if running_version() is .Some(_) {

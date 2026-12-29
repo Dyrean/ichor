@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { expand, merge, parseBoard, toText } from "../tools/excalidraw/board.mjs";
+import { expand, merge, parseBoard, toText } from "./board.mjs";
 
 const plan = '{"elements":[{"id":"a","type":"rectangle","x":0,"y":0,"width":100,"height":50,"label":"A"},{"id":"b","type":"ellipse","x":0,"y":200,"width":100,"height":50},{"id":"go","type":"arrow","start":"a","end":"b"}]}';
 

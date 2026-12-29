@@ -13,8 +13,8 @@ of the session's folder.
 | File | What it adds | What it can do |
 |---|---|---|
 | `themes/*.json` | Colour themes, as in Ichor's own `themes/` | Colours only |
-| `roles/*.md` | Roles for scouts and helpers, as in `engine/roles/` | Words Pi follows |
-| `guide.md` | What Pi should know to work with the plugin | Words Pi follows |
+| `roles/*.md` | Roles for threads that agents start, as in `roles/` | Words agents follow |
+| `guide.md` | What agents should know to work with the plugin | Words agents follow |
 | `index.html` | An app in the sidebar | A sealed frame |
 | `panel.html` | A panel beside each session | A sealed frame |
 | `extension.ts`, `.mjs` or `.js` | A Pi extension | **Everything you can do** |
@@ -48,8 +48,8 @@ ichor.onChange(() => {})
 Colours follow the theme through `--bg --fg --muted --line --panel --accent --on-accent`.
 
 Panels also have documents. They belong to one session and this plugin, and are deleted with the session.
-Pi reads and changes them with its tools `list_documents`, `read_document`, `write_document` and
-`edit_document`, so describe their format in `guide.md`. One item per line makes them easy for Pi to edit.
+Agents read and change them with the tools `list_documents`, `read_document`, `write_document` and
+`edit_document`, so describe their format in `guide.md`. One item per line makes them easy for agents to edit.
 
 ```js
 const { docs } = ichor;
@@ -62,7 +62,7 @@ docs.onChange(({ name, version }) => {});            // also for your own saves;
 
 `version` is the one you read, or 0 for a new document. When someone saved in between, `write` fails with
 "it changed meanwhile": read again, combine, and retry. `picture` is optional, a base64 PNG of how the
-document looks, which Pi sees when it reads it.
+document looks, which agents see when they read it.
 
 ```js
 ichor.attach("data:image/png;base64,…", "text")  // puts a picture in the message box

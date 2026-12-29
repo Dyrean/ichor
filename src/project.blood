@@ -1,8 +1,7 @@
 namespace ichor
 
 // What the owner keeps for each project: checks that run when an agent says it is done, notes every agent reads, and
-// `/shortcuts`. It is in `.ichor/projects.json`, never in the project. Pi's engine (`engine/project.mjs`) reads and
-// writes the same file, so all agents share it.
+// `/shortcuts`. It is in `.ichor/projects.json`, never in the project. All agents share it.
 
 priv const PROJECTS_FILE: str = ".ichor/projects.json"
 priv const MAX_MEMORY: u64 = 16000
@@ -31,7 +30,6 @@ pub struct ProjectSettings {
     pub checks: Vec<Check> = []
     pub memory: str = ""
     pub shortcuts: Vec<Shortcut> = []
-    pub scoutModel: str = ""
     pub reviewModel: str = ""
     pub budgetUsd: f64 = 0.0
 }
@@ -42,7 +40,6 @@ pub struct ProjectChange {
     pub checks: Option<Vec<Check>> = .None
     pub memory: Option<str> = .None
     pub shortcuts: Option<Vec<Shortcut>> = .None
-    pub scoutModel: Option<str> = .None
     pub reviewModel: Option<str> = .None
     pub budgetUsd: Option<f64> = .None
 }
@@ -68,7 +65,7 @@ pub struct ChecksState {
 
 /// Settings within their limits, whoever wrote them.
 priv fn tidy(raw: ProjectSettings) -> ProjectSettings {
-    let out = ProjectSettings { memory: if raw.memory.len() > MAX_MEMORY { raw.memory[0..raw.memory.floor_char_boundary(MAX_MEMORY)].clone() } else { raw.memory.clone() }, scoutModel: cut(raw.scoutModel, 120), reviewModel: cut(raw.reviewModel, 120) }
+    let out = ProjectSettings { memory: if raw.memory.len() > MAX_MEMORY { raw.memory[0..raw.memory.floor_char_boundary(MAX_MEMORY)].clone() } else { raw.memory.clone() }, reviewModel: cut(raw.reviewModel, 120) }
     for c in raw.checks {
         if !c.command.trim().is_empty() && out.checks.len() < MAX_CHECKS {
             out.checks.push(Check { name: cut(if c.name.trim().is_empty() { c.command } else { c.name }, 80), command: cut(c.command, 500) })
@@ -109,7 +106,6 @@ pub fn change_project(cwd: str, change: ProjectChange) -> ProjectSettings needs 
     if change.checks is .Some(x) { now.checks = x.clone() }
     if change.memory is .Some(x) { now.memory = x.clone() }
     if change.shortcuts is .Some(x) { now.shortcuts = x.clone() }
-    if change.scoutModel is .Some(x) { now.scoutModel = x.clone() }
     if change.reviewModel is .Some(x) { now.reviewModel = x.clone() }
     if change.budgetUsd is .Some(x) { now.budgetUsd = x }
     let next = tidy(now)
@@ -297,7 +293,7 @@ pub fn failed_text(state: ChecksState, attempt: u64) -> str {
 test "settings of a project are kept beside those of others" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all(".ichor")?
-        std.sys.write_text(PROJECTS_FILE, "{\"/other \\\"x\\\"\": {\"memory\": \"theirs\", \"new\": [1, 2]}, \"/p\": {\"checks\": [{\"name\": \"\", \"command\": \" make test \"}, {\"name\": \"none\"}], \"budgetUsd\": 1.239}}")?
+        std.sys.write_text(PROJECTS_FILE, "{\"/other \\\"x\\\"\": {\"memory\": \"theirs\", \"new\": [1, 2]}, \"/p\": {\"checks\": [{\"name\": \"\", \"command\": \" make test \"}, {\"name\": \"none\"}], \"scoutModel\": \"of earlier versions\", \"budgetUsd\": 1.239}}")?
         let s = project_settings("/p")
         assert s.checks == [Check { name: "make test", command: "make test" }] && s.budgetUsd == 1.24
         let next = change_project("/p", ProjectChange { shortcuts: .Some([Shortcut { name: "/do  it", prompt: "Do it well." }, Shortcut { name: "x" }]) })?

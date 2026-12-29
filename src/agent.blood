@@ -9,19 +9,17 @@ priv const MAX_READS_PER_TICK: u64 = 32
 /// How long an ACP harness may take to list its models: `npx` downloads the adapter the first time.
 priv const SCAN_NS: u64 = 90000000000
 
-/// How to run the agent engine (`engine/main.mjs`), which runs one session on Pi Durable. Paths are
-/// absolute, because each session's agent works in its own project folder.
+/// Where agents keep what they need, as whole paths: each works in its own project folder.
 @derive(Eq, Show)
 pub struct PiConfig {
-    pub node_bin: str = "node"
-    pub engine_path: str
-    /// Where Pi Durable keeps each session's transcript and unfinished work.
+    /// What agents say about problems, and what was said before one joined.
     pub durable_dir: str
-    /// Where the engine keeps files as they were before each run, by session.
+    /// Pi's session files for threads here, apart from those of its terminal app.
+    pub pi_dir: str = ""
+    /// Where files are kept as they were before each run, by session.
     pub undo_dir: str
-    /// Pi session files from before Pi Durable, read once to give old sessions their context.
-    pub legacy_dir: str
-    pub extension_path: str
+    /// Ichor's part inside Pi.
+    pub extension_path: str = ""
     pub server_url: str
     pub model: Option<str> = .None
     /// The database, for `ichor history` to see which logs it read.
@@ -41,13 +39,9 @@ pub struct ModelChoice {
 /// What `PiRpc` needs to run a session's agent, plus the prompt when starting a turn.
 @derive(Eq, Show)
 pub struct AgentTurnRequest {
-    /// Also the submission's ID in Pi Durable, so sending a run again never runs it twice.
     pub run_id: str = ""
     pub session_id: str
     pub workspace_id: str
-    pub actor_token: str
-    /// The plugins in use, as JSON for the engine.
-    pub plugins: str = "[]"
     pub prompt: str = ""
     /// Files of the pictures sent with it.
     pub images: Vec<str> = []
@@ -55,21 +49,15 @@ pub struct AgentTurnRequest {
     pub prefix: str = ""
     /// What to switch the session to before the prompt.
     pub choice: ModelChoice = ModelChoice {}
-    /// The run was already sent before a restart.
-    pub resumed: bool = false
     pub system_context: str
     pub cwd: str
-    /// The newest Pi Durable entry already saved in this server's own database.
+    /// The number of its newest message from an agent.
     pub after_entry: i64 = 0
-    /// Pi session file to copy into Pi Durable before the first message, or empty.
+    /// The file of Pi's terminal app this session goes on from, or empty.
     pub import_path: str = ""
-    /// `captain`, `helper` or empty.
-    pub role: str = ""
-    /// What a helper is called.
-    pub name: str = ""
     /// What the agent may do without asking: `ask`, `edit` or `full`.
     pub mode: str = "edit"
-    /// Who wrote it, as their number; 0 for Ichor itself, such as a lead's task for a helper.
+    /// Who wrote it, as their number; 0 for Ichor itself, such as an answer of another thread.
     pub sender: i64 = 0
     /// The prompt goes into the run that is already going, so `run_id` only identifies the message.
     pub joins_run: bool = false
@@ -79,7 +67,7 @@ pub struct AgentTurnRequest {
     pub external_session_id: str = ""
 }
 
-/// Durable agent run record stored in SQLite (`agent_runs`).
+/// One run of an agent, as stored in SQLite (`agent_runs`).
 @derive(std.Json, sql.Row, Eq, Show)
 pub struct AgentRun {
     pub id: str
@@ -94,7 +82,7 @@ pub struct AgentRun {
     pub finished_at: str
 }
 
-/// How a durable run ended.
+/// How a run ended.
 @derive(Eq, Show)
 pub struct FinalizeRunSpec {
     pub workspace_id: str
@@ -106,7 +94,7 @@ pub struct FinalizeRunSpec {
     pub show_error: bool = false
 }
 
-/// The fields of one engine record that the server acts on.
+/// The fields of one record of an agent that the server acts on.
 @derive(Eq, Show)
 pub struct PiEvent {
     pub event_type: str = ""
@@ -117,7 +105,7 @@ pub struct PiEvent {
     pub success: bool = true
     pub disposition: str = ""
     pub aborted: bool = false
-    /// Pi Durable's ID of a finished message.
+    /// The number of a finished message in its session.
     pub entry_id: i64 = 0
     /// Text and severity of `command_output`.
     pub message: str = ""
@@ -136,7 +124,7 @@ priv fn json_bool(cur: std.json.Cursor, key: str, fallback: bool) -> bool {
     (cur.opt_bool(key) catch { std.json.Bad { .. } => .None }) ?? fallback
 }
 
-/// Parses one JSONL record from the engine. Anything that isn't an object has no `event_type`.
+/// Parses one record of an agent, a line of JSON. Anything that isn't an object has no `event_type`.
 pub fn parse_pi_event(line: str) -> PiEvent {
     if !line.starts_with("{") {
         return PiEvent {}
@@ -179,27 +167,6 @@ pub fn parse_pi_event(line: str) -> PiEvent {
     event
 }
 
-/// Starts a run when the agent is idle and steers it when it is busy, so a message that races the
-/// end of a run is never rejected.
-@derive(std.Json, Eq, Show)
-priv struct RpcPromptCmd {
-    id: str
-    r#type: str = "prompt"
-    message: str
-    images: Vec<str>
-    prefix: str
-    model: str
-    thinking: str
-    requestId: str
-    resumed: bool
-    sender: i64
-}
-
-@derive(std.Json, Eq, Show)
-priv struct RpcSimpleCmd {
-    r#type: str
-}
-
 /// One agent process per session.
 pub service PiRpc default PiRpc.Disabled {
     /// Starts the session's agent unless it is already running.
@@ -208,12 +175,10 @@ pub service PiRpc default PiRpc.Disabled {
     fn send_prompt(req: AgentTurnRequest) fails { RoamError }
     /// Writes one JSON command to a running session's agent.
     fn send_command(session_id: str, cmd_json: str) fails { RoamError }
-    /// Writes one JSON command to every running agent.
-    fn tell_all(cmd_json: str)
     fn abort(session_id: str) fails { RoamError }
-    /// Stops the session's agent process, if any. Unfinished work stays in Pi Durable.
+    /// Stops the session's agent process, if any.
     fn stop(session_id: str)
-    /// Stops the session's agent and deletes what Pi Durable stored for it.
+    /// Stops the session's agent and deletes what was kept for it.
     fn forget(session_id: str)
     /// Restarts agents before their next work, idle ones now, because what they load has changed.
     fn refresh()
@@ -248,14 +213,13 @@ pub struct ModelScan {
 pub layer PiRpc.Disabled: PiRpc {
     fn ensure_started(_req: AgentTurnRequest) fails { RoamError } { () }
     fn send_prompt(_req: AgentTurnRequest) fails { RoamError } {
-        fail .BadRequest { message: "pi rpc engine is not configured" }
+        fail .BadRequest { message: "agents are not configured" }
     }
     fn send_command(_session_id: str, _cmd_json: str) fails { RoamError } {
-        fail .BadRequest { message: "pi rpc engine is not configured" }
+        fail .BadRequest { message: "agents are not configured" }
     }
-    fn tell_all(_cmd_json: str) { () }
     fn abort(_session_id: str) fails { RoamError } {
-        fail .BadRequest { message: "pi rpc engine is not configured" }
+        fail .BadRequest { message: "agents are not configured" }
     }
     fn stop(_session_id: str) { () }
     fn forget(_session_id: str) { () }
@@ -288,6 +252,8 @@ priv enum Scan {
     Files(FilesJob)
     /// The checks of a project, for whoever asked or, without `qid`, for a turn that ended.
     Checks(Asker)
+    /// A question for Pi outside of the thread, by the command that asked it: see `ask_pi.blood`.
+    Quiz(Asker, str)
 }
 
 /// Who gets the answer: a session, and the command of a browser when `qid` is set.
@@ -316,6 +282,7 @@ priv fn scan_id(scan: Scan, harness: str) -> str {
         .Version => "scan-version-$harness"
         .Files(job) => "scan-files-${job.asker.session_id}-${job.what}"
         .Checks(asker) => "scan-checks-${asker.session_id}"
+        .Quiz(asker, what) => "scan-$what-${asker.session_id}"
     }
 }
 
@@ -380,29 +347,16 @@ priv fn stderr_path(config: PiConfig, session_id: str) -> str {
     std.path.join(config.durable_dir, "$session_id.log")
 }
 
-priv fn spawn_acp_agent(config: PiConfig, req: AgentTurnRequest, launch: HarnessLaunch) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { RoamError } {
+/// Starts an agent. ACP ones get the project's path in `session/new`, and run in Ichor's own folder and not the project,
+/// so that `npx` can never load a poisoned package from its `node_modules`.
+priv fn spawn_in(config: PiConfig, req: AgentTurnRequest, launch: HarnessLaunch, cwd: str) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { RoamError } {
     std.sys.Fs.make_dir_all(config.durable_dir) catch {
         std.sys.IoError { .. } => fail .Storage { message: "failed to create ${config.durable_dir}" }
     }
     let cmd = std.sys.command("sh")
-    // Run the adapter from Ichor's own directory (not the untrusted repo) so `npx` can never load
-    // a poisoned package from the repository's `node_modules`. The project path is sent in `session/new`.
-    cmd.cwd = config.durable_dir.clone()
-    let env: Vec<str> = ["ICHOR_LOG=${stderr_path(config, req.session_id)}"]
-    for entry in std.sys.Env.vars_bytes() {
-        let name = try std.text.from_utf8_slice(entry.key.view_of())
-        let value = try std.text.from_utf8_slice(entry.value.view_of())
-        if name is .Ok(n) {
-            if value is .Ok(v) {
-                if !n.starts_with("ICHOR_") {
-                    env.push("$n=$v")
-                }
-            }
-        }
-    }
-    for e in launch.env {
-        env.push(e.clone())
-    }
+    cmd.cwd = cwd.clone()
+    let env = agent_env(launch.env)
+    env.push("ICHOR_LOG=${stderr_path(config, req.session_id)}")
     cmd.env = .Some(env)
     let argv: Vec<str> = ["-c", r#"exec "$@" 2>"$ICHOR_LOG""#, "sh", launch.bin.clone()]
     for a in launch.args {
@@ -423,79 +377,39 @@ priv fn spawn_acp_agent(config: PiConfig, req: AgentTurnRequest, launch: Harness
     }
 }
 
-priv fn spawn_agent(config: PiConfig, req: AgentTurnRequest) -> std.sys.IoChild needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Env } fails { RoamError } {
-    if req.harness != "pi" && !req.harness.is_empty() {
-        return spawn_acp_agent(config, req, resolve_acp_launch(req.harness)?)?
-    }
-    std.sys.Fs.make_dir_all(config.durable_dir) catch {
-        std.sys.IoError { .. } => fail .Storage { message: "failed to create ${config.durable_dir}" }
-    }
-
-    // The shell only sends stderr to a file, so a crash can be explained; it then becomes the engine.
-    let cmd = std.sys.command("sh")
-    cmd.cwd = req.cwd.clone()
-    // Not as arguments, which every user of this computer can list.
-    let env: Vec<str> = ["ICHOR_URL=${config.server_url}", "ICHOR_TOKEN=${req.actor_token}", "ICHOR_LOG=${stderr_path(config, req.session_id)}"]
-    for entry in std.sys.Env.vars_bytes() {
-        let name = try std.text.from_utf8_slice(entry.key.view_of())
-        let value = try std.text.from_utf8_slice(entry.value.view_of())
-        if name is .Ok(n) {
-            if value is .Ok(v) {
-                if !n.starts_with("ICHOR_") {
-                    env.push("$n=$v")
-                }
-            }
+/// Pi's session file for a thread, or empty when it has none yet.
+pub fn pi_session_file(dir: str, session_id: str) -> str needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] } {
+        if e.name.ends_with("_$session_id.jsonl") {
+            return std.path.join(dir, e.name)
         }
     }
-    cmd.env = .Some(env)
-    let argv: Vec<str> = [
-        "-c"
-        r#"exec "$@" 2>"$ICHOR_LOG""#
-        "sh"
-        config.node_bin.clone()
-        config.engine_path.clone()
-        "--session"
-        req.session_id.clone()
-        "--dir"
-        config.durable_dir.clone()
-        "--cwd"
-        req.cwd.clone()
-        "--after"
-        "${req.after_entry}"
-        "--legacy"
-        config.legacy_dir.clone()
-        "--import"
-        req.import_path.clone()
-        "--role"
-        req.role.clone()
-        "--name=${req.name}"
-        "--mode"
-        req.mode.clone()
-        "--extension"
-        config.extension_path.clone()
-        "--plugins"
-        req.plugins.clone()
-        "--context"
-        req.system_context.clone()
-    ]
-    for a in argv {
-        cmd.args.push(a.clone())
+    ""
+}
+
+/// Starts Pi for a session, with what Ichor adds to it.
+priv fn spawn_pi(config: PiConfig, req: AgentTurnRequest, extensions: Vec<str>, mcp_url: str, mcp_token: str) -> std.sys.IoChild needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Env } fails { RoamError } {
+    std.sys.Fs.make_dir_all(config.pi_dir) catch { std.sys.IoError { .. } => fail .Storage { message: "failed to create ${config.pi_dir}" } }
+    let launch = resolve_launch(req.harness)?
+    // Not as arguments, which every user of this computer can list.
+    launch.env.push("ICHOR_MCP_URL=$mcp_url")
+    launch.env.push("ICHOR_MCP_TOKEN=$mcp_token")
+    for a in ["--session-dir", config.pi_dir.clone(), "--session-id", req.session_id.clone(), "--extension", config.extension_path.clone(), "--append-system-prompt", req.system_context.clone()] {
+        launch.args.push(a.clone())
+    }
+    if !req.import_path.is_empty() && pi_session_file(config.pi_dir, req.session_id).is_empty() {
+        launch.args.push("--fork")
+        launch.args.push(req.import_path.clone())
+    }
+    for path in extensions {
+        launch.args.push("--extension")
+        launch.args.push(path.clone())
     }
     if config.model is .Some(m) {
-        cmd.args.push("--model")
-        cmd.args.push(m.clone())
+        launch.args.push("--model")
+        launch.args.push(m.clone())
     }
-
-    let opts = std.sys.SpawnOptions {
-        stdin: .Pipe
-        stdout: .Capture
-        stderr: .Null
-        own_group: true
-        reset_sigpipe: true
-    }
-    std.sys.spawn_io(cmd, opts) catch {
-        std.sys.IoError { .. } => fail .Storage { message: "could not start '${config.node_bin}' in ${req.cwd}" }
-    }
+    spawn_in(config, req, launch, req.cwd)?
 }
 
 priv fn put_child(mut proc: PiProc, move next: Option<std.sys.IoChild>) needs { std.sys.Process } {
@@ -617,34 +531,50 @@ priv fn ensure_proc(mut pool: PiPool, config: PiConfig, req: AgentTurnRequest) -
         }
     }
     let harness = if req.harness.is_empty() { "pi" } else { req.harness.clone() }
-    let mcp_token = if harness != "pi" { issue_mcp_token(req.session_id, req.workspace_id)? } else { "" }
-    let child = spawn_agent(config, req)?
-    if harness != "pi" {
-        let mcp_url = "${config.server_url}/api/sessions/${req.session_id}/mcp"
-        let seed_path = std.path.join(config.durable_dir, "${req.session_id}.seed.json")
-        let seed_ctx = read_history(seed_path)
-        let (acp_state, init_req) = acp_new(harness.clone(), req.cwd.clone(), req.mode.clone(), req.external_session_id.clone(), req.after_entry, req.session_id.clone(), req.workspace_id.clone(), mcp_url, mcp_token, seed_ctx)
-        pool.procs.push_linear(PiProc {
-            child: .Some(move child)
-            session_id: req.session_id.clone()
-            workspace_id: req.workspace_id.clone()
-            harness
-            acp: .Some(move acp_state)
-            seed_path: if seed_ctx.is_empty() { "" } else { seed_path }
-            last_used: pool.seq
-        })
-        let idx = pool.procs.len() - 1
-        write_line(mut pool.procs[idx], init_req)?
-        return idx
+    let mcp_token = issue_mcp_token(req.session_id, req.workspace_id)?
+    let mcp_url = "${config.server_url}/api/sessions/${req.session_id}/mcp"
+    let seed_path = std.path.join(config.durable_dir, "${req.session_id}.seed.json")
+    let none: (Vec<str>, Vec<str>) = ([], [])
+    let (extensions, held_back) = if harness == "pi" { approved_extensions()? } else { none }
+    if harness == "pi" && req.import_path.is_empty() && pi_session_file(config.pi_dir, req.session_id).is_empty() && !(std.sys.Fs.exists(seed_path) catch { std.sys.IoError { .. } => false }) {
+        // It worked here before Pi kept a file for it, or that file is gone.
+        leave_history(req.session_id, before_last_question(list_messages(req.session_id)?))?
     }
+    let seed_ctx = read_history(seed_path)
+    let allowed = session_rules(req.session_id)?
+    let child = if harness == "pi" { spawn_pi(config, req, extensions, mcp_url, mcp_token)? } else { spawn_in(config, req, resolve_launch(harness)?, config.durable_dir)? }
+    let (session, first) = if harness == "pi" {
+        pi_new(req.cwd, req.mode, req.after_entry, req.session_id, req.workspace_id, seed_ctx, allowed)
+    } else {
+        acp_new(harness.clone(), req.cwd.clone(), req.mode.clone(), req.external_session_id.clone(), req.after_entry, req.session_id.clone(), req.workspace_id.clone(), mcp_url, mcp_token, seed_ctx)
+    }
+    let events: Vec<str> = if held_back.is_empty() { [] } else { ["{\"type\":\"held_back\",\"titles\":${std.json.encode(held_back)}}"] }
     pool.procs.push_linear(PiProc {
         child: .Some(move child)
         session_id: req.session_id.clone()
         workspace_id: req.workspace_id.clone()
-        harness: "pi"
+        harness
+        acp: .Some(move session)
+        seed_path: if seed_ctx.is_empty() { "" } else { seed_path }
+        queued_events: events
         last_used: pool.seq
     })
-    pool.procs.len() - 1
+    let idx = pool.procs.len() - 1
+    write_line(mut pool.procs[idx], first)?
+    idx
+}
+
+/// All but what was asked last and not answered: that is about to be sent.
+priv fn before_last_question(msgs: Vec<Message>) -> Vec<Message> {
+    let n = msgs.len()
+    while n > 0 && msgs[n - 1].author_kind == "human" {
+        n -= 1
+    }
+    let out: Vec<Message> = []
+    for i in 0..n {
+        out.push(msgs[i].clone())
+    }
+    out
 }
 
 /// Writes as much of `unsent` as fits now and keeps the rest.
@@ -675,10 +605,10 @@ priv fn write_line(mut proc: PiProc, line_json: str) needs { std.sys.Process } f
             put_child(mut proc, .Some(move c))
             match res {
                 .Ok(_) => ()
-                .Err(std.sys.IoError { .. }) => fail .Storage { message: "pi is no longer accepting input; send again to restart it" }
+                .Err(std.sys.IoError { .. }) => fail .Storage { message: "the agent is no longer accepting input; send again to restart it" }
             }
         }
-        .None => fail .BadRequest { message: "pi is not running for this session" }
+        .None => fail .BadRequest { message: "the agent is not running for this session" }
     }
 }
 
@@ -707,7 +637,7 @@ pub fn take_lines(mut buf: std.bytes.Bytes) -> Vec<str> {
     out
 }
 
-priv fn poll_proc(mut proc: PiProc) -> PolledSession needs { std.sys.Process, std.sys.Fs } {
+priv fn poll_proc(mut proc: PiProc) -> PolledSession needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let exited = false
     let taken = std.mem.replace(mut proc.child, .None)
     match move taken {
@@ -741,7 +671,7 @@ priv fn poll_proc(mut proc: PiProc) -> PolledSession needs { std.sys.Process, st
         .Some(acp) => {
             let outgoing: Vec<str> = []
             for line in raw_lines {
-                let step = acp_handle_line(mut acp, line)
+                let step = if acp.harness == "pi" { pi_handle_line(mut acp, line) } else { acp_handle_line(mut acp, line) }
                 if !step.bound_external_id.is_empty() {
                     bound_ext = step.bound_external_id.clone()
                 }
@@ -849,8 +779,13 @@ priv fn run_acp_git_outside_lock(req: AcpGitRequest, session_id: str, cmd_json: 
 
 /// Starts an agent only to ask what it has: its models, and what is left of its plan.
 priv fn start_scan(mu: std.sync.Mutex<PiPool>, config: PiConfig, harness: str) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
-    let (acp, init_req) = acp_new(harness.clone(), config.durable_dir.clone(), "ask", "", 0)
-    let launch = try resolve_acp_launch(harness)
+    let (acp, init_req) = if harness == "pi" { pi_new(config.durable_dir, "ask", 0, "", "", "", []) } else { acp_new(harness.clone(), config.durable_dir.clone(), "ask", "", 0) }
+    let launch = try resolve_launch(harness)
+    if harness == "pi" && launch is .Ok(l) {
+        let quiet = l.clone()
+        quiet.args.push("--no-session")
+        launch = .Ok(quiet)
+    }
     add_scan(mu, config, .Models, harness, launch, .Some(move acp), init_req)
     let version: Option<Option<HarnessLaunch>> = try version_launch(harness)
     if version is .Some(.Some(l)) {
@@ -860,7 +795,7 @@ priv fn start_scan(mu: std.sync.Mutex<PiPool>, config: PiConfig, harness: str) n
 
 /// Antigravity says what is left through a command of its own.
 priv fn start_agy_limits(mu: std.sync.Mutex<PiPool>, config: PiConfig) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
-    let launch: Option<HarnessLaunch> = try resolve_acp_launch("antigravity")
+    let launch: Option<HarnessLaunch> = try resolve_launch("antigravity")
     if launch is .Some(l) {
         add_scan(mu, config, .AntigravityLimits, "antigravity", .Ok(HarnessLaunch { bin: l.bin.clone(), args: ["usage", "--json"] }), .None, "")
     }
@@ -890,14 +825,13 @@ priv fn start_scan_in(mut pool: PiPool, config: PiConfig, scan: Scan, harness: s
             .Ok(l) => l.clone()
             .Err(err) => fail err.clone()
         }
-        spawn_acp_agent(config, AgentTurnRequest {
+        spawn_in(config, AgentTurnRequest {
             session_id: session_id.clone()
             workspace_id: ""
-            actor_token: ""
             system_context: ""
             cwd: config.durable_dir.clone()
             harness: harness.clone()
-        }, how)?
+        }, how, config.durable_dir)?
     }
     match move started {
         .Ok(child) => {
@@ -932,6 +866,7 @@ priv fn scan_time(scan: Scan) -> u64 {
         // The first time there can be gigabytes of logs to read.
         .History => SCAN_NS * 10
         .Checks(_) => (CHECK_SECONDS + 5) * MAX_CHECKS * 1000000000
+        .Quiz(_, _) => ASK_NS + SCAN_NS
         _ => SCAN_NS
     }
 }
@@ -981,8 +916,8 @@ priv fn keep_pull(session_id: str, line: str) needs { sql.Db, std.sys.Clock, std
 priv fn keep_usage(session_id: str, harness: str, line: str) needs { sql.Db, std.sys.Stdio } {
     let ev = std.json.decode<UsageEvent>(line) catch { std.json.Bad { .. } => return }
     try {
-        // Each session an agent has of its own counts from zero. Pi has one for the whole thread.
-        let own = if harness == "pi" { "" } else { session_external_id(session_id)? }
+        // Each session an agent has of its own counts from zero.
+        let own = session_external_id(session_id)?
         record_usage(session_id, "$harness:$own", ev)?
     } catch {
         err => std.sys.Stdio.eprintln("could not save usage: ${err.format()}")
@@ -1000,7 +935,7 @@ priv struct LimitsEvent {
     limits: Vec<Limit> = []
 }
 
-// ---- What Ichor does around the turns of agents that speak ACP; Pi's engine does it for Pi ----
+// ---- What Ichor does around the turns of agents ----
 
 /// Starts one of Ichor's own jobs with a line that says what to do.
 priv fn start_job(mut pool: PiPool, config: PiConfig, scan: Scan, command: str, line: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
@@ -1207,17 +1142,30 @@ priv fn take_files_answer(mut pool: PiPool, config: PiConfig, job: FilesJob, lin
         reply(job.asker, job.what, .Ok("{\"known\":${!said.now.is_empty()},\"files\":[${std.text.join(files, ",")}]}"))
         return
     }
+    let put_back = ""
     let noted = try {
         if job.what == "undo" {
             note_undone(id, job.run_id, said.now, said.files)?
         } else {
-            note_redone(id, last_undone(id)? ?? fail RoamError.NotFound { message: "There is nothing to put back." })?
+            let u = last_undone(id)? ?? fail RoamError.NotFound { message: "There is nothing to put back." }
+            put_back = u.run_id.clone()
+            note_redone(id, u)?
         }
     }
     match noted {
         .Ok(event) => {
             if find_proc(pool, id) is .Some(i) {
                 pool.procs[i].queued_events.push(event.clone())
+                let run_id = if job.what == "undo" { job.run_id.clone() } else { put_back }
+                let taken = std.mem.replace(mut pool.procs[i].acp, .None)
+                match move taken {
+                    .Some(acp) => {
+                        let step = if acp.harness == "pi" { pi_travel(mut acp, job.what == "undo", run_id) } else { AcpStep {} }
+                        pool.procs[i].acp = .Some(move acp)
+                        take_step(mut pool.procs[i], step)
+                    }
+                    .None => ()
+                }
             }
             reply(job.asker, job.what, .Ok("{}"))
         }
@@ -1244,6 +1192,27 @@ priv fn own_command(mut pool: PiPool, config: PiConfig, i: u64, cmd_type: str, t
             }
             if !start_job(mut pool, config, .Checks(to.clone()), "job-checks", std.json.encode(ChecksAsk { cwd, checks })) {
                 fail .Conflict { message: "The checks are running already." }
+            }
+        }
+        "review" | "git_commit_message" => {
+            let review = cmd_type == "review"
+            let settings = project_settings(cwd)
+            let now = match pool.procs[i].acp { .Some(acp) => if acp.harness == "pi" { acp.current_model_id.clone() } else { "" }, .None => "" }
+            let quiz = PiQuiz {
+                what: cmd_type.clone()
+                cwd: cwd.clone()
+                pi: resolve_launch("pi")?.bin
+                model: if review && !settings.reviewModel.is_empty() { settings.reviewModel.clone() } else { now }
+                role: if review { role_named(cwd, "reviewer")?.prompt } else { "" }
+                paths: (try std.json.decode<Vec<str>>(match field(cur, "paths") { .Some(p) => raw_str(p), .None => "[]" })).ok() ?? []
+                file: std.path.join(config.durable_dir, "$id.$cmd_type.txt")
+            }
+            if !start_job(mut pool, config, .Quiz(to.clone(), cmd_type.clone()), "job-ask", std.json.encode(quiz)) {
+                fail .Conflict { message: if review { "A review is already going on." } else { "That is being written already." } }
+            }
+            if review {
+                note_review(mut pool.procs[i], "", true)
+                reply(to, cmd_type, .Ok("{}"))
             }
         }
         "undo_preview" | "undo" | "redo" => {
@@ -1274,6 +1243,67 @@ priv fn own_command(mut pool: PiPool, config: PiConfig, i: u64, cmd_type: str, t
     true
 }
 
+/// Keeps how the review of a thread's changes is going, for browsers that ask later. An empty `review` keeps the last one.
+priv fn note_review(mut proc: PiProc, review: str, running: bool) {
+    let taken = std.mem.replace(mut proc.acp, .None)
+    match move taken {
+        .Some(acp) => {
+            acp.reviewing = running
+            if !review.is_empty() {
+                acp.review_json = review.clone()
+            }
+            proc.acp = .Some(move acp)
+        }
+        .None => ()
+    }
+}
+
+/// Passes on what Pi answered outside of the thread.
+priv fn take_quiz(mut pool: PiPool, to: Asker, what: str, line: str) needs { http.SseHub, std.sys.Clock } {
+    let said = std.json.decode<PiSaid>(line) catch { std.json.Bad { .. } => PiSaid { error: "Pi took too long to answer." } }
+    if what != "review" {
+        reply(to, what, if said.error.is_empty() { .Ok(said.data) } else { .Err(said.error) })
+        return
+    }
+    // Its number tells a browser whether it showed this one already.
+    let review = if said.error.is_empty() { "{\"id\":${std.sys.Clock.wall().ns / 1000000},${said.data[1..said.data.len()]}" } else { "" }
+    if find_proc(pool, to.session_id) is .Some(i) {
+        note_review(mut pool.procs[i], review, false)
+    }
+    publish_pi(to.workspace_id, to.session_id, if review.is_empty() { "{\"type\":\"review\",\"error\":${std.json.encode(said.error)}}" } else { "{\"type\":\"review\",${review[1..review.len()]}" })
+}
+
+/// Whether the person wants a plan before anything changes.
+priv fn plan_mode_on(session_id: str) -> bool needs { sql.Db } {
+    let state: Option<SessionPlanState> = try get_session_plan(session_id)
+    match state {
+        .Some(s) => s.mode && match s.plan { .Some(p) => p.status != "approved", .None => true }
+        .None => false
+    }
+}
+
+priv const PLAN_NOTE: str = "[Plan mode is on: change nothing yet. Look at the code as far as you need to understand the task, then call Ichor's propose_plan with a short title and 2 to 10 clear steps, and end your turn. The person reviews and approves it.]\n\n"
+
+/// Puts a note before a prompt. Commands of the agent have to come first; one of an extension gets no note at all.
+priv fn with_note(note: str, prompt: str, commands: Vec<AcpCommandInfo>) -> str {
+    if note.is_empty() || !prompt.starts_with("/") {
+        return "$note$prompt"
+    }
+    let name = prompt.split("\n")[0].split(" ")[0].clone()
+    for c in commands {
+        if name == "/${c.name}" {
+            return if c.source == "extension" { prompt.clone() } else { "$prompt\n\n${note.trim()}" }
+        }
+    }
+    "$note$prompt"
+}
+
+test "a note never hides a command" {
+    let commands: Vec<AcpCommandInfo> = [AcpCommandInfo { name: "skill:x", description: "", source: "skill" }, AcpCommandInfo { name: "go", description: "", source: "extension" }]
+    assert with_note("[N]\n\n", "hi", commands) == "[N]\n\nhi" && with_note("", "/go now", commands) == "/go now"
+    assert with_note("[N]\n\n", "/skill:x a", commands) == "/skill:x a\n\n[N]" && with_note("[N]\n\n", "/go now", commands) == "/go now" && with_note("[N] ", "/etc is full", commands) == "[N] /etc is full"
+}
+
 /// Saves what each scan found out, and ends those that said all or never will.
 priv fn poll_scans(mu: std.sync.Mutex<PiPool>, config: PiConfig) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, sql.Db, http.SseHub } {
     mu.with { mut pool =>
@@ -1299,6 +1329,10 @@ priv fn poll_scans(mu: std.sync.Mutex<PiPool>, config: PiConfig) needs { std.sys
                     .Checks(asker) => if kind == "checks_state" {
                         pool.scans[i].listed = !line.contains("\"status\":\"running\"")
                         take_checks(mut pool, asker, line)
+                    }
+                    .Quiz(asker, what) => if kind == "said" {
+                        pool.scans[i].listed = true
+                        take_quiz(mut pool, asker, what, line)
                     }
                     .Version => {
                         let version = version_in(line)
@@ -1329,6 +1363,7 @@ priv fn poll_scans(mu: std.sync.Mutex<PiPool>, config: PiConfig) needs { std.sys
                 match scan {
                     .Files(job) => take_files_answer(mut pool, config, job, "")
                     .Checks(asker) => take_checks(mut pool, asker, "{\"type\":\"checks_state\",\"status\":\"failed\"}")
+                    .Quiz(asker, what) => take_quiz(mut pool, asker, what, "")
                     _ => ()
                 }
             }
@@ -1375,7 +1410,7 @@ priv fn poll_scans(mu: std.sync.Mutex<PiPool>, config: PiConfig) needs { std.sys
     }
 }
 
-/// Runs the engine processes, driven by the HTTP reactor's `Ticker`.
+/// Runs the agents, driven by the HTTP reactor's `Ticker`.
 pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, sql.Db, std.sys.Clock, http.SseHub } {
     let mu: std.sync.Mutex<PiPool> = std.sync.Mutex.new(PiPool {})
     defer close_pool(move mu)
@@ -1390,22 +1425,21 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
         mu.with { mut pool =>
             let i = ensure_proc(mut pool, config, req)?
             let starts = !req.run_id.is_empty() && !req.joins_run
-            let text = "${req.prefix}${req.prompt}"
-            if pool.procs[i].harness != "pi" {
-                let settings = project_settings(req.cwd)
-                if starts && over_budget(req.session_id, pool.procs[i].harness, settings)? {
-                    fail .Conflict { message: "This thread used what the project's settings allow for one. Raise the limit there to go on." }
-                }
-                let taken_back = if starts { undo_note(req.session_id)? } else { "" }
-                text = "${req.prefix}$taken_back${expand_shortcut(settings, req.prompt)}"
-                // Whoever writes now doesn't wait for the checks of what was there before.
-                stop_checks(mut pool, req.session_id)
-                pool.procs[i].held = ""
+            let settings = project_settings(req.cwd)
+            if starts && over_budget(req.session_id, pool.procs[i].harness, settings)? {
+                fail .Conflict { message: "This thread used what the project's settings allow for one. Raise the limit there to go on." }
             }
+            let taken_back = if starts { undo_note(req.session_id)? } else { "" }
+            // Whoever writes now doesn't wait for the checks of what was there before.
+            stop_checks(mut pool, req.session_id)
+            pool.procs[i].held = ""
             let acp_taken = std.mem.replace(mut pool.procs[i].acp, .None)
             match move acp_taken {
                 .Some(acp) => {
                     let imgs = load_acp_images(req.images)
+                    let before = "${req.prefix}${if starts && plan_mode_on(req.session_id) { PLAN_NOTE } else { "" }}${if acp.pi.forgot { "" } else { taken_back }}"
+                    let text = with_note(before, expand_shortcut(settings, req.prompt), acp.commands)
+                    acp.pi.forgot = false
                     if starts {
                         pool.procs[i].tries = 0
                         pool.procs[i].used_tools = false
@@ -1422,20 +1456,7 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
                         pool.procs[i].queued_events.push(ev.clone())
                     }
                 }
-                .None => {
-                    let cmd = RpcPromptCmd {
-                        id: "prompt_${pool.seq}"
-                        message: req.prompt.clone()
-                        images: req.images.clone()
-                        prefix: req.prefix.clone()
-                        model: req.choice.model.clone()
-                        thinking: req.choice.thinking.clone()
-                        requestId: req.run_id.clone()
-                        resumed: req.resumed
-                        sender: req.sender
-                    }
-                    write_line(mut pool.procs[i], std.json.encode(cmd))?
-                }
+                .None => ()
             }
             if !req.run_id.is_empty() && !req.joins_run {
                 pool.procs[i].run_id = req.run_id.clone()
@@ -1455,14 +1476,12 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
                     if qid.is_empty() {
                         qid = "\"\""
                     }
-                    if pool.procs[i].harness != "pi" {
-                        let to = Asker { session_id: session_id.clone(), workspace_id: pool.procs[i].workspace_id.clone(), qid: qid.clone() }
-                        match try own_command(mut pool, config, i, cmd_type, to, cur) {
-                            .Ok(done) => if done { return .None }
-                            .Err(err) => {
-                                reply(to, cmd_type, .Err(err.plain()))
-                                return .None
-                            }
+                    let to = Asker { session_id: session_id.clone(), workspace_id: pool.procs[i].workspace_id.clone(), qid: qid.clone() }
+                    match try own_command(mut pool, config, i, cmd_type, to, cur) {
+                        .Ok(done) => if done { return .None }
+                        .Err(err) => {
+                            reply(to, cmd_type, .Err(err.plain()))
+                            return .None
                         }
                     }
                     let acp_taken = std.mem.replace(mut pool.procs[i].acp, .None)
@@ -1496,10 +1515,7 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
                                 .None
                             }
                         }
-                        .None => {
-                            write_line(mut pool.procs[i], cmd_json)?
-                            .None
-                        }
+                        .None => .None
                     }
                 }
                 .None => fail .BadRequest { message: "agent is not running for this session" }
@@ -1507,19 +1523,6 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
         }
         if git_req is .Some(gr) {
             run_acp_git_outside_lock(gr, session_id, cmd_json)
-        }
-    }
-
-    fn tell_all(cmd_json: str) {
-        mu.with { mut pool =>
-            for i in 0..pool.procs.len() {
-                if pool.procs[i].harness == "pi" {
-                    write_line(mut pool.procs[i], cmd_json) catch {
-                        // One that is ending learns it when it starts again.
-                        err => std.sys.Stdio.eprintln("an agent was not told: ${err.format()}")
-                    }
-                }
-            }
         }
     }
 
@@ -1545,7 +1548,7 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
                             pool.procs[i].queued_events.push(ev.clone())
                         }
                     }
-                    .None => write_line(mut pool.procs[i], std.json.encode(RpcSimpleCmd { r#type: "abort" }))?
+                    .None => ()
                 }
             }
         }
@@ -1595,7 +1598,7 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
                 remove_proc(mut pool, i)
             }
         }
-        for job in ["checks-$session_id", "files-$session_id-before", "files-$session_id-after", "files-$session_id-undo_preview", "files-$session_id-undo", "files-$session_id-redo"] {
+        for job in ["checks-$session_id", "review-$session_id", "git_commit_message-$session_id", "files-$session_id-before", "files-$session_id-after", "files-$session_id-undo_preview", "files-$session_id-undo", "files-$session_id-redo"] {
             let _ = try std.sys.Fs.remove(stderr_path(config, "scan-$job"))
         }
         revoke_mcp_tokens(session_id)
@@ -1604,7 +1607,12 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
             // Only old copies of files; leaving them is wasted space, not a problem.
             std.sys.IoError { .. } => std.sys.Stdio.eprintln("could not delete $kept")
         }
-        let suffixes: Vec<str> = [".sqlite", ".sqlite-wal", ".sqlite-shm", ".sqlite.lock", ".log"]
+        let file = pi_session_file(config.pi_dir, session_id)
+        if !file.is_empty() {
+            let _ = try std.sys.Fs.remove(file)
+        }
+        // The databases are of versions that ran Pi themselves.
+        let suffixes: Vec<str> = [".seed.json", ".sqlite", ".sqlite-wal", ".sqlite-shm", ".sqlite.lock", ".log"]
         for suffix in suffixes {
             let path = std.path.join(config.durable_dir, "$session_id$suffix")
             std.sys.Fs.remove(path) catch {
@@ -1636,7 +1644,7 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
                         .Some(acp) => {
                             now.level = acp.current_level.clone()
                             for m in acp.models {
-                                if m.id == acp.current_model_id {
+                                if is_current(acp, m) {
                                     now.model = m.name.clone()
                                 }
                             }
@@ -1751,7 +1759,7 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
                 let ends_run = event.event_type == "agent_settled"
                     || (event.command == "prompt" && (!event.success || event.disposition == "handled" || event.disposition == "finished"))
 
-                if event.event_type == "agent_settled" && p.harness != "pi" {
+                if event.event_type == "agent_settled" {
                     if hold_end(mu, config, p.session_id, line, !event.aborted && event.error.is_empty()) {
                         continue
                     }

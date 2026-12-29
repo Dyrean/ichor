@@ -1,6 +1,6 @@
 namespace ichor
 
-// Blood-native git inspection and committing for ACP sessions (matching engine/git.mjs).
+// Blood-native git inspection and committing for threads.
 
 priv const GIT_EMPTY_TREE: str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 priv const GIT_MAX_DIFF: u64 = 400000

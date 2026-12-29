@@ -1,0 +1,101 @@
+namespace ichor
+
+// Roles are small Markdown files that say how a thread that another one starts should work:
+//
+//   ---
+//   description: Checks that pages work with a keyboard
+//   model: openai-codex/gpt-5.6-luna      (optional; otherwise that of the thread that starts it)
+//   thinking: low                         (optional)
+//   ---
+//   You check accessibility. Report each problem with its file and line.
+//
+// A project's roles win over a person's, and both win over those of plugins and of Ichor.
+
+@derive(Eq, Show)
+pub struct AgentRole {
+    pub name: str
+    pub description: str = ""
+    pub model: str = ""
+    pub thinking: str = ""
+    pub prompt: str = ""
+}
+
+priv fn parse_role(name: str, raw: str) -> AgentRole {
+    let role = AgentRole { name: name.clone() }
+    let text = raw.replace("\r\n", "\n")
+    let parts = text.split("\n---\n")
+    if !text.starts_with("---\n") || parts.len() < 2 {
+        role.prompt = text.trim().clone()
+        return role
+    }
+    let head = parts[0][4..parts[0].len()].clone()
+    for line in head.split("\n") {
+        let sides = line.split(":")
+        if sides.len() < 2 {
+            continue
+        }
+        let value = line[sides[0].len() + 1..line.len()].trim().replace("\"", "")
+        match sides[0].trim() {
+            "description" => role.description = value
+            "model" => role.model = value
+            "thinking" => role.thinking = value
+            _ => ()
+        }
+    }
+    role.prompt = text[parts[0].len() + 5..text.len()].trim().clone()
+    role
+}
+
+/// Every role a thread in `cwd` can give, by name.
+pub fn all_roles(cwd: str) -> Vec<AgentRole> needs { sql.Db, std.sys.Env, std.sys.Fs } fails { RoamError } {
+    let dirs: Vec<str> = ["roles"]
+    for p in all_plugins()? {
+        if p.enabled {
+            dirs.push(std.path.join(p.dir, "roles"))
+        }
+    }
+    dirs.push(std.path.join(std.sys.Env.var_non_empty("HOME") ?? "/", ".config/ichor/roles"))
+    dirs.push(std.path.join(cwd, ".ichor/roles"))
+    let out: Vec<AgentRole> = []
+    for dir in dirs {
+        for e in std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] } {
+            if !e.name.ends_with(".md") {
+                continue
+            }
+            let text = std.sys.Fs.read_text(std.path.join(dir, e.name)) catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+            let name = e.name[0..e.name.len() - 3].lower()
+            let others = out.filter { r => r.name != name }
+            out = others
+            out.push(parse_role(name, text))
+        }
+    }
+    out
+}
+
+pub fn role_named(cwd: str, name: str) -> AgentRole needs { sql.Db, std.sys.Env, std.sys.Fs } fails { RoamError } {
+    let wanted = name.trim().lower()
+    let names: Vec<str> = []
+    for r in all_roles(cwd)? {
+        if r.name == wanted {
+            return r.clone()
+        }
+        names.push(r.name.clone())
+    }
+    fail .BadRequest { message: "no role called $name. There are: ${std.text.join(names, ", ")}" }
+}
+
+test "roles say how to work, and nearer ones win" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_schema()?
+        std.sys.Fs.make_dir_all("roles")?
+        std.sys.Fs.make_dir_all("/p/.ichor/roles")?
+        std.sys.write_text("roles/scout.md", "---\ndescription: \"Finds: things\"\nthinking: low\n---\nLook.\n---\nReport.\n")?
+        std.sys.write_text("roles/tester.md", "Just test.")?
+        std.sys.write_text("/p/.ichor/roles/Tester.md", "---\nmodel: a/b\n---\nOurs.")?
+        let scout = role_named("/p", "Scout")?
+        assert scout.description == "Finds: things" && scout.thinking == "low" && scout.prompt == "Look.\n---\nReport."
+        let tester = role_named("/p", "tester")?
+        assert tester.prompt == "Ours." && tester.model == "a/b" && role_named("/q", "tester")?.prompt == "Just test."
+        assert (try role_named("/p", "nobody")).is_err()
+    }
+}

@@ -167,6 +167,9 @@ pub fn main() -> u8 {
                 let _ = answer_checks(first_line())
                 return 0
             }
+            if cmd == "job-ask" {
+                return write_out_line("${std.json.encode(answer_quiz(first_line()))}\n")
+            }
             if cmd == "job-plugin" && args.len() == 3 {
                 run_plugin_job(args[1], args[2])
                 return 0
@@ -188,7 +191,6 @@ pub fn main() -> u8 {
         let owner_token: Option<str> = .None
         let url = ""
         let code = ""
-        let node_bin = "node"
         let model: Option<str> = .None
         let live_page = false
 
@@ -231,7 +233,7 @@ pub fn main() -> u8 {
                 code = a
                 i += 1
             } else if a == "--node-bin" && i + 1 < args.len() {
-                node_bin = args[i + 1].clone()
+                // Of earlier versions, which ran Pi themselves. What starts Ichor may still say it.
                 i += 2
             } else if a == "--model" && i + 1 < args.len() {
                 model = .Some(args[i + 1].clone())
@@ -252,25 +254,18 @@ pub fn main() -> u8 {
             return let_in(LetIn { db_path, cmd, code, url })
         }
 
-        // Pi runs in each session's own folder, so the paths it is given must not be relative.
+        // Agents run in folders of their own, so the paths they are given must not be relative.
         let home = std.sys.Fs.resolve(".") catch {
             std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("cannot read the current folder")
                 return 1
             }
         }
-        let engine_deps = std.path.join(home, "engine/node_modules")
-        if !(std.sys.Fs.exists(engine_deps) catch { std.sys.IoError { .. } => false }) {
-            std.sys.Stdio.eprintln("the agent engine is not installed yet; run: npm ci --prefix engine --ignore-scripts")
-            return 1
-        }
         let pi_config = PiConfig {
-            node_bin
-            engine_path: std.path.join(home, "engine/main.mjs")
             durable_dir: std.path.join(home, ".ichor/durable")
+            pi_dir: std.path.join(home, PI_DIR)
             undo_dir: std.path.join(home, ".ichor/undo")
-            legacy_dir: std.path.join(home, ".ichor/pi-sessions")
-            extension_path: std.path.join(home, "extensions/ichor-control.ts")
+            extension_path: std.path.join(home, "extensions/ichor.js")
             server_url: "http://127.0.0.1:$port"
             // Where Linux says it is, or else where an update puts it.
             program: std.sys.Fs.read_link("/proc/self/exe") catch { std.sys.IoError { .. } => std.path.join(home, "target/ichor") }
@@ -319,13 +314,13 @@ priv fn serve_with_page(port: u16, db_path: str, owner_token: Option<str>, url: 
                     return 1
                 }
             }
-            let resumed = resume_runs() catch {
+            let cut_runs = end_cut_runs() catch {
                 err => {
                     std.sys.Stdio.eprintln(err.format())
                     return 1
                 }
             }
-            let _ = write_out_line("ichor v$VERSION listening on http://127.0.0.1:$port\nresumed runs: $resumed\n")
+            let _ = write_out_line("ichor v$VERSION listening on http://127.0.0.1:$port\n")
             if first_link is .Some(secret) {
                 let _ = write_out_line(link_text(url, secret))
             }

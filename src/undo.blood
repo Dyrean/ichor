@@ -1,8 +1,7 @@
 namespace ichor
 
 // Remembers how a project's files looked before and after each run, so a run's changes can be taken back. The copies
-// live in Ichor's own folder, not in the project's git repository, and nothing in the repository changes. Pi's engine
-// does the same for Pi (`engine/undo.mjs`); this is for every other agent.
+// live in Ichor's own folder, not in the project's git repository, and nothing in the repository changes.
 //
 // Git can take seconds in a large project, so all of it runs as `ichor files`, in a process of its own.
 
@@ -247,7 +246,7 @@ pub struct UndoRow {
     pub paths_json: str
 }
 
-/// Undo numbers of Pi's engine are entries of its journal. These are kept apart from them.
+/// Earlier versions numbered the undos of Pi by themselves. These are kept apart from them.
 priv const FIRST_UNDO: i64 = 1000000000
 
 pub fn note_before(session_id: str, run_id: str, tree: str) needs { sql.Db } fails { RoamError } {

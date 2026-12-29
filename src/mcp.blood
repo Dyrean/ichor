@@ -1,10 +1,11 @@
 namespace ichor
 
-// Blood-native Streamable HTTP MCP server for ACP sessions.
-// Exposes Ichor's Artifacts, Plan Mode, Chord Objects, and Live Plugins to any ACP harness
+// Streamable HTTP MCP server for the agents of threads.
+// Exposes Ichor's Artifacts, Plan Mode, Cards, Boards, Chord Objects, and Live Plugins to any agent
 // via `POST /api/sessions/{id}/mcp`, persisting state in SQLite and broadcasting SSE updates.
 
 priv const ARTIFACT_MAX_CONTENT: u64 = 250000
+priv const MAX_READ_DOCUMENT: u64 = 100000
 
 @derive(std.Json, sql.Row, Eq, Show)
 pub struct SessionArtifact {
@@ -164,7 +165,18 @@ priv fn mcp_error(rpc_id_raw: str, code: i64, message: str) -> str {
 }
 
 priv fn mcp_tools_list_json() -> str {
-    "{\"tools\":[$THREAD_TOOLS,${r#"{"name":"save_project_memory","description":"Save a short, lasting note about this project (how tests or builds run, quirks, conventions), so that later threads know it.","inputSchema":{"type":"object","properties":{"note":{"type":"string","description":"The note, or all of them anew with mode replace"},"mode":{"type":"string","enum":["append","replace"]}},"required":["note"]}},{"name":"create_artifact","description":"Create or replace a live visual artifact (interactive HTML/CSS/JS dashboard, SVG diagram, or Markdown report) shown in Ichor's Artifacts panel beside the chat.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"Short slug identifier"},"title":{"type":"string","description":"Human-readable title"},"kind":{"type":"string","enum":["html","svg","markdown"]},"content":{"type":"string","description":"HTML, SVG, or Markdown content"}},"required":["id","title","content"]}},{"name":"update_artifact","description":"Update an existing artifact's title or content in Ichor's Artifacts panel.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"kind":{"type":"string","enum":["html","svg","markdown"]},"content":{"type":"string"}},"required":["id","content"]}},{"name":"propose_plan","description":"Present a step-by-step plan for the user to review and approve in Ichor before making edits.","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"steps":{"type":"array","items":{"type":"string"}}},"required":["title","steps"]}},{"name":"update_plan_step","description":"Update the status of a step in the approved Ichor plan (pending, in_progress, or done).","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","done"]}},"required":["id","status"]}},{"name":"ichor_plugin_list","description":"List all installed live plugins in the current Ichor workspace.","inputSchema":{"type":"object","properties":{}}},{"name":"ichor_plugin_install","description":"Create or update a live workspace plugin in Ichor (sandboxed iframe with ichor.list/save/remove/onChange globals).","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"html_view":{"type":"string"}},"required":["id","title","html_view"]}},{"name":"ichor_object_list","description":"List shared Chord objects in the current Ichor workspace, optionally filtered by kind.","inputSchema":{"type":"object","properties":{"kind":{"type":"string"}}}},{"name":"ichor_object_upsert","description":"Create or update a shared Chord JSON object in the Ichor workspace.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string"},"title":{"type":"string"},"data_json":{"type":"string"}},"required":["kind","title"]}},{"name":"ichor_object_delete","description":"Delete a shared Chord object by ID.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}"#}]}"
+    "{\"tools\":[$THREAD_TOOLS,${r#"{"name":"save_project_memory","description":"Save a short, lasting note about this project (how tests or builds run, quirks, conventions), so that later threads know it.","inputSchema":{"type":"object","properties":{"note":{"type":"string","description":"The note, or all of them anew with mode replace"},"mode":{"type":"string","enum":["append","replace"]}},"required":["note"]}},{"name":"create_artifact","description":"Create or replace a live visual artifact (interactive HTML/CSS/JS dashboard, SVG diagram, or Markdown report) shown in Ichor's Artifacts panel beside the chat.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"Short slug identifier"},"title":{"type":"string","description":"Human-readable title"},"kind":{"type":"string","enum":["html","svg","markdown"]},"content":{"type":"string","description":"HTML, SVG, or Markdown content"}},"required":["id","title","content"]}},{"name":"update_artifact","description":"Update an existing artifact's title or content in Ichor's Artifacts panel.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"kind":{"type":"string","enum":["html","svg","markdown"]},"content":{"type":"string"}},"required":["id","content"]}},{"name":"render_widget","description":"Show a small card in the chat, for numbers, a trend, a comparison or a choice inside your answer. data by kind: metrics {\"items\":[{\"label\":\"Tests\",\"value\":\"35/35\",\"sub\":\"all green\",\"tone\":\"good|bad|neutral\"}]}; chart {\"type\":\"bar|line\",\"unit\":\"ms\",\"items\":[{\"label\":\"v1\",\"value\":42}]}; table {\"columns\":[\"A\"],\"rows\":[[\"1\"]]}; choices {\"prompt\":\"How to go on?\",\"options\":[{\"label\":\"Refactor first\",\"description\":\"Cleanest\",\"reply\":\"Refactor first.\"}]}; html or svg {\"html\":\"…\",\"height\":260}, sealed and without network. For anything larger use create_artifact.","inputSchema":{"type":"object","properties":{"kind":{"type":"string","enum":["metrics","chart","table","choices","html","svg"]},"title":{"type":"string"},"data":{"type":"string","description":"JSON for that kind"}},"required":["kind","data"]}},{"name":"list_documents","description":"List the documents of this thread's panels, such as boards people drew, and what each kind of panel wants in them. Call it before you write one.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{}}},{"name":"read_document","description":"Read a document of a panel. You also see a picture of it when there is one.","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","properties":{"plugin":{"type":"string","description":"The plugin it belongs to, such as excalidraw"},"name":{"type":"string"}},"required":["plugin","name"]}},{"name":"write_document","description":"Create a document of a panel, or replace all of it. People with the panel open see it at once. To change a part, use edit_document.","inputSchema":{"type":"object","properties":{"plugin":{"type":"string"},"name":{"type":"string","description":"What people see it as"},"text":{"type":"string","description":"All of it, as the plugin wants it"}},"required":["plugin","name","text"]}},{"name":"edit_document","description":"Change parts of a document of a panel by replacing exact text. Someone may be changing it too; only your parts are touched.","inputSchema":{"type":"object","properties":{"plugin":{"type":"string"},"name":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"oldText":{"type":"string","description":"Exact text that occurs once"},"newText":{"type":"string"}},"required":["oldText","newText"]}}},"required":["plugin","name","edits"]}},{"name":"propose_plan","description":"Present a step-by-step plan for the user to review and approve in Ichor before making edits.","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"steps":{"type":"array","items":{"type":"string"}}},"required":["title","steps"]}},{"name":"update_plan_step","description":"Update the status of a step in the approved Ichor plan (pending, in_progress, or done).","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","done"]}},"required":["id","status"]}},{"name":"ichor_plugin_list","description":"List all installed live plugins in the current Ichor workspace.","inputSchema":{"type":"object","properties":{}}},{"name":"ichor_plugin_install","description":"Create or update a live workspace plugin in Ichor (sandboxed iframe with ichor.list/save/remove/onChange globals).","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"html_view":{"type":"string"}},"required":["id","title","html_view"]}},{"name":"ichor_object_list","description":"List shared Chord objects in the current Ichor workspace, optionally filtered by kind.","inputSchema":{"type":"object","properties":{"kind":{"type":"string"}}}},{"name":"ichor_object_upsert","description":"Create or update a shared Chord JSON object in the Ichor workspace.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string"},"title":{"type":"string"},"data_json":{"type":"string"}},"required":["kind","title"]}},{"name":"ichor_object_delete","description":"Delete a shared Chord object by ID.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}"#}]}"
+}
+
+/// Whether Pi may use one of these tools without a person's word: those that only look, or only show something here.
+pub fn is_free_own_tool(name: str) -> bool {
+    if name == "ichor_plugin_install" || name == "ichor_object_upsert" || name == "ichor_object_delete" {
+        return false
+    }
+    if THREAD_TOOLS.contains("\"name\":\"$name\"") {
+        return THREAD_TOOLS.contains("\"name\":\"$name\",\"_meta\":{\"ichor\":\"free\"}")
+    }
+    mcp_tools_list_json().contains("{\"name\":\"$name\",\"description\"")
 }
 
 priv fn mcp_call_tool(actor: Participant, session: Session, rpc_id_raw: str, name: str, args: std.json.Cursor) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, http.SseHub, PiRpc } {
@@ -329,6 +341,32 @@ priv fn mcp_call_tool(actor: Participant, session: Session, rpc_id_raw: str, nam
         return match saved {
             .Ok(_) => mcp_text_result(rpc_id_raw, "Saved to the project's notes.")
             .Err(err) => mcp_text_result(rpc_id_raw, err.format(), true)
+        }
+    }
+    if name == "render_widget" {
+        let shown = try post_widget(actor.workspace_id, session.id, json_str(args, "kind"), json_str(args, "title"), json_str(args, "data"))
+        return match shown {
+            .Ok(_) => mcp_text_result(rpc_id_raw, "The card is in the chat now. Don't repeat what it shows.")
+            .Err(err) => mcp_text_result(rpc_id_raw, err.plain(), true)
+        }
+    }
+    if name == "read_document" {
+        return match try read_document(actor, session.id, json_str(args, "plugin"), json_str(args, "name")) {
+            .Ok(doc) => {
+                let picture = if doc.picture.is_empty() { "" } else { ",{\"type\":\"image\",\"data\":${std.json.encode(doc.picture)},\"mimeType\":\"image/png\"}" }
+                let text = if doc.text.len() > MAX_READ_DOCUMENT { "${cut(doc.text, MAX_READ_DOCUMENT)}\n\n[The rest is cut.]" } else { doc.text.clone() }
+                "{\"jsonrpc\":\"2.0\",\"id\":$rpc_id_raw,\"result\":{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}$picture]}}"
+            }
+            .Err(err) => mcp_text_result(rpc_id_raw, err.plain(), true)
+        }
+    }
+    if name == "list_documents" || name == "write_document" || name == "edit_document" {
+        let said = try {
+            if name == "list_documents" { documents_text(actor, session.id)? } else if name == "write_document" { write_as_agent(actor, session.id, args)? } else { edit_as_agent(actor, session.id, args)? }
+        }
+        return match said {
+            .Ok(text) => mcp_text_result(rpc_id_raw, text)
+            .Err(err) => mcp_text_result(rpc_id_raw, err.plain(), true)
         }
     }
     if thread_tool(actor, session, name, args) is .Some(done) {

@@ -1,0 +1,439 @@
+namespace ichor
+
+// Splits a shell command into the simple commands it runs, so each can be judged. It doesn't need to understand all of
+// bash: for whatever it can't follow the answer is None, and a person is asked.
+
+/// Longer ones are listed before those they start with.
+priv const OPERATORS: [str; 21] = ["&&", "||", ";;", "|&", "&>>", "&>", "<<<", "<<-", "<<", ">>", ">|", ">&", "<&", "<>", "|", "&", ";", "(", ")", "<", ">"]
+priv const REDIRECTS: str = "< > >> >| &> &>> >& <& <> << <<- <<<"
+/// Words that come before a command or stand alone, and ones that begin what isn't followed here.
+priv const AROUND: str = "if then elif else while until do ! { time fi done }"
+priv const UNCLEAR: str = "case function select coproc [["
+/// How deep commands inside commands may go.
+priv const MAX_DEPTH: u64 = 12
+
+/// A file a command writes to. `dynamic` is one only known when it runs.
+@derive(Eq, Show)
+pub struct ShellWrite {
+    pub path: str
+    pub dynamic: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ShellCommand {
+    pub words: Vec<str> = []
+    /// Of each word, whether it is only known when it runs.
+    pub dynamic: Vec<bool> = []
+    pub writes: Vec<ShellWrite> = []
+    /// Something is piped or fed to it, and what a heredoc feeds it.
+    pub stdin: bool = false
+    pub input: Option<str> = .None
+}
+
+@derive(Eq, Show)
+priv struct Token {
+    op: str = ""
+    text: str = ""
+    dynamic: bool = false
+    quoted: bool = false
+    glob: bool = false
+    body: Option<str> = .None
+}
+
+@derive(Eq, Show)
+priv struct Heredoc {
+    /// Where its mark is among the tokens.
+    at: u64
+    strip: bool
+}
+
+priv struct Lexer {
+    out: Vec<Token> = []
+    inner: Vec<str> = []
+    open: bool = false
+    letters: std.bytes.Bytes = std.bytes.Bytes.new()
+    now: Token = Token {}
+}
+
+priv fn add_text(mut lx: Lexer, text: [u8]) {
+    lx.open = true
+    lx.letters.push_bytes(text)
+}
+
+priv fn end_word(mut lx: Lexer) {
+    if lx.open {
+        let done = std.mem.replace(mut lx.now, Token {})
+        done.text = std.text.from_utf8_lossy(lx.letters.view_of())
+        lx.out.push(done)
+    }
+    drop_word(mut lx)
+}
+
+priv fn drop_word(mut lx: Lexer) {
+    lx.open = false
+    lx.letters = std.bytes.Bytes.new()
+    lx.now = Token {}
+}
+
+priv fn find_from(b: [u8], from: u64, what: u8) -> Option<u64> {
+    for i in from..b.len() {
+        if b[i] == what {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn byte_at(b: [u8], i: u64) -> u8 { if i < b.len() { b[i] } else { 0u8 } }
+
+priv fn part_text(b: [u8], from: u64, to: u64) -> str { std.text.from_utf8_lossy(b[from..to]) }
+
+/// Where the `)` is that ends the `$(` whose content starts at `from`.
+priv fn substitution_end(b: [u8], from: u64) -> Option<u64> {
+    let depth: u64 = 1
+    let i = from
+    while i < b.len() {
+        let c = b[i]
+        if c == 92u8 {
+            i += 1
+        } else if c == 39u8 {
+            i = find_from(b, i + 1, 39u8) ?? return .None
+        } else if c == 34u8 {
+            i += 1
+            while i < b.len() && b[i] != 34u8 {
+                i += if b[i] == 92u8 { 2 } else { 1 }
+            }
+        } else if c == 40u8 {
+            depth += 1
+        } else if c == 41u8 {
+            depth -= 1
+            if depth == 0 {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Takes in what starts with the `$` at `i`. Returns the place of its last letter.
+priv fn take_dollar(mut lx: Lexer, b: [u8], i: u64) -> Option<u64> {
+    add_text(mut lx, b[i..i])
+    lx.now.dynamic = true
+    if byte_at(b, i + 1) == 40u8 {
+        // Arithmetic isn't followed.
+        if byte_at(b, i + 2) == 40u8 {
+            return .None
+        }
+        let stop = substitution_end(b, i + 2) ?? return .None
+        lx.inner.push(part_text(b, i + 2, stop))
+        add_text(mut lx, std.bytes.of_str("$$()"))
+        return .Some(stop)
+    }
+    if byte_at(b, i + 1) == 123u8 {
+        let stop = find_from(b, i, 125u8) ?? return .None
+        for c in b[i..stop] {
+            if c == 96u8 || c == 40u8 {
+                return .None
+            }
+        }
+        add_text(mut lx, b[i..stop + 1])
+        return .Some(stop)
+    }
+    add_text(mut lx, b[i..i + 1])
+    .Some(i)
+}
+
+/// The same for a command between backticks.
+priv fn take_ticks(mut lx: Lexer, b: [u8], i: u64) -> Option<u64> {
+    let stop = find_from(b, i + 1, 96u8) ?? return .None
+    lx.inner.push(part_text(b, i + 1, stop))
+    add_text(mut lx, std.bytes.of_str("$$()"))
+    lx.now.dynamic = true
+    .Some(stop)
+}
+
+/// Whether `$'…'` at `i` spells letters that can't be seen here, or has a quote in it, which ends the string elsewhere
+/// than it seems.
+priv fn hides_letters(b: [u8], i: u64) -> bool {
+    let j = i + 2
+    while j < b.len() && b[j] != 39u8 {
+        if b[j] == 92u8 {
+            let next = byte_at(b, j + 1)
+            if next == 120u8 || next == 117u8 || next == 85u8 || next == 99u8 || next == 39u8 || (next >= 48u8 && next <= 55u8) {
+                return true
+            }
+            j += 1
+        }
+        j += 1
+    }
+    false
+}
+
+priv fn all_digits(text: str) -> bool {
+    for c in std.bytes.of_str(text) {
+        if c < 48u8 || c > 57u8 {
+            return false
+        }
+    }
+    !text.is_empty()
+}
+
+/// Reads the bodies of heredocs, which start at `from`. Returns where the text goes on.
+priv fn take_heredocs(mut lx: Lexer, b: [u8], from: u64, docs: Vec<Heredoc>) -> Option<u64> {
+    let i = from
+    for doc in docs {
+        if doc.at >= lx.out.len() || !lx.out[doc.at].op.is_empty() {
+            return .None
+        }
+        let start = i
+        let body = ""
+        let first = true
+        let found = false
+        while !found {
+            if i > b.len() || (i == b.len() && !first && byte_at(b, i - 1) != 10u8) {
+                return .None
+            }
+            let stop = find_from(b, i, 10u8) ?? b.len()
+            let line = part_text(b, i, stop)
+            if doc.strip {
+                while line.starts_with("\t") {
+                    line = line[1..line.len()].clone()
+                }
+            }
+            if line == lx.out[doc.at].text {
+                found = true
+                body = part_text(b, start, if i > start { i - 1 } else { start })
+            } else if stop >= b.len() {
+                return .None
+            }
+            i = if stop < b.len() { stop + 1 } else { stop }
+            first = false
+        }
+        if !lx.out[doc.at].quoted && (body.contains("`") || body.contains("$$(")) {
+            return .None
+        }
+        lx.out[doc.at].body = .Some(body)
+    }
+    .Some(i)
+}
+
+priv fn lex(text: str) -> Option<Lexer> {
+    let lx = Lexer {}
+    let b = std.bytes.of_str(text)
+    let docs: Vec<Heredoc> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 92u8 {
+            if byte_at(b, i + 1) == 10u8 {
+                i += 2
+                continue
+            }
+            add_text(mut lx, if i + 1 < b.len() { b[i + 1..i + 2] } else { b[i..i] })
+            lx.now.quoted = true
+            i += 2
+            continue
+        }
+        if c == 39u8 {
+            let stop = find_from(b, i + 1, 39u8) ?? return .None
+            add_text(mut lx, b[i + 1..stop])
+            lx.now.quoted = true
+            i = stop + 1
+            continue
+        }
+        if c == 34u8 {
+            add_text(mut lx, b[i..i])
+            lx.now.quoted = true
+            i += 1
+            while byte_at(b, i) != 34u8 || i >= b.len() {
+                if i >= b.len() {
+                    return .None
+                }
+                if b[i] == 92u8 {
+                    if i + 1 >= b.len() {
+                        return .None
+                    }
+                    add_text(mut lx, b[i + 1..i + 2])
+                    i += 1
+                } else if b[i] == 36u8 {
+                    i = take_dollar(mut lx, b, i) ?? return .None
+                } else if b[i] == 96u8 {
+                    i = take_ticks(mut lx, b, i) ?? return .None
+                } else {
+                    add_text(mut lx, b[i..i + 1])
+                }
+                i += 1
+            }
+            i += 1
+            continue
+        }
+        if c == 36u8 {
+            let next = byte_at(b, i + 1)
+            if next == 39u8 && hides_letters(b, i) {
+                return .None
+            }
+            // `$'…'` and `$"…"` read like the plain quotes.
+            if next != 39u8 && next != 34u8 {
+                i = take_dollar(mut lx, b, i) ?? return .None
+            }
+            i += 1
+            continue
+        }
+        if c == 96u8 {
+            i = (take_ticks(mut lx, b, i) ?? return .None) + 1
+            continue
+        }
+        if c == 35u8 && !lx.open {
+            i = find_from(b, i, 10u8) ?? b.len()
+            continue
+        }
+        if c == 32u8 || c == 9u8 || c == 13u8 {
+            end_word(mut lx)
+            i += 1
+            continue
+        }
+        if c == 10u8 {
+            end_word(mut lx)
+            lx.out.push(Token { op: "\n" })
+            i += 1
+            if !docs.is_empty() {
+                i = take_heredocs(mut lx, b, i, docs) ?? return .None
+                docs.clear()
+            }
+            continue
+        }
+        let op = ""
+        for o in OPERATORS {
+            if op.is_empty() && at(b, i, o) {
+                op = o.clone()
+            }
+        }
+        if !op.is_empty() {
+            // Such as `<(ls)`.
+            if (op == "<" || op == ">") && byte_at(b, i + 1) == 40u8 {
+                return .None
+            }
+            // A number right before a redirect is a file descriptor, not a word.
+            if listed(REDIRECTS, op) && lx.open && !lx.now.quoted && all_digits(std.text.from_utf8_lossy(lx.letters.view_of())) {
+                drop_word(mut lx)
+            }
+            end_word(mut lx)
+            lx.out.push(Token { op: op.clone() })
+            if op == "<<" || op == "<<-" {
+                docs.push(Heredoc { at: lx.out.len(), strip: op == "<<-" })
+            }
+            i += op.len()
+            continue
+        }
+        add_text(mut lx, b[i..i + 1])
+        if c == 42u8 || c == 63u8 || c == 91u8 {
+            lx.now.glob = true
+        }
+        i += 1
+    }
+    end_word(mut lx)
+    if docs.is_empty() { .Some(lx) } else { .None }
+}
+
+priv fn finish_command(mut found: Vec<ShellCommand>, mut now: ShellCommand, piped: bool) {
+    let done = std.mem.replace(mut now, ShellCommand { stdin: piped })
+    if !done.words.is_empty() || !done.writes.is_empty() {
+        found.push(done)
+    }
+}
+
+/// The simple commands in `text`, in order, and after them those inside of `$(…)`.
+pub fn simple_commands(text: str, depth: u64 = 0) -> Option<Vec<ShellCommand>> {
+    if depth > MAX_DEPTH {
+        return .None
+    }
+    let Lexer { out, inner, .. } = lex(text) ?? return .None
+    let found: Vec<ShellCommand> = []
+    let now = ShellCommand {}
+    let i: u64 = 0
+    while i < out.len() {
+        let t = out[i].clone()
+        i += 1
+        if !t.op.is_empty() {
+            // The start of a function.
+            if t.op == "(" && i < out.len() && out[i].op == ")" {
+                return .None
+            }
+            if !listed(REDIRECTS, t.op) {
+                finish_command(mut found, mut now, t.op == "|" || t.op == "|&")
+                continue
+            }
+            if i >= out.len() || !out[i].op.is_empty() {
+                return .None
+            }
+            let target = out[i].clone()
+            i += 1
+            if t.op.starts_with("<") {
+                now.stdin = true
+            }
+            if target.body.is_some() {
+                now.input = target.body.clone()
+            } else if t.op == "<<<" {
+                if !target.dynamic {
+                    now.input = .Some(target.text.clone())
+                }
+            } else if !(t.op == ">&" && (target.text == "-" || all_digits(target.text))) {
+                now.writes.push(ShellWrite { path: target.text.clone(), dynamic: target.dynamic || target.glob })
+            }
+            continue
+        }
+        if now.words.is_empty() && !t.quoted {
+            if listed(AROUND, t.text) {
+                continue
+            }
+            if listed(UNCLEAR, t.text) {
+                return .None
+            }
+            if t.text == "for" {
+                // In "for x in a b c" the words are data.
+                while i < out.len() && out[i].op.is_empty() {
+                    i += 1
+                }
+                continue
+            }
+        }
+        now.words.push(t.text.clone())
+        now.dynamic.push(t.dynamic)
+    }
+    finish_command(mut found, mut now, false)
+    for code in inner {
+        for one in simple_commands(code, depth + 1) ?? return .None {
+            found.push(one.clone())
+        }
+    }
+    .Some(found)
+}
+
+priv fn names_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in simple_commands(text) ?? [] {
+        out.push(std.text.join(c.words, " "))
+    }
+    out
+}
+
+test "splits commands, pipes, substitutions and heredocs" {
+    assert names_in("cd a && npm test | tee log; echo done & wait") == ["cd a", "npm test", "tee log", "echo done", "wait"]
+    assert names_in("echo \"$$(rm -rf x) `id`\" '$$(not run)'") == ["echo $$() $$() $$(not run)", "rm -rf x", "id"]
+    assert names_in("for f in *.js; do cat $$f; done") == ["cat $$f"]
+    assert names_in("cat <<'EOF' > a.txt\nrm -rf /\nEOF\nls") == ["cat", "ls"]
+    let writes = (simple_commands("a 2>&1 >out.txt 2>/dev/null") ?? [])[0].writes.clone()
+    assert writes.len() == 2 && writes[0].path == "out.txt" && writes[1].path == "/dev/null"
+    assert (simple_commands("cat <>file") ?? [])[0].writes[0].path == "file"
+    let fed = (simple_commands("python3 - <<EOF\nprint(1)\n\nprint(2)\nEOF") ?? [])[0].clone()
+    assert fed.stdin && fed.input == .Some("print(1)\n\nprint(2)")
+    for bad in ["echo 'x", "cat <(ls)", "f() { ls; }", "case x in a) ls;; esac", "cat <<EOF\n$$(rm x)\nEOF", "cat <<EOF\nx", "echo $$((1+1))", "echo $$'\\x72m'", "echo $$'\\''; rm x #'", "echo \\", "echo \"a\\"] {
+        assert simple_commands(bad).is_none() || bad == "echo \\"
+    }
+    let deep = ""
+    for _ in 0..200 {
+        deep = "echo $$($deep)"
+    }
+    assert simple_commands(deep).is_none()
+}

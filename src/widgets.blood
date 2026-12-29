@@ -1,0 +1,109 @@
+namespace ichor
+
+// Cards an agent puts in the conversation: numbers, charts, tables, choices, or a small sealed page. What the agent
+// sends is cut to what a card can hold, and kept as a message of its own.
+
+priv const MAX_WIDGET: u64 = 120000
+
+/// A value as text, whether it came as text or not.
+priv fn loose_text(cur: Option<std.json.Cursor>, most: u64) -> str {
+    let .Some(c) = cur else { return "" }
+    let said = match try c.as_str() { .Ok(t) => t, .Err(_) => { let raw = raw_str(c); if raw == "null" { "" } else { raw } } }
+    cut(said, most)
+}
+
+priv fn elems(cur: Option<std.json.Cursor>, most: u64, take: fn(std.json.Cursor) -> str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = cur else { return out }
+    let all = list
+    while out.len() < most {
+        let next = all.next_elem() catch { std.json.Bad { .. } => .None }
+        let .Some(item) = next else { break }
+        let one = take(item)
+        if !one.is_empty() {
+            out.push(one)
+        }
+    }
+    out
+}
+
+priv fn metric(c: std.json.Cursor) -> str {
+    if field(c, "label").is_none() || field(c, "value").is_none() {
+        return ""
+    }
+    let tone = json_str(c, "tone")
+    "{\"label\":${json_quote(loose_text(field(c, "label"), 60))},\"value\":${json_quote(loose_text(field(c, "value"), 48))},\"sub\":${json_quote(loose_text(field(c, "sub"), 80))},\"tone\":\"${if tone == "good" || tone == "bad" { tone } else { "neutral" }}\"}"
+}
+
+priv fn bar(c: std.json.Cursor) -> str {
+    let value: Option<f64> = try std.num.parse_f64(loose_text(field(c, "value"), 40))
+    let .Some(v) = value else { return "" }
+    "{\"label\":${json_quote(loose_text(field(c, "label"), 32))},\"value\":${std.json.encode(v)}}"
+}
+
+priv fn table_cell(c: std.json.Cursor) -> str { json_quote(loose_text(.Some(c), 160)) }
+priv fn table_row(c: std.json.Cursor) -> str { "[${std.text.join(elems(.Some(c), 10, table_cell), ",")}]" }
+
+priv fn choice(c: std.json.Cursor) -> str {
+    let label = loose_text(field(c, "label"), 80)
+    if label.is_empty() {
+        return ""
+    }
+    let reply = loose_text(field(c, "reply"), 400)
+    "{\"label\":${json_quote(label)},\"description\":${json_quote(loose_text(field(c, "description"), 160))},\"reply\":${json_quote(if reply.is_empty() { label } else { reply })}}"
+}
+
+/// The card as the page draws it: `{ kind, title, data }`.
+pub fn widget_json(kind: str, title: str, data: str) -> str fails { RoamError } {
+    let sealed = kind == "html" || kind == "svg"
+    // For those the page itself is fine too.
+    let page = sealed && !data.trim().starts_with("{")
+    let cur = std.json.Cursor.new(std.bytes.of_str(if page { "{}" } else { data }))
+    if (try cur.raw()).is_err() {
+        fail .BadRequest { message: "data must be a JSON object" }
+    }
+    let (named, inner) = match kind {
+        "metrics" => ("Summary", "{\"items\":[${std.text.join(some_of(elems(field(cur, "items"), 12, metric), "metrics needs items with a label and a value")?, ",")}]}")
+        "chart" => ("Chart", "{\"type\":\"${if json_str(cur, "type") == "line" { "line" } else { "bar" }}\",\"unit\":${json_quote(loose_text(field(cur, "unit"), 16))},\"items\":[${std.text.join(some_of(elems(field(cur, "items"), 24, bar), "chart needs items with a label and a number as value")?, ",")}]}")
+        "table" => ("Table", "{\"columns\":[${std.text.join(some_of(elems(field(cur, "columns"), 10, table_cell), "table needs columns")?, ",")}],\"rows\":[${std.text.join(some_of(elems(field(cur, "rows"), 50, table_row), "table needs rows")?, ",")}]}")
+        "choices" => ("Choose an option", "{\"prompt\":${json_quote(loose_text(field(cur, "prompt"), 200))},\"options\":[${std.text.join(some_of(elems(field(cur, "options"), 8, choice), "choices needs options with a label")?, ",")}]}")
+        "html" | "svg" => {
+            let html = if page { data.clone() } else if json_str(cur, "html").is_empty() { json_str(cur, "content") } else { json_str(cur, "html") }
+            if html.trim().is_empty() {
+                fail .BadRequest { message: "$kind needs html" }
+            }
+            let asked = (cur.opt_i64("height") catch { std.json.Bad { .. } => .None }) ?? 260
+            ("Visual", "{\"html\":${json_quote(cut(html, MAX_WIDGET))},\"height\":${if asked < 120 { 120 } else if asked > 520 { 520 } else { asked }}}")
+        }
+        _ => fail .BadRequest { message: "no such kind of card: $kind. There are metrics, chart, table, choices, html and svg" }
+    }
+    "{\"kind\":\"$kind\",\"title\":${json_quote(if title.trim().is_empty() { named } else { cut(title, 120) })},\"data\":$inner}"
+}
+
+priv fn some_of(items: Vec<str>, why: str) -> Vec<str> fails { RoamError } {
+    if items.is_empty() {
+        fail .BadRequest { message: why.clone() }
+    }
+    items.clone()
+}
+
+/// Puts a card in a thread.
+pub fn post_widget(workspace_id: str, session_id: str, kind: str, title: str, data: str) needs { sql.Db, std.sys.Clock, http.SseHub } fails { RoamError } {
+    let body = widget_json(kind, title, data)?
+    let _ = sql.exec(
+        "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, 'Ichor', 'widget', ?, ?)",
+        [sql.text(session_id), sql.text(body), sql.text(now_iso())],
+    ) catch { err => fail map_sql_err(err) }
+    publish_pi(workspace_id, session_id, "{\"type\":\"messages_changed\"}")
+}
+
+test "cards hold only what they can show" {
+    assert widget_json("metrics", "", "{\"items\":[{\"label\":\"Tests\",\"value\":35,\"tone\":\"good\"},{\"label\":\"x\"}]}")? == "{\"kind\":\"metrics\",\"title\":\"Summary\",\"data\":{\"items\":[{\"label\":\"Tests\",\"value\":\"35\",\"sub\":\"\",\"tone\":\"good\"}]}}"
+    assert widget_json("chart", "T", "{\"type\":\"pie\",\"items\":[{\"label\":\"a\",\"value\":\"4\"},{\"label\":\"b\",\"value\":\"x\"}]}")?.contains("\"type\":\"bar\",\"unit\":\"\",\"items\":[{\"label\":\"a\",\"value\":4")
+    assert widget_json("table", "", "{\"columns\":[\"A\"],\"rows\":[[\"1\"],[2]]}")?.contains("\"rows\":[[\"1\"],[\"2\"]]")
+    assert widget_json("choices", "", "{\"options\":[{\"label\":\"Go\"}]}")?.contains("\"reply\":\"Go\"")
+    assert widget_json("svg", "", "<svg/>")?.contains("\"height\":260") && widget_json("html", "", "{\"html\":\"<b>\",\"height\":9999}")?.contains("\"height\":520")
+    for (kind, data) in [("metrics", "{}"), ("table", "nonsense"), ("pie", "{}"), ("html", "{}")] {
+        assert (try widget_json(kind, "", data)).is_err()
+    }
+}

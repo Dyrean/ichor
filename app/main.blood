@@ -345,7 +345,7 @@ fn server_script(key: str, device: str) -> str {
         close() {}
       };
       window.ichorApp = { device: ${std.json.encode(device)}, home: async () => tell("home"), clicked: (tag) => shown.get(tag)?.onclick?.() };
-      fetch("/api/health").then((r) => r.json()).then((h) => { if (!String(h.engine).includes("pi-durable")) throw 0; }).catch(() => { if (navigator.onLine) tell("stranger"); });
+      fetch("/api/health").then((r) => r.json()).then((h) => { if (!/^ichor|pi-durable/.test(h.engine)) throw 0; }).catch(() => { if (navigator.onLine) tell("stranger"); });
     })();
     """
 }

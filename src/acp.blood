@@ -101,6 +101,10 @@ pub struct AcpSession {
     pub project_json: str = "null"
     pub checks_json: str = "null"
     pub budget_usd: f64 = 0.0
+    pub review_json: str = "null"
+    pub reviewing: bool = false
+    /// Only for Pi, which speaks its own protocol: see `pi.blood`.
+    pub pi: PiState = PiState {}
     /// Accumulated assistant blocks for the current turn, flushed as `message_end` on completion or exit.
     pub turn_started: bool = false
     pub next_block_idx: i64 = 0
@@ -223,13 +227,18 @@ priv fn acp_set_level_req(mut s: AcpSession, level: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":${json_quote(s.external_session_id)},\"configId\":${json_quote(s.level_config_id)},\"value\":${json_quote(level)}}}"
 }
 
+/// Whether the session uses this model now.
+pub fn is_current(s: AcpSession, m: AcpModelInfo) -> bool {
+    (if s.harness == "pi" { pi_model_id(m) } else { m.id.clone() }) == s.current_model_id
+}
+
 /// Whether the current model can be set to `level`. Asking for one it lacks is an error in ACP.
 priv fn has_level(s: AcpSession, level: str) -> bool {
-    if level.is_empty() || s.level_config_id.is_empty() {
+    if level.is_empty() || (s.level_config_id.is_empty() && s.harness != "pi") {
         return false
     }
     for m in s.models {
-        if m.id == s.current_model_id {
+        if is_current(s, m) {
             return m.levels.contains(level)
         }
     }
@@ -261,6 +270,9 @@ priv fn acp_dispatch_prompt(mut s: AcpSession, text: str, model: str, level: str
 /// Queues or immediately dispatches a user prompt over ACP.
 /// Never overwrites an in-flight prompt or drops queued prompts during handshake.
 pub fn acp_send_prompt(mut s: AcpSession, text: str, model: str, request_id: str, images: Vec<AcpImage> = [], level: str = "") -> AcpStep {
+    if s.harness == "pi" {
+        return pi_send_prompt(mut s, AcpPendingPrompt { text: text.clone(), model: model.clone(), request_id: request_id.clone(), images: images.clone(), level: level.clone() })
+    }
     let step = AcpStep {}
     if s.external_session_id.is_empty() || s.prompt_rpc_id.is_some() || s.holding {
         s.pending_prompts.push(AcpPendingPrompt { text: text.clone(), model: model.clone(), request_id: request_id.clone(), images: images.clone(), level: level.clone() })
@@ -272,6 +284,9 @@ pub fn acp_send_prompt(mut s: AcpSession, text: str, model: str, request_id: str
 
 /// Lets a prompt go that waited for the files.
 pub fn acp_release(mut s: AcpSession) -> AcpStep {
+    if s.harness == "pi" {
+        return pi_release(mut s)
+    }
     let step = AcpStep {}
     s.holding = false
     if !s.external_session_id.is_empty() && s.prompt_rpc_id.is_none() {
@@ -297,6 +312,9 @@ priv fn pop_front_prompt(mut q: Vec<AcpPendingPrompt>) -> Option<AcpPendingPromp
 
 /// Aborts the current turn, cancels all pending permissions, and drops queued prompts.
 pub fn acp_abort(mut s: AcpSession) -> AcpStep {
+    if s.harness == "pi" {
+        return pi_abort(mut s)
+    }
     let step = AcpStep {}
     let had_queued = !s.pending_prompts.is_empty()
     s.pending_prompts.clear()
@@ -320,6 +338,9 @@ pub fn acp_abort(mut s: AcpSession) -> AcpStep {
 
 /// Flushes any accumulated partial assistant output if the ACP child exits mid-turn.
 pub fn acp_flush_on_exit(mut s: AcpSession, error_msg: str) -> Vec<str> {
+    if s.harness == "pi" {
+        return pi_flush_on_exit(mut s, error_msg)
+    }
     let out: Vec<str> = []
     let perms = std.mem.replace(mut s.pending_permissions, [])
     for p in perms {
@@ -996,7 +1017,7 @@ pub fn acp_handle_line(mut s: AcpSession, line: str) -> AcpStep {
 
 priv fn current_model_json(s: AcpSession) -> str {
     for m in s.models {
-        if m.id == s.current_model_id {
+        if is_current(s, m) {
             return std.json.encode(m)
         }
     }
@@ -1011,6 +1032,9 @@ priv fn current_model_json(s: AcpSession) -> str {
 }
 
 priv fn pending_permissions_json(s: AcpSession) -> str {
+    if s.harness == "pi" {
+        return pi_asks_json(s)
+    }
     let items: Vec<str> = []
     for p in s.pending_permissions {
         items.push(format_permission_request_json(s.harness, p.id, p.tool_name, p.title, p.raw_input_json))
@@ -1020,7 +1044,7 @@ priv fn pending_permissions_json(s: AcpSession) -> str {
 
 /// Handles a non-git Ichor RPC command JSON line for an ACP session directly in Blood.
 /// Git commands are executed outside `PiPool`'s mutex in `agent.blood` so slow hooks never block the server.
-pub fn acp_handle_command(mut s: AcpSession, cmd_json: str) -> AcpStep needs { sql.Db, http.SseHub } {
+pub fn acp_handle_command(mut s: AcpSession, cmd_json: str) -> AcpStep needs { sql.Db, std.sys.Fs, std.sys.Env, http.SseHub } {
     let step = AcpStep {}
     if !cmd_json.starts_with("{") {
         return step
@@ -1036,6 +1060,9 @@ pub fn acp_handle_command(mut s: AcpSession, cmd_json: str) -> AcpStep needs { s
         .None => "\"\""
     }
     let qcmd = json_quote(cmd_type)
+    if s.harness == "pi" && pi_command(mut s, cmd_type, cur, cmd_json, qid, mut step) {
+        return step
+    }
 
     if cmd_type == "get_state" {
         let model_json = current_model_json(s)
@@ -1053,7 +1080,7 @@ pub fn acp_handle_command(mut s: AcpSession, cmd_json: str) -> AcpStep needs { s
             let ps = (try get_session_plan(s.session_id)).ok() ?? SessionPlanState {}
             std.json.encode(ps)
         }
-        let data = "{\"model\":$model_json,\"thinkingLevel\":${json_quote(s.current_level)},\"questions\":[],\"permissions\":$perms_json,\"canRedo\":${s.can_redo},\"review\":null,\"reviewing\":false,\"plan\":$plan_json,\"checks\":${s.checks_json},\"project\":${s.project_json},\"artifacts\":$arts_json,\"capabilities\":{\"harness\":$h,\"protocol\":\"acp\",\"undo\":true,\"compact\":false,\"costTracking\":false,\"mcp\":${s.http_mcp_supported}}}"
+        let data = "{\"model\":$model_json,\"thinkingLevel\":${json_quote(s.current_level)},\"questions\":${pi_questions_json(s)},\"permissions\":$perms_json,\"canRedo\":${s.can_redo},\"review\":${s.review_json},\"reviewing\":${s.reviewing},\"plan\":$plan_json,\"checks\":${s.checks_json},\"project\":${s.project_json},\"artifacts\":$arts_json,\"capabilities\":{\"harness\":$h,\"protocol\":\"${if s.harness == "pi" { "rpc" } else { "acp" }}\",\"undo\":true,\"compact\":${s.harness == "pi"},\"costTracking\":false,\"mcp\":${s.http_mcp_supported || s.harness == "pi"}}}"
         step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":$data}")
         return step
     }
@@ -1209,7 +1236,7 @@ pub fn acp_handle_command(mut s: AcpSession, cmd_json: str) -> AcpStep needs { s
         return step
     }
 
-    step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":false,\"error\":\"Command '$cmd_type' is only available in Pi sessions\"}")
+    step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":false,\"error\":\"Command '$cmd_type' is not one for this agent\"}")
     step
 }
 
@@ -1281,7 +1308,7 @@ test "acp session/load ignores replayed history until load completes" {
 }
 
 test "acp permission never escalates on plain Allow and abort cancels pending permissions" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory, http.SseHub.None } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Live, sql.sqlite.Memory, http.SseHub.None } {
         let (s_edit, _) = acp_new("claude", "/tmp/proj", "edit", "", 0)
         // allow_always appears BEFORE allow_once (like Claude exit-plan prompt): plain Allow must pick allow_once (H1).
         let ask = acp_handle_line(mut s_edit, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"ext_1\",\"toolCall\":{\"toolCallId\":\"t2\",\"title\":\"Edit file\",\"kind\":\"edit\"},\"options\":[{\"optionId\":\"bypass\",\"name\":\"Bypass\",\"kind\":\"allow_always\"},{\"optionId\":\"once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"}]}}")

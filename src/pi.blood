@@ -1,0 +1,795 @@
+namespace ichor
+
+// Pi, as it is installed: `pi --mode rpc`, with the person's own settings, extensions, MCP servers and sign-ins. Its
+// records are already what Ichor shows, so most only pass through. This is the same kind of session as those of agents
+// that speak ACP (`acp.blood`), which hands everything about Pi to the functions here.
+
+/// Something Pi is told, one after another: each waits for the answer to the one before.
+@derive(Eq, Show)
+priv struct PiCommand {
+    kind: str
+    line: str
+}
+
+/// A tool call that waits for a person.
+@derive(Eq, Show)
+priv struct PiAsk {
+    id: i64
+    /// What Pi calls its question.
+    question: str
+    about: str
+    need: Need
+}
+
+/// What an extension asks the person, by its ID, as Pi sent it.
+@derive(Eq, Show)
+priv struct PiQuestion {
+    id: str
+    record: str
+}
+
+pub struct PiState {
+    /// Ichor's extension runs in it. Without that, tool calls would go unchecked.
+    guarded: bool = false
+    working: bool = false
+    /// To stop as soon as it starts: it was asked to when a prompt was on its way.
+    stopping: bool = false
+    waiting: Vec<PiCommand> = []
+    /// The one that has no answer yet.
+    sent: str = ""
+    /// Prompts of ours that Pi will repeat as messages.
+    echoes: u64 = 0
+    asks: Vec<PiAsk> = []
+    questions: Vec<PiQuestion> = []
+    /// What the person allowed for this session.
+    allowed: Vec<str> = []
+    /// An answer that broke off, until it is known whether Pi tries again.
+    broken: str = ""
+    failure: str = ""
+    /// The end of a run, until what it used is known.
+    ending: str = ""
+    /// Pi itself forgot what the last undo took back.
+    pub forgot: bool = false
+}
+
+/// The session's state, and what Pi is asked first.
+pub fn pi_new(cwd: str, mode: str, after_entry: i64, session_id: str, workspace_id: str, seed: str, allowed: Vec<str>) -> (AcpSession, str) {
+    let state = AcpSession {
+        session_id: session_id.clone()
+        workspace_id: workspace_id.clone()
+        harness: "pi"
+        cwd: cwd.clone()
+        mode: mode.clone()
+        seed_context: seed.clone()
+        next_entry_id: after_entry + 1
+        image_supported: true
+        pi: PiState { sent: "state", waiting: [simple("commands", "get_commands"), simple("models", "get_available_models")], allowed: allowed.clone() }
+    }
+    (move state, simple("state", "get_state").line)
+}
+
+priv fn simple(kind: str, what: str) -> PiCommand {
+    PiCommand { kind: kind.clone(), line: "{\"id\":\"ichor:$kind\",\"type\":\"$what\"}" }
+}
+
+/// Runs one of the commands of `extensions/ichor.js`.
+priv fn own_pi_command(kind: str, name: str, run: str) -> PiCommand {
+    PiCommand { kind: kind.clone(), line: "{\"id\":\"ichor:$kind\",\"type\":\"prompt\",\"message\":${json_quote("/$name $run")}}" }
+}
+
+priv fn send_next(mut s: AcpSession, mut step: AcpStep) {
+    if !s.pi.sent.is_empty() || s.pi.waiting.is_empty() {
+        return
+    }
+    let rest: Vec<PiCommand> = []
+    for i in 1..s.pi.waiting.len() {
+        rest.push(s.pi.waiting[i].clone())
+    }
+    s.pi.sent = s.pi.waiting[0].kind.clone()
+    step.outgoing.push(s.pi.waiting[0].line.clone())
+    s.pi.waiting = move rest
+}
+
+priv fn tell_pi(mut s: AcpSession, c: PiCommand, mut step: AcpStep) {
+    s.pi.waiting.push(c.clone())
+    send_next(mut s, mut step)
+}
+
+/// The name of a model here: Pi has the same one from several providers.
+priv fn pi_model_id(m: AcpModelInfo) -> str { "${m.provider}/${m.id}" }
+
+/// Sends what waited for Pi to start, or for the files.
+priv fn send_pending(mut s: AcpSession, mut step: AcpStep) {
+    if s.external_session_id.is_empty() || s.holding {
+        return
+    }
+    while pop_front_prompt(mut s.pending_prompts) is .Some(p) {
+        send_to_pi(mut s, p, mut step)
+    }
+}
+
+priv fn send_to_pi(mut s: AcpSession, p: AcpPendingPrompt, mut step: AcpStep) {
+    if !s.pi.guarded {
+        step.events.push("{\"type\":\"agent_settled\",\"aborted\":false,\"error\":${json_quote("Pi didn't load extensions/ichor.js, which asks you before it does anything risky, so nothing was sent to it. This needs Pi 1.12 or newer: pi update")}}")
+        return
+    }
+    let steers = s.pi.working
+    if !steers {
+        s.pi.working = true
+        s.pi.stopping = false
+        s.pi.failure = ""
+        set_pi_model(mut s, p.model, p.level, mut step)
+        if !p.request_id.is_empty() {
+            tell_pi(mut s, own_pi_command("mark", "ichor-run", p.request_id), mut step)
+        }
+    }
+    let text = p.text.clone()
+    if !s.seed_context.is_empty() {
+        let seed = std.mem.replace(mut s.seed_context, "")
+        text = "This conversation so far, some of it with another agent:\n\n$seed\n\n---\n\n$text"
+    }
+    let images: Vec<str> = []
+    for img in p.images {
+        images.push("{\"type\":\"image\",\"data\":${json_quote(img.data)},\"mimeType\":${json_quote(img.mime_type)}}")
+    }
+    let kind = if steers { "steer" } else { "prompt" }
+    s.pi.echoes += 1
+    // Should the run end just now, this starts the next one.
+    tell_pi(mut s, PiCommand { kind: kind.clone(), line: "{\"id\":\"ichor:$kind\",\"type\":\"prompt\",\"streamingBehavior\":\"steer\",\"message\":${json_quote(text)},\"images\":[${std.text.join(images, ",")}]}" }, mut step)
+}
+
+/// Switches to a model and level where Pi has them. Empty ones stay as they are.
+priv fn set_pi_model(mut s: AcpSession, model: str, level: str, mut step: AcpStep) {
+    let before = "${s.current_model_id} ${s.current_level}"
+    for m in s.models.clone() {
+        if pi_model_id(m) == model && model != s.current_model_id {
+            s.current_model_id = model.clone()
+            tell_pi(mut s, PiCommand { kind: "model", line: "{\"id\":\"ichor:model\",\"type\":\"set_model\",\"provider\":${json_quote(m.provider)},\"modelId\":${json_quote(m.id)}}" }, mut step)
+            // It may not have the level that was in use.
+            s.current_level = ""
+        }
+    }
+    if level != s.current_level && has_level(s, level) {
+        s.current_level = level.clone()
+        tell_pi(mut s, PiCommand { kind: "level", line: "{\"id\":\"ichor:level\",\"type\":\"set_thinking_level\",\"level\":${json_quote(level)}}" }, mut step)
+    }
+    if s.current_level.is_empty() {
+        tell_pi(mut s, simple("state", "get_state"), mut step)
+    } else if before != "${s.current_model_id} ${s.current_level}" {
+        step.events.push(agent_changed_event(s))
+    }
+}
+
+pub fn pi_send_prompt(mut s: AcpSession, p: AcpPendingPrompt) -> AcpStep {
+    let step = AcpStep {}
+    s.pending_prompts.push(p.clone())
+    send_pending(mut s, mut step)
+    step
+}
+
+pub fn pi_release(mut s: AcpSession) -> AcpStep {
+    let step = AcpStep {}
+    s.holding = false
+    send_pending(mut s, mut step)
+    step
+}
+
+/// Moves Pi's own memory of the conversation to before a run, or back to after it.
+pub fn pi_travel(mut s: AcpSession, back: bool, run_id: str) -> AcpStep {
+    let step = AcpStep {}
+    s.pi.forgot = false
+    tell_pi(mut s, own_pi_command("travel", if back { "ichor-back" } else { "ichor-forth" }, run_id), mut step)
+    step
+}
+
+pub fn pi_abort(mut s: AcpSession) -> AcpStep {
+    let step = AcpStep {}
+    let had_pending = !s.pending_prompts.is_empty()
+    s.pending_prompts.clear()
+    drop_asks(mut s, mut step)
+    let settled = "{\"type\":\"agent_settled\",\"aborted\":true,\"error\":\"\"}"
+    if s.external_session_id.is_empty() || (s.holding && !s.pi.working) {
+        s.holding = false
+        if had_pending {
+            step.events.push(settled)
+        }
+        return step
+    }
+    let unsent = false
+    for c in s.pi.waiting {
+        unsent = unsent || c.kind == "prompt"
+    }
+    let kept = s.pi.waiting.filter { c => c.kind != "prompt" && c.kind != "steer" }
+    s.pi.waiting = kept
+    if unsent {
+        s.pi.working = false
+        s.pi.echoes = 0
+        step.events.push(settled)
+        return step
+    }
+    // One that Pi hasn't taken up yet can't be stopped yet.
+    s.pi.stopping = s.pi.sent == "prompt" || s.pi.sent == "steer"
+    step.outgoing.push("{\"id\":\"ichor:clear\",\"type\":\"clear_queue\"}")
+    step.outgoing.push("{\"id\":\"ichor:abort\",\"type\":\"abort\"}")
+    step
+}
+
+/// Answers every open question with nothing. Pi waits for them, also when it is told to stop.
+priv fn drop_asks(mut s: AcpSession, mut step: AcpStep) {
+    for a in std.mem.replace(mut s.pi.asks, []) {
+        step.outgoing.push("{\"type\":\"extension_ui_response\",\"id\":${json_quote(a.question)},\"cancelled\":true}")
+        step.events.push("{\"type\":\"permission_done\",\"id\":${a.id}}")
+    }
+    for q in std.mem.replace(mut s.pi.questions, []) {
+        step.outgoing.push("{\"type\":\"extension_ui_response\",\"id\":${json_quote(q.id)},\"cancelled\":true}")
+    }
+}
+
+/// What still has to be told when Pi ended by itself.
+pub fn pi_flush_on_exit(mut s: AcpSession, error: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in std.mem.replace(mut s.pi.asks, []) {
+        out.push("{\"type\":\"permission_done\",\"id\":${a.id}}")
+    }
+    if !s.turn_text.is_empty() || !s.turn_thinking.is_empty() {
+        out.push(build_message_end_event(mut s, "error", error))
+    }
+    out
+}
+
+priv fn number_at(cur: std.json.Cursor, key: str) -> i64 { (cur.opt_i64(key) catch { std.json.Bad { .. } => .None }) ?? 0 }
+
+/// How hard a model can think, by what Pi knows of it.
+priv fn pi_levels(m: std.json.Cursor) -> Vec<str> {
+    if !json_bool(m, "reasoning", false) {
+        return ["off"]
+    }
+    let named: std.Map<str, bool> = std.Map.new<str, bool>()
+    if field(m, "thinkingLevelMap") is .Some(map) {
+        let all = map
+        while true {
+            let next = all.next_field() catch { std.json.Bad { .. } => .None }
+            let .Some(f) = next else { break }
+            named.insert(std.text.from_utf8_lossy(f.key_raw).replace("\"", ""), raw_str(f.value) != "null")
+        }
+    }
+    let out: Vec<str> = []
+    for level in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
+        if named.lookup(level) ?? (level != "xhigh" && level != "max") {
+            out.push(level.clone())
+        }
+    }
+    out
+}
+
+priv fn read_pi_models(data: std.json.Cursor) -> Vec<AcpModelInfo> {
+    let out: Vec<AcpModelInfo> = []
+    let .Some(list) = field(data, "models") else { return out }
+    let all = list
+    while true {
+        let next = all.next_elem() catch { std.json.Bad { .. } => .None }
+        let .Some(m) = next else { break }
+        let name = json_str(m, "name")
+        let id = json_str(m, "id")
+        out.push(AcpModelInfo { provider: json_str(m, "provider"), id: id.clone(), name: if name.is_empty() { id } else { name }, levels: pi_levels(m), context_window: number_at(m, "contextWindow") })
+    }
+    out
+}
+
+priv fn read_pi_commands(data: std.json.Cursor) -> Vec<AcpCommandInfo> {
+    let out: Vec<AcpCommandInfo> = []
+    let .Some(list) = field(data, "commands") else { return out }
+    let all = list
+    while true {
+        let next = all.next_elem() catch { std.json.Bad { .. } => .None }
+        let .Some(c) = next else { break }
+        let name = json_str(c, "name")
+        if !name.starts_with("ichor-") {
+            out.push(AcpCommandInfo { name, description: json_str(c, "description"), source: json_str(c, "source") })
+        }
+    }
+    out
+}
+
+/// Takes in the model and level Pi says it uses.
+priv fn read_pi_state(mut s: AcpSession, data: std.json.Cursor, mut step: AcpStep) {
+    let before = "${s.current_model_id} ${s.current_level}"
+    if field(data, "model") is .Some(m) {
+        s.current_model_id = "${json_str(m, "provider")}/${json_str(m, "id")}"
+    }
+    s.current_level = json_str(data, "thinkingLevel")
+    if before != "${s.current_model_id} ${s.current_level}" && !s.models.is_empty() {
+        step.events.push(agent_changed_event(s))
+    }
+}
+
+/// What the whole session used so far.
+priv fn read_pi_stats(data: std.json.Cursor) -> UsageEvent {
+    let ev = UsageEvent { cost_micros: to_micros((data.opt_f64("cost") catch { std.json.Bad { .. } => .None }) ?? -1.0) }
+    if field(data, "tokens") is .Some(t) {
+        ev.total = count_field(t, "total")
+        ev.input = count_field(t, "input")
+        ev.output = count_field(t, "output")
+        ev.cached = count_field(t, "cacheRead")
+    }
+    if field(data, "contextUsage") is .Some(c) {
+        ev.used = (c.opt_i64("tokens") catch { std.json.Bad { .. } => .None }) ?? -1
+        ev.size = count_field(c, "contextWindow")
+    }
+    ev
+}
+
+priv fn pi_answer(mut s: AcpSession, kind: str, cur: std.json.Cursor, mut step: AcpStep) {
+    let ok = json_bool(cur, "success", true)
+    let error = json_str(cur, "error")
+    let data = field(cur, "data")
+    if kind == "stats" {
+        if data is .Some(d) {
+            step.events.push(std.json.encode(read_pi_stats(d)))
+        }
+        end_run(mut s, mut step)
+        return
+    }
+    if kind != s.pi.sent {
+        return
+    }
+    s.pi.sent = ""
+    if kind == "state" && data is .Some(d) {
+        read_pi_state(mut s, d, mut step)
+    } else if kind == "commands" && data is .Some(d) {
+        s.commands = read_pi_commands(d)
+    } else if kind == "models" {
+        if data is .Some(d) {
+            s.models = read_pi_models(d)
+        }
+        s.external_session_id = if s.session_id.is_empty() { "pi" } else { s.session_id.clone() }
+        step.bound_external_id = s.external_session_id.clone()
+        step.models_json = std.json.encode(s.models)
+        step.events.push("{\"type\":\"models_changed\"}")
+        send_pending(mut s, mut step)
+    } else if (kind == "model" || kind == "level") && !ok {
+        step.events.push("{\"type\":\"server_error\",\"message\":${json_quote(error)}}")
+        s.pi.waiting.push(simple("state", "get_state"))
+    } else if kind == "prompt" || kind == "steer" {
+        let how = match data { .Some(d) => json_str(d, "disposition"), .None => "" }
+        if (!ok || how == "handled") && s.pi.echoes > 0 {
+            s.pi.echoes -= 1
+        }
+        if kind == "prompt" && (!ok || how == "handled") {
+            // A command of an extension is done now, and no run follows.
+            s.pi.working = false
+            s.pi.stopping = false
+            step.events.push(if ok { "{\"type\":\"response\",\"id\":\"ichor\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"handled\"}}" } else { "{\"type\":\"agent_settled\",\"aborted\":false,\"error\":${json_quote(error)}}" })
+        } else if !ok {
+            // It must not look like the end of the run it was meant for.
+            step.events.push("{\"type\":\"command_output\",\"level\":\"error\",\"message\":${json_quote(error)}}")
+        }
+    }
+    send_next(mut s, mut step)
+}
+
+/// Reports an answer that broke off and that Pi won't try again.
+priv fn give_up(mut s: AcpSession, mut step: AcpStep) {
+    let line = std.mem.replace(mut s.pi.broken, "")
+    if !line.is_empty() {
+        step.events.push(line)
+    }
+}
+
+/// Lets the end of a run be known.
+priv fn end_run(mut s: AcpSession, mut step: AcpStep) {
+    let line = std.mem.replace(mut s.pi.ending, "")
+    if !line.is_empty() {
+        step.events.push(line)
+    }
+}
+
+priv fn pi_message(mut s: AcpSession, line: str, m: std.json.Cursor, mut step: AcpStep) {
+    let role = json_str(m, "role")
+    if role == "user" {
+        if s.pi.echoes > 0 {
+            s.pi.echoes -= 1
+        } else {
+            // An extension sent it.
+            step.events.push("{\"type\":\"command_output\",\"level\":\"info\",\"message\":${json_quote(message_text(m))}}")
+        }
+        return
+    }
+    if role == "custom" {
+        if json_bool(m, "display", false) && !message_text(m).trim().is_empty() {
+            step.events.push("{\"type\":\"command_output\",\"level\":\"info\",\"message\":${json_quote(message_text(m))}}")
+        }
+        return
+    }
+    if role != "assistant" && role != "toolResult" {
+        return
+    }
+    let raw = raw_str(m)
+    s.turn_text = ""
+    s.turn_thinking = ""
+    let why = json_str(m, "stopReason")
+    // Pi says so even when it was stopped before it said anything.
+    let empty = why == "aborted" && match field(m, "content") { .Some(c) => raw_str(c) == "[]", .None => true }
+    if raw.is_empty() || empty || line.is_empty() {
+        return
+    }
+    let record = "{\"type\":\"message_end\",\"entryId\":${s.next_entry_id},\"message\":$raw}"
+    s.next_entry_id += 1
+    if role == "assistant" {
+        s.pi.failure = if why == "error" { json_str(m, "errorMessage") } else { "" }
+        if why == "error" {
+            s.pi.broken = record
+            return
+        }
+    }
+    step.events.push(record)
+}
+
+/// Decides about a tool call, or asks the person.
+priv fn check_call(mut s: AcpSession, question: str, about: str, mut step: AcpStep) needs { std.sys.Fs, std.sys.Env } {
+    let need = need_of(s, about)
+    let .Some(why) = need else {
+        step.outgoing.push(allow_call(question))
+        return
+    }
+    let id = s.next_rpc_id
+    s.next_rpc_id += 1
+    let a = PiAsk { id, question: question.clone(), about: about.clone(), need: why }
+    step.events.push("{\"type\":\"permission_request\",\"request\":${ask_json(a)}}")
+    s.pi.asks.push(a)
+}
+
+priv fn need_of(s: AcpSession, about: str) -> Option<Need> needs { std.sys.Fs, std.sys.Env } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(about))
+    let args = field(cur, "args") ?? std.json.Cursor.new(std.bytes.of_str("{}"))
+    needs_person(s.mode, json_str(cur, "tool"), args, s.cwd, json_bool(cur, "readOnly", false), s.pi.allowed)
+}
+
+priv fn allow_call(question: str) -> str { "{\"type\":\"extension_ui_response\",\"id\":${json_quote(question)},\"value\":\"yes\"}" }
+
+priv fn ask_json(a: PiAsk) -> str {
+    let cur = std.json.Cursor.new(std.bytes.of_str(a.about))
+    let args = match field(cur, "args") { .Some(x) => raw_str(x), .None => "{}" }
+    "{\"id\":${a.id},\"tool\":${json_quote(json_str(cur, "tool"))},\"args\":$args,\"why\":${json_quote(a.need.why)},\"rules\":${std.json.encode(a.need.rules)}}"
+}
+
+/// What `get_state` says is open: calls that wait for a person, and questions of extensions.
+pub fn pi_asks_json(s: AcpSession) -> str {
+    let out: Vec<str> = []
+    for a in s.pi.asks {
+        out.push(ask_json(a))
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+pub fn pi_questions_json(s: AcpSession) -> str {
+    let out: Vec<str> = []
+    for q in s.pi.questions {
+        out.push(q.record.clone())
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// Processes one record of Pi.
+pub fn pi_handle_line(mut s: AcpSession, line: str) -> AcpStep needs { std.sys.Fs, std.sys.Env } {
+    let step = AcpStep {}
+    if !line.starts_with("{") {
+        return step
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(line))
+    let kind = json_str(cur, "type")
+    match kind {
+        "response" => {
+            let id = json_str(cur, "id")
+            if id.starts_with("ichor:") {
+                pi_answer(mut s, id[6..id.len()].clone(), cur, mut step)
+            } else if !id.is_empty() {
+                // A browser asked, such as to summarise the conversation.
+                step.events.push(line.clone())
+            }
+        }
+        "extension_ui_request" => {
+            let id = json_str(cur, "id")
+            let method = json_str(cur, "method")
+            if json_str(cur, "title") == "ichor:tool" {
+                check_call(mut s, id, json_str(cur, "placeholder"), mut step)
+            } else if method == "setStatus" {
+                let key = json_str(cur, "statusKey")
+                s.pi.guarded = s.pi.guarded || key == "ichor"
+                if key == "ichor.back" {
+                    s.pi.forgot = json_str(cur, "statusText") == "done"
+                }
+            } else if method == "select" || method == "confirm" || method == "input" || method == "editor" {
+                s.pi.questions.push(PiQuestion { id, record: line.clone() })
+                step.events.push(line.clone())
+            } else if method == "notify" && (!s.external_session_id.is_empty() || json_str(cur, "notifyType") == "error") {
+                // Extensions announce themselves while Pi starts.
+                step.events.push(line.clone())
+            }
+        }
+        "agent_start" => {
+            give_up(mut s, mut step)
+            end_run(mut s, mut step)
+            s.pi.working = true
+            step.events.push(line.clone())
+            if s.pi.stopping {
+                s.pi.stopping = false
+                step.outgoing.push("{\"id\":\"ichor:abort\",\"type\":\"abort\"}")
+            }
+        }
+        "message_start" => if field(cur, "message") is .Some(m) {
+            if json_str(m, "role") == "assistant" {
+                step.events.push("{\"type\":\"message_start\",\"message\":{\"role\":\"assistant\"}}")
+            }
+        }
+        "message_update" => if field(cur, "assistantMessageEvent") is .Some(ev) {
+            let what = json_str(ev, "type")
+            if what == "text_delta" {
+                s.turn_text.push(json_str(ev, "delta"))
+            } else if what == "thinking_delta" {
+                s.turn_thinking.push(json_str(ev, "delta"))
+            }
+            // What a call will be is shown once it is whole.
+            if what != "toolcall_delta" {
+                step.events.push("{\"type\":\"message_update\",\"assistantMessageEvent\":${raw_str(ev)}}")
+            }
+        }
+        "message_end" => if field(cur, "message") is .Some(m) {
+            pi_message(mut s, line, m, mut step)
+        }
+        "tool_execution_start" => {
+            let subject = call_subject(field(cur, "args"))
+            step.events.push("{\"type\":\"tool_execution_start\",\"toolCallId\":${json_quote(json_str(cur, "toolCallId"))},\"toolName\":${json_quote(json_str(cur, "toolName"))},\"detail\":${json_quote(subject)}}")
+        }
+        "tool_execution_update" => if field(cur, "partialResult") is .Some(r) {
+            step.events.push("{\"type\":\"tool_execution_update\",\"toolCallId\":${json_quote(json_str(cur, "toolCallId"))},\"partialResult\":${raw_str(r)}}")
+        }
+        "auto_retry_start" => {
+            s.pi.broken = ""
+            step.events.push(line.clone())
+        }
+        "auto_retry_end" | "compaction_start" | "compaction_end" => step.events.push(line.clone())
+        "thinking_level_changed" => {
+            let level = json_str(cur, "level")
+            if level != s.current_level {
+                s.current_level = level
+                step.events.push(agent_changed_event(s))
+            }
+        }
+        "agent_settled" => {
+            give_up(mut s, mut step)
+            s.pi.working = false
+            s.pi.stopping = false
+            s.pi.echoes = 0
+            let aborted = json_bool(cur, "aborted", false)
+            s.pi.ending = "{\"type\":\"agent_settled\",\"aborted\":$aborted,\"error\":${json_quote(if aborted { "" } else { s.pi.failure })}}"
+            step.outgoing.push(simple("stats", "get_session_stats").line.clone())
+        }
+        _ => ()
+    }
+    step
+}
+
+/// Carries out a browser's command that is about Pi. Returns false for any other.
+pub fn pi_command(mut s: AcpSession, kind: str, cur: std.json.Cursor, line: str, qid: str, mut step: AcpStep) -> bool needs { sql.Db, std.sys.Fs, std.sys.Env } {
+    let ready = !s.external_session_id.is_empty()
+    let failed = ""
+    match kind {
+        "set_model" => {
+            let id = "${json_str(cur, "provider")}/${json_str(cur, "modelId")}"
+            let known = false
+            for m in s.models {
+                known = known || pi_model_id(m) == id
+            }
+            if known { set_pi_model(mut s, id, "", mut step) } else { failed = if ready { "Pi has no model $id." } else { "Pi is still starting." } }
+        }
+        "set_thinking_level" => {
+            let level = json_str(cur, "level")
+            if ready && has_level(s, level) { set_pi_model(mut s, "", level, mut step) } else { failed = "This model can't be set to that effort now" }
+        }
+        "compact" => {
+            // Its answer has the browser's own ID.
+            if ready && !s.pi.working {
+                step.outgoing.push(line.clone())
+                return true
+            }
+            failed = "Pi is still working."
+        }
+        "extension_ui_response" => {
+            let id = json_str(cur, "id")
+            let open = false
+            for q in s.pi.questions {
+                open = open || q.id == id
+            }
+            // Only what an extension asked is a person's to answer here; tool calls have `answer_permission`.
+            if open {
+                let left = s.pi.questions.filter { q => q.id != id }
+                s.pi.questions = left
+                step.outgoing.push(line.clone())
+            }
+            return true
+        }
+        "set_mode" => {
+            s.mode = json_str(cur, "mode")
+            for a in std.mem.replace(mut s.pi.asks, []) {
+                if need_of(s, a.about) is .None {
+                    step.outgoing.push(allow_call(a.question))
+                    step.events.push("{\"type\":\"permission_done\",\"id\":${a.id}}")
+                } else {
+                    s.pi.asks.push(a.clone())
+                }
+            }
+        }
+        "answer_permission" => {
+            let id = number_at(cur, "permissionId")
+            let found = false
+            for a in std.mem.replace(mut s.pi.asks, []) {
+                if a.id != id {
+                    s.pi.asks.push(a.clone())
+                    continue
+                }
+                found = true
+                step.events.push("{\"type\":\"permission_done\",\"id\":$id}")
+                if json_bool(cur, "allow", false) {
+                    step.outgoing.push(allow_call(a.question))
+                    if json_bool(cur, "always", false) {
+                        for r in a.need.rules {
+                            s.pi.allowed.push(r.clone())
+                            allow_for_session(s.session_id, r)
+                        }
+                    }
+                } else {
+                    let said = json_str(cur, "message").trim()
+                    let reason = if said.is_empty() { "The person said no to this. Don't try another way around it; ask them or go on with something else." } else { "The person said no to this. They wrote: $said" }
+                    step.outgoing.push("{\"type\":\"extension_ui_response\",\"id\":${json_quote(a.question)},\"value\":${json_quote(reason)}}")
+                }
+            }
+            if !found {
+                failed = "That was already answered."
+            }
+        }
+        _ => return false
+    }
+    let result = if failed.is_empty() { "\"success\":true,\"data\":{}" } else { "\"success\":false,\"error\":${json_quote(failed)}" }
+    step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":${json_quote(kind)},$result}")
+    true
+}
+
+@derive(sql.Row)
+priv struct RuleRow {
+    rule: str
+}
+
+priv fn allow_for_session(session_id: str, rule: str) needs { sql.Db } {
+    // It holds for as long as Pi runs in any case.
+    let _ = try sql.exec("INSERT OR IGNORE INTO session_rules(session_id, rule) VALUES(?, ?)", [sql.text(session_id), sql.text(rule)])
+}
+
+/// What the person allowed for a session until now.
+pub fn session_rules(session_id: str) -> Vec<str> needs { sql.Db } fails { RoamError } {
+    let out: Vec<str> = []
+    for r in sql.query_as<RuleRow>("SELECT rule FROM session_rules WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) } {
+        out.push(r.rule.clone())
+    }
+    out
+}
+
+// ---- Tests ----
+
+priv fn started_pi(mode: str) -> AcpSession needs { std.sys.Fs, std.sys.Env } {
+    let (s, first) = pi_new("/srv/none/shop", mode, 4, "sess_1", "ws", "", [])
+    let _ = first
+    let _ = pi_handle_line(mut s, r#"{"type":"extension_ui_request","id":"u","method":"setStatus","statusKey":"ichor","statusText":"ready"}"#)
+    let _ = pi_handle_line(mut s, r#"{"id":"ichor:state","type":"response","command":"get_state","success":true,"data":{"model":{"id":"one","provider":"p"},"thinkingLevel":"low"}}"#)
+    let _ = pi_handle_line(mut s, r#"{"id":"ichor:commands","type":"response","command":"get_commands","success":true,"data":{"commands":[{"name":"ichor-run","source":"extension"},{"name":"skill:x","description":"X","source":"skill"}]}}"#)
+    let _ = pi_handle_line(mut s, r#"{"id":"ichor:models","type":"response","command":"get_available_models","success":true,"data":{"models":[{"id":"one","name":"One","provider":"p","reasoning":true,"contextWindow":100,"thinkingLevelMap":{"off":null,"xhigh":"xhigh"}},{"id":"two","provider":"p"}]}}"#)
+    move s
+}
+
+priv fn done(kind: str, how: str = "handled") -> str { "{\"id\":\"ichor:$kind\",\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"$how\"}}" }
+
+test "Pi: starting, a run with its mark, steering and the end" {
+    provide { std.sys.Host } {
+        let s = started_pi("edit")
+        assert s.external_session_id == "sess_1" && s.current_model_id == "p/one" && s.commands.len() == 1
+        assert s.models[0].levels == ["minimal", "low", "medium", "high", "xhigh"] && s.models[1].levels == ["off"] && s.models[1].name == "two"
+
+        let first = pi_send_prompt(mut s, AcpPendingPrompt { text: "hi", model: "p/one", request_id: "run_1", level: "high" })
+        // One after the other: the level, the mark, the prompt.
+        assert first.outgoing.len() == 1 && first.outgoing[0].contains("set_thinking_level") && first.events[0].contains("agent_changed")
+        let mark = pi_handle_line(mut s, r#"{"id":"ichor:level","type":"response","command":"set_thinking_level","success":true}"#)
+        assert mark.outgoing.len() == 1 && mark.outgoing[0].contains("/ichor-run run_1")
+        let more = pi_send_prompt(mut s, AcpPendingPrompt { text: "and this", model: "", request_id: "" })
+        assert more.outgoing.is_empty()
+        let prompt = pi_handle_line(mut s, done("mark"))
+        assert prompt.outgoing[0].contains("\"hi\"") && prompt.events.is_empty()
+        assert pi_handle_line(mut s, done("prompt", "started")).outgoing[0].contains("\"and this\"")
+        assert pi_handle_line(mut s, "{\"type\":\"agent_start\"}").events.len() == 1
+        assert pi_handle_line(mut s, done("steer", "queued")).events.is_empty()
+
+        // Its own prompts come back as messages, and an extension's are shown.
+        let echo = r#"{"type":"message_end","message":{"role":"user","content":"hi"}}"#
+        assert pi_handle_line(mut s, echo).events.is_empty() && pi_handle_line(mut s, echo).events.is_empty() && pi_handle_line(mut s, echo).events[0].contains("command_output")
+        let said = pi_handle_line(mut s, r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"yo"}],"stopReason":"stop"}}"#)
+        assert parse_pi_event(said.events[0]).entry_id == 5 && s.next_entry_id == 6
+
+        // The end is told once it is known what was used.
+        let end = pi_handle_line(mut s, "{\"type\":\"agent_settled\",\"aborted\":false}")
+        assert end.events.is_empty() && end.outgoing[0].contains("get_session_stats")
+        let stats = pi_handle_line(mut s, r#"{"id":"ichor:stats","type":"response","command":"get_session_stats","success":true,"data":{"tokens":{"total":9,"input":5,"output":4},"cost":0.5,"contextUsage":{"tokens":9,"contextWindow":100}}}"#)
+        assert stats.events.len() == 2 && stats.events[0].contains("\"cost_micros\":500000") && stats.events[1].contains("agent_settled")
+    }
+}
+
+test "Pi: an answer that breaks off counts only when it isn't tried again" {
+    provide { std.sys.Host } {
+        let s = started_pi("edit")
+        let broke = r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"529 busy"}}"#
+        assert pi_handle_line(mut s, broke).events.is_empty()
+        assert pi_handle_line(mut s, "{\"type\":\"auto_retry_start\",\"attempt\":1}").events.len() == 1 && s.pi.broken.is_empty()
+        assert pi_handle_line(mut s, broke).events.is_empty()
+        let end = pi_handle_line(mut s, "{\"type\":\"agent_settled\",\"aborted\":false}")
+        assert end.events.len() == 1 && end.events[0].contains("529 busy") && s.pi.ending.contains("529 busy")
+    }
+}
+
+test "Pi: tool calls pass, wait for a person, and are let go when stopped" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        init_schema()?
+        let s = started_pi("edit")
+        let call: fn(str, str) -> str = call_line
+        let free = pi_handle_line(mut s, call("u1", "npm test"))
+        assert free.events.is_empty() && free.outgoing[0].contains("\"yes\"")
+        let push = pi_handle_line(mut s, call("u2", "git push"))
+        assert push.outgoing.is_empty() && push.events[0].contains("\"rules\":[\"git push\"]")
+        let id = s.pi.asks[0].id
+        let answer = "{\"type\":\"answer_permission\",\"id\":\"q\",\"permissionId\":$id,\"allow\":true,\"always\":true}"
+        let step = AcpStep {}
+        assert pi_command(mut s, "answer_permission", std.json.Cursor.new(std.bytes.of_str(answer)), answer, "\"q\"", mut step)
+        assert step.outgoing[0].contains("\"yes\"") && step.events.len() == 2 && session_rules("sess_1")? == ["git push"]
+        assert pi_handle_line(mut s, call("u3", "git push")).events.is_empty()
+
+        let _ = pi_handle_line(mut s, call("u4", "git push --force"))
+        let no = "{\"permissionId\":${s.pi.asks[0].id},\"allow\":false,\"message\":\"not now\"}"
+        let refused = AcpStep {}
+        assert pi_command(mut s, "answer_permission", std.json.Cursor.new(std.bytes.of_str(no)), no, "1", mut refused) && refused.outgoing[0].contains("They wrote: not now")
+
+        let _ = pi_handle_line(mut s, call("u5", "kill 1"))
+        // A person can't be tricked into answering a tool call as if it were a question.
+        let sly = "{\"type\":\"extension_ui_response\",\"id\":\"u5\",\"value\":\"yes\"}"
+        let nothing = AcpStep {}
+        assert pi_command(mut s, "extension_ui_response", std.json.Cursor.new(std.bytes.of_str(sly)), sly, "1", mut nothing) && nothing.outgoing.is_empty()
+        s.pi.working = true
+        let stop = pi_abort(mut s)
+        assert stop.outgoing[0].contains("cancelled") && stop.outgoing[2].contains("\"abort\"") && s.pi.asks.is_empty()
+
+        let full = "{\"mode\":\"full\"}"
+        let _ = pi_handle_line(mut s, call("u6", "kill 1"))
+        let switched = AcpStep {}
+        assert pi_command(mut s, "set_mode", std.json.Cursor.new(std.bytes.of_str(full)), full, "1", mut switched) && switched.outgoing[0].contains("u6") && s.pi.asks.is_empty()
+    }
+}
+
+priv fn call_line(id: str, command: str) -> str {
+    let about = "{\"tool\":\"bash\",\"args\":{\"command\":${json_quote(command)}},\"readOnly\":false}"
+    "{\"type\":\"extension_ui_request\",\"id\":\"$id\",\"method\":\"input\",\"title\":\"ichor:tool\",\"placeholder\":${json_quote(about)}}"
+}
+
+test "Pi: nothing is sent without the extension, and stopping early sends nothing" {
+    provide { std.sys.Host } {
+        let bare = started_pi("edit")
+        bare.pi.guarded = false
+        let refused = pi_send_prompt(mut bare, AcpPendingPrompt { text: "hi", model: "", request_id: "r" })
+        assert refused.outgoing.is_empty() && refused.events[0].contains("agent_settled") && refused.events[0].contains("extensions/ichor.js")
+
+        let s = started_pi("edit")
+        let _ = pi_send_prompt(mut s, AcpPendingPrompt { text: "hi", model: "", request_id: "r" })
+        let early = pi_abort(mut s)
+        assert early.outgoing.is_empty() && early.events[0].contains("\"aborted\":true")
+        assert pi_handle_line(mut s, done("mark")).outgoing.is_empty()
+        // One that is on its way is stopped when it starts.
+        let _ = pi_send_prompt(mut s, AcpPendingPrompt { text: "hi", model: "", request_id: "" })
+        assert pi_abort(mut s).outgoing.len() == 2
+        assert pi_handle_line(mut s, "{\"type\":\"agent_start\"}").outgoing[0].contains("abort")
+    }
+}

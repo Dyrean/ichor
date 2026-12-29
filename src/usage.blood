@@ -3,7 +3,7 @@ namespace ichor
 // What threads use and what is left of each plan. Every number comes from the agent itself: one it doesn't
 // report is missing here, never guessed.
 
-/// The record agents report their use with. Pi's engine sends it; `acp.blood` makes it for the others.
+/// What an agent used, as `acp.blood` and `pi.blood` make it of what each reports.
 @derive(std.Json, Eq, Show)
 pub struct UsageEvent {
     pub r#type: str = "usage"
@@ -225,7 +225,7 @@ pub fn plan_limits() -> Vec<PlanLimits> needs { sql.Db, std.sys.Env, std.sys.Fs 
     let rows = sql.query_as<LimitsRow>("SELECT harness, limits_json, updated_at FROM harness_limits", []) catch { err => fail map_sql_err(err) }
     let out: Vec<PlanLimits> = []
     for h in list_harnesses()? {
-        if !h.available || h.id == "pi" {
+        if !h.available {
             continue
         }
         let plan = PlanLimits { id: h.id.clone(), name: h.name.clone() }

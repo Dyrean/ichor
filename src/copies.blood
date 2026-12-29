@@ -2,7 +2,7 @@ namespace ichor
 
 // A thread's own copy of a project: a git worktree of everything as it is now, uncommitted work included, on no
 // branch. Nothing is committed to the project's own branches, and no git hooks run for these copies. What
-// `engine/copies.mjs` does for Pi's helpers, for threads with any agent.
+// so for threads with any agent.
 
 priv const SLOW_GIT_NS: u64 = 120000000000
 
@@ -201,6 +201,11 @@ pub fn bring_in_copy(session_id: str, cwd: str) -> Vec<str> needs { std.sys.Proc
         let _ = run_git_str(dir, ["reset", "-q", "--mixed", next])?
     }
     w.files
+}
+
+/// Whether `path` is the folder Ichor made for this thread. Only such a folder is ever deleted.
+priv fn is_copy_of(path: str, session_id: str) -> bool {
+    path.starts_with("/") && path.ends_with("/.ichor/worktrees/$session_id") && !path.contains("/../")
 }
 
 /// Deletes a thread's copy, with what was not brought in.

@@ -24,8 +24,6 @@ function Require-Tool($Name, $Hint) {
 
 Require-Tool "git" "Install Git for Windows first: https://git-scm.com"
 Require-Tool "blood" "Install the Blood compiler first: https://blood-lang.org"
-Require-Tool "node" "Install Node.js 22+ first: https://nodejs.org"
-Require-Tool "npm" "Install Node.js 22+ (includes npm) first."
 
 if (Test-Path (Join-Path $HomeDir ".git")) {
     Write-Host "Updating Ichor in $HomeDir..."
@@ -38,9 +36,6 @@ if (Test-Path (Join-Path $HomeDir ".git")) {
 
 Push-Location $HomeDir
 try {
-    Write-Host "Installing Pi Durable engine dependencies..."
-    npm ci --prefix engine --ignore-scripts
-
     Write-Host "Building Ichor server..."
     New-Item -ItemType Directory -Force -Path "target" | Out-Null
     blood pkg fetch

@@ -113,7 +113,7 @@ pub struct Participant {
     pub created_at: str
 }
 
-/// A durable conversation session inside a workspace.
+/// A conversation inside a workspace.
 @derive(std.Json, sql.Row, Eq, Show)
 pub struct Session {
     pub id: str
@@ -128,10 +128,6 @@ pub struct Session {
     pub source: str
     /// 1 when `cwd` no longer exists, so the session can only be read.
     pub folder_gone: i64
-    /// The session this one is a helper of, or empty.
-    pub captain_id: str
-    /// 1 when this session may start helpers.
-    pub is_captain: i64
     /// How its latest run went: `running`, `completed`, `failed`, `aborted`, `interrupted`, or empty.
     pub run_status: str
     /// What its agent may do without asking: `ask`, `edit` or `full`.
@@ -159,9 +155,9 @@ pub struct Session {
     pub harness: str = "pi"
 }
 
-/// A single durable message in a session. `author_kind` is `human`, `agent` (plain text), `error`, `output` (of a
-/// slash command), `report` (a helper's, as `HelperReport` JSON), or
-/// `pi`, whose `body` is Pi's raw `message_end` record.
+/// A message in a session. `author_kind` is `human`, `agent` (plain text), `error`, `output` (of a
+/// slash command), `report` (of another thread, as `HelperReport` JSON), `widget` (a card, see `widgets.blood`), or
+/// `pi`, whose `body` is the `message_end` record of any agent.
 @derive(std.Json, sql.Row, Eq, Show)
 pub struct Message {
     pub id: i64
@@ -212,7 +208,6 @@ pub struct CountRow {
 pub struct CreateSessionBody {
     pub title: str = ""
     pub cwd: str = ""
-    pub captain: bool = false
     pub mode: str = "edit"
     pub harness: str = "pi"
 }
@@ -235,18 +230,6 @@ pub struct SetHarnessBody {
 @derive(std.Json, Eq, Show)
 pub struct SetModeBody {
     pub mode: str
-}
-
-/// Sent by a Captain's `start_helper` tool.
-@derive(std.Json, Eq, Show)
-pub struct StartHelperBody {
-    pub id: str
-    pub name: str
-    pub task: str
-    pub cwd: str
-    pub copy: str = ""
-    pub model: str = ""
-    pub thinking: str = ""
 }
 
 @derive(std.Json, Eq, Show)

@@ -156,21 +156,9 @@ fi
 
 [ "${1:-}" = --pulled ] || printf '\n'
 kept() { printf '\n  The update stopped here. The Ichor you have is unchanged.\n\n'; exit 1; }
-# The engine's packages, when they aren't those of the lock file. They go in a folder of their own first: npm empties
-# the one it installs in, and a failed download must not take the working ones away.
-lock=$(cksum <engine/package-lock.json)
-fresh=target/engine-next
-rm -rf "$fresh"
-if [ "$(cat engine/node_modules/.ichor-lock 2>/dev/null || true)" != "$lock" ]; then plan Engine; fi
 plan Server
 if [ "$OS" = Linux ] && [ -x "$HOME/.local/bin/ichor-app" ]; then plan 'Desktop app'; fi
 if [ -x target/ichor-native ]; then plan 'Native app'; fi
-if [ "$(cat engine/node_modules/.ichor-lock 2>/dev/null || true)" != "$lock" ]; then
-  mkdir -p "$fresh"
-  cp engine/package.json engine/package-lock.json "$fresh/"
-  step Engine installed npm ci --prefix "$fresh" --ignore-scripts || kept
-  printf '%s\n' "$lock" >"$fresh/node_modules/.ichor-lock"
-fi
 step Server built sh -c 'blood pkg fetch && blood build -o target/ichor-next' || kept
 if [ "$OS" = Linux ] && [ -x "$HOME/.local/bin/ichor-app" ]; then
   step 'Desktop app' built ./app/install.sh || line "$yellow!$off" 'Desktop app' 'kept as it was'
@@ -185,11 +173,8 @@ ran=0
 # By the new program: the old one may not know how.
 if ./target/ichor-next stop >"$log" 2>&1; then ran=1; fi
 mv target/ichor-next target/ichor
-if [ -d "$fresh/node_modules" ]; then
-  if [ -e engine/node_modules ]; then mv engine/node_modules "$fresh/old"; fi
-  mv "$fresh/node_modules" engine/node_modules
-  rm -rf "$fresh"
-fi
+# Earlier versions ran Pi themselves. Git leaves the packages they installed for it.
+if [ -d engine/node_modules ] && [ ! -e engine/main.mjs ]; then rm -rf engine; fi
 version=$(./target/ichor version)
 if [ $ran = 1 ]; then
   step Restart "running" ./target/ichor start || exit 1

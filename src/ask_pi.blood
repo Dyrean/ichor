@@ -1,0 +1,163 @@
+namespace ichor
+
+// Questions that Pi answers once, outside of any thread: a review of uncommitted changes, and a message for a commit.
+// Each is a job of its own (`ichor job-ask`), as it takes a while, and Pi can only look or do nothing at all in it.
+
+priv const REVIEW_DIFF: u64 = 150000
+priv const MESSAGE_DIFF: u64 = 16000
+priv const ASK_NS: u64 = 600000000000
+
+@derive(std.Json, Eq, Show)
+pub struct PiQuiz {
+    /// `review` or `git_commit_message`.
+    pub what: str
+    pub cwd: str
+    pub pi: str
+    /// `provider/model-id`, or empty for Pi's own choice.
+    pub model: str = ""
+    /// How to review.
+    pub role: str = ""
+    pub paths: Vec<str> = []
+    /// Where the question can be put for Pi to read.
+    pub file: str
+}
+
+/// `data` is JSON, and empty when `error` says why there is none.
+@derive(std.Json, Eq, Show)
+pub struct PiSaid {
+    pub r#type: str = "said"
+    pub data: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+priv struct Finding {
+    path: str
+    line: i64 = 0
+    severity: str = "medium"
+    problem: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct Review {
+    summary: str
+    findings: Vec<Finding> = []
+}
+
+/// `ichor job-ask`: does what one line of JSON asks.
+pub fn answer_quiz(line: str) -> PiSaid needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let ask = std.json.decode<PiQuiz>(line) catch { std.json.Bad { .. } => return PiSaid { error: "not a question" } }
+    match if ask.what == "review" { try review_changes(ask) } else { try commit_message(ask) } {
+        .Ok(data) => PiSaid { data }
+        .Err(err) => PiSaid { error: err.plain() }
+    }
+}
+
+/// What Pi says to `prompt`, with only `tools`. Nobody judges its calls here, so none of them may do more than look:
+/// that rules out MCP servers too.
+priv fn ask_pi(ask: PiQuiz, prompt: str, tools: Vec<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { RoamError } {
+    std.sys.Fs.write_atomic(ask.file, std.bytes.of_str(prompt)) catch { std.sys.IoError { .. } => fail .Storage { message: "could not write ${ask.file}" } }
+    let cmd = std.sys.command("sh")
+    cmd.cwd = ask.cwd.clone()
+    cmd.timeout_ns = ASK_NS
+    cmd.env = .Some(agent_env([]))
+    // The question can be longer than a command may be.
+    cmd.args = ["-c", r#"file=$1; shift; exec "$@" <"$file""#, "sh", ask.file.clone(), ask.pi.clone(), "--print", "--no-session", "--no-mcp"]
+    for t in tools {
+        cmd.args.push(t.clone())
+    }
+    if !ask.model.is_empty() {
+        cmd.args.push("--model")
+        cmd.args.push(ask.model.clone())
+    }
+    defer { let _ = try std.sys.Fs.remove(ask.file) }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail .BadRequest { message: "Pi took too long to answer." }
+        std.sys.Nonzero { output } => {
+            let lines = output.stderr.trim().split("\n")
+            fail .BadRequest { message: "Pi could not answer: ${lines[lines.len() - 1]}" }
+        }
+    }
+    out.stdout.trim().clone()
+}
+
+priv fn commit_message(ask: PiQuiz) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { RoamError } {
+    let paths = ask.paths.clone()
+    if paths.is_empty() {
+        for f in git_changes(ask.cwd)?.files {
+            paths.push(f.path.clone())
+        }
+    }
+    if paths.is_empty() {
+        fail .BadRequest { message: "Select at least one changed file first." }
+    }
+    let diffs = ""
+    for p in paths {
+        if diffs.len() < MESSAGE_DIFF {
+            let one: Option<GitDiffResult> = try git_diff(ask.cwd, p)
+            if one is .Some(d) {
+                diffs.push("\n--- $p ---\n${cut(d.diff, 4000)}\n")
+            }
+        }
+    }
+    let said = ask_pi(ask, "Write a concise, clear git commit message for this diff. Use a single crisp subject line (72 letters at most, imperative mood). Add a blank line and 2 or 3 short bullet points only if it has several distinct changes. Answer with ONLY the message: no fences and no comment.\n\nFiles (${paths.len()}): ${std.text.join(paths, ", ")}\n${cut(diffs, MESSAGE_DIFF)}", ["--no-tools", "--thinking", "low"])?
+    let clean = if said.starts_with("```") { said.replace("```", "").trim().clone() } else { said }
+    if clean.is_empty() {
+        fail .BadRequest { message: "The model returned an empty message." }
+    }
+    "{\"message\":${std.json.encode(clean)}}"
+}
+
+priv fn review_changes(ask: PiQuiz) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { RoamError } {
+    let files = git_changes(ask.cwd)?.files
+    if files.is_empty() {
+        fail .BadRequest { message: "There are no changes to review." }
+    }
+    let text = ""
+    let left: Vec<str> = []
+    for f in files {
+        let one: Option<GitDiffResult> = if text.len() < REVIEW_DIFF { try git_diff(ask.cwd, f.path) } else { .None }
+        match one {
+            .Some(d) => if text.len() + d.diff.len() <= REVIEW_DIFF { text.push("${d.diff}\n") } else { left.push(f.path.clone()) }
+            .None => left.push(f.path.clone())
+        }
+    }
+    let more = if left.is_empty() { "" } else { "\nToo long to include, read them yourself:\n${std.text.join(left, "\n")}\n" }
+    let said = ask_pi(ask, "${ask.role}\n\nReview these uncommitted changes. End with a single JSON object and nothing after it, also when you found nothing:\n{\"summary\": \"One or two sentences: is this good to commit?\", \"findings\": [{\"path\": \"the file, as named in the diff\", \"line\": 12, \"severity\": \"high, medium or low\", \"problem\": \"What goes wrong and when, in plain words\"}]}\n`line` is the line in the new version.\n\n$text$more", ["--tools", "read,grep,find,ls"])?
+    let review = review_in(said) ?? fail .BadRequest { message: "The reviewer ended without a report." }
+    std.json.encode(review)
+}
+
+/// The report at the end of what a reviewer said.
+priv fn review_in(said: str) -> Option<Review> {
+    let b = std.bytes.of_str(said)
+    let end = said.len()
+    while end > 0 && b[end - 1] != 125u8 {
+        end -= 1
+    }
+    for i in 0..end {
+        // The first bracket that begins a report which goes on to the end.
+        if b[i] == 123u8 {
+            let found: Option<Review> = try std.json.decode<Review>(said[i..end])
+            if found is .Some(r) {
+                let out = r.clone()
+                for f in mut out.findings {
+                    for mark in ["./", "a/", "b/"] {
+                        if f.path.starts_with(mark) {
+                            f.path = f.path[2..f.path.len()].clone()
+                            break
+                        }
+                    }
+                }
+                return .Some(out)
+            }
+        }
+    }
+    .None
+}
+
+test "a review is found in what was said around it" {
+    let r = review_in("I looked at `fn x() { }`.\n```json\n{\"summary\":\"Fine\",\"findings\":[{\"path\":\"b/src/a.js\",\"line\":3,\"severity\":\"high\",\"problem\":\"It {breaks}\"}]}\n```") ?? Review { summary: "" }
+    assert r.summary == "Fine" && r.findings.len() == 1 && r.findings[0].path == "src/a.js" && r.findings[0].line == 3
+    assert review_in("{\"summary\":\"Good.\",\"findings\":[]}") is .Some(_) && review_in("Nothing here {").is_none() && review_in("").is_none()
+}

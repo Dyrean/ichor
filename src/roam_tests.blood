@@ -8,7 +8,6 @@ priv layer FakePiRpc(busy: Vec<str>): PiRpc {
     fn stop(_session_id: str) { () }
     fn forget(_session_id: str) { () }
     fn refresh() { () }
-    fn tell_all(_cmd_json: str) { () }
     fn run_self(_args: Vec<str>) fails { RoamError } { () }
     fn busy_sessions() -> Vec<str> { busy.clone() }
     fn live(_session_id: str) -> LiveTurn { LiveTurn {} }
@@ -171,64 +170,27 @@ test "Pi sessions are the owner's until continued, and the original stays" {
     }
 }
 
-test "a Captain's helper reports once, and is deleted with it" {
+test "teams of earlier versions become a Captain and its crew" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
         init_schema()?
         let owner = bootstrap_default("owner-tok")?
-        std.sys.Fs.make_dir_all("/home/.ichor/worktrees/sess_welcome_h1/src")?
-        let body = StartHelperBody {
-            id: "sess_welcome_h1"
-            name: "Fixer"
-            task: "Fix the login"
-            cwd: "/home/.ichor/worktrees/sess_welcome_h1"
-            copy: "/home/.ichor/worktrees/sess_welcome_h1"
-        }
-        let refused = match try start_helper(owner, "sess_welcome", body) {
-            .Err(RoamError.Forbidden { .. }) => true
-            _ => false
-        }
-        assert refused
-
-        set_captain(owner, "sess_welcome", true)?
-        start_helper(owner, "sess_welcome", body)?
-        start_helper(owner, "sess_welcome", body)?
-        assert list_messages("sess_welcome_h1")?.len() == 1
-        assert list_runs(owner.workspace_id)?.len() == 1
-        assert get_session(owner, "sess_welcome_h1")?.captain_id == "sess_welcome"
-        assert crew_role(get_session(owner, "sess_welcome")?) == "captain"
-        assert deliver_reports()?.news.is_empty()
-
-        let run = list_runs(owner.workspace_id)?[0].clone()
-        record_pi_message("sess_welcome_h1", 5, "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Login fixed.\"}]}}")?
-        finalize_durable_run(FinalizeRunSpec { workspace_id: owner.workspace_id.clone(), session_id: "sess_welcome_h1", run_id: run.id.clone() })?
-        assert deliver_reports()?.news.len() == 1
-        assert deliver_reports()?.news.is_empty()
-        let told = list_messages("sess_welcome")?
-        assert told[told.len() - 1].author_kind == "report"
-        assert told[told.len() - 1].body.contains("Login fixed.")
-        assert get_session(owner, "sess_welcome")?.run_status == "running"
-        assert list_helpers(owner, "sess_welcome")?[0].report == "Login fixed."
-
-        delete_session(owner, "sess_welcome")?
-        assert list_sessions(owner)?.is_empty()
-        assert !std.sys.Fs.exists("/home/.ichor/worktrees/sess_welcome_h1")?
-        assert std.sys.Fs.exists("/home/.ichor/worktrees")?
+        let helper = create_session(owner, "Fixer")?
+        let copy = "/home/.ichor/worktrees/${helper.id}"
+        std.sys.Fs.make_dir_all("$copy/src")?
+        let _ = sql.exec("INSERT INTO captains(session_id) VALUES('sess_welcome')", [])?
+        let _ = sql.exec("INSERT INTO crew(session_id, captain_id, name, copy) VALUES(?, 'sess_welcome', 'Fixer', ?)", [sql.text(helper.id), sql.text(copy)])?
+        init_schema()?
+        init_schema()?
+        assert get_session(owner, "sess_welcome")?.is_lead == 1 && get_session(owner, helper.id)?.parent_id == "sess_welcome" && copy_of(helper.id)? == copy
+        delete_session(owner, helper.id)?
+        assert !std.sys.Fs.exists(copy)? && std.sys.Fs.exists("/home/.ichor/worktrees")?
     }
 }
 
-test "only a helper's own folder counts as its copy" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
-        init_schema()?
-        let owner = bootstrap_default("owner-tok")?
-        set_captain(owner, "sess_welcome", true)?
-        let bad: Vec<str> = ["/home/me", "/x/.ichor/worktrees/other", "/x/../.ichor/worktrees/sess_welcome_h1", ".ichor/worktrees/sess_welcome_h1"]
-        for copy in bad {
-            let refused = match try start_helper(owner, "sess_welcome", StartHelperBody { id: "sess_welcome_h1", name: "A", task: "t", cwd: "/", copy: copy.clone() }) {
-                .Err(RoamError.BadRequest { .. }) => true
-                _ => false
-            }
-            assert refused
-        }
+test "only a thread's own folder counts as its copy" {
+    assert is_copy_of("/x/.ichor/worktrees/s1", "s1")
+    for bad in ["/home/me", "/x/.ichor/worktrees/other", "/x/../.ichor/worktrees/s1", ".ichor/worktrees/s1"] {
+        assert !is_copy_of(bad, "s1")
     }
 }
 
@@ -263,17 +225,13 @@ test "undone messages are hidden until they are put back" {
     }
 }
 
-test "a permission mode reaches helpers, and unknown ones are refused" {
+test "a permission mode is kept, and unknown ones are refused" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
         init_schema()?
         let owner = bootstrap_default("owner-tok")?
         assert get_session(owner, "sess_welcome")?.mode == "edit"
-        set_captain(owner, "sess_welcome", true)?
         set_mode(owner, "sess_welcome", "ask")?
-        start_helper(owner, "sess_welcome", StartHelperBody { id: "sess_welcome_h1", name: "A", task: "t", cwd: "." })?
-        assert get_session(owner, "sess_welcome_h1")?.mode == "ask"
-        set_mode(owner, "sess_welcome", "full")?
-        assert get_session(owner, "sess_welcome_h1")?.mode == "full"
+        assert get_session(owner, "sess_welcome")?.mode == "ask"
         let refused = match try set_mode(owner, "sess_welcome", "yolo") {
             .Err(RoamError.BadRequest { .. }) => true
             _ => false
@@ -408,7 +366,7 @@ test "project files stay inside the session folder" {
     }
 }
 
-test "runs continue after a restart, fail visibly, and can be retried" {
+test "runs cut off by a restart are ended visibly, and can be retried" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
         init_schema()?
         let owner = bootstrap_default("owner-tok")?
@@ -417,8 +375,8 @@ test "runs continue after a restart, fail visibly, and can be retried" {
             return
         }
         assert run.status == "running"
-        assert resume_runs()? == 1
-        assert list_runs(owner.workspace_id)?[0].status == "running"
+        assert end_cut_runs()? == 1 && end_cut_runs()? == 0
+        assert list_runs(owner.workspace_id)?[0].status == "interrupted"
 
         let .Some(again) = retry_run(owner, run.id)? else {
             assert false
@@ -455,7 +413,7 @@ test "RoamExchange routes compile with SSE and RPC endpoints" {
         let b = http.RouterBuilder.new()
         http.Exchange.routes(mut b)?
         let router = b.compile()?
-        assert router.len() == 94
+        assert router.len() == 90
     }
 }
 
@@ -666,7 +624,12 @@ test "plugins with code need the owner's word, and code in plugins/ never counts
         assert extra.needs.len() == 1
 
         enable_plugin(owner, "extra", false)?
-        assert !plugins_for_engine()?.contains("extra")
+        assert approved_extensions()?.0.is_empty() && approved_extensions()?.1.is_empty()
+        enable_plugin(owner, "extra", true)?
+        // Its files are not those that were approved.
+        assert approved_extensions()?.0.is_empty() && approved_extensions()?.1 == ["Extra"]
+        let _ = sql.exec("UPDATE plugins_installed SET hash = ?", [sql.text(plugin_hash(extra.dir)?)])?
+        assert approved_extensions()?.0.len() == 1 && approved_extensions()?.1.is_empty()
         assert (try remove_plugin(owner, "own")) is .Err(_)
         remove_plugin(owner, "extra")?
         assert all_plugins()?.len() == 1
@@ -725,7 +688,8 @@ test "a session goes on with another harness, and Pi hears only what it missed" 
         let owner = bootstrap_default("owner-tok")?
         let made = create_session(owner, "Switch")?
         let seed = ".ichor/durable/${made.id}.seed.json"
-        // Only what this computer has can be switched to, so the row stands in for Codex.
+        // Only what this computer has can be switched to, so this stands in for Pi, and the row for Codex.
+        let _ = save_provider(owner, ProviderBody { id: "pi", bin: .Some("/bin/sh") })?
         let _ = post_message(owner, made.id, "with pi")?
         record_pi_message(made.id, 7, r#"{"type":"message_end","entryId":7,"message":{"role":"assistant","content":[{"type":"text","text":"pi says"}]}}"#)?
         let _ = sql.exec("INSERT INTO pi_parked(session_id, last_entry, last_message) SELECT ?, 7, MAX(id) FROM messages", [sql.text(made.id)])?
@@ -733,13 +697,20 @@ test "a session goes on with another harness, and Pi hears only what it missed" 
         let _ = post_message(owner, made.id, "with codex")?
         record_pi_message(made.id, 30, r#"{"type":"message_end","entryId":30,"message":{"role":"assistant","content":[{"type":"text","text":"codex says"}]}}"#)?
 
+        // Without a file of its own Pi remembers nothing.
+        switch_harness(owner, made.id, "pi")?
+        assert std.sys.Fs.read_text(seed)?.contains("with pi")
+        set_external_session_id(made.id, "codex", "ext")?
+        std.sys.Fs.make_dir_all(PI_DIR)?
+        let file = std.path.join(PI_DIR, "2026_${made.id}.jsonl")
+        std.sys.write_text(file, "")?
+        defer { let _ = try std.sys.Fs.remove(file) }
         switch_harness(owner, made.id, "pi")?
         let told = std.sys.Fs.read_text(seed)?
         std.sys.Fs.remove(seed)?
         assert told.contains("user: with codex") && told.contains("assistant: codex says")
         assert !told.contains("with pi") && !told.contains("message_end")
-        // Pi numbers on from where it was, not from where Codex got to.
-        assert last_entry(made.id)? == 7
+        assert last_entry(made.id)? == 30
         assert get_session(owner, made.id)?.harness == "pi"
         let msgs = list_messages(made.id)?
         assert msgs[msgs.len() - 1].author_kind == "switch"

@@ -125,7 +125,7 @@ pub fn note_live(mut live: LiveTurn, record: str) {
         // A finished message is in the thread itself by now.
         live.parts.clear()
     } else if kind == "tool_execution_start" {
-        live.doing = "${json_str(cur, "toolName")} ${json_str(cur, "detail")}".trim().clone()
+        live.doing = "${json_str(cur, "toolName").replace(OWN_TOOLS, "")} ${json_str(cur, "detail")}".trim().clone()
     } else if kind == "agent_changed" {
         live.level = json_str(cur, "thinkingLevel")
         live.model = match field(cur, "model") {
@@ -313,6 +313,9 @@ pub fn message_blocks(msgs: Vec<Message>) -> Vec<Block> {
             out.push(Block { kind: "you", text: without_mentions(m.body) })
         } else if m.author_kind == "error" {
             out.push(Block { kind: "error", text: m.body.clone() })
+        } else if m.author_kind == "widget" {
+            let card = std.json.Cursor.new(std.bytes.of_str(m.body))
+            out.push(Block { kind: "note", text: "[Card: ${json_str(card, "title")}]" })
         } else if m.author_kind == "switch" || m.author_kind == "output" {
             out.push(Block { kind: "note", text: m.body.clone() })
         } else if m.author_kind == "report" {
@@ -341,7 +344,7 @@ pub fn message_blocks(msgs: Vec<Message>) -> Vec<Block> {
                             out.push(b.clone())
                         }
                     } else if kind == "toolCall" {
-                        add_step(mut out, "${json_str(part, "name")} ${call_subject(field(part, "arguments"))}".trim())
+                        add_step(mut out, "${json_str(part, "name").replace(OWN_TOOLS, "")} ${call_subject(field(part, "arguments"))}".trim())
                     }
                 }
             }

@@ -55,11 +55,8 @@ pub fn set_captain_info(actor: Participant, session_id: str, body: SetCaptainInf
     if s.source == "pi" {
         fail .BadRequest { message: "send a message to continue this session here first" }
     }
-    if !s.captain_id.is_empty() || !s.parent_id.is_empty() {
+    if !s.parent_id.is_empty() {
         fail .BadRequest { message: "a thread that works for another can't be a Captain" }
-    }
-    if s.is_captain == 1 {
-        fail .BadRequest { message: "this thread leads a Pi team. Start a new thread for a Captain" }
     }
     if body.on {
         if body.about.len() > 4000 {
@@ -86,7 +83,7 @@ pub fn set_crew(actor: Participant, session_id: str, captain: str) needs { sql.D
     if captain_about(captain)? is .None || captain == session_id {
         fail .BadRequest { message: "that thread is no Captain" }
     }
-    if s.source == "pi" || !s.captain_id.is_empty() || s.is_captain == 1 || captain_about(session_id)? is .Some(_) {
+    if s.source == "pi" || captain_about(session_id)? is .Some(_) {
         fail .BadRequest { message: "this thread can't join a crew" }
     }
     // Its Captain writes to it, and may not reach further through it than by itself.
@@ -158,12 +155,9 @@ pub fn standing_text(session: Session) -> (str, str) needs { sql.Db, std.sys.Fs 
     } else {
         ""
     }
-    if session.harness != "pi" {
-        // Pi's engine gives Pi these by itself.
-        let root: Option<str> = try session_root(session)
-        let notes = memory_text(root ?? "")
-        text = if text.is_empty() { notes } else if notes.is_empty() { text } else { "$text\n\n$notes" }
-    }
+    let root: Option<str> = try session_root(session)
+    let notes = memory_text(root ?? "")
+    text = if text.is_empty() { notes } else if notes.is_empty() { text } else { "$text\n\n$notes" }
     if text.is_empty() {
         return ("", "")
     }
