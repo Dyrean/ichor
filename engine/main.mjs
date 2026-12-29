@@ -203,6 +203,15 @@ async function sessionCost() {
   const usage = await harness.snapshot(UsageDoc, root.id, context);
   return Object.values(usage?.models ?? {}).concat(Object.values(usage?.tools ?? {})).reduce((sum, u) => sum + (u.cost?.total ?? 0), 0);
 }
+/** What this session used so far, for the server to keep. */
+async function reportUsage() {
+  const state = await harness.snapshot(UsageDoc, root.id, context);
+  const all = Object.values(state?.models ?? {}).concat(Object.values(state?.tools ?? {}));
+  if (!all.length) return;
+  const sum = (count) => Math.round(all.reduce((n, u) => n + (count(u) ?? 0), 0));
+  const now = contextUsage();
+  emit({ type: "usage", total: sum((u) => u.totalTokens), input: sum((u) => u.input), output: sum((u) => u.output), cached: sum((u) => u.cacheRead), cost_micros: sum((u) => (u.cost?.total ?? 0) * 1e6), used: now?.tokens ?? -1, size: now?.contextWindow ?? 0 });
+}
 const HELPER = `You are ${args.name}, a helper doing one part of a larger job for a Captain.
 - Do exactly the task you were given. If something outside it needs changing, say so in your report instead.
 - Your folder may be your own copy of the project: work only inside it, and don't commit, push or switch branches. Ignored files such as .env aren't in a copy.
@@ -421,10 +430,12 @@ async function report(view) {
     }
     await host.emit({ type: "agent_end", messages: lastAnswer ? [lastAnswer] : [] });
     await host.emit({ type: "agent_settled", aborted: settled.aborted });
+    await reportUsage();
     emit(settled);
   }
 }
 await report(watch.value);
+await reportUsage(); // sessions from before the server kept it
 watch.start((call) => (call.kind === "value" ? report(call.value).catch(failed) : undefined));
 harness.resume();
 

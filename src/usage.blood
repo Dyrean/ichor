@@ -1,0 +1,328 @@
+namespace ichor
+
+// What threads use and what is left of each plan. Every number comes from the agent itself: one it doesn't
+// report is missing here, never guessed.
+
+/// The record agents report their use with. Pi's engine sends it; `acp.blood` makes it for the others.
+@derive(std.Json, Eq, Show)
+pub struct UsageEvent {
+    pub r#type: str = "usage"
+    /// The counts are of one more call, and not the total so far.
+    pub adds: bool = false
+    pub total: i64 = 0
+    pub input: i64 = 0
+    pub output: i64 = 0
+    pub cached: i64 = 0
+    /// Dollars at the provider's prices, in millionths, so far. -1 when the agent doesn't say.
+    pub cost_micros: i64 = -1
+    /// Tokens the model has in mind now, and how many fit. -1 and 0 when unknown.
+    pub used: i64 = -1
+    pub size: i64 = 0
+}
+
+/// What a whole thread used, over every agent that worked in it.
+@derive(std.Json, Eq, Show)
+pub struct ThreadUsage {
+    pub total: i64 = 0
+    pub input: i64 = 0
+    pub output: i64 = 0
+    pub cached: i64 = 0
+    pub cost_micros: i64 = -1
+    /// Some of the tokens were used by an agent that doesn't say what they cost.
+    pub cost_partial: bool = false
+    pub used: i64 = -1
+    pub size: i64 = 0
+}
+
+/// One limit of a plan.
+@derive(std.Json, Eq, Show)
+pub struct Limit {
+    /// Which models share it, when a plan has more than one such group.
+    pub group: str = ""
+    pub models: str = ""
+    pub name: str
+    /// How much is used, in percent.
+    pub used: i64
+    pub resets: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PlanLimits {
+    pub id: str
+    pub name: str
+    pub limits: Vec<Limit> = []
+    pub updated_at: str = ""
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct UsageRow {
+    source: str
+    total: i64
+    input: i64
+    output: i64
+    cached: i64
+    cost_micros: i64
+    used: i64
+    size: i64
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct LimitsRow {
+    harness: str
+    limits_json: str
+    updated_at: str
+}
+
+pub fn count_field(cur: std.json.Cursor, key: str) -> i64 {
+    let n = (cur.opt_i64(key) catch { std.json.Bad { .. } => .None }) ?? 0
+    if n > 0 { n } else { 0 }
+}
+
+/// Token counts in ACP's words.
+pub fn acp_counts(cur: std.json.Cursor, adds: bool) -> UsageEvent {
+    UsageEvent {
+        adds
+        total: count_field(cur, "totalTokens")
+        input: count_field(cur, "inputTokens")
+        output: count_field(cur, "outputTokens")
+        cached: count_field(cur, "cachedReadTokens")
+    }
+}
+
+/// Dollars in millionths, or -1 for anything that is no price.
+pub fn to_micros(dollars: f64) -> i64 {
+    if !(dollars >= 0.0) || dollars > 1000000.0 { -1 } else { (dollars * 1000000.0 + 0.5).to_i64() }
+}
+
+/// Adds a report to what is stored. `source` is one agent's own session: each counts by itself.
+pub fn record_usage(session_id: str, source: str, ev: UsageEvent) needs { sql.Db } fails { RoamError } {
+    let _ = sql.exec(
+        """
+        INSERT INTO session_usage(session_id, source, total, input, output, cached, cost_micros, used, size, seq)
+        VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, (SELECT COALESCE(MAX(seq), 0) + 1 FROM session_usage))
+        ON CONFLICT(session_id, source) DO UPDATE SET
+            total = CASE WHEN ?10 = 1 THEN total + ?3 ELSE MAX(total, ?3) END,
+            input = CASE WHEN ?10 = 1 THEN input + ?4 ELSE MAX(input, ?4) END,
+            output = CASE WHEN ?10 = 1 THEN output + ?5 ELSE MAX(output, ?5) END,
+            cached = CASE WHEN ?10 = 1 THEN cached + ?6 ELSE MAX(cached, ?6) END,
+            cost_micros = MAX(cost_micros, ?7),
+            used = CASE WHEN ?8 >= 0 THEN ?8 ELSE used END,
+            size = CASE WHEN ?9 > 0 THEN ?9 ELSE size END,
+            seq = excluded.seq
+        """,
+        [sql.text(session_id), sql.text(source), sql.int(ev.total), sql.int(ev.input), sql.int(ev.output), sql.int(ev.cached), sql.int(ev.cost_micros), sql.int(ev.used), sql.int(ev.size), sql.int(if ev.adds { 1 } else { 0 })],
+    ) catch { err => fail map_sql_err(err) }
+}
+
+/// Adds up what agents used. How full the memory is comes from `harness`, who works now.
+priv fn add_up(rows: Vec<UsageRow>, harness: str = "") -> ThreadUsage {
+    let out = ThreadUsage {}
+    let unpriced = false
+    for r in rows {
+        out.total += r.total
+        out.input += r.input
+        out.output += r.output
+        out.cached += r.cached
+        if r.cost_micros >= 0 {
+            out.cost_micros = r.cost_micros + (if out.cost_micros > 0 { out.cost_micros } else { 0 })
+        } else if r.total > 0 {
+            unpriced = true
+        }
+        if !harness.is_empty() && r.source.starts_with("$harness:") {
+            out.used = r.used
+            out.size = r.size
+        }
+    }
+    out.cost_partial = unpriced && out.cost_micros >= 0
+    out
+}
+
+priv const USAGE_FIELDS: str = "source, total, input, output, cached, cost_micros, used, size"
+
+/// Everything the thread used.
+pub fn thread_usage(session_id: str, harness: str) -> ThreadUsage needs { sql.Db } fails { RoamError } {
+    add_up(sql.query_as<UsageRow>("SELECT $USAGE_FIELDS FROM session_usage WHERE session_id = ? ORDER BY seq", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }, harness)
+}
+
+/// What all threads used together.
+pub fn all_usage() -> ThreadUsage needs { sql.Db } fails { RoamError } {
+    add_up(sql.query_as<UsageRow>("SELECT $USAGE_FIELDS FROM session_usage", []) catch { err => fail map_sql_err(err) })
+}
+
+/// A limit's window in words: `PT5H` and `5h` are 5 hours.
+priv fn window_name(window: str, label: str) -> str {
+    if window == "PT5H" || window == "5h" { return "5 hours" }
+    if window == "P7D" || window == "weekly" { return "Week" }
+    if window == "P1D" || window == "daily" { return "Day" }
+    if window == "P30D" || window == "P1M" || window == "monthly" { return "Month" }
+    if label.is_empty() { "Limit" } else { label.clone() }
+}
+
+priv fn number(cur: std.json.Cursor, key: str) -> Option<f64> {
+    cur.opt_f64(key) catch { std.json.Bad { .. } => .None }
+}
+
+priv fn percent(x: f64) -> i64 {
+    if !(x > 0.0) { 0 } else if x >= 100.0 { 100 } else { (x + 0.5).to_i64() }
+}
+
+/// The limits in ACP's `quota/status`. Balances without a limit are left out.
+pub fn quota_limits(result: std.json.Cursor) -> Vec<Limit> {
+    let out: Vec<Limit> = []
+    let .Some(pools) = field(result, "pools") else { return out }
+    let ps = pools
+    while true {
+        let next = ps.next_elem() catch { std.json.Bad { .. } => .None }
+        let .Some(pool) = next else { break }
+        let .Some(meters) = field(pool, "meters") else { continue }
+        let ms = meters
+        while true {
+            let more = ms.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(m) = more else { break }
+            if number(m, "usedPercent") is .Some(used) {
+                out.push(Limit { name: window_name(json_str(m, "window"), json_str(m, "label")), used: percent(used), resets: json_str(m, "resetsAt") })
+            }
+        }
+    }
+    out
+}
+
+/// The limits in what `agy usage --json` prints.
+pub fn agy_limits(text: str) -> Vec<Limit> {
+    let out: Vec<Limit> = []
+    let .Some(command) = field(std.json.Cursor.new(std.bytes.of_str(text)), "command") else { return out }
+    let .Some(data) = field(command, "data") else { return out }
+    let .Some(groups) = field(data, "groups") else { return out }
+    let gs = groups
+    while true {
+        let next = gs.next_elem() catch { std.json.Bad { .. } => .None }
+        let .Some(g) = next else { break }
+        let .Some(buckets) = field(g, "buckets") else { continue }
+        let bs = buckets
+        while true {
+            let more = bs.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(b) = more else { break }
+            if number(b, "remaining_fraction") is .Some(left) {
+                out.push(Limit {
+                    group: json_str(g, "name")
+                    models: json_str(g, "description")
+                    name: window_name(json_str(b, "window"), json_str(b, "name"))
+                    used: percent((1.0 - left) * 100.0)
+                    resets: json_str(b, "reset_time")
+                })
+            }
+        }
+    }
+    out
+}
+
+pub fn save_limits(harness: str, limits: Vec<Limit>) needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    let _ = sql.exec("INSERT OR REPLACE INTO harness_limits(harness, limits_json, updated_at) VALUES(?, ?, ?)", [sql.text(harness), sql.text(std.json.encode(limits)), sql.text(now_iso())]) catch { err => fail map_sql_err(err) }
+}
+
+/// The plans of the installed agents, as they were last heard of.
+pub fn plan_limits() -> Vec<PlanLimits> needs { sql.Db, std.sys.Env, std.sys.Fs } fails { RoamError } {
+    let rows = sql.query_as<LimitsRow>("SELECT harness, limits_json, updated_at FROM harness_limits", []) catch { err => fail map_sql_err(err) }
+    let out: Vec<PlanLimits> = []
+    for h in list_harnesses() {
+        if !h.available || h.id == "pi" {
+            continue
+        }
+        let plan = PlanLimits { id: h.id.clone(), name: h.name.clone() }
+        for r in rows {
+            if r.harness == h.id {
+                plan.limits = std.json.decode<Vec<Limit>>(r.limits_json) catch { std.json.Bad { .. } => [] }
+                plan.updated_at = r.updated_at.clone()
+            }
+        }
+        out.push(plan)
+    }
+    out
+}
+
+/// The limit that will stop `model` first, of the plan that `harness` runs on.
+pub fn tightest(plans: Vec<PlanLimits>, harness: str, model: str) -> Option<Limit> {
+    let best: Option<Limit> = .None
+    for p in plans {
+        if p.id != harness {
+            continue
+        }
+        let grouped = false
+        for l in p.limits {
+            grouped = grouped || (!model.is_empty() && l.models.contains(model))
+        }
+        for l in p.limits {
+            if grouped && !l.models.contains(model) {
+                continue
+            }
+            let worse = match best {
+                .Some(b) => l.used > b.used
+                .None => true
+            }
+            if worse {
+                best = .Some(l.clone())
+            }
+        }
+    }
+    best
+}
+
+/// `1234` as `1.2K`.
+pub fn short_count(n: i64) -> str {
+    if n < 1000 { return "$n" }
+    let (unit, name): (i64, str) = if n < 1000000 { (1000, "K") } else { (1000000, "M") }
+    let tenths = (n * 10 + unit / 2) / unit
+    if tenths >= 100 { return "${(n + unit / 2) / unit}$name" }
+    if tenths % 10 == 0 { "${tenths / 10}$name" } else { "${tenths / 10}.${tenths % 10}$name" }
+}
+
+/// Millionths of a dollar as dollars and cents.
+pub fn money(micros: i64) -> str {
+    if micros > 0 && micros < 10000 { return "<$$0.01" }
+    let cents = (micros + 5000) / 10000
+    let rest = cents % 100
+    "$$${cents / 100}.${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+test "limits of Claude, Codex and Antigravity" {
+    let claude = quota_limits(std.json.Cursor.new(std.bytes.of_str(r#"{"pools":[{"poolId":"plan","meters":[{"meterId":"five_hour","label":"5-hour limit","usedPercent":23.1,"window":"PT5H","resetsAt":"2026-12-29T21:20:00.000Z"},{"meterId":"seven_day","usedPercent":56.7,"window":"P7D"}]},{"poolId":"credits","meters":[{"meterId":"balance","remaining":0}]}]}"#)))
+    assert claude.len() == 2
+    assert claude[0] == Limit { name: "5 hours", used: 23, resets: "2026-12-29T21:20:00.000Z" }
+    assert claude[1].name == "Week" && claude[1].used == 57
+    let agy = agy_limits(r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini Neon","buckets":[{"window":"weekly","remaining_fraction":0.668},{"window":"5h","remaining_fraction":0.7}]},{"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5","buckets":[{"window":"5h","remaining_fraction":1}]}]}}}"#)
+    assert agy.len() == 3 && agy[0].used == 33 && agy[2].used == 0
+    let plans: Vec<PlanLimits> = [PlanLimits { id: "antigravity", name: "A", limits: agy }, PlanLimits { id: "claude", name: "C", limits: claude }]
+    assert (tightest(plans, "antigravity", "Claude Opus 5.5") ?? Limit { name: "", used: -1 }).used == 0
+    assert (tightest(plans, "antigravity", "") ?? Limit { name: "", used: -1 }).used == 33
+    assert (tightest(plans, "claude", "Opus") ?? Limit { name: "", used: -1 }).name == "Week"
+    assert tightest(plans, "codex", "") is .None
+    assert agy_limits("not json").is_empty()
+}
+
+test "numbers people can read" {
+    assert short_count(999) == "999" && short_count(1240) == "1.2K" && short_count(427883) == "428K" && short_count(17000) == "17K" && short_count(1048576) == "1M"
+    assert money(0) == "$$0.00" && money(4000) == "<$$0.01" && money(1234567) == "$$1.23" && money(12050000) == "$$12.05"
+    assert to_micros(0.42) == 420000 && to_micros(-1.0) == -1
+}
+
+test "a thread adds up what each agent used" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_schema()?
+        record_usage("s", "pi:", UsageEvent { total: 100, output: 10, cost_micros: 500, used: 90, size: 1000 })?
+        record_usage("s", "pi:", UsageEvent { total: 150, output: 20, cost_micros: 700, used: 140, size: 1000 })?
+        let one = thread_usage("s", "pi")?
+        assert one.total == 150 && one.cost_micros == 700 && one.used == 140 && !one.cost_partial
+        // Codex counts call by call, and doesn't say what they cost.
+        record_usage("s", "codex:x", UsageEvent { adds: true, total: 30 })?
+        record_usage("s", "codex:x", UsageEvent { adds: true, total: 40 })?
+        record_usage("s", "codex:x", UsageEvent { used: 40, size: 400 })?
+        let both = thread_usage("s", "codex")?
+        assert both.total == 220 && both.cost_micros == 700 && both.cost_partial && both.used == 40 && both.size == 400
+        // A resumed session that starts counting again never takes anything away.
+        record_usage("s", "pi:", UsageEvent { total: 5, cost_micros: 1 })?
+        assert thread_usage("s", "pi")?.total == 220
+        assert thread_usage("s", "claude")?.used == -1
+        let all = all_usage()?
+        assert all.total == 220 && all.cost_micros == 700 && all.cost_partial
+    }
+}

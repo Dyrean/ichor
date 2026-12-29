@@ -82,6 +82,7 @@ export function open(button, make, { wide = false, kind = "" } = {}) {
   from = button;
   build = make;
   pop.classList.toggle("wide", Boolean(wide));
+  pop.classList.toggle("usage", kind === "usage");
   pop.classList.toggle("actions", kind === "actions");
   pop.replaceChildren();
   pop.showPopover();

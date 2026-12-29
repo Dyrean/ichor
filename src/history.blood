@@ -1,0 +1,735 @@
+namespace ichor
+
+// What every agent on this computer used, by hour and model. Claude Code, Codex, Pi, Antigravity and OpenCode each keep
+// a log of their own, also of work done outside of Ichor, and `ichor history` reads those: in a process of its own,
+// as there can be gigabytes. Only counts leave the logs. What was read stays known after an agent deletes a log.
+//
+// Costs are what the same tokens cost through the API, by the price list that comes with Pi. A plan costs less.
+
+/// Raised when logs have to be read again because something here counts differently.
+priv const COUNTING: str = "1"
+priv const PRICES_DIR: str = "engine/node_modules/@earendil-works/pi-ai/dist/providers/data"
+/// Logs that are larger are left out.
+priv const MAX_LOG: u64 = 2000000000
+priv const HOUR_NS: i64 = 3600000000000
+
+/// Tokens and what they cost, in millionths of a dollar, of one agent and model in one hour.
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct Spent {
+    /// Hours since 1970.
+    pub hour: i64
+    pub agent: str
+    pub model: str
+    pub session: str = ""
+    pub calls: i64 = 0
+    /// Read anew, read from a cache, and written to one.
+    pub input: i64 = 0
+    pub cached: i64 = 0
+    pub written: i64 = 0
+    /// Everything it wrote, `thinking` included.
+    pub output: i64 = 0
+    pub thinking: i64 = 0
+    pub cost_input: i64 = 0
+    pub cost_cached: i64 = 0
+    pub cost_written: i64 = 0
+    pub cost_output: i64 = 0
+    /// What the cache saved.
+    pub saved: i64 = 0
+    /// Tokens of models without a known price.
+    pub unpriced: i64 = 0
+}
+
+/// One log, as `ichor history` prints it.
+@derive(std.Json, Eq, Show)
+pub struct LogRead {
+    pub r#type: str = "history"
+    pub log: str
+    pub mark: str
+    pub rows: Vec<Spent>
+}
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct SessionSpan {
+    pub agent: str
+    pub first: i64
+    pub last: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HistoryView {
+    pub rows: Vec<Spent>
+    pub sessions: Vec<SessionSpan>
+    /// When the logs were last read, or empty.
+    pub read_at: str
+}
+
+/// Dollars for a million tokens, which is millionths for each.
+@derive(Eq, Show, Copy)
+priv struct Price {
+    input: f64 = 0.0
+    output: f64 = 0.0
+    cached: f64 = 0.0
+    written: f64 = 0.0
+}
+
+@derive(Eq, Show, Copy)
+priv struct Prices {
+    usual: Price
+    /// For calls that read more than `above` tokens; 0 when the price is always the same.
+    above: i64 = 0
+    long: Price = Price {}
+}
+
+@derive(Eq, Show)
+priv struct Call {
+    at_ns: i64
+    model: str
+    input: i64 = 0
+    cached: i64 = 0
+    written: i64 = 0
+    /// Of those written, the ones that are kept for an hour, which Anthropic charges at twice the input price.
+    written_hour: i64 = 0
+    output: i64 = 0
+    thinking: i64 = 0
+}
+
+/// Adds up the calls of one log.
+priv struct Tally {
+    agent: str
+    session: str
+    rows: Vec<Spent> = []
+    places: std.Map<str, u64> = std.Map.new<str, u64>()
+}
+
+priv fn micros(tokens: i64, price: f64) -> i64 { (tokens.to_f64() * price + 0.5).to_i64() }
+
+priv fn price_of(prices: std.Map<str, Prices>, model: str) -> Option<Prices> {
+    if prices.lookup(model) is .Some(p) {
+        return .Some(p)
+    }
+    // Names say more than the price depends on: "claude-opus-5-5[1m]", "claude-opus-5-5-thinking", "gemini-4-argon-tiered-high".
+    let plain = model.split("[")[0].split("-tiered")[0].replace("-thinking", "")
+    prices.lookup(plain)
+}
+
+priv fn count_call(mut t: Tally, prices: std.Map<str, Prices>, c: Call) {
+    let hour = c.at_ns / HOUR_NS
+    let all = c.input + c.cached + c.written + c.output
+    if all <= 0 || c.at_ns <= 0 {
+        return
+    }
+    let key = "$hour ${c.model} ${t.session}"
+    let place = match t.places.lookup(key) {
+        .Some(n) => n
+        .None => {
+            let n = t.rows.len()
+            t.places.insert(key, n)
+            t.rows.push(Spent { hour, agent: t.agent.clone(), model: c.model.clone(), session: t.session.clone() })
+            n
+        }
+    }
+    t.rows[place].calls += 1
+    t.rows[place].input += c.input
+    t.rows[place].cached += c.cached
+    t.rows[place].written += c.written
+    t.rows[place].output += c.output
+    t.rows[place].thinking += c.thinking
+    let .Some(known) = price_of(prices, c.model) else {
+        t.rows[place].unpriced += all
+        return
+    }
+    let p = if known.above > 0 && c.input + c.cached + c.written > known.above { known.long } else { known.usual }
+    t.rows[place].cost_input += micros(c.input, p.input)
+    t.rows[place].cost_cached += micros(c.cached, p.cached)
+    t.rows[place].cost_written += micros(c.written - c.written_hour, p.written) + micros(c.written_hour, p.input * 2.0)
+    t.rows[place].cost_output += micros(c.output, p.output)
+    t.rows[place].saved += micros(c.cached, p.input - p.cached)
+}
+
+// ---- Prices ----
+
+priv fn price_in(cur: std.json.Cursor) -> Price {
+    Price { input: number(cur, "input") ?? 0.0, output: number(cur, "output") ?? 0.0, cached: number(cur, "cacheRead") ?? 0.0, written: number(cur, "cacheWrite") ?? 0.0 }
+}
+
+/// Adds the models of one provider's price list: `{ api: { name: { id, cost } } }`.
+priv fn add_prices(mut into: std.Map<str, Prices>, text: str) {
+    let apis = std.json.Cursor.new(std.bytes.of_str(text))
+    while true {
+        let next = apis.next_field() catch { std.json.Bad { .. } => .None }
+        let .Some(api) = next else { break }
+        let models = api.value
+        while true {
+            let more = models.next_field() catch { std.json.Bad { .. } => .None }
+            let .Some(m) = more else { break }
+            let id = json_str(m.value, "id")
+            let .Some(cost) = field(m.value, "cost") else { continue }
+            let usual = price_in(cost)
+            if id.is_empty() || (usual.input == 0.0 && usual.output == 0.0) || into.contains(id) {
+                continue
+            }
+            let known = Prices { usual }
+            if field(cost, "tiers") is .Some(tiers) {
+                let t = tiers
+                let first = t.next_elem() catch { std.json.Bad { .. } => .None }
+                if first is .Some(tier) {
+                    known.above = count_field(tier, "inputTokensAbove")
+                    known.long = price_in(tier)
+                }
+            }
+            into.insert(id, known)
+        }
+    }
+}
+
+// ---- Logs of JSON lines ----
+
+priv fn time_ns(iso: str) -> i64 {
+    match try std.time.parse_rfc3339(iso) {
+        .Ok(at) => at.ns
+        .Err(_) => 0
+    }
+}
+
+/// Every line of a log that has `mark` in it.
+priv fn lines_with(log: [u8], mark: str, f: |[u8]|) {
+    let needle = std.bytes.of_str(mark)
+    let from: u64 = 0
+    // It looks for the mark first, since most of a log is something else.
+    while from < log.len() {
+        let hit = std.bytes.find(log, from, log.len(), needle)
+        if hit >= log.len() {
+            return
+        }
+        let start = match std.bytes.rfind_byte(log[from..hit], 10u8) {
+            .Some(n) => from + n + 1
+            .None => from
+        }
+        let end = std.bytes.find_byte(log, hit, log.len(), 10u8)
+        f(log[start..end])
+        from = end + 1
+    }
+}
+
+/// Claude Code writes a line for each part of an answer, all with the usage of the whole.
+priv fn read_claude(mut t: Tally, prices: std.Map<str, Prices>, log: [u8]) {
+    let seen: std.Map<str, bool> = std.Map.new<str, bool>()
+    lines_with(log, "\"usage\":") { line =>
+        let cur = std.json.Cursor.new(line)
+        if json_str(cur, "type") == "assistant" {
+            if field(cur, "message") is .Some(m) {
+                let id = json_str(m, "id")
+                if field(m, "usage") is .Some(u) && !seen.contains(id) {
+                    seen.insert(id, true)
+                    t.session = json_str(cur, "sessionId")
+                    let hour = match field(u, "cache_creation") { .Some(c) => count_field(c, "ephemeral_1h_input_tokens"), .None => 0 }
+                    let thinking = match field(u, "output_tokens_details") { .Some(d) => count_field(d, "thinking_tokens"), .None => 0 }
+                    let written = count_field(u, "cache_creation_input_tokens")
+                    count_call(mut t, prices, Call { at_ns: time_ns(json_str(cur, "timestamp")), model: json_str(m, "model"), input: count_field(u, "input_tokens"), cached: count_field(u, "cache_read_input_tokens"), written, written_hour: if hour > written { written } else { hour }, output: count_field(u, "output_tokens"), thinking })
+                }
+            }
+        }
+    }
+}
+
+/// Codex says after each call what it used and what the session used in all. It repeats itself at times.
+priv fn read_codex(mut t: Tally, prices: std.Map<str, Prices>, log: [u8]) {
+    let model = "codex"
+    let last: i64 = -1
+    // Both kinds of line it takes have this near their start.
+    lines_with(log, "\"payload\":") { line =>
+        let head = if line.len() > 200 { line[0..200] } else { line }
+        let token = std.bytes.find(head, 0, head.len(), std.bytes.of_str("\"token_count\"")) < head.len()
+        if token || std.bytes.find(head, 0, head.len(), std.bytes.of_str("\"turn_context\"")) < head.len() {
+            let cur = std.json.Cursor.new(line)
+            if field(cur, "payload") is .Some(p) {
+                if !token {
+                    let named = json_str(p, "model")
+                    if !named.is_empty() { model = named }
+                } else if field(p, "info") is .Some(info) {
+                    if field(info, "total_token_usage") is .Some(all) {
+                        let total = count_field(all, "total_tokens")
+                        if total != last {
+                            last = total
+                            if field(info, "last_token_usage") is .Some(u) {
+                                let cached = count_field(u, "cached_input_tokens")
+                                let written = count_field(u, "cache_write_input_tokens")
+                                let read = count_field(u, "input_tokens") - cached - written
+                                count_call(mut t, prices, Call { at_ns: time_ns(json_str(cur, "timestamp")), model: model.clone(), input: if read > 0 { read } else { 0 }, cached, written, output: count_field(u, "output_tokens"), thinking: count_field(u, "reasoning_output_tokens") })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// An answer of Pi, wherever it was kept. `seen` has the times of those that were counted, as copies keep them.
+priv fn count_pi(mut t: Tally, prices: std.Map<str, Prices>, line: [u8], mut seen: std.Map<str, bool>) {
+    let .Some(m) = field(std.json.Cursor.new(line), "message") else { return }
+    let .Some(u) = field(m, "usage") else { return }
+    let ms = opt_cursor_i64(m, "timestamp") ?? 0
+    let key = "$ms ${count_field(u, "totalTokens")}"
+    if seen.contains(key) {
+        return
+    }
+    seen.insert(key, true)
+    count_call(mut t, prices, Call { at_ns: ms * 1000000, model: json_str(m, "model"), input: count_field(u, "input"), cached: count_field(u, "cacheRead"), written: count_field(u, "cacheWrite"), output: count_field(u, "output"), thinking: count_field(u, "reasoning") })
+}
+
+// ---- Antigravity: SQLite files with Protocol Buffers ----
+
+/// One field of a message: `value` for a number, `from` and `to` for what has a length.
+@derive(Copy)
+priv struct Part {
+    id: u64
+    value: u64 = 0
+    from: u64 = 0
+    to: u64 = 0
+}
+
+/// The fields of the message in `b` between `from` and `to`. What it can't read ends it.
+priv fn parts_of(b: [u8], from: u64, to: u64) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let i = from
+    while i < to {
+        let (key, after) = varint(b, i, to)
+        i = after
+        let id = key >> 3
+        let kind = key & 7
+        if kind == 0 {
+            let (value, next) = varint(b, i, to)
+            i = next
+            out.push(Part { id, value })
+        } else if kind == 1 {
+            i += 8
+        } else if kind == 5 {
+            i += 4
+        } else if kind == 2 {
+            let (len, start) = varint(b, i, to)
+            if len > to - start {
+                break
+            }
+            i = start + len
+            out.push(Part { id, from: start, to: i })
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn varint(b: [u8], from: u64, to: u64) -> (u64, u64) {
+    let value: u64 = 0
+    let shift: u64 = 0
+    let i = from
+    while i < to {
+        let x = b[i].to_u64()
+        i += 1
+        if shift < 63 {
+            value = value | ((x & 127) << shift)
+        }
+        shift += 7
+        if x < 128 {
+            return (value, i)
+        }
+    }
+    (value, to)
+}
+
+priv fn part_of(parts: Vec<Part>, id: u64) -> Part {
+    for p in parts {
+        if p.id == id {
+            return p
+        }
+    }
+    Part { id: 0 }
+}
+
+priv fn sane(n: u64) -> i64 { if n < 100000000000 { n.to_i64() } else { 0 } }
+
+/// What a query over one of an agent's databases finds, as bytes: a list for every column. It only reads, and unlike
+/// `sql.sqlite` takes files that shrink by themselves.
+priv fn look_up(path: str, query: str, columns: u64) -> Vec<Vec<Vec<u8>>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    let found = try db.query(query)
+    bsqlite.Database.close(move db)
+    let rows = found?
+    let out: Vec<Vec<Vec<u8>>> = []
+    for c in 0..columns {
+        let cells: Vec<Vec<u8>> = []
+        for i in 0..rows.len() {
+            cells.push(match rows.cell(i, c) {
+                .Some(.Blob(b)) => b.clone()
+                .Some(.Text(b)) => b.clone()
+                _ => []
+            })
+        }
+        out.push(cells)
+    }
+    out
+}
+
+/// Each step it took says when, with which model, and what it used.
+priv fn read_antigravity(mut t: Tally, prices: std.Map<str, Prices>, path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Models have numbers in steps. Their names are in the records of calls, which also hold whole conversations.
+    let names: std.Map<str, str> = std.Map.new<str, str>()
+    for b in look_up(path, "SELECT data FROM gen_metadata WHERE length(data) < 1000000 ORDER BY idx", 1)?[0] {
+        let call = part_of(parts_of(b, 0, b.len()), 1)
+        let inner = parts_of(b, call.from, call.to)
+        let name = part_of(inner, 19)
+        let id = "${part_of(inner, 3).value}"
+        if name.to > name.from && !names.contains(id) {
+            names.insert(id, std.text.from_utf8_lossy(b[name.from..name.to]))
+        }
+    }
+    for b in look_up(path, "SELECT metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx", 1)?[0] {
+        let step = parts_of(b, 0, b.len())
+        let used = part_of(step, 9)
+        let when = part_of(step, 1)
+        if used.to == used.from || when.to == when.from {
+            continue
+        }
+        let u = parts_of(b, used.from, used.to)
+        let seconds = part_of(parts_of(b, when.from, when.to), 1).value
+        count_call(mut t, prices, Call {
+            at_ns: sane(seconds) * 1000000000
+            model: names.lookup("${part_of(u, 1).value}") ?? "antigravity"
+            input: sane(part_of(u, 2).value)
+            cached: sane(part_of(u, 5).value)
+            output: sane(part_of(u, 3).value)
+            thinking: sane(part_of(u, 9).value)
+        })
+    }
+}
+
+@derive(sql.Row)
+priv struct SaidRow {
+    session_id: str
+    body: str
+}
+
+priv fn read_opencode(mut t: Tally, prices: std.Map<str, Prices>, path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found = look_up(path, "SELECT session_id, data FROM message ORDER BY session_id", 2)?
+    for i in 0..found[0].len() {
+        let m = std.json.Cursor.new(found[1][i])
+        let .Some(u) = field(m, "tokens") else { continue }
+        let at = match field(m, "time") { .Some(when) => opt_cursor_i64(when, "created") ?? 0, .None => 0 }
+        let cache = field(u, "cache")
+        let thinking = count_field(u, "reasoning")
+        t.session = std.text.from_utf8_lossy(found[0][i])
+        count_call(mut t, prices, Call {
+            at_ns: at * 1000000
+            model: json_str(m, "modelID")
+            input: count_field(u, "input")
+            cached: match cache { .Some(c) => count_field(c, "read"), .None => 0 }
+            written: match cache { .Some(c) => count_field(c, "write"), .None => 0 }
+            output: count_field(u, "output") + thinking
+            thinking
+        })
+    }
+}
+
+// ---- Going through all of them ----
+
+@derive(sql.Row, Eq, Show)
+priv struct LogRow {
+    log: str
+    mark: str
+}
+
+/// The logs to look at in one go, and which of them to read.
+priv struct Logs {
+    known: std.Map<str, str>
+    seen: std.Map<str, bool> = std.Map.new<str, bool>()
+    unread: Vec<LogFile> = []
+}
+
+/// A log that may have to be read.
+priv struct LogFile {
+    agent: str
+    /// What it is known as. Codex moves its logs when a session is archived, so theirs go by name.
+    log: str
+    path: str
+    mark: str
+}
+
+/// The files under `dir` that end with `ending`.
+priv fn files_under(dir: str, ending: str, depth: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        let path = std.path.join(dir, e.name)
+        if e.name.ends_with(ending) {
+            out.push(path)
+        } else if depth > 0 && e.kind == .Dir {
+            for p in files_under(path, ending, depth - 1) {
+                out.push(p.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn add_logs(mut logs: Logs, agent: str, paths: Vec<str>, prefix: str, sums: str) needs { std.sys.Fs } {
+    for path in paths {
+        let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        // What was written lately may still be beside the database.
+        let beside = match try std.sys.Fs.stat("$path-wal") { .Ok(w) => "${w.len} ${w.modified.ns}", .Err(_) => "" }
+        let log = if prefix.is_empty() { "$agent:${base_name(path)}" } else { "$agent:${path.replace(prefix, "")}" }
+        let mark = "$sums ${stat.len} ${stat.modified.ns} $beside"
+        // The same conversation in two places counts once.
+        if logs.seen.contains(log) {
+            continue
+        }
+        logs.seen.insert(log.clone(), true)
+        if logs.known.lookup(log) != .Some(mark.clone()) && stat.len > 0 && stat.len < MAX_LOG {
+            logs.unread.push(LogFile { agent: agent.clone(), log, path: path.clone(), mark })
+        }
+    }
+}
+
+priv fn say_log(log: str, mark: str, rows: Vec<Spent>) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("${std.json.encode(LogRead { log: log.clone(), mark: mark.clone(), rows: rows.clone() })}\n")
+}
+
+/// Copies an agent's database into a folder of its own, which is returned: a program that only looks must not touch
+/// the real one.
+priv fn copy_aside(path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = std.path.join(std.sys.temp_dir(), "ichor-history-${std.sys.Clock.wall().ns}")
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let _ = std.sys.Fs.copy_file(path, std.path.join(dir, "copy.db"))?
+    let _ = try std.sys.Fs.copy_file("$path-wal", std.path.join(dir, "copy.db-wal"))
+    dir
+}
+
+/// `ichor history`: prints the logs that changed since they were last read, one on a line.
+pub fn read_logs(db_path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? return
+    let prices: std.Map<str, Prices> = std.Map.new<str, Prices>()
+    let sums = COUNTING
+    for name in ["anthropic", "openai", "google", "openai-codex", "opencode"] {
+        let text = std.sys.Fs.read_text(std.path.join(PRICES_DIR, "$name.json")) catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+        add_prices(mut prices, text)
+        sums = key_hash("$sums $text")
+    }
+    sums = sums[0..12].clone()
+
+    let known: std.Map<str, str> = std.Map.new<str, str>()
+    let _ = try {
+        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+            for row in sql.query_as<LogRow>("SELECT log, mark FROM history_logs", [])? {
+                known.insert(row.log.clone(), row.mark.clone())
+            }
+            own_pi(prices, known, sums)?
+        }
+    }
+
+    let logs = Logs { known }
+    let claude = std.path.join(std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") ?? std.path.join(home, ".claude"), "projects")
+    add_logs(mut logs, "claude", files_under(claude, ".jsonl", 4), claude, sums)
+    let codex = std.sys.Env.var_non_empty("CODEX_HOME") ?? std.path.join(home, ".codex")
+    add_logs(mut logs, "codex", files_under(std.path.join(codex, "sessions"), ".jsonl", 4), "", sums)
+    add_logs(mut logs, "codex", files_under(std.path.join(codex, "archived_sessions"), ".jsonl", 1), "", sums)
+    let pi = pi_sessions_dir()
+    add_logs(mut logs, "pi", files_under(pi, ".jsonl", 2), pi, sums)
+    // T3 Code runs Antigravity with homes of its own.
+    let homes: Vec<str> = [std.path.join(home, ".gemini")]
+    let t3 = std.path.join(home, ".t3/userdata/providers/antigravity")
+    for e in std.sys.Fs.list(t3) catch { std.sys.IoError { .. } => [] } {
+        homes.push(std.path.join(t3, e.name))
+        homes.push(std.path.join(t3, "${e.name}/usage-home/.gemini"))
+    }
+    for dir in homes {
+        for app in ["antigravity-cli", "antigravity-acp", "antigravity"] {
+            add_logs(mut logs, "antigravity", files_under(std.path.join(dir, "$app/conversations"), ".db", 0), "", sums)
+        }
+    }
+    let data = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? std.path.join(home, ".local/share")
+    let opencode = std.path.join(data, "opencode/opencode.db")
+    if (try std.sys.Fs.stat(opencode)).is_ok() {
+        add_logs(mut logs, "opencode", [opencode], "", sums)
+    }
+
+    for l in logs.unread {
+        let t = Tally { agent: l.agent.clone(), session: base_name(l.path) }
+        if l.agent == "antigravity" || l.agent == "opencode" {
+            let dir = copy_aside(l.path) catch { std.sys.IoError { .. } => continue }
+            let copy = std.path.join(dir, "copy.db")
+            let read = if l.agent == "opencode" { try read_opencode(mut t, prices, copy) } else { try read_antigravity(mut t, prices, copy) }
+            let _ = try std.sys.Fs.remove_tree(dir)
+            // One that can't be read now is tried again the next time.
+            if read.is_ok() {
+                say_log(l.log, l.mark, t.rows)
+            }
+            continue
+        }
+        let bytes = std.sys.Fs.read_regular_bounded(l.path, MAX_LOG) catch { std.sys.IoError { .. } => continue }
+        let log = bytes.view_of()
+        if l.agent == "claude" {
+            read_claude(mut t, prices, log)
+        } else if l.agent == "codex" {
+            read_codex(mut t, prices, log)
+        } else {
+            let seen: std.Map<str, bool> = std.Map.new<str, bool>()
+            lines_with(log, "\"usage\":") { line => count_pi(mut t, prices, line, mut seen) }
+        }
+        say_log(l.log, l.mark, t.rows)
+    }
+    let _ = try std.sys.Stdio.write_out("{\"type\":\"history_done\"}\n")
+}
+
+@derive(sql.Row)
+priv struct ImportRow {
+    path: str
+}
+
+@derive(sql.Row)
+priv struct OwnRow {
+    session_id: str
+    newest: i64
+}
+
+/// Pi's work in Ichor, which only Ichor's own database has.
+priv fn own_pi(prices: std.Map<str, Prices>, known: std.Map<str, str>, sums: str) needs { sql.Db, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
+    let newest: std.Map<str, str> = std.Map.new<str, str>()
+    let changed = false
+    for row in sql.query_as<OwnRow>("SELECT session_id, MAX(id) AS newest FROM messages WHERE author_kind = 'pi' GROUP BY session_id", [])? {
+        let mark = "$sums ${row.newest}"
+        changed = changed || known.lookup("ichor:${row.session_id}") != .Some(mark.clone())
+        newest.insert(row.session_id.clone(), mark)
+    }
+    if !changed {
+        return
+    }
+    // Sessions that began in Pi's terminal app were copied here with all that was said; those files count by themselves.
+    let seen: std.Map<str, bool> = std.Map.new<str, bool>()
+    let none: std.Map<str, Prices> = std.Map.new<str, Prices>()
+    for row in sql.query_as<ImportRow>("SELECT path FROM pi_imports", [])? {
+        let bytes = std.sys.Fs.read_regular_bounded(row.path, MAX_LOG) catch { std.sys.IoError { .. } => continue }
+        let gone = Tally { agent: "pi", session: "" }
+        lines_with(bytes.view_of(), "\"usage\":") { line => count_pi(mut gone, none, line, mut seen) }
+    }
+    let t = Tally { agent: "pi", session: "" }
+    for row in sql.query_as<SaidRow>("SELECT session_id, body FROM messages WHERE author_kind = 'pi' ORDER BY id", [])? {
+        t.session = row.session_id.clone()
+        count_pi(mut t, prices, std.bytes.of_str(row.body), mut seen)
+    }
+    for (id, mark) in newest.entries() {
+        if known.lookup("ichor:$id") != .Some(mark.clone()) {
+            say_log("ichor:$id", mark, t.rows.filter { r => r.session == id })
+        }
+    }
+}
+
+// ---- In the server ----
+
+/// Keeps what `ichor history` said about one log.
+pub fn keep_log(line: str) needs { sql.Db } fails { RoamError } {
+    let l = std.json.decode<LogRead>(line) catch { std.json.Bad { .. } => fail .Storage { message: "could not read what a log says" } }
+    sql.tx { t =>
+        provide { sql.InTx(t.id()) } {
+            let _ = sql.exec("DELETE FROM history WHERE log = ?", [sql.text(l.log)])?
+            let _ = sql.exec("INSERT OR REPLACE INTO history_logs(log, mark) VALUES(?, ?)", [sql.text(l.log), sql.text(l.mark)])?
+            for r in l.rows {
+                let _ = sql.exec(
+                    "INSERT INTO history(log, hour, agent, model, session, calls, input, cached, written, output, thinking, cost_input, cost_cached, cost_written, cost_output, saved, unpriced) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        sql.text(l.log)
+                        sql.int(r.hour)
+                        sql.text(r.agent)
+                        sql.text(r.model)
+                        sql.text(r.session)
+                        sql.int(r.calls)
+                        sql.int(r.input)
+                        sql.int(r.cached)
+                        sql.int(r.written)
+                        sql.int(r.output)
+                        sql.int(r.thinking)
+                        sql.int(r.cost_input)
+                        sql.int(r.cost_cached)
+                        sql.int(r.cost_written)
+                        sql.int(r.cost_output)
+                        sql.int(r.saved)
+                        sql.int(r.unpriced)
+                    ],
+                )?
+            }
+        }
+    } catch { err => fail map_sql_err(err) }
+}
+
+pub fn note_history_read() needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    let _ = sql.exec("INSERT OR REPLACE INTO history_logs(log, mark) VALUES('read', ?)", [sql.text(now_iso())]) catch { err => fail map_sql_err(err) }
+}
+
+pub fn history_view(days: i64) -> HistoryView needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    let since = std.sys.Clock.wall().ns / HOUR_NS - days * 24
+    let rows = sql.query_as<Spent>(
+        """
+        SELECT hour, agent, model, '' AS session, SUM(calls) AS calls, SUM(input) AS input, SUM(cached) AS cached, SUM(written) AS written,
+               SUM(output) AS output, SUM(thinking) AS thinking, SUM(cost_input) AS cost_input, SUM(cost_cached) AS cost_cached,
+               SUM(cost_written) AS cost_written, SUM(cost_output) AS cost_output, SUM(saved) AS saved, SUM(unpriced) AS unpriced
+        FROM history WHERE hour >= ? GROUP BY hour, agent, model ORDER BY hour
+        """,
+        [sql.int(since)],
+    ) catch { err => fail map_sql_err(err) }
+    let sessions = sql.query_as<SessionSpan>("SELECT agent, MIN(hour) AS first, MAX(hour) AS last FROM history WHERE hour >= ? GROUP BY agent, session", [sql.int(since)]) catch { err => fail map_sql_err(err) }
+    let read = sql.query_opt<LogRow>("SELECT log, mark FROM history_logs WHERE log = 'read'", []) catch { err => fail map_sql_err(err) }
+    HistoryView { rows, sessions, read_at: match read { .Some(r) => r.mark, .None => "" } }
+}
+
+test "logs of each agent are counted once, with their price" {
+    let prices: std.Map<str, Prices> = std.Map.new<str, Prices>()
+    add_prices(mut prices, r#"{"api":{"chat:o":{"id":"opus","cost":{"input":4,"output":20,"cacheRead":0.2,"cacheWrite":5}},"chat:a":{"id":"astra","cost":{"input":8,"output":40,"cacheRead":0.4,"cacheWrite":10,"tiers":[{"inputTokensAbove":1000,"input":16,"output":60,"cacheRead":0.8,"cacheWrite":20}]}}}}"#)
+    let c = Tally { agent: "claude", session: "" }
+    let answer = r#"{"type":"assistant","message":{"id":"m1","model":"opus[1m]","usage":{"input_tokens":10,"cache_creation_input_tokens":100,"cache_read_input_tokens":1000,"output_tokens":50,"cache_creation":{"ephemeral_1h_input_tokens":100}}},"timestamp":"2026-12-29T17:08:00.357Z","sessionId":"s1"}"#
+    read_claude(mut c, prices, std.bytes.of_str("{\"type\":\"user\"}\n$answer\n$answer\nbroken \"usage\": line"))
+    assert c.rows.len() == 1
+    let r = c.rows[0].clone()
+    assert r.calls == 1 && r.input == 10 && r.cached == 1000 && r.written == 100 && r.output == 50 && r.session == "s1"
+    assert r.cost_input == 40 && r.cost_cached == 200 && r.cost_written == 800 && r.cost_output == 1000 && r.saved == 3800
+
+    let x = Tally { agent: "codex", session: "f" }
+    let used = r#"{"timestamp":"2026-12-29T17:08:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":2100},"last_token_usage":{"input_tokens":2000,"cached_input_tokens":1500,"output_tokens":100}}}}"#
+    read_codex(mut x, prices, std.bytes.of_str("{\"type\":\"turn_context\",\"payload\":{\"model\":\"astra\"}}\n$used\n$used\n"))
+    assert x.rows.len() == 1 && x.rows[0].calls == 1 && x.rows[0].model == "astra"
+    // It read more than 1000 tokens, which costs more for each of them.
+    assert x.rows[0].cost_input == 8000 && x.rows[0].cost_cached == 1200 && x.rows[0].cost_output == 6000
+
+    let p = Tally { agent: "pi", session: "f" }
+    let seen: std.Map<str, bool> = std.Map.new<str, bool>()
+    let said = std.bytes.of_str(r#"{"message":{"model":"new-one","timestamp":1798487539234,"usage":{"input":5,"output":6,"cacheRead":0,"cacheWrite":0,"totalTokens":11}}}"#)
+    count_pi(mut p, prices, said, mut seen)
+    count_pi(mut p, prices, said, mut seen)
+    assert p.rows.len() == 1 && p.rows[0].unpriced == 11 && p.rows[0].cost_input == 0
+}
+
+test "messages of Antigravity" {
+    // { 1: 300, 2: { 1: 7 } }, then a field that is cut off.
+    let b: Vec<u8> = [8u8, 172u8, 2u8, 18u8, 2u8, 8u8, 7u8, 18u8, 90u8]
+    let parts = parts_of(b, 0, b.len())
+    assert parts.len() == 2 && part_of(parts, 1).value == 300
+    let inner = part_of(parts, 2)
+    assert part_of(parts_of(b, inner.from, inner.to), 1).value == 7 && part_of(parts, 9).to == 0
+}
+
+test "a log replaces what it said before, and stays when it is gone" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_schema()?
+        let hour = std.sys.Clock.wall().ns / HOUR_NS
+        let one = Spent { hour, agent: "claude", model: "opus", session: "s", calls: 1, input: 5 }
+        keep_log(std.json.encode(LogRead { log: "a", mark: "1", rows: [one.clone()] }))?
+        keep_log(std.json.encode(LogRead { log: "a", mark: "2", rows: [Spent { input: 9, ..one.clone() }] }))?
+        keep_log(std.json.encode(LogRead { log: "b", mark: "1", rows: [one.clone(), Spent { hour: 5, ..one.clone() }] }))?
+        note_history_read()?
+        let v = history_view(90)?
+        assert v.rows.len() == 1 && v.rows[0].input == 14 && v.rows[0].calls == 2 && v.sessions.len() == 1 && !v.read_at.is_empty()
+    }
+}

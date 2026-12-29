@@ -227,6 +227,8 @@ pub service PiRpc default PiRpc.Disabled {
     fn poll_events() -> u64
     /// Starts asking an ACP harness which models it has. The answer goes to the catalog.
     fn scan_models(harness: str)
+    /// Starts asking how much of a harness's plan is left. The answer is stored with the other limits.
+    fn scan_limits(harness: str)
     /// Starts reading a pull request with `gh`. What it says goes to `note_pull`.
     fn read_pull(read: PullRead)
     /// Starts reading the logs of every agent. What is new goes to `keep_log`.
@@ -263,6 +265,7 @@ pub layer PiRpc.Disabled: PiRpc {
     fn live(_session_id: str) -> LiveTurn { LiveTurn {} }
     fn poll_events() -> u64 { 0 }
     fn scan_models(_harness: str) { () }
+    fn scan_limits(_harness: str) { () }
     fn read_pull(_read: PullRead) { () }
     fn read_history() { () }
     fn model_scans() -> Vec<ModelScan> { [] }
@@ -301,6 +304,8 @@ priv struct PiProc {
     seed_path: str = ""
     queued_events: Vec<str> = []
     live: LiveTurn = LiveTurn {}
+    /// Of a scan: what it is for, and whether that arrived. One for models may still have limits to tell then.
+    scan: Scan = .Models
     listed: bool = false
     run_id: str = ""
     busy: bool = false
@@ -818,9 +823,89 @@ priv fn start_scan(mu: std.sync.Mutex<PiPool>, config: PiConfig, harness: str) n
     add_scan(mu, config, .Models, harness, launch, .Some(move acp), init_req)
 }
 
+/// Antigravity says what is left through a command of its own.
+priv fn start_agy_limits(mu: std.sync.Mutex<PiPool>, config: PiConfig) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if find_in_path("agy") is .Some(bin) {
+        add_scan(mu, config, .AntigravityLimits, "antigravity", .Ok(HarnessLaunch { bin, args: ["usage", "--json"] }), .None, "")
+    }
+}
+
+priv fn add_scan(mu: std.sync.Mutex<PiPool>, config: PiConfig, scan: Scan, harness: str, launch: Result<HarnessLaunch, RoamError>, move acp: Option<AcpSession>, first: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let session_id = scan_id(scan, harness)
+    let for_models = scan == .Models
+    let acp_slot = move acp
+    mu.with { mut pool =>
+        for i in 0..pool.scans.len() {
+            if pool.scans[i].session_id == session_id {
+                return
+            }
+        }
+        if for_models {
+            let _ = pool.scan_errors.remove(harness)
+        }
+        let started = try {
+            let how = match launch {
+                .Ok(l) => l.clone()
+                .Err(err) => fail err.clone()
+            }
+            spawn_acp_agent(config, AgentTurnRequest {
+                session_id: session_id.clone()
+                workspace_id: ""
+                actor_token: ""
+                system_context: ""
+                cwd: config.durable_dir.clone()
+                harness: harness.clone()
+            }, how)?
+        }
+        match move started {
+            .Ok(child) => {
+                let proc = PiProc {
+                    child: .Some(move child)
+                    session_id: session_id.clone()
+                    workspace_id: ""
+                    harness: harness.clone()
+                    acp: std.mem.replace(mut acp_slot, .None)
+                    scan: scan.clone()
+                    // The first time there can be gigabytes of logs to read.
+                    last_used: std.sys.Clock.now() + (if scan == .History { SCAN_NS * 10 } else { SCAN_NS })
+                }
+                // One that ended already is seen as exited on the next tick.
+                if !first.is_empty() {
+                    let _ = try write_line(mut proc, first)
+                }
+                pool.scans.push_linear(move proc)
+            }
+            .Err(err) => if for_models { pool.scan_errors.insert(harness.clone(), err.format()) }
+        }
+    }
+}
+
 /// Tells every browser to look again at something.
 priv fn publish_all(kind: str) needs { http.SseHub } {
     let _ = http.SseHub.publish("all", http.SseFrame { event: "sync", data: "{\"kind\":\"$kind\"}" })
+}
+
+/// Keeps what `ichor history` said.
+priv fn keep_history(kind: str, line: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    try {
+        if kind == "history" { keep_log(line)? } else if kind == "history_done" { note_history_read()? }
+    } catch {
+        err => std.sys.Stdio.eprintln("could not keep usage of a log: ${err.format()}")
+    }
+}
+
+/// Saves what is left of a plan and tells browsers to look.
+priv fn keep_limits(harness: str, limits: Vec<Limit>) needs { sql.Db, std.sys.Clock, std.sys.Stdio, http.SseHub } {
+    if limits.is_empty() {
+        return
+    }
+    save_limits(harness, limits) catch {
+        err => {
+            std.sys.Stdio.eprintln("could not save limits: ${err.format()}")
+            return
+        }
+    }
+    publish_all("limits.changed")
 }
 
 /// Takes in what `gh` said about a thread's pull request, and tells browsers when it changed.
@@ -834,6 +919,29 @@ priv fn keep_pull(session_id: str, line: str) needs { sql.Db, std.sys.Clock, std
     if changed {
         publish_all("session.updated")
     }
+}
+
+/// Adds an agent's `usage` record to what its thread used.
+priv fn keep_usage(session_id: str, harness: str, line: str) needs { sql.Db, std.sys.Stdio } {
+    let ev = std.json.decode<UsageEvent>(line) catch { std.json.Bad { .. } => return }
+    try {
+        // Each session an agent has of its own counts from zero. Pi has one for the whole thread.
+        let own = if harness == "pi" { "" } else { session_external_id(session_id)? }
+        record_usage(session_id, "$harness:$own", ev)?
+    } catch {
+        err => std.sys.Stdio.eprintln("could not save usage: ${err.format()}")
+    }
+}
+
+/// The limits in an agent's `limits` record.
+priv fn limits_in(line: str) -> Vec<Limit> {
+    let said = std.json.decode<LimitsEvent>(line) catch { std.json.Bad { .. } => return [] }
+    said.limits
+}
+
+@derive(std.Json, Eq, Show)
+priv struct LimitsEvent {
+    limits: Vec<Limit> = []
 }
 
 /// Saves what each scan found out, and ends those that said all or never will.
@@ -1144,8 +1252,59 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
         }
     }
 
+    fn scan_models(harness: str) {
+        start_scan(mu, config, harness)
+        if harness == "antigravity" {
+            start_agy_limits(mu, config)
+        }
+    }
+
+    fn scan_limits(harness: str) {
+        if harness == "antigravity" {
+            start_agy_limits(mu, config)
+            return
+        }
+        // One that runs already can say it, which saves starting another.
+        let asked: bool = mu.with { mut pool =>
+            let told = false
+            for i in 0..pool.procs.len() {
+                if told || pool.procs[i].harness != harness {
+                    continue
+                }
+                let taken = std.mem.replace(mut pool.procs[i].acp, .None)
+                match move taken {
+                    .Some(acp) => {
+                        let step = AcpStep {}
+                        if !acp.external_session_id.is_empty() {
+                            ask_limits(mut acp, mut step)
+                            told = acp.quota_rpc_id.is_some()
+                        }
+                        pool.procs[i].acp = .Some(move acp)
+                        for o in step.outgoing {
+                            let _ = try write_line(mut pool.procs[i], o)
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            told
+        }
+        if !asked {
+            start_scan(mu, config, harness)
+        }
+    }
+
     fn read_pull(read: PullRead) {
         add_scan(mu, config, .Pull(read.session_id.clone()), "", .Ok(HarnessLaunch { bin: "sh", args: read.args.clone() }), .None, "")
+    }
+
+    fn read_history() {
+        if config.program.is_empty() {
+            return
+        }
+        // Started from Ichor's folder, where the price list is.
+        let run = r#"cd "$1" && exec nice "$2" history --db "$3""#
+        add_scan(mu, config, .History, "", .Ok(HarnessLaunch { bin: "sh", args: ["-c", run, "sh", std.path.join(config.durable_dir, "../.."), config.program.clone(), config.db_path.clone()] }), .None, "")
     }
 
     fn model_scans() -> Vec<ModelScan> {
@@ -1209,6 +1368,15 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
                     show_messages(p.session_id, event.undo_id) catch {
                         err => publish_pi(p.workspace_id, p.session_id, std.json.encode(ServerNotice { message: err.format() }))
                     }
+                }
+                if event.event_type == "usage" {
+                    keep_usage(p.session_id, p.harness, line)
+                }
+                if event.event_type == "limits" {
+                    keep_limits(p.harness, limits_in(line))
+                }
+                if ends_run && p.harness == "antigravity" {
+                    start_agy_limits(mu, config)
                 }
                 if event.event_type == "command_output" {
                     record_command_output(p.session_id, event.message, event.level) catch {

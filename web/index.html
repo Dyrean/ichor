@@ -26,7 +26,8 @@
   <div class="grip" data-size="side" role="separator" aria-orientation="vertical" aria-label="Resize sessions" tabindex="0"></div>
   <div class="side-dock">
     <a class="dock-brand" href="#/" title="Ichor Home"><svg viewBox="20 22 88 84" aria-hidden="true"><path d="M39 43 54 26H104L89 43H79L66 85H89L74 102H24L39 85H49L62 43Z"/></svg></a>
-    <button id="dock-panel" class="dock-btn" title="Toggle right panel" aria-label="Toggle right panel"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.8"/><path d="M10 2.5v11"/></svg></button>
+    <a id="settings" class="dock-btn" href="#/settings" title="Settings" aria-label="Settings"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 2v1.6M8 12.4V14M2 8h1.6M12.4 8H14M3.7 3.7l1.1 1.1M11.2 11.2l1.1 1.1M12.3 3.7l-1.1 1.1M4.8 11.2l-1.1 1.1"/></svg></a>
+    <a id="go-usage" class="dock-btn" href="#/usage" title="Usage" aria-label="Usage"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13.5V9M8 13.5v-11M13 13.5V6"/></svg></a>
     <span class="grow"></span>
     <span id="me" hidden></span>
     <button id="dock-artifacts" class="dock-btn" title="Artifacts" aria-label="Artifacts" hidden><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1.8"/><path d="M2.5 11l3-3 2.5 2.5 2-2 3.5 3.5"/></svg></button>
@@ -59,6 +60,7 @@
     <div class="home-in">
       <h2 id="home-title">What should we build?</h2>
       <div id="home-slot"></div>
+      <div id="plans" hidden></div>
       <div id="recent"></div>
     </div>
   </section>
@@ -99,6 +101,8 @@
   </section>
 
   <section id="automations" hidden><div class="home-in"></div></section>
+  <section id="usage-page" hidden><div class="home-in"></div></section>
+  <section id="settings-page" hidden><div class="home-in"></div></section>
 
   <section id="app" hidden><iframe id="frame" title="App" sandbox="allow-scripts allow-forms allow-modals"></iframe></section>
   <section id="gate" hidden><div class="home-in"><h2>Sign in this device</h2><p id="gate-say">On a device that is signed in, open <b>Settings</b>, choose <b>Add a device</b> and enter this code:</p><output id="gate-code" aria-live="polite">····-····</output><p>No other device? On the server, run <code id="gate-run">ichor approve</code>.</p><details><summary>I have a link</summary><form id="gate-form"><input id="gate-input" aria-label="Link" placeholder="Paste the link"><button>Open</button></form></details></div></section>

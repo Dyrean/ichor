@@ -1,7 +1,7 @@
 namespace ichor
 
 /// The page's files, by name. Nothing else in `web/` can be asked for.
-priv const PAGE_FILES: [str; 8] = ["index.html", "style.css", "app.js", "markdown.js", "faces.js", "picker.js", "vscode-theme.js", "vendor/highlighter.js"]
+priv const PAGE_FILES: [str; 9] = ["index.html", "style.css", "app.js", "markdown.js", "faces.js", "picker.js", "usage.js", "vscode-theme.js", "vendor/highlighter.js"]
 
 /// The web page this server gives to browsers.
 pub shareable service Page {

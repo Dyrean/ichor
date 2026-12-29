@@ -14,6 +14,7 @@ priv layer FakePiRpc(busy: Vec<str>): PiRpc {
     fn live(_session_id: str) -> LiveTurn { LiveTurn {} }
     fn poll_events() -> u64 { 0 }
     fn scan_models(_harness: str) { () }
+    fn scan_limits(_harness: str) { () }
     fn read_pull(_read: PullRead) { () }
     fn read_history() { () }
     fn model_scans() -> Vec<ModelScan> { [ModelScan { harness: "claude", error: "not signed in" }] }

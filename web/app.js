@@ -1,6 +1,7 @@
 import { face } from "/faces.js";
 import { esc, markdown, useHighlighter } from "/markdown.js";
 import * as picker from "/picker.js";
+import { count as tokens, dollars as money, usagePage } from "/usage.js";
 import { themeId, themeInFile, themesInVsix } from "/vscode-theme.js";
 
 const $ = (id) => document.getElementById(id);
@@ -142,7 +143,7 @@ const store = new Map(); // session id -> what this browser knows about it
 
 function session(id) {
   if (!store.has(id)) {
-    store.set(id, { items: [], lastId: 0, results: new Map(), tools: new Map(), partial: null, syncing: null, draft: "", files: null, changes: null, picked: new Map(), question: null, asked: new Set(), permissions: new Map(), canRedo: false, notes: null, queue: [], reviewing: false, verdict: null, news: new Set(), doing: "", since: 0, pi: null, status: "", run: null, project: null, plan: { mode: false, plan: null }, checks: null, artifacts: [], activeArtifact: null });
+    store.set(id, { items: [], lastId: 0, results: new Map(), tools: new Map(), partial: null, syncing: null, draft: "", files: null, changes: null, picked: new Map(), question: null, asked: new Set(), permissions: new Map(), canRedo: false, notes: null, queue: [], reviewing: false, verdict: null, news: new Set(), doing: "", since: 0, pi: null, status: "", run: null, project: null, plan: { mode: false, plan: null }, usage: null, checks: null, artifacts: [], activeArtifact: null });
   }
   return store.get(id);
 }
@@ -369,6 +370,8 @@ const heard = {
   sync: guard(async (e) => {
     const { kind } = JSON.parse(e.data);
     if (kind === "device.joined") { if (me.role === "owner") toast("A new device signed in. See Settings."); }
+    else if (kind === "limits.changed") { await loadLimits(); if (view.kind === "usage") usage.limitsChanged(); }
+    else if (kind === "history.changed") { if (view.kind === "usage") await usage.changed(); }
     else if (kind === "automations.changed") { if (view.kind === "automations") await loadAutomations(); }
     else if (kind === "models.changed") { me = await api("/api/me"); if (view.kind === "chat" && session(view.id).pi) await loadModels(view.id); drawBar(); picker.refresh(); }
     else if (kind.startsWith("object.")) $("frame").contentWindow?.postMessage({ ichor: "change" }, "*");
@@ -483,7 +486,10 @@ async function onPi(id, ev) {
       reread(id);
       if (view.kind === "chat" && view.id === id) await Promise.all([sync(id), loadRun(id)]);
       return;
+    case "usage":
+      await loadUsage(id);
       return;
+    case "limits": return; // told to everyone as `limits.changed`
     case "agent_changed":
       if (s.want) return; // still on what it starts with
       // Also covers a choice made in another browser, or sent along with a new session's first message.
@@ -1215,23 +1221,22 @@ function drawSide() {
     ...apps.map((p) => link(`#/app/${encodeURIComponent(p.id)}`, p.title, view.kind === "app" && view.id === p.id)));
   const own = sessions.filter((s) => !s.captain_id && !s.archived);
   const archived = sessions.filter((s) => !s.captain_id && s.archived);
-  const groups = Map.groupBy ? Map.groupBy(own, (s) => s.cwd) : own.reduce((m, s) => m.set(s.cwd, [...(m.get(s.cwd) ?? []), s]), new Map());
-  const addProjBtn = canWrite() ? el("button", {
-    type: "button",
-    className: "proj-add",
-    title: "New session in another folder",
-    textContent: "+",
-    onclick: guard(async () => {
-      const picked = await chooseFolder(newFolder || "");
-      if (picked) {
-        newFolder = picked;
-        localStorage.setItem("ichor_folder", picked);
-        location.hash = "#/";
-        drawHome();
-        input.focus();
-      }
-    }),
-  }) : null;
+  const leads = (s) => s.is_lead === 1 || s.is_captain === 1 || helpersOf(s.id).length > 0;
+  const first = (list) => [...list].sort((a, b) => (b.pinned ?? 0) - (a.pinned ?? 0));
+  const teams = first(own.filter(leads));
+  // One that works for another is shown with it, as long as that one is in the list.
+  const listed = new Set(own.map((s) => s.id));
+  const threads = first(own.filter((s) => !leads(s) && !(s.parent_id && listed.has(s.parent_id))));
+  const under = (s) => crewOf(s.id).filter((c) => !c.archived);
+  const nested = (c) => { const b = sessionRow(c); b.classList.add("helper"); return b; };
+  $("go-automations").hidden = !canWrite();
+  $("go-automations").toggleAttribute("aria-current", view.kind === "automations");
+  $("go-usage").hidden = !canWrite();
+  $("go-usage").toggleAttribute("aria-current", view.kind === "usage");
+  $("settings").toggleAttribute("aria-current", view.kind === "settings");
+  const invite = canWrite() && !teams.length && el("button", { type: "button", className: "s-row faced", onclick: () => newCaptain(), innerHTML: `${face("ichor-team", "awake")}<span class="s-title">New Captain</span><span class="s-sub about">Runs a crew of threads</span>` });
+  const row = (s) => [sessionRow(s), ...someOf(`crew ${s.id}`, under(s), SHOWN, (c) => [nested(c)])];
+  const scroll = $("sessions").parentElement.scrollTop;
   $("sessions").replaceChildren(
     ...(teams.length || invite ? [sideHead("Captains", invite ? null : ["New Captain", () => newCaptain()]), ...(invite ? [invite] : someOf("teams", teams, SHOWN, (s) => [
       sessionRow(s, { withFace: true }),
@@ -1709,7 +1714,7 @@ function drawHeader() {
   const s = view.kind === "chat" && meta(view.id);
   const app = view.kind === "app" && apps.find((p) => p.id === view.id);
   document.body.classList.toggle("is-home", view.kind === "home");
-  const title = s ? titleOf(s) : app ? app.title : view.kind === "home" ? "Home" : "";
+  const title = s ? titleOf(s) : app ? app.title : view.kind === "home" ? "Home" : { automations: "Automations", usage: "Usage", settings: "Settings" }[view.kind] ?? "";
   $("title").textContent = title;
   $("face").replaceChildren(...(s ? [faceOf(s.id)] : []));
   document.title = title && title !== "Home" ? `${title} · Ichor` : "Ichor";
@@ -2029,16 +2034,68 @@ function drawBar() {
   $("input").disabled = s ? readOnly(view.id) : !canWrite();
   const p = s ? s.pi : canWrite() ? (fresh() ?? { model: null, models: [], levels: [], level: "" }) : null;
   $("folder-pick").hidden = Boolean(s) || !canWrite();
-  $("model").hidden = $("usage").hidden = !p;
+  $("model").hidden = !p;
+  drawUsage(s, activeHarness, p ? chosenModel(p, activeHarness, Boolean(s)).name : "");
   if (!p) return;
   drawModel(p, activeHarness, Boolean(s));
+}
+// ---- What threads use, and what is left of each plan ----
+
+let plans = []; // `GET /api/limits`
+async function loadLimits() {
+  if (!canWrite()) return;
+  plans = await api("/api/limits");
+  drawBar();
+  drawPlans();
+  picker.refresh();
+}
+let limitsAsked = 0;
+/** Asks the agents again when what is known is older than `minutes`. They answer in a few seconds. */
+async function freshLimits(minutes) {
+  const old = plans.some((p) => !p.updated_at || Date.now() - Date.parse(p.updated_at) > minutes * 60000);
+  if (!canWrite() || !old || Date.now() - limitsAsked < 60000) return;
+  limitsAsked = Date.now();
+  await api("/api/limits/refresh", { method: "POST" });
+}
+async function loadUsage(id) {
+  const usage = await api(`/api/sessions/${id}/usage`);
+  session(id).usage = usage;
+  if (view.id === id) { drawBar(); picker.refresh(); }
 }
 /** How long until `iso`, such as "3h", or "" when it has passed. */
 function until(iso) {
   const m = Math.ceil((Date.parse(iso) - Date.now()) / 60000);
   return !(m > 0) ? "" : m < 60 ? `${m}m` : m < 2880 ? `${Math.round(m / 60)}h` : `${Math.round(m / 1440)}d`;
 }
+/** The limits that count for a model: those of its group, when the plan has groups. */
+function limitsFor(harness, model) {
+  const all = plans.find((p) => p.id === harness)?.limits ?? [];
+  const own = model ? all.filter((l) => l.models.includes(model)) : [];
+  return own.length ? own : all;
+}
+/** How much is left of the limit that ends first, or null when none is known. */
+const least = (limits) => (limits.length ? Math.min(...limits.map(left)) : null);
 const left = (limit) => 100 - (limit.resets && Date.parse(limit.resets) < Date.now() ? 0 : limit.used); // its window began anew
+function drawUsage(s, harness, model) {
+  const u = s?.usage;
+  const limits = limitsFor(harness, model);
+  const rest = least(limits);
+  const full = u?.size > 0 && u.used >= 0 ? Math.min(100, (u.used / u.size) * 100) : null;
+  const budget = s?.pi?.budgetUsd ?? 0;
+  const overBudget = harness === "pi" && budget > 0 && u?.cost_micros >= budget * 800000;
+  const b = $("usage");
+  b.hidden = !s || !u?.total && full === null && rest === null;
+  if (b.hidden) return;
+  const html = `${full === null ? "" : picker.drop(full / 100)}${u?.total ? `<span>${tokens(u.total)}</span>` : ""}${u?.cost_micros > 0 ? `<span class="paid${overBudget ? " low" : ""}">${money(u.cost_micros)}</span>` : ""}${rest === null ? "" : `${picker.vial(rest / 100)}<span class="${rest <= 10 ? "low" : ""}">${rest}%<i> left</i></span>`}`;
+  if (b.dataset.html !== html) b.innerHTML = b.dataset.html = html;
+  b.title = [u?.total && `${tokens(u.total)} tokens`, full !== null && `${Math.round(full)}% of its memory full`, u?.cost_micros > 0 && `${money(u.cost_micros)} at API prices`, rest !== null && `${rest}% of the ${harnessInfo(harness).name} plan left`].filter(Boolean).join(", ");
+  b.setAttribute("aria-label", `Usage: ${b.title}`);
+  b.onclick = () => openUsage(b);
+}
+function openUsage(button, only) {
+  picker.open(button, usageMenu(only), { kind: "usage" });
+  freshLimits(3).catch((err) => toast(err.message));
+}
 /** What a thread used and what is left of every plan, or of the one `only` names. Built once and kept while nothing
     changes, so the blood flows on. */
 function usageMenu(only = "") {
@@ -2086,6 +2143,7 @@ function usageMenu(only = "") {
     return kids;
   };
 }
+const usage = usagePage($("usage-page").firstElementChild, { api, guard, plans: () => plans, left: (limit) => left(limit), icon: (id) => harnessIcon(id), owner: () => me?.role === "owner", freshLimits: async () => { limitsAsked = Date.now(); await api("/api/limits/refresh", { method: "POST" }); } });
 const modelKey = (m) => (m ? `${m.provider}/${m.id}` : "");
 const catalogKey = (e) => `${e.harness}:${e.provider}/${e.id}`;
 let modelQuery = "";
@@ -3129,67 +3187,77 @@ addEventListener("keydown", (e) => {
   if (mod && e.shiftKey && e.key.toLowerCase() === "g" && view.kind === "chat" && !$("changes-toggle").hidden) { e.preventDefault(); showPanel(panel === "changes" ? null : "changes"); }
 });
 
-$("settings").onclick = guard(async () => {
+/** The parts of the Settings page: `[address, name, for whom, draw]`, where `draw(box)` fills it. */
+const SETTINGS = [
+  ["general", "General", () => true, drawGeneral],
+  ["look", "Appearance", () => true, drawLook],
+  ["agents", "Agents", canWrite, drawAgents],
+  ["plugins", "Plugins", () => me.role === "owner", drawPlugins],
+  ["devices", "Devices", () => me.role === "owner", drawAccess],
+];
+const setting = (name, text, control) => el("label", { className: "set-row" }, el("span", {}, el("b", { textContent: name }), el("small", { textContent: text })), control);
+const pickOne = (label, list, now, pick) => { const n = el("select", { ariaLabel: label }, ...list.map(([value, textContent]) => el("option", { value, textContent }))); n.value = now; n.onchange = guard(() => pick(n.value)); return n; };
+function onOff(label, on, change, disabled = false) {
+  const box = el("input", { type: "checkbox", checked: on, disabled, ariaLabel: label });
+  box.onchange = guard(async () => { try { await change(box.checked); } catch (err) { box.checked = !box.checked; throw err; } });
+  return el("span", { className: "a-switch" }, box, el("i"));
+}
+function drawSettings() {
+  const parts = SETTINGS.filter(([, , allowed]) => allowed());
+  const part = parts.find(([id]) => id === view.id) ?? parts[0];
+  const box = el("div", { className: "set-box" });
+  $("settings-page").firstElementChild.replaceChildren(el("h2", { textContent: "Settings" }), el("div", { className: "set-in" },
+    el("nav", { ariaLabel: "Settings" }, ...parts.map(([id, name]) => { const a = el("a", { href: `#/settings/${id}`, textContent: name }); if (id === part[0]) a.setAttribute("aria-current", "page"); return a; })), box));
+  guard(() => part[3](box))();
+}
+async function drawGeneral(box) {
+  const { version } = await api("/api/health");
+  box.replaceChildren(
+    ...(canWrite() ? [
+      setting("Agent for new threads", "You can still pick another one for each thread.", pickOne("Agent for new threads", harnesses.filter((h) => h.available).map((h) => [h.id, h.name]), newHarness, (id) => { newHarness = id; localStorage.setItem("ichor_harness", id); })),
+      setting("What agents may do", "For new threads, until you change it there.", pickOne("What agents may do", Object.entries(MODE).map(([id, [name]]) => [id, name]), newMode, (mode) => { newMode = mode; localStorage.setItem("ichor_mode", mode); })),
+    ] : []),
+    setting("Order of threads", "How the sidebar lists them.", pickOne("Order of threads", [["recent", "Newest first"], ["project", "By project"]], sideBy, (by) => { sideBy = by; localStorage.setItem("ichor_side_by", by); drawSide(); })),
+    setting("Notifications", canNotify() ? "When an agent is done or needs you." : "Your browser only allows these on localhost or over HTTPS.", onOff("Notifications", wantsNotes(), async (on) => {
+      if (on && (await Notification.requestPermission()) !== "granted") throw new Error("Your browser blocks notifications from Ichor. Allow them in its settings for this site.");
+      localStorage.setItem("ichor_notify", on ? "on" : "off");
+    }, !canNotify())),
+    ...(native ? [setting("Server", "Open the Ichor of another computer.", el("button", { type: "button", textContent: "Switch server", onclick: guard(() => native.home()) }))] : []),
+    el("p", { className: "dlg-hint" }, `Ichor ${version}. To get the newest one, run `, el("code", { textContent: "ichor update" }), " on the computer it runs on. The choices here are kept on this device."),
+  );
+}
+async function drawLook(box) {
   const themes = [null, ...(await api("/api/themes"))];
-  await dialog((form) => {
-    form.className = "tabbed-dialog settings-dialog";
-    const head = el("div", { className: "dlg-head" },
-      el("h3", { textContent: "Settings" }),
-      el("button", { type: "button", className: "dlg-x", textContent: "×", ariaLabel: "Close", onclick: () => $("dialog").close("") }),
-    );
-
-    // 1. Appearance tab
-    const grid = el("div", { className: "swatches" });
-    const draw = () => grid.replaceChildren(...themes.map((t) => {
-      const b = swatch(t, () => { useTheme(t); draw(); });
-      if (!t?.id.startsWith("vscode-") || !canWrite()) return b;
-      return el("div", {}, b, el("button", { type: "button", className: "gone", textContent: "×", title: `Remove ${t.theme.name}`, ariaLabel: `Remove ${t.theme.name}`, onclick: guard(async () => {
-        await api(`/api/themes/${t.id}`, { method: "DELETE" });
-        themes.splice(themes.indexOf(t), 1);
-        if (themeNow()?.id === t.id) useTheme(null);
-        draw();
-      }) }));
-    }));
-    draw();
-    const bell = el("input", { type: "checkbox", checked: wantsNotes(), disabled: !canNotify() });
-    bell.onchange = guard(async () => {
-      if (bell.checked && (await Notification.requestPermission()) !== "granted") { bell.checked = false; throw new Error("Your browser blocks notifications from Ichor. Allow them in site settings."); }
-      localStorage.setItem("ichor_notify", bell.checked ? "on" : "off");
-    });
-    const paneAppearance = el("div", { className: "dlg-pane" },
-      el("div", { className: "dlg-sec-head" },
-        el("span", { textContent: "Theme" }),
-        ...(canWrite() ? [el("button", { type: "button", className: "quiet", textContent: "Import from VS Code", onclick: () => { $("dialog").close(""); importTheme(); } })] : []),
-      ),
-      grid,
-      el("label", { className: "tick" }, bell, "Notify when Pi finishes or needs approval"),
-      ...(canNotify() ? [] : [el("p", { className: "dlg-hint", textContent: "Notifications require localhost or HTTPS." })]),
-    );
-
-    // 2. Plugins tab
-    const panePlugins = el("div", { className: "dlg-pane", hidden: true });
-    if (me.role === "owner") drawPlugins(panePlugins).catch((err) => toast(err.message));
-
-    // 3. Devices & Tailscale tab
-    const paneDevices = el("div", { className: "dlg-pane", hidden: true });
-    if (me.role === "owner") drawAccess(paneDevices).catch((err) => toast(err.message));
-
-    const panes = [["Appearance", paneAppearance], ...(me.role === "owner" ? [["Plugins", panePlugins], ["Devices", paneDevices]] : [])];
-    const tabs = el("div", { className: "dlg-tabs", role: "tablist" });
-    const pickTab = (idx) => {
-      panes.forEach(([, p], i) => { p.hidden = i !== idx; });
-      [...tabs.children].forEach((b, i) => b.setAttribute("aria-selected", i === idx));
-    };
-    panes.forEach(([label], i) => {
-      const b = el("button", { type: "button", role: "tab", textContent: label, onclick: () => pickTab(i) });
-      b.setAttribute("aria-selected", i === 0);
-      tabs.append(b);
-    });
-
-    form.append(head, tabs, ...panes.map(([, p]) => p),
-      row(...(native ? [el("button", { type: "button", className: "quiet", textContent: "Switch server", onclick: guard(() => native.home()) })] : []), el("button", { value: "ok", className: "primary", textContent: "Done" })));
-  });
-});
+  const grid = el("div", { className: "swatches" });
+  const draw = () => grid.replaceChildren(...themes.map((t) => {
+    const b = swatch(t, () => { useTheme(t); draw(); });
+    if (!t?.id.startsWith("vscode-") || !canWrite()) return b;
+    return el("div", {}, b, el("button", { type: "button", className: "gone", textContent: "×", title: `Remove ${t.theme.name}`, ariaLabel: `Remove ${t.theme.name}`, onclick: guard(async () => {
+      await api(`/api/themes/${t.id}`, { method: "DELETE" });
+      themes.splice(themes.indexOf(t), 1);
+      if (themeNow()?.id === t.id) useTheme(null);
+      draw();
+    }) }));
+  }));
+  draw();
+  box.replaceChildren(
+    setting("Living blood on Home", "It flows faster while agents work.", onOff("Living blood on Home", bloodFlows(), (on) => localStorage.setItem("ichor_blood", on ? "" : "off"))),
+    el("div", { className: "dlg-sec-head" }, el("span", { textContent: "Theme" }), ...(canWrite() ? [el("button", { type: "button", className: "quiet", textContent: "Import from VS Code", onclick: () => importTheme().then(() => view.kind === "settings" && drawSettings()) })] : [])),
+    grid);
+}
+function drawAgents(box) {
+  const state = (h) => (!h.available ? h.install_hint || "Not installed" : h.scanning ? "Asking which models it has…" : h.error ? h.error : h.id === "pi" ? "Comes with Ichor, and uses the models you signed in to with Pi." : h.models?.length ? `${h.models.length} ${h.models.length === 1 ? "model" : "models"}` : "Ready");
+  const draw = () => box.replaceChildren(
+    ...harnesses.map((h) => {
+      const mark = el("span", { className: "set-mark", innerHTML: harnessIcon(h.id) });
+      const rest = least(plans.find((p) => p.id === h.id)?.limits ?? []);
+      return el("div", { className: `set-agent${h.available ? "" : " off"}` }, mark, el("span", {}, el("b", { textContent: h.name }), el("small", { className: h.error ? "bad" : "", textContent: state(h) })),
+        ...(rest === null ? [] : [el("a", { href: "#/usage", title: "What is left of its plan", innerHTML: `${picker.vial(rest / 100)}<span>${rest}% left</span>` })]));
+    }),
+    el("p", {}, el("button", { type: "button", textContent: "Look for new models", disabled: scanning(), onclick: guard(async () => { const done = scanModels(); setTimeout(draw, 300); await done; if (box.isConnected) draw(); }) })),
+    el("p", { className: "dlg-hint", textContent: "Each agent uses its own sign-in. When one says it isn't signed in, start it once in a terminal." }));
+  draw();
+}
 
 /** A theme's button: its main colours above its name. */
 function swatch(t, onclick) {
@@ -3541,14 +3609,16 @@ const route = guard(async () => {
     }
     history.replaceState(null, "", "#/");
   }
-  view = kind === "s" && id ? { kind: "chat", id } : kind === "app" && id ? { kind: "app", id: decodeURIComponent(id) } : { kind: "home" };
+  view = kind === "s" && id ? { kind: "chat", id } : kind === "app" && id ? { kind: "app", id: decodeURIComponent(id) } : ["automations", "usage"].includes(kind) ? { kind } : kind === "settings" ? { kind, id } : { kind: "home" };
   document.body.classList.remove("nav");
   showPanel(null);
   closeMenu();
-  for (const k of ["home", "chat", "app"]) $(k).hidden = view.kind !== k;
+  for (const [k, page] of [["home", "home"], ["chat", "chat"], ["app", "app"], ["automations", "automations"], ["usage", "usage-page"], ["settings", "settings-page"]]) $(page).hidden = view.kind !== k;
   drawSide(); drawHeader();
   if (view.kind === "app") return openApp();
   if (view.kind === "automations") return loadAutomations();
+  if (view.kind === "usage") return usage.open();
+  if (view.kind === "settings") return drawSettings();
   $(view.kind === "home" ? "home-slot" : "chat-slot").append($("composer"));
   input.value = view.kind === "chat" ? session(view.id).draft : "";
   drawQueue();
@@ -3695,5 +3765,6 @@ async function start() {
   connect();
   delete $("offline").dataset.first;
   scanStale();
+  loadLimits().then(() => freshLimits(30)).catch((err) => toast(err.message));
 }
 start();

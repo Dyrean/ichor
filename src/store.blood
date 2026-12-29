@@ -209,6 +209,7 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
         ask_tokens INTEGER NOT NULL,
         ask_crew INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS history_logs (log TEXT PRIMARY KEY, mark TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS history (
         log TEXT NOT NULL,
         hour INTEGER NOT NULL,
@@ -228,6 +229,8 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
         saved INTEGER NOT NULL,
         unpriced INTEGER NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS history_by_log ON history(log);
+    CREATE INDEX IF NOT EXISTS history_by_hour ON history(hour);
     CREATE TABLE IF NOT EXISTS goal_points (goal_id INTEGER NOT NULL, at TEXT NOT NULL, value REAL NOT NULL);
     CREATE TABLE IF NOT EXISTS captain_limits (
         session_id TEXT PRIMARY KEY,
@@ -272,6 +275,7 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
         seq INTEGER NOT NULL,
         PRIMARY KEY (session_id, source)
     );
+    CREATE TABLE IF NOT EXISTS harness_limits (harness TEXT PRIMARY KEY, limits_json TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS pi_parked (
         session_id TEXT PRIMARY KEY,
         last_entry INTEGER NOT NULL,

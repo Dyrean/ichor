@@ -65,6 +65,9 @@ priv const ROUTE_MCP_DELETE: u32 = 74
 priv const ROUTE_CATALOG: u32 = 75
 priv const ROUTE_CATALOG_REFRESH: u32 = 76
 priv const ROUTE_SWITCH: u32 = 77
+priv const ROUTE_USAGE: u32 = 79
+priv const ROUTE_LIMITS: u32 = 80
+priv const ROUTE_LIMITS_REFRESH: u32 = 81
 priv const ROUTE_TITLE: u32 = 82
 priv const ROUTE_PIN: u32 = 83
 priv const ROUTE_LEAD: u32 = 84
@@ -85,6 +88,8 @@ priv const ROUTE_PULL_WATCH: u32 = 98
 priv const ROUTE_GOALS: u32 = 99
 priv const ROUTE_GOAL_ACT: u32 = 100
 priv const ROUTE_CAPTAIN_LIMITS: u32 = 101
+priv const ROUTE_HISTORY: u32 = 102
+priv const ROUTE_HISTORY_READ: u32 = 103
 
 priv fn query_param(req: http.Request, key: str) -> Option<str> {
     let raw = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => return .None }
@@ -538,6 +543,34 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         publish_sync(actor.workspace_id, "automations.changed")
         return .Reply(http.Response.json(200, secret))
     }
+    if rid == ROUTE_USAGE {
+        let session = get_session(actor, req.param(0) ?? "")?
+        return .Reply(http.Response.json(200, thread_usage(session.id, session.harness)?))
+    }
+    if rid == ROUTE_HISTORY || rid == ROUTE_HISTORY_READ {
+        // It tells of all work on this computer, also outside of Ichor.
+        if !(Role.parse(actor.role) ?? .Viewer).can_admin() {
+            fail .Forbidden { message: "only the owner can see what all agents used" }
+        }
+        if rid == ROUTE_HISTORY {
+            return .Reply(http.Response.json(200, history_view(91)?))
+        }
+        PiRpc.read_history()
+        return .Reply(http.Response.json(202, "ok"))
+    }
+    if rid == ROUTE_LIMITS {
+        require_write(actor)?
+        return .Reply(http.Response.json(200, plan_limits()?))
+    }
+    if rid == ROUTE_LIMITS_REFRESH {
+        require_write(actor)?
+        for h in list_harnesses() {
+            if h.available && h.id != "pi" {
+                PiRpc.scan_limits(h.id)
+            }
+        }
+        return .Reply(http.Response.json(202, "ok"))
+    }
     if rid == ROUTE_SWITCH {
         let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
         switch_harness(actor, session_id, decode_json_body<SetHarnessBody>(req)?.harness)?
@@ -701,6 +734,10 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Post, "/api/sessions/{id}/captain", ROUTE_CAPTAIN)?
         b.add(.Post, "/api/sessions/{id}/mode", ROUTE_MODE)?
         b.add(.Post, "/api/sessions/{id}/harness", ROUTE_SWITCH)?
+        b.add(.Get, "/api/sessions/{id}/usage", ROUTE_USAGE)?
+        b.add(.Get, "/api/limits", ROUTE_LIMITS)?
+        b.add(.Get, "/api/history", ROUTE_HISTORY)?
+        b.add(.Post, "/api/history/read", ROUTE_HISTORY_READ)?
         b.add(.Post, "/api/sessions/{id}/title", ROUTE_TITLE)?
         b.add(.Post, "/api/sessions/{id}/pin", ROUTE_PIN)?
         b.add(.Post, "/api/sessions/{id}/lead", ROUTE_LEAD)?
@@ -721,6 +758,7 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Post, "/api/automations/{id}/run", ROUTE_AUTOMATION_RUN)?
         b.add(.Post, "/api/automations/{id}/hook", ROUTE_AUTOMATION_HOOK)?
         b.add(.Post, "/api/hooks/{secret}", ROUTE_HOOK)?
+        b.add(.Post, "/api/limits/refresh", ROUTE_LIMITS_REFRESH)?
         b.add(.Post, "/api/sessions/{id}/archive", ROUTE_ARCHIVE)?
         b.add(.Post, "/api/sessions/{id}/fork", ROUTE_FORK)?
         b.add(.Post, "/api/sessions/{id}/images", ROUTE_IMAGE_SAVE)?
