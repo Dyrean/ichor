@@ -1,6 +1,6 @@
 // What changed in a session's folder, and committing it. Paths are relative to that folder.
 import { execFile } from "node:child_process";
-import { open, stat } from "node:fs/promises";
+import { copyFile, open, stat, utimes } from "node:fs/promises";
 import { join } from "node:path";
 
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -19,6 +19,19 @@ export function git(cwd, args, { ok = [0], timeout = 15_000, env: extra, input, 
     // Git can finish without reading everything; its exit code is what counts.
     child.stdin?.on("error", () => {}).end(input);
   });
+}
+
+/**
+ * Copies the index of a repository to `to`, so git can skip files that haven't changed. The copy keeps the
+ * time of the real one: git needs it to see an edit that was made in the same second as the last `git add`.
+ */
+export async function copyIndex(top, to) {
+  const from = (await git(top, ["rev-parse", "--path-format=absolute", "--git-path", "index"])).trim();
+  try {
+    const { mtimeMs } = await stat(from);
+    await copyFile(from, to);
+    await utimes(to, Math.floor(mtimeMs) / 1000, Math.floor(mtimeMs) / 1000);
+  } catch { /* A new repository has none yet. */ }
 }
 
 async function countLines(path) {

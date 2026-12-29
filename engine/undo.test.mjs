@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -57,6 +57,19 @@ test("takes back what runs changed and nothing else", async (t) => {
   assert.equal(p.read("a.txt"), "changed, then edited by hand\n");
   assert.equal(p.read("new/deep/b.txt"), "b\n");
   assert.equal(p.has("run.sh"), false);
+});
+
+test("sees an edit made in the same second as git add", async (t) => {
+  const p = project(t);
+  p.git("config", "core.trustctime", "false");
+  const then = (path) => utimesSync(join(p.cwd, path), 1577836800, 1577836800);
+  then("a.txt");
+  p.git("add", "-A");
+  const before = await p.undo.take();
+  p.put("a.txt", "b\n");
+  then("a.txt");
+  then(".git/index");
+  assert.notEqual(await p.undo.take(), before);
 });
 
 test("several runs: a file goes back to before the first that changed it", async (t) => {

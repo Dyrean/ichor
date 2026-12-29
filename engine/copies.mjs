@@ -1,9 +1,9 @@
 // A helper's own copy of a project: a git worktree of everything as it is now, uncommitted work included, on no
 // branch. Nothing is committed to the project's own branches, and no git hooks run for these copies.
-import { copyFile, lstat, mkdir, mkdtemp, readlink, rm, symlink } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readlink, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { git } from "./git.mjs";
+import { copyIndex, git } from "./git.mjs";
 
 // Commits made here are bookkeeping that never reaches a branch, so they don't carry the person's name.
 const AS_ICHOR = { GIT_AUTHOR_NAME: "Ichor", GIT_AUTHOR_EMAIL: "ichor@localhost", GIT_COMMITTER_NAME: "Ichor", GIT_COMMITTER_EMAIL: "ichor@localhost" };
@@ -33,7 +33,7 @@ async function snapshot(top, leaveOut = []) {
   const env = { GIT_INDEX_FILE: join(dir, "index") };
   try {
     // Starting from the real index lets git skip files that haven't changed.
-    await copyFile(await line(top, ["rev-parse", "--path-format=absolute", "--git-path", "index"]), env.GIT_INDEX_FILE).catch(() => {});
+    await copyIndex(top, env.GIT_INDEX_FILE);
     await git(top, ["add", "-A", "--", "."], { env, timeout: 120_000 });
     if (leaveOut.length) await git(top, ["rm", "-q", "--cached", "--ignore-unmatch", "--", ...leaveOut], { env });
     return await line(top, ["write-tree"], { env });

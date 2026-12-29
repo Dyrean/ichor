@@ -47,15 +47,25 @@ priv fn repo_of(cwd: str) -> Option<Repo> needs { std.sys.Process, std.sys.Env }
     .Some(Repo { top: lines[0].clone(), prefix: if lines.len() > 1 { lines[1].clone() } else { "" } })
 }
 
+/// Copies the index of a repository, so git can skip files that haven't changed. The copy keeps the time of the real
+/// one: git needs it to see an edit that was made in the same second as the last `git add`.
+priv fn copy_index(top: str, to: str) needs { std.sys.Process, std.sys.Env } fails { RoamError } {
+    let cp = std.sys.command("cp")
+    for a in ["-p", run_git_str(top, ["rev-parse", "--path-format=absolute", "--git-path", "index"])?.trim(), to.clone()] {
+        cp.args.push(a.clone())
+    }
+    // A new repository has none yet.
+    cp.stderr = .Null
+    let _ = try std.sys.Process.run_status(cp)
+}
+
 /// Everything in a worktree that git doesn't ignore, as a tree, without touching its index.
 priv fn snapshot(top: str, id: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { RoamError } {
     let index = "${std.path.join(copies_dir(), "$id.index")}"
     let _ = try std.sys.Fs.remove(index)
     let env: Vec<str> = ["GIT_INDEX_FILE=$index"]
     let made = try {
-        // Starting from the real index lets git skip files that haven't changed.
-        let real = run_git_str(top, ["rev-parse", "--path-format=absolute", "--git-path", "index"])?.trim().clone()
-        let _ = try std.sys.Fs.copy_file(real, index)
+        copy_index(top, index)?
         let _ = git_env(top, ["add", "-A", "--", "."], env, SLOW_GIT_NS)?
         // The link to installed packages is Ichor's own, and no work.
         if is_link(std.path.join(top, "node_modules")) {

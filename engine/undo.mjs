@@ -1,10 +1,10 @@
 // Remembers how a project's files looked before and after each run, so a run's changes can be taken back. The copies live
 // in Ichor's own folder, not in the project's git repository, and nothing in the repository changes.
-import { copyFile, lstat, mkdir, mkdtemp, rm, rmdir, unlink } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, rm, rmdir, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { repoOf } from "./copies.mjs";
-import { git } from "./git.mjs";
+import { copyIndex, git } from "./git.mjs";
 
 const MAX_NEW_FILE = 2 * 1024 * 1024;
 const line = async (...args) => (await git(...args)).trim();
@@ -35,7 +35,7 @@ export function createUndo({ cwd, store }) {
   async function take() {
     if (!(await repo())) return undefined;
     return withIndex(async (top, env) => {
-      await copyFile(await line(top, ["rev-parse", "--path-format=absolute", "--git-path", "index"]), env.GIT_INDEX_FILE).catch(() => {});
+      await copyIndex(top, env.GIT_INDEX_FILE);
       await git(top, ["add", "-u", "--", "."], { env, timeout: 20_000 });
       const added = [];
       for (const path of list(await git(top, ["ls-files", "-o", "--exclude-standard", "-z"], { env, timeout: 20_000 }))) {
