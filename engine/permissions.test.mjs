@@ -23,6 +23,7 @@ test("splits commands, pipes, substitutions and heredocs", () => {
   assert.deepEqual(names("for f in *.js; do cat $f; done"), ["cat $f"]);
   assert.deepEqual(names("cat <<'EOF' > a.txt\nrm -rf /\nEOF\nls"), ["cat", "ls"]);
   assert.deepEqual(simpleCommands("a 2>&1 >out.txt 2>/dev/null")[0].writes.map((w) => w.path), ["out.txt", "/dev/null"]);
+  assert.deepEqual(simpleCommands("cat <>file")[0].writes.map((w) => w.path), ["file"]);
   for (const bad of ["echo 'x", "cat <(ls)", "f() { ls; }", "case x in a) ls;; esac", "cat <<EOF\n$(rm x)\nEOF", "echo $((1+1))"]) assert.throws(() => simpleCommands(bad), undefined, bad);
 });
 

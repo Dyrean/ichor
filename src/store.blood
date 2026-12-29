@@ -164,18 +164,6 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
     CREATE TABLE IF NOT EXISTS plugins_off (id TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS archived_sessions (session_id TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS queued_choice (queued_id INTEGER PRIMARY KEY, model TEXT NOT NULL, thinking TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS lenders (
-        person_id INTEGER PRIMARY KEY,
-        models TEXT NOT NULL,
-        slot INTEGER NOT NULL,
-        gen INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS model_calls (
-        call_id TEXT PRIMARY KEY,
-        session_id TEXT NOT NULL,
-        person_id INTEGER NOT NULL,
-        body TEXT NOT NULL
-    );
     CREATE TABLE IF NOT EXISTS devices (
         id TEXT PRIMARY KEY,
         key_hash TEXT NOT NULL UNIQUE,
@@ -320,9 +308,14 @@ pub fn list_participants(workspace_id: str) -> Vec<Participant> needs { sql.Db }
 /// The sessions the actor can see, most recently active first. Pi's own sessions are the owner's
 /// private history, so only owners see them. `cwd` is empty for the server's folder.
 pub fn list_sessions(actor: Participant) -> Vec<Session> needs { sql.Db } fails { RoamError } {
+    visible_sessions(actor, .None)?
+}
+
+/// Filter in SQLite so looking up one session does not load every session and its latest run.
+priv fn visible_sessions(actor: Participant, id: Option<str>) -> Vec<Session> needs { sql.Db } fails { RoamError } {
     let with_pi: i64 = if participant_role(actor).can_admin() { 1 } else { 0 }
-    sql.query_as<Session>(
-        """
+    let params: Vec<sql.Val> = [sql.text(actor.workspace_id), sql.text(actor.workspace_id), sql.int(with_pi)]
+    let query = """
         SELECT s.id, s.workspace_id, s.title, s.created_by, s.created_at, COALESCE(d.cwd, '') AS cwd,
                COALESCE((SELECT m.created_at FROM messages m WHERE m.session_id = s.id ORDER BY m.id DESC LIMIT 1), s.created_at) AS active_at,
                '' AS source, 0 AS folder_gone, COALESCE(c.captain_id, '') AS captain_id,
@@ -337,18 +330,18 @@ pub fn list_sessions(actor: Participant) -> Vec<Session> needs { sql.Db } fails 
                EXISTS (SELECT 1 FROM archived_sessions a WHERE a.session_id = i.id) AS archived
         FROM pi_index i
         WHERE ? = 1 AND i.id <> '' AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = i.id)
-        ORDER BY active_at DESC
-        """,
-        [sql.text(actor.workspace_id), sql.text(actor.workspace_id), sql.int(with_pi)],
-    ) catch { err => fail map_sql_err(err) }
+        """
+    if id is .Some(value) {
+        params.push(sql.text(value))
+        query = "SELECT * FROM ($query) WHERE id = ?"
+    }
+    sql.query_as<Session>("$query ORDER BY active_at DESC", params) catch { err => fail map_sql_err(err) }
 }
 
 /// The session, when the actor can see it.
 pub fn get_session(actor: Participant, session_id: str) -> Session needs { sql.Db } fails { RoamError } {
-    for s in list_sessions(actor)? {
-        if s.id == session_id {
-            return s.clone()
-        }
+    for s in visible_sessions(actor, .Some(session_id.clone()))? {
+        return s.clone()
     }
     fail .NotFound { message: "session not found" }
 }
@@ -409,10 +402,11 @@ pub fn delete_session(actor: Participant, session_id: str) needs { sql.Db, std.s
     if !participant_role(actor).can_write() {
         fail .Forbidden { message: "viewers cannot delete sessions" }
     }
-    if get_session(actor, session_id)?.source == "pi" {
+    let session = get_session(actor, session_id)?
+    if session.source == "pi" {
         fail .BadRequest { message: "this session belongs to Pi; delete it there" }
     }
-    if !participant_role(actor).can_decide() && get_session(actor, session_id)?.created_by != actor.name {
+    if !participant_role(actor).can_decide() && session.created_by != actor.name {
         fail .Forbidden { message: "guests can delete only their own sessions" }
     }
     PiRpc.forget(session_id)
@@ -905,19 +899,17 @@ pub fn start_lead_turn(lead: Participant, session_id: str, prompt: str, choice: 
 }
 
 priv fn start_turn(actor: Participant, mut req: AgentTurnRequest) -> Option<AgentRun> needs { sql.Db, std.sys.Clock, PiRpc } fails { RoamError } {
-    let session_id = req.session_id.clone()
-    let prompt = req.prompt.clone()
-    if PiRpc.busy_sessions().contains(session_id) {
+    if PiRpc.busy_sessions().contains(req.session_id) {
         PiRpc.send_prompt(req)?
         return .None
     }
 
     let run = AgentRun {
         id: make_id("run")
-        session_id: session_id.clone()
+        session_id: req.session_id.clone()
         workspace_id: actor.workspace_id.clone()
         actor_name: actor.name.clone()
-        prompt: prompt.clone()
+        prompt: req.prompt.clone()
         status: "running"
         tools_json: "[]"
         error: ""
@@ -928,10 +920,10 @@ priv fn start_turn(actor: Participant, mut req: AgentTurnRequest) -> Option<Agen
         "INSERT INTO agent_runs(id, session_id, workspace_id, actor_name, prompt, status, tools_json, error, created_at, finished_at) VALUES(?, ?, ?, ?, ?, 'running', '[]', '', ?, '')",
         [
             sql.text(run.id)
-            sql.text(session_id)
+            sql.text(run.session_id)
             sql.text(actor.workspace_id)
             sql.text(actor.name)
-            sql.text(prompt)
+            sql.text(run.prompt)
             sql.text(run.created_at)
         ],
     ) catch { err => fail map_sql_err(err) }
@@ -943,7 +935,7 @@ priv fn start_turn(actor: Participant, mut req: AgentTurnRequest) -> Option<Agen
         run.error = err.format()
         finalize_durable_run(FinalizeRunSpec {
             workspace_id: actor.workspace_id.clone()
-            session_id: session_id.clone()
+            session_id: run.session_id.clone()
             run_id: run.id.clone()
             status: "failed"
             error: run.error.clone()

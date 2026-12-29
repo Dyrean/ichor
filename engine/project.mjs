@@ -13,15 +13,6 @@ const MAX_MEMORY = 16_000;
 const MAX_CHECK_OUTPUT = 8_000;
 const CHECK_TIMEOUT_MS = 90_000;
 
-export const EMPTY_PROJECT = {
-  checks: [],
-  memory: "",
-  shortcuts: [],
-  scoutModel: "",
-  reviewModel: "",
-  budgetUsd: 0,
-};
-
 function sanitize(raw = {}) {
   const checks = Array.isArray(raw.checks)
     ? raw.checks

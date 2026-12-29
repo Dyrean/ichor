@@ -13,7 +13,7 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import * as pi from "@earendil-works/pi-coding-agent";
-import { createRegistry, Harness, LiveDoc, UsageDoc } from "@earendil-works/pi-durable";
+import { createRegistry, Harness, UsageDoc } from "@earendil-works/pi-durable";
 import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
@@ -51,7 +51,6 @@ lock.exec("BEGIN EXCLUSIVE");
 const isNew = !existsSync(file);
 const models = await pi.ModelRuntime.create({});
 const hosted = await models.getAvailable();
-const available = () => hosted;
 const registry = createRegistry();
 const builtins = [
   CodingTools,
@@ -78,13 +77,15 @@ const savePrefs = (change) => {
   writeFileSync(`${prefsFile}.${process.pid}`, JSON.stringify({ ...readPrefs(), ...change }));
   renameSync(`${prefsFile}.${process.pid}`, prefsFile);
 };
-const usable = (ref) => ref && available().find((m) => m.provider === ref.provider && (m.id === ref.modelId || m.id === ref.id));
+const usable = (ref) => ref && hosted.find((m) => m.provider === ref.provider && (m.id === ref.modelId || m.id === ref.id));
+const namedModel = (name) => hosted.find((m) => `${m.provider}/${m.id}` === name || m.id === name);
 async function defaultModel() {
   if (args.model) {
-    const found = hosted.find((m) => `${m.provider}/${m.id}` === args.model || m.id === args.model);
+    const found = namedModel(args.model);
     if (found) return found;
   }
-  const saved = readPrefs().model && hosted.find((m) => m.provider === readPrefs().model.provider && m.id === readPrefs().model.modelId);
+  const preferred = readPrefs().model;
+  const saved = preferred && hosted.find((m) => m.provider === preferred.provider && m.id === preferred.modelId);
   if (saved) return saved;
   const { session } = await pi.createAgentSession({ cwd: args.cwd, modelRuntime: models, sessionManager: pi.SessionManager.inMemory(args.cwd), noTools: "all" });
   return session.model;
@@ -173,7 +174,7 @@ const scouting = createScouts({
   cwd: args.cwd, harness: () => harness, context, roles, crew: [crew.extension, documents, artifacts.extension, widgets, planner.extension], emit,
   lookTools: CodingTools.tools.filter((t) => t.name === "read" || t.name === "bash"),
   own: () => ({ model: agent.model, thinkingLevel: agent.thinkingLevel }),
-  modelFor: (name) => { const m = available().find((x) => `${x.provider}/${x.id}` === name || x.id === name); return m && ref(m); },
+  modelFor: (name) => { const m = namedModel(name); return m && ref(m); },
   roleModel: (name) => { const cfg = project.get(); return name.toLowerCase() === "reviewer" ? cfg.reviewModel : cfg.scoutModel; },
   keep: (kind, data, requestId) => root.submit({ type: "write", entry: { kind, data }, requestId }, context),
 });
@@ -237,7 +238,7 @@ delete process.env.ICHOR_TOKEN;
 // ---- Permissions ----
 
 const permissions = createPermissions({
-  cwd: args.cwd, files: join(dirname(args.dir), "files", args.session), mode: args.mode, readOnly: host.readOnly, emit,
+  cwd: args.cwd, mode: args.mode, readOnly: host.readOnly, emit,
   remember: (rules) => root.submit({ type: "write", entry: { kind: "ichor.allowed", data: { rules } } }, context),
   signal: (...a) => harness.signal(...a, context),
   looksOnly: (conversation) => conversation !== root.id,
@@ -466,7 +467,7 @@ async function prompt({ message, images = [], prefix = "", model: choice, thinki
     checkAttempts = 0;
     turnTouched = false;
     const before = model();
-    const chosen = (choice && available().find((m) => `${m.provider}/${m.id}` === choice)) || before || (await defaultModel());
+    const chosen = (choice && hosted.find((m) => `${m.provider}/${m.id}` === choice)) || before || (await defaultModel());
     if (chosen && (chosen.provider !== before?.provider || chosen.id !== before?.id)) await setModel(chosen);
     if (thinking && getSupportedThinkingLevels(model()).includes(thinking)) await setThinking(thinking);
   }
@@ -581,7 +582,7 @@ const commands = {
     if (!text) throw new Error("Model returned an empty commit message.");
     return { message: text };
   },
-  get_available_models: () => ({ models: available().map((m) => ({ provider: m.provider, id: m.id, name: m.name, levels: getSupportedThinkingLevels(m) })) }),
+  get_available_models: () => ({ models: hosted.map((m) => ({ provider: m.provider, id: m.id, name: m.name, levels: getSupportedThinkingLevels(m) })) }),
   get_commands: () => ({
     commands: [
       ...(project.get().shortcuts ?? []).map((s) => ({ name: s.name, description: s.prompt.slice(0, 90), shortcut: true })),
@@ -589,7 +590,7 @@ const commands = {
     ],
   }),
   async set_model({ provider, modelId }) {
-    const found = available().find((m) => m.provider === provider && m.id === modelId);
+    const found = hosted.find((m) => m.provider === provider && m.id === modelId);
     if (!found) throw new Error(`Model not available: ${provider}/${modelId}`);
     await setModel(found);
     return { provider, id: modelId, name: found.name };

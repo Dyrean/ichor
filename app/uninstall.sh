@@ -22,14 +22,13 @@ config=${XDG_CONFIG_HOME:-$HOME/.config}
 cache=${XDG_CACHE_HOME:-$HOME/.cache}
 bin=$HOME/.local/bin
 
-rm -f "$bin/ichor-app" "$bin/ichor-app"
-rm -rf "$HOME/.local/share/ichor-app" "$HOME/.local/share/ichor-app"
-rm -f "$data/applications/dev.ichor.app.desktop" "$data/applications/dev.ichor.app.desktop" "$data/applications/ichor.desktop"
-rm -f "$data/icons/hicolor/512x512/apps/dev.ichor.app.png" "$data/icons/hicolor/512x512/apps/dev.ichor.app.png" "$data/icons/hicolor/512x512/apps/ichor.png"
+rm -f "$bin/ichor-app"
+rm -rf "$HOME/.local/share/ichor-app"
+rm -f "$data/applications/dev.ichor.app.desktop" "$data/applications/ichor.desktop"
+rm -f "$data/icons/hicolor/512x512/apps/dev.ichor.app.png" "$data/icons/hicolor/512x512/apps/ichor.png"
 
 if [ "$purge" -eq 1 ]; then
-  rm -rf "$config/dev.ichor.app" "$data/dev.ichor.app" "$cache/dev.ichor.app" \
-    "$config/dev.ichor.app" "$data/dev.ichor.app" "$cache/dev.ichor.app"
+  rm -rf "$config/dev.ichor.app" "$data/dev.ichor.app" "$cache/dev.ichor.app"
 fi
 
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$data/icons/hicolor" >/dev/null 2>&1 || true

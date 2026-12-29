@@ -9,7 +9,7 @@ OS=$(uname -s 2>/dev/null || echo Linux)
 mkdir -p target
 blood pkg fetch
 blood build -o target/ichor-next
-if [ "$OS" = "Linux" ] && { [ -x "$HOME/.local/bin/ichor-app" ] || [ -x "$HOME/.local/bin/ichor-app" ]; }; then
+if [ "$OS" = "Linux" ] && [ -x "$HOME/.local/bin/ichor-app" ]; then
   ./app/install.sh >/dev/null
 fi
 # Stop the server running from this folder (PID file works on both Linux and macOS; /proc catches earlier runs on Linux).
@@ -27,7 +27,7 @@ if [ -d /proc ]; then
   for proc in /proc/[0-9]*; do
     exe=$(readlink "$proc/exe" 2>/dev/null) || continue
     clean=${exe% (deleted)}
-    if [ "$clean" != "$here/target/ichor" ] && [ "$clean" != "$here/target/ichor" ]; then
+    if [ "$clean" != "$here/target/ichor" ]; then
       continue
     fi
     pid=${proc#/proc/}

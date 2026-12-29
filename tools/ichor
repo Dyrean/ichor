@@ -118,7 +118,7 @@ stop_server_in() {
     for proc in /proc/[0-9]*; do
       exe=$(readlink "$proc/exe" 2>/dev/null) || continue
       clean=${exe% (deleted)}
-      if [ "$clean" = "$here/target/ichor" ] || [ "$clean" = "$here/target/ichor" ]; then
+      if [ "$clean" = "$here/target/ichor" ]; then
         pid=${proc#/proc/}
         echo "Stopping Ichor server ($pid)..."
         kill "$pid" 2>/dev/null || true
@@ -209,13 +209,13 @@ case "$cmd" in
         fi
       fi
     fi
-    rm -f "$BIN_DIR/ichor" "$BIN_DIR/ichor-app" "$BIN_DIR/ichor-app"
-    rm -rf "$DATA_DIR/ichor-app" "$DATA_DIR/ichor-app"
-    rm -f "$DATA_DIR/applications/dev.ichor.app.desktop" "$DATA_DIR/applications/dev.ichor.app.desktop" "$DATA_DIR/applications/ichor.desktop"
-    rm -f "$DATA_DIR/icons/hicolor/512x512/apps/dev.ichor.app.png" "$DATA_DIR/icons/hicolor/512x512/apps/dev.ichor.app.png" "$DATA_DIR/icons/hicolor/512x512/apps/ichor.png"
+    rm -f "$BIN_DIR/ichor" "$BIN_DIR/ichor-app"
+    rm -rf "$DATA_DIR/ichor-app"
+    rm -f "$DATA_DIR/applications/dev.ichor.app.desktop" "$DATA_DIR/applications/ichor.desktop"
+    rm -f "$DATA_DIR/icons/hicolor/512x512/apps/dev.ichor.app.png" "$DATA_DIR/icons/hicolor/512x512/apps/ichor.png"
     if [ "$all" -eq 1 ]; then
       rm -rf "$CONFIG_DIR" "$DATA_DIR/dev.ichor.app" "$CACHE_DIR/dev.ichor.app" \
-        "$HOME/.config/dev.ichor.app" "$DATA_DIR/dev.ichor.app" "$CACHE_DIR/dev.ichor.app"
+        "$HOME/.config/dev.ichor.app"
       if [ -n "$home_dir" ] && [ "$home_dir" = "$MANAGED_HOME" ]; then
         rm -rf "$MANAGED_HOME"
       fi

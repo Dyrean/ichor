@@ -112,7 +112,6 @@ function tokens(text) {
       }
       continue;
     }
-    if ((c === "{" || c === "}") && word) { add(c); word.braces = true; continue; }
     if (c === "*" || c === "?" || c === "[") { add(c); word.glob = true; continue; }
     add(c);
   }
@@ -145,7 +144,6 @@ export function simpleCommands(text) {
         if (target.body !== undefined) now.input = target.body;
         else if (t.op === "<<<" && !target.dynamic) now.input = target.text;
         else if (!(t.op === ">&" && /^(\d+|-)$/.test(target.text))) now.writes.push({ path: target.text, dynamic: target.dynamic || Boolean(target.glob) });
-        if (t.op === "<>") now.writes.push({ path: target.text, dynamic: target.dynamic });
       } else finish(t.op === "|" || t.op === "|&");
       continue;
     }

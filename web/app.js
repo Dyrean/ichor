@@ -734,8 +734,9 @@ function helperCard(id, name) {
   const h = meta(id);
   if (!h) return `<a><span></span><b>${esc(name)}</b><small>This helper was deleted.</small></a>`;
   const s = store.get(id);
-  const now = needs(id) ? `Needs you: ${needs(id)}` : busy.has(id) ? s?.doing || "Thinking" : "";
-  return `<a href="#/s/${id}">${face(id, mood(id))}<b>${esc(titleOf(h))}</b><i class="${["failed", "interrupted"].includes(h.run_status) || needs(id) ? "bad" : ""}">${needs(id) ? "Waiting" : now ? "Working" : ENDED[h.run_status] ?? ""}</i><small>${esc(now || (ownCopy(id) ? "In its own copy of the project" : "Only looking"))}</small></a>`;
+  const need = needs(id);
+  const now = need ? `Needs you: ${need}` : busy.has(id) ? s?.doing || "Thinking" : "";
+  return `<a href="#/s/${id}">${face(id, mood(id))}<b>${esc(titleOf(h))}</b><i class="${["failed", "interrupted"].includes(h.run_status) || need ? "bad" : ""}">${need ? "Waiting" : now ? "Working" : ENDED[h.run_status] ?? ""}</i><small>${esc(now || (ownCopy(id) ? "In its own copy of the project" : "Only looking"))}</small></a>`;
 }
 function reportPart(key, row) {
   const r = JSON.parse(row.body);
@@ -796,8 +797,9 @@ function parts(id) {
     } else if (row.author_kind === "output") {
       out.push({ key, cls: "output", html: commandOutput(row.body) });
     } else if (row.author_kind === "human") {
+      const { text, files } = splitFiles(row.body);
       const msgActs = !live && canWrite() ? `<span class="you-acts"><button type="button" class="fork" data-fork="${row.id}" title="Fork a new session from this message">Fork</button>${row.run_id ? `<button type="button" class="undo" data-undo="${row.id}">Undo</button>` : ""}</span>` : "";
-      out.push({ key, cls: "you", html: `${people.size > 1 || row.author === "Captain" ? `<div class="who">${row.author === "Captain" ? "From the lead" : `${esc(row.author)}${answeredBy(s.items, n)}`}</div>` : ""}${esc(splitFiles(row.body).text)}${splitFiles(row.body).files.length ? `<div class="pics">${splitFiles(row.body).files.map((f) => fileChip(f).outerHTML).join("")}</div>` : ""}${row.images ? `<div class="pics">${row.images.split(",").map((n) => `<img data-image="${esc(n)}" alt="Attached image">`).join("")}</div>` : ""}${msgActs}` });
+      out.push({ key, cls: "you", html: `${people.size > 1 || row.author === "Captain" ? `<div class="who">${row.author === "Captain" ? "From the lead" : `${esc(row.author)}${answeredBy(s.items, n)}`}</div>` : ""}${esc(text)}${files.length ? `<div class="pics">${files.map((f) => fileChip(f).outerHTML).join("")}</div>` : ""}${row.images ? `<div class="pics">${row.images.split(",").map((n) => `<img data-image="${esc(n)}" alt="Attached image">`).join("")}</div>` : ""}${msgActs}` });
     } else if (row.author_kind === "report") {
       out.push(reportPart(key, row));
     } else if (row.author_kind === "error") out.push({ key, cls: "note err", html: esc(row.body) });
@@ -974,20 +976,25 @@ function widgetCard(w, callId) {
 
 // ---- Chrome ---------------------------------------------------------------------------------
 
-function link(href, label, current, icon) {
-  const a = el("a", { className: "link", href }, ...(icon ? [icon] : []), el("span", { textContent: label, title: label }));
+function link(href, label, current) {
+  const a = el("a", { className: "link", href }, el("span", { textContent: label, title: label }));
   if (current) a.setAttribute("aria-current", "page");
   return a;
 }
 /** Sessions with work going on, wherever they are in the list below. */
 function drawWorking() {
-  const ids = sessions.map((s) => s.id).filter((id) => busy.has(id) || needs(id));
-  $("working").replaceChildren(...(ids.length ? [el("div", { className: "group", textContent: "Working now" })] : []), ...ids.map((id) => {
+  const rows = [];
+  for (const item of sessions) {
+    const { id } = item;
+    const need = needs(id);
+    if (!busy.has(id) && !need) continue;
     const s = session(id);
     const minutes = s.since ? Math.floor((Date.now() - s.since) / 60000) : 0;
-    return el("a", { className: "now", href: `#/s/${id}` }, faceOf(id), el("span", { textContent: titleOf(meta(id)) }), el("time", { textContent: minutes ? `${minutes}m` : "" }),
-      el("small", { className: needs(id) ? "need" : "", textContent: needs(id) ? `Needs you: ${needs(id)}` : s.doing || "Thinking" }));
-  }));
+    rows.push(el("a", { className: "now", href: `#/s/${id}` }, faceOf(id), el("span", { textContent: titleOf(item) }), el("time", { textContent: minutes ? `${minutes}m` : "" }),
+      el("small", { className: need ? "need" : "", textContent: need ? `Needs you: ${need}` : s.doing || "Thinking" })));
+  }
+  if (rows.length) rows.unshift(el("div", { className: "group", textContent: "Working now" }));
+  $("working").replaceChildren(...rows);
 }
 setInterval(() => { if (busy.size) drawWorking(); }, 30000);
 let archiveOpen = false;
@@ -1083,14 +1090,6 @@ function drawSide() {
 
 const OTHER = "\u0000other";
 let newFolder = null;
-const ago = new Intl.RelativeTimeFormat(undefined, { numeric: "auto", style: "short" });
-function since(iso) {
-  const minutes = (Date.parse(iso) - Date.now()) / 60000;
-  if (minutes > -60) return ago.format(Math.min(0, Math.round(minutes)), "minute");
-  if (minutes > -1440) return ago.format(Math.round(minutes / 60), "hour");
-  if (minutes > -43200) return ago.format(Math.round(minutes / 1440), "day");
-  return new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
-}
 function drawHome() {
   const known = [...new Set(sessions.filter((s) => !s.folder_gone && !s.captain_id).map((s) => s.cwd))];
   const saved = localStorage.getItem("ichor_folder");
@@ -1787,12 +1786,15 @@ async function showImage(img, id) {
 function drawQueue() {
   const list = view.kind === "chat" ? session(view.id).queue : [];
   $("queue").hidden = !list.length;
-  $("queue").replaceChildren(...list.map((q) => el("div", {}, el("i", { textContent: "Next:" }), el("span", { textContent: `${splitFiles(q.body).text}${q.images || splitFiles(q.body).files.length ? " (with files)" : ""}`, title: q.body }),
-    ...(canWrite() ? [
-      el("button", { className: "quiet", textContent: busy.has(q.session_id) ? "Steer now" : "Send now", onclick: guard(() => api(`/api/queue/${q.id}/send`, { method: "POST" })) }),
-      el("button", { className: "quiet", textContent: "Edit", onclick: guard(async () => { await api(`/api/queue/${q.id}`, { method: "DELETE" }); if (!input.value.trim()) input.value = q.body; else input.value += `\n${q.body}`; fit(); drawBar(); input.focus(); }) }),
-      el("button", { className: "quiet", textContent: "Remove", onclick: guard(() => api(`/api/queue/${q.id}`, { method: "DELETE" })) }),
-    ] : []))));
+  $("queue").replaceChildren(...list.map((q) => {
+    const { text, files } = splitFiles(q.body);
+    return el("div", {}, el("i", { textContent: "Next:" }), el("span", { textContent: `${text}${q.images || files.length ? " (with files)" : ""}`, title: q.body }),
+      ...(canWrite() ? [
+        el("button", { className: "quiet", textContent: busy.has(q.session_id) ? "Steer now" : "Send now", onclick: guard(() => api(`/api/queue/${q.id}/send`, { method: "POST" })) }),
+        el("button", { className: "quiet", textContent: "Edit", onclick: guard(async () => { await api(`/api/queue/${q.id}`, { method: "DELETE" }); if (!input.value.trim()) input.value = q.body; else input.value += `\n${q.body}`; fit(); drawBar(); input.focus(); }) }),
+        el("button", { className: "quiet", textContent: "Remove", onclick: guard(() => api(`/api/queue/${q.id}`, { method: "DELETE" })) }),
+      ] : []));
+  }));
 }
 
 let sending = false;
@@ -2013,7 +2015,7 @@ function drawChanges() {
   const { branch, files } = s.changes;
   $("branch").textContent = branch || "No branch";
   const touched = touchedBy(id);
-  const picked = (f) => s.picked.get(f.path) ?? touched.has(f.path);
+  const picked = (f) => isPicked(s, touched, f);
   const rowOf = (f) => {
     const box = el("input", { type: "checkbox", checked: picked(f), disabled: f.status === "conflict", onchange: (e) => { s.picked.set(f.path, e.target.checked); drawCommit(); } });
     box.setAttribute("aria-label", `Commit ${f.path}`);
@@ -2048,13 +2050,19 @@ function drawChanges() {
   $("verdict").innerHTML = s.reviewing ? `${face(`${id}reviewer`, "working")}<span>The reviewer is reading your changes.</span>` : s.verdict ? `${face(`${id}reviewer`, s.verdict.findings.length ? "asking" : "awake")}<span>${esc(s.verdict.summary)}</span>` : "";
   drawNotes();
   if (!$("commit-message").value) $("commit-message").value = titleOf(meta(id));
-  drawCommit();
+  drawCommit(touched);
 }
-const chosen = () => { const s = session(view.id); const touched = touchedBy(view.id); return s.changes.files.filter((f) => f.status !== "conflict" && (s.picked.get(f.path) ?? touched.has(f.path))).map((f) => f.path); };
-function drawCommit() {
+function isPicked(s, touched, f) {
+  return s.picked.get(f.path) ?? touched.has(f.path);
+}
+function chosen(touched = touchedBy(view.id)) {
+  const s = session(view.id);
+  return s.changes.files.filter((f) => f.status !== "conflict" && isPicked(s, touched, f)).map((f) => f.path);
+}
+function drawCommit(touched) {
   $("bring-go").textContent = busy.has(view.id) ? "Still working" : `Bring into ${folderName(meta(meta(view.id)?.captain_id)?.cwd)}`;
   $("bring-go").disabled = busy.has(view.id);
-  const n = chosen().length;
+  const n = chosen(touched).length;
   $("commit-go").textContent = busy.has(view.id) ? "Pi is still working" : n ? `Commit ${n} ${n === 1 ? "file" : "files"}` : "Choose files to commit";
   $("commit-go").disabled = !n || busy.has(view.id);
   $("commit-gen").disabled = !n || busy.has(view.id);

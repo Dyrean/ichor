@@ -50,7 +50,7 @@ export function createCrew({ session, cwd, root, choice, roles }) {
         await tidy({ cwd, root, session });
         const dir = looksOnly ? "" : join(root, id);
         const folder = looksOnly ? cwd : await createCopy({ cwd, dir, id });
-        await api(`/api/sessions/${session}/helpers`, { id, name: args.name, task: role ? `${role.prompt}\n\nYour task:\n${args.task}` : args.task, cwd: folder, copy: dir, // Whoever lends the model pays for the helpers too, so a role can't switch to someone else's.
+        await api(`/api/sessions/${session}/helpers`, { id, name: args.name, task: role ? `${role.prompt}\n\nYour task:\n${args.task}` : args.task, cwd: folder, copy: dir,
           model: role?.model ?? own.model, thinking: role?.thinking ?? own.thinking });
         return say(`${args.name} is working. Its report will arrive as a message. Start any other helpers now, then end your turn.`, { helper: id, name: args.name });
       },

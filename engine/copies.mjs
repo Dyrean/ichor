@@ -21,15 +21,10 @@ export async function repoOf(cwd) {
   }
 }
 
-/** The links to installed packages that `createCopy()` made in a copy. */
+/** The link to installed packages that `createCopy()` made at the root of a copy. */
 async function madeLinks(top) {
-  const own = await repoOf(top);
-  const found = [];
-  for (const path of new Set(["node_modules", join(own.prefix, "node_modules")])) {
-    const target = await readlink(join(top, path)).catch(() => undefined);
-    if (target?.startsWith("/")) found.push(path);
-  }
-  return found;
+  const target = await readlink(join(top, "node_modules")).catch(() => undefined);
+  return target?.startsWith("/") ? ["node_modules"] : [];
 }
 
 /** Everything in a worktree that git doesn't ignore, as a tree, without touching its index. */
@@ -69,17 +64,19 @@ export async function createCopy({ cwd, dir, id }) {
 async function work(dir, id) {
   const { top } = await repoOf(dir);
   const base = await line(top, ["rev-parse", "--verify", refOf(id)]);
-  return { top, base, tree: await snapshot(top, await madeLinks(top)) };
+  const tree = await snapshot(top, await madeLinks(top));
+  const files = (await git(top, ["diff", "--name-only", "-z", "--no-renames", base, tree])).split("\0").filter(Boolean);
+  return { top, base, tree, files };
 }
 
 const PLAIN = ["--no-color", "--no-renames", "--no-ext-diff", "--no-textconv"];
 
 /** What a helper has changed since its work was last brought in. */
 export async function copyDiff({ dir, id, path }) {
-  const { top, base, tree } = await work(dir, id);
+  const { top, base, tree, files } = await work(dir, id);
   const only = path ? ["--", path] : [];
   return {
-    files: (await git(top, ["diff", "--name-only", "-z", "--no-renames", base, tree])).split("\0").filter(Boolean),
+    files,
     diff: await git(top, ["diff", ...PLAIN, base, tree, ...only]),
   };
 }
@@ -90,8 +87,7 @@ export async function copyDiff({ dir, id, path }) {
  */
 export async function bringIn({ cwd, dir, id }) {
   const { top, prefix } = await repoOf(cwd);
-  const { top: copy, base, tree } = await work(dir, id);
-  const files = (await git(copy, ["diff", "--name-only", "-z", "--no-renames", base, tree])).split("\0").filter(Boolean);
+  const { top: copy, base, tree, files } = await work(dir, id);
   if (!files.length) return { files: [] };
   // Bytes, not text: files can be in any encoding.
   const patch = await git(copy, ["diff", "--binary", ...PLAIN, base, tree], { buffer: true });

@@ -258,10 +258,9 @@ const digest = (value) => createHash("sha256").update(JSON.stringify(value)).dig
  * The gate every tool call passes. A call that needs a person sleeps in Pi Durable until someone answers, also across a
  * restart. `emit` tells browsers about requests, `remember(rules)` keeps what was allowed for the whole session.
  */
-export function createPermissions({ cwd, files, mode, allowed = [], readOnly, emit, remember, signal, looksOnly = () => false, onLook = () => {} }) {
+export function createPermissions({ cwd, mode, allowed = [], readOnly, emit, remember, signal, looksOnly = () => false, onLook = () => {} }) {
   const waiting = new Map(); // task id -> request
   const rules = new Set(allowed);
-  const state = { mode, guest: false };
 
   const settle = (id) => { if (waiting.delete(id)) emit({ type: "permission_done", id }); };
   const extension = () => defineExtension({
@@ -270,12 +269,12 @@ export function createPermissions({ cwd, files, mode, allowed = [], readOnly, em
       beforeTool: async (call, api, context) => {
         // Scouts and the reviewer have nobody to ask, and nothing they could be allowed.
         if (looksOnly(api.conversationId)) {
-          const no = needsPerson({ mode: "ask", name: call.name, args: call.arguments, cwd, readOnly: readOnly(call.name), guest: state.guest, files });
+          const no = needsPerson({ mode: "ask", name: call.name, args: call.arguments, cwd, readOnly: readOnly(call.name) });
           if (no) return { block: `You can only look, and this ${no.why}. Find another way or report without it.` };
           onLook(api.conversationId, call);
           return undefined;
         }
-        const need = needsPerson({ mode: state.mode, name: call.name, args: call.arguments, cwd, readOnly: readOnly(call.name), allowed: rules, guest: state.guest, files });
+        const need = needsPerson({ mode, name: call.name, args: call.arguments, cwd, readOnly: readOnly(call.name), allowed: rules });
         if (!need) { settle(api.taskId); return undefined; }
         // An answer counts only for exactly what was shown.
         const key = digest([call.name, call.arguments]);
@@ -295,14 +294,11 @@ export function createPermissions({ cwd, files, mode, allowed = [], readOnly, em
   });
   return {
     extension,
-    mode: () => state.mode,
+    mode: () => mode,
     allow(more) { for (const r of more) rules.add(r); },
     requests: () => [...waiting.values()].map((w) => w.request),
     clear() { for (const id of [...waiting.keys()]) settle(id); },
-    setMode(next) { state.mode = next; },
-    /** Whether the current work was asked for by a guest. */
-    guest: () => state.guest,
-    setGuest(on) { state.guest = on; },
+    setMode(next) { mode = next; },
     async answer({ id, allow, always, message }) {
       const w = waiting.get(id);
       if (!w) throw new Error("That was already answered.");

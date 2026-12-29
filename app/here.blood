@@ -1,6 +1,6 @@
 namespace app
 
-// Ichor on this computer: starting it, signing this app in, and lending models to other servers.
+// Ichor on this computer: starting it and signing this app in.
 
 pub const HERE: str = "http://127.0.0.1:7777"
 
@@ -28,7 +28,7 @@ pub fn program_in(folder: str) -> Option<str> needs { std.sys.Fs } {
     if !is_there(std.path.join(folder, "engine/main.mjs")) {
         return .None
     }
-    for name in ["ichor", "target/ichor", "ichor", "target/ichor"] {
+    for name in ["ichor", "target/ichor"] {
         let path = std.path.join(folder, name)
         if is_there(path) {
             return .Some(path)
@@ -151,7 +151,7 @@ pub fn start_server(folder: str, ours: u64) -> Started needs { std.sys.Fs, std.s
     let running = running_version()
     if running is .Some(version) {
         let said = ask(program, ["version"], folder, 5)
-        if !said.is_empty() && said != "ichor $version" && said != "ichor $version" && is_running(ours, program) {
+        if !said.is_empty() && said != "ichor $version" && is_running(ours, program) {
             end(ours)
             for _ in 0..80 {
                 if !is_running(ours, program) {
