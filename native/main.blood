@@ -3,8 +3,24 @@ namespace native
 // Ichor in a window drawn by Blood, with no browser in it. The server says what a thread looks like, and this
 // draws it: `GET /api/sessions/{id}/view` gives blocks that need no thinking about here.
 
+@derive(Eq, Copy)
+pub enum Page {
+    Home
+    Thread
+    Usage
+    Settings
+}
+
+@derive(Eq, Copy)
+pub enum Overlay {
+    None
+    Search
+    Folders
+}
+
 pub enum Msg {
     Tick
+    Nav { page: Page }
     Open { id: str }
     New
     Draft { change: ui.FieldChange }
@@ -14,6 +30,22 @@ pub enum Msg {
     Picking
     Choose { harness: str, model: str }
     Level { level: str }
+    SetMode { mode: str }
+    ToggleChanges
+    OpenDiff { path: str }
+    CommitDraft { change: ui.FieldChange }
+    CommitAll
+    OpenSearch
+    SearchDraft { change: ui.FieldChange }
+    RunSearch
+    OpenFolders
+    BrowseFolder { path: str }
+    PickFolder { path: str }
+    RefreshLimits
+    UpdateIchor
+    ToggleAgent { id: str, enabled: bool }
+    PairDraft { change: ui.FieldChange }
+    ApproveDevice
     Dismiss
 }
 
@@ -25,27 +57,46 @@ struct Choice {
     level: str = ""
 }
 
-struct App {
-    base: str
-    key: str
-    folder: str
-    threads: Vec<Thread> = []
-    catalog: Catalog = Catalog {}
+pub struct App {
+    pub base: str
+    pub key: str
+    pub folder: str
+    pub page: Page = .Home
+    pub overlay: Overlay = .None
+    pub threads: Vec<Thread> = []
+    pub catalog: Catalog = Catalog {}
     /// The open thread, or empty on the page for a new one.
-    open: str = ""
-    view: ThreadView = ThreadView { rev: "" }
-    draft: ui.TextField = ui.TextField {}
-    choice: Choice = Choice {}
-    picking: bool = false
-    trouble: str = ""
-    ticks: u64 = 0
+    pub open: str = ""
+    pub view: ThreadView = ThreadView { rev: "" }
+    pub draft: ui.TextField = ui.TextField {}
+    pub choice: Choice = Choice {}
+    pub picking: bool = false
+    pub show_changes: bool = false
+    pub changes: GitChanges = GitChanges {}
+    pub diff: GitDiff = GitDiff {}
+    pub commit_msg: ui.TextField = ui.TextField {}
+    pub commit_note: str = ""
+    pub limits: Vec<PlanLimits> = []
+    pub update: UpdateView = UpdateView {}
+    /// The version of the server that this window first talked to.
+    pub first_version: str = ""
+    pub history: HistoryView = HistoryView {}
+    pub harnesses: Vec<HarnessInfo> = []
+    pub access: AccessView = AccessView {}
+    pub pair_code: ui.TextField = ui.TextField {}
+    pub pair_note: str = ""
+    pub search_query: ui.TextField = ui.TextField {}
+    pub search_hits: Vec<SearchHit> = []
+    pub folders: FolderListing = FolderListing {}
+    pub trouble: str = ""
+    pub ticks: u64 = 0
     /// There are new words. The window moves to them, unless someone scrolled up to read.
-    follow: bool = false
+    pub follow: bool = false
     /// Move to the end wherever it is now: the thread was just opened, or its reader wrote in it.
-    to_end: bool = false
+    pub to_end: bool = false
 }
 
-fn harness_name(s: App, id: str) -> str {
+pub fn harness_name(s: App, id: str) -> str {
     for h in s.catalog.harnesses {
         if h.id == id {
             return h.name.clone()
@@ -78,12 +129,40 @@ fn load_view(mut s: App) needs { http.Client } fails { Trouble } {
     }
 }
 
+fn load_changes(mut s: App) needs { http.Client } fails { Trouble } {
+    if s.open.is_empty() {
+        return
+    }
+    s.changes = changes(s.base, s.key, s.open)?
+    if s.diff.path.is_empty() && !s.changes.files.is_empty() {
+        let first = s.changes.files[0].path.clone()
+        s.diff = diff(s.base, s.key, s.open, first)?
+    } else if !s.diff.path.is_empty() {
+        let still = false
+        for f in s.changes.files {
+            if f.path == s.diff.path { still = true }
+        }
+        if still {
+            s.diff = diff(s.base, s.key, s.open, s.diff.path)?
+        } else {
+            s.diff = GitDiff {}
+        }
+    }
+}
+
 fn open_thread(mut s: App, id: str) needs { http.Client } fails { Trouble } {
     s.open = id.clone()
+    s.page = .Thread
+    s.overlay = .None
     s.view = ThreadView { rev: "" }
     s.choice = Choice {}
     s.picking = false
+    s.diff = GitDiff {}
+    s.commit_note = ""
     load_view(mut s)?
+    if s.show_changes {
+        let _ = try load_changes(mut s)
+    }
 }
 
 fn send_draft(mut s: App) needs { http.Client } fails { Trouble } {
@@ -92,9 +171,10 @@ fn send_draft(mut s: App) needs { http.Client } fails { Trouble } {
         return
     }
     let c = s.choice.clone()
-    if s.open.is_empty() {
+    if s.open.is_empty() || s.page != .Thread {
         let made = create(s.base, s.key, s.folder, c.harness)?
         s.open = made.id
+        s.page = .Thread
         s.view = ThreadView { rev: "", harness: c.harness.clone() }
     } else if !c.model.id.is_empty() && c.harness != s.view.harness {
         switch_to(s.base, s.key, s.open, c.harness)?
@@ -108,15 +188,42 @@ fn send_draft(mut s: App) needs { http.Client } fails { Trouble } {
     load_view(mut s)?
 }
 
+fn load_page_data(mut s: App, page: Page) needs { http.Client } fails { Trouble } {
+    match page {
+        .Home => {
+            s.limits = (try limits(s.base, s.key)).ok() ?? s.limits
+        }
+        .Usage => {
+            s.limits = limits(s.base, s.key)?
+            s.history = (try history(s.base, s.key)).ok() ?? HistoryView {}
+        }
+        .Settings => {
+            s.harnesses = harnesses(s.base, s.key)?
+            s.access = (try access(s.base, s.key)).ok() ?? AccessView {}
+        }
+        .Thread => ()
+    }
+}
+
 fn tick(mut s: App) needs { http.Client } fails { Trouble } {
     // Often while an agent works, and now and then for what others do.
-    if s.view.busy || s.ticks % 5 == 0 {
+    if s.page == .Thread && (s.view.busy || s.ticks % 5 == 0) {
         load_view(mut s)?
     }
     if s.ticks % 20 == 0 {
         s.threads = threads(s.base, s.key)?
+        s.update = (try update_news(s.base, s.key)).ok() ?? s.update
+        if s.first_version.is_empty() {
+            s.first_version = s.update.version.clone()
+        }
         if s.catalog.harnesses.is_empty() || s.ticks % 200 == 0 {
             s.catalog = catalog(s.base, s.key)?
+        }
+        if s.page == .Home || s.page == .Usage {
+            let _ = try load_page_data(mut s, s.page)
+        }
+        if s.page == .Thread && s.show_changes && !s.open.is_empty() {
+            let _ = try load_changes(mut s)
         }
     }
     s.ticks += 1
@@ -126,12 +233,21 @@ fn tick(mut s: App) needs { http.Client } fails { Trouble } {
 fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
     match move msg {
         .Tick => tick(mut s)?
+        .Nav { page } => {
+            s.page = page
+            s.overlay = .None
+            s.picking = false
+            load_page_data(mut s, page)?
+        }
         .Open { id } => open_thread(mut s, id)?
         .New => {
             s.open = ""
+            s.page = .Home
+            s.overlay = .None
             s.view = ThreadView { rev: "" }
             s.choice = Choice {}
             s.picking = false
+            let _ = try load_page_data(mut s, .Home)
         }
         .Draft { change } => {
             let _ = s.draft.apply_change(change)
@@ -163,18 +279,104 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             s.choice.level = level
             s.picking = false
         }
-        .Dismiss => s.picking = false
+        .SetMode { mode } => {
+            if !s.open.is_empty() {
+                set_mode(s.base, s.key, s.open, mode)?
+                load_view(mut s)?
+            }
+        }
+        .ToggleChanges => {
+            s.show_changes = !s.show_changes
+            if s.show_changes && !s.open.is_empty() {
+                load_changes(mut s)?
+            }
+        }
+        .OpenDiff { path } => {
+            if !s.open.is_empty() {
+                s.diff = diff(s.base, s.key, s.open, path)?
+            }
+        }
+        .CommitDraft { change } => {
+            let _ = s.commit_msg.apply_change(change)
+        }
+        .CommitAll => {
+            let message = s.commit_msg.value.trim().clone()
+            if !s.open.is_empty() && !message.is_empty() && !s.changes.files.is_empty() {
+                let paths: Vec<str> = []
+                for f in s.changes.files {
+                    paths.push(f.path.clone())
+                }
+                let res = commit(s.base, s.key, s.open, message, paths)?
+                s.commit_msg.set("")
+                s.commit_note = "Committed ${short(res.commit, 12)}"
+                load_changes(mut s)?
+            }
+        }
+        .OpenSearch => {
+            s.overlay = if s.overlay == .Search { .None } else { .Search }
+            s.picking = false
+        }
+        .SearchDraft { change } => {
+            let _ = s.search_query.apply_change(change)
+        }
+        .RunSearch => {
+            let q = s.search_query.value.trim().clone()
+            s.search_hits = if q.len() >= 2 { search(s.base, s.key, q)? } else { [] }
+        }
+        .OpenFolders => {
+            s.overlay = .Folders
+            s.picking = false
+            s.folders = folders(s.base, s.key, s.folder)?
+        }
+        .BrowseFolder { path } => {
+            s.folders = folders(s.base, s.key, path)?
+        }
+        .PickFolder { path } => {
+            if !path.is_empty() {
+                s.folder = path
+            }
+            s.overlay = .None
+        }
+        .RefreshLimits => {
+            refresh_limits(s.base, s.key)?
+            s.limits = limits(s.base, s.key)?
+        }
+        .UpdateIchor => {
+            start_update(s.base, s.key)?
+            s.update = update_news(s.base, s.key)?
+        }
+        .ToggleAgent { id, enabled } => {
+            set_provider_enabled(s.base, s.key, id, enabled)?
+            s.harnesses = harnesses(s.base, s.key)?
+            s.catalog = catalog(s.base, s.key)?
+        }
+        .PairDraft { change } => {
+            let _ = s.pair_code.apply_change(change)
+        }
+        .ApproveDevice => {
+            let code = s.pair_code.value.trim().clone()
+            if !code.is_empty() {
+                let name = approve_device(s.base, s.key, code)?
+                s.pair_code.set("")
+                s.pair_note = "Approved $name"
+                s.access = access(s.base, s.key)?
+            }
+        }
+        .Dismiss => {
+            s.picking = false
+            s.overlay = .None
+        }
     }
 }
 
 // ---- What it looks like ----
 
-fn button_style(mut v: ui.View<Msg>, on: bool) -> ui.StyleId {
+pub fn button_style(mut v: ui.View<Msg>, on: bool) -> ui.StyleId {
     v.style(ui.Style { pad: ui.Insets.xy(9.0, 5.0), radius: 7.0, bg: if on { .Some(ink(CHOSEN)) } else { .None }, hover_bg: .Some(ink(HOVER)) })
 }
 
 fn thread_row(s: App, t: Thread, i: u64, mut v: ui.View<Msg>) {
-    let on = t.id == s.open
+    let on = s.page == .Thread && t.id == s.open
     let box = v.style(ui.Style { pad: ui.Insets.xy(9.0, 7.0), radius: 8.0, bg: if on { .Some(ink(CHOSEN)) } else { .None }, hover_bg: .Some(ink(if on { CHOSEN } else { HOVER })) })
     let title = v.style(words(FG, font(13.5)))
     let small = v.style(words(MUTED, font(12.0)))
@@ -186,7 +388,6 @@ fn thread_row(s: App, t: Thread, i: u64, mut v: ui.View<Msg>) {
             let name = folder_name(t.cwd)
             tag(mut v, name)
             v.text("n", "$name  ·  ${harness_name(s, t.harness)}", small)
-            // The list is read less often than the open thread.
             if if on { s.view.busy } else { t.run_status == "running" } {
                 v.text("live", "working", live)
             }
@@ -195,16 +396,74 @@ fn thread_row(s: App, t: Thread, i: u64, mut v: ui.View<Msg>) {
     let _ = i
 }
 
+/// What there is to say about a newer Ichor, or empty.
+pub fn update_says(s: App) -> str {
+    let u = s.update
+    if u.state == "getting" { return "Getting the new version…" }
+    if u.state == "building" { return "Building the new version…" }
+    if u.state == "waiting" { return "Restarts when no thread works" }
+    if u.state == "restarting" { return "Restarting…" }
+    if u.version != s.first_version { return "Updated. Open this app again." }
+    if u.latest.is_empty() { return "" }
+    if u.state == "failed" { "The update failed" } else { "Ichor ${u.latest} is available" }
+}
+
+priv fn update_card(s: App, mut v: ui.View<Msg>) {
+    let says = update_says(s)
+    if says.is_empty() {
+        return
+    }
+    let box = card_style(mut v)
+    let fg = v.style(words(FG, font(12.5)))
+    v.col("update", ui.Box { style: box, gap: 8.0 }) { mut v =>
+        v.text("says", says, fg)
+        if !s.update.latest.is_empty() && (s.update.state.is_empty() || s.update.state == "failed") {
+            let pill = pill_style(mut v, true)
+            v.row("go", ui.Box { style: pill, w: .Hug }) { mut v =>
+                v.on_click(.UpdateIchor)
+                v.text("t", if s.update.state == "failed" { "Try again" } else { "Update" }, fg)
+            }
+        }
+    }
+}
+
 fn sidebar(s: App, mut v: ui.View<Msg>) {
     let side = v.style(ui.Style { bg: .Some(ink(PANEL)), pad: ui.Insets.xy(10.0, 12.0) })
     let head = v.style(words(FG, font(13.0, ui.FACE_SEMIBOLD)))
+    let nav_fg = v.style(words(FG, font(13.0)))
+    let nav_muted = v.style(words(MUTED, font(12.5)))
     let plus = button_style(mut v, false)
     let sign = v.style(words(MUTED, font(16.0)))
-    v.col("side", ui.Box { style: side, w: .Fixed { pt: 262.0 }, h: .Fill, gap: 8.0 }) { mut v =>
-        v.row("brand", ui.Box { align: .Center, gap: 9.0, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
-            drop(mut v, "drop", 1.4, BLOOD)
-            let name = v.style(words(FG, font(14.5, ui.FACE_SEMIBOLD)))
-            v.text("name", "Ichor", name)
+    v.col("side", ui.Box { style: side, w: .Fixed { pt: 264.0 }, h: .Fill, gap: 8.0 }) { mut v =>
+        v.row("brand", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
+            v.row("id", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                drop(mut v, "drop", 1.4, BLOOD)
+                let name = v.style(words(FG, font(14.5, ui.FACE_SEMIBOLD)))
+                v.text("name", "Ichor", name)
+            }
+            let srch = button_style(mut v, s.overlay == .Search)
+            v.row("find", ui.Box { style: srch, w: .Hug }) { mut v =>
+                v.on_click(.OpenSearch)
+                v.text("t", "⌘K", nav_muted)
+            }
+        }
+        // Navigation row: Home / Usage / Settings
+        v.row("nav", ui.Box { gap: 4.0 }) { mut v =>
+            let b_home = button_style(mut v, s.page == .Home)
+            v.row("nhome", ui.Box { style: b_home, w: .Hug }) { mut v =>
+                v.on_click(.Nav { page: .Home })
+                v.text("t", "Home", nav_fg)
+            }
+            let b_use = button_style(mut v, s.page == .Usage)
+            v.row("nusage", ui.Box { style: b_use, w: .Hug }) { mut v =>
+                v.on_click(.Nav { page: .Usage })
+                v.text("t", "Usage", nav_fg)
+            }
+            let b_set = button_style(mut v, s.page == .Settings)
+            v.row("nsettings", ui.Box { style: b_set, w: .Hug }) { mut v =>
+                v.on_click(.Nav { page: .Settings })
+                v.text("t", "Settings", nav_fg)
+            }
         }
         v.row("head", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
             v.text("threads", "Threads", head)
@@ -222,11 +481,11 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
                 }
             }
         }
+        update_card(s, mut v)
     }
 }
 
-/// Letters that fit in a line of code; the rest goes on below, as it does in other text. The sidebar and margins take
-/// their part of the window, and the thread is never wider than 740.
+/// Letters that fit in a line of code; the rest goes on below, as it does in other text.
 fn code_width(window: f32) -> u64 {
     let room = if window - 310.0 < 740.0 { window - 310.0 } else { 740.0 }
     if room < 200.0 { 22 } else { ((room - 28.0) / 7.7).to_u64() }
@@ -360,16 +619,6 @@ fn working(s: App, mut v: ui.View<Msg>) {
     }
 }
 
-fn welcome(s: App, mut v: ui.View<Msg>) {
-    let big = v.style(words(FG, font(27.0, ui.FACE_LIGHT)))
-    let small = v.style(words(MUTED, font(13.5)))
-    v.col("welcome", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
-        drop(mut v, "drop", 4.0, BLOOD)
-        v.text("ask", "What should ${harness_name(s, s.choice.harness)} work on?", big)
-        v.text("where", "In ${s.folder}", small)
-    }
-}
-
 fn picker(s: App, mut v: ui.View<Msg>) {
     let box = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(LINE)), border_w: 1.0, radius: 11.0, pad: ui.Insets.all(6.0) })
     let head = v.style(words(MUTED, font(12.0, ui.FACE_MEDIUM)))
@@ -474,8 +723,13 @@ fn composer(s: App, mut v: ui.View<Msg>) {
                         v.text("l", level_name(level), quiet)
                     }
                 }
-                if !s.open.is_empty() {
-                    v.text("mode", if s.view.mode == "ask" { "Asks first" } else if s.view.mode == "full" { "Full access" } else { "Edits freely" }, quiet)
+                if s.page == .Thread && !s.open.is_empty() {
+                    let next_mode = if s.view.mode == "ask" { "edit" } else if s.view.mode == "edit" { "full" } else { "ask" }
+                    let mode_btn = button_style(mut v, false)
+                    v.row("mode", ui.Box { style: mode_btn, w: .Hug }) { mut v =>
+                        v.on_click(.SetMode { mode: next_mode })
+                        v.text("t", if s.view.mode == "ask" { "Asks first" } else if s.view.mode == "full" { "Full access" } else { "Edits freely" }, quiet)
+                    }
                 }
                 if !s.trouble.is_empty() {
                     v.text("trouble", s.trouble, bad)
@@ -498,27 +752,55 @@ fn composer(s: App, mut v: ui.View<Msg>) {
 }
 
 fn draw(s: App, mut v: ui.View<Msg>) {
-    let page = v.style(ui.Style { bg: .Some(ink(BG)) })
-    let bar = v.style(ui.Style { pad: ui.Insets.xy(20.0, 13.0) })
+    let page_st = v.style(ui.Style { bg: .Some(ink(BG)) })
+    let bar = v.style(ui.Style { pad: ui.Insets.xy(20.0, 12.0), border: .Some(ink(LINE)), border_w: 1.0 })
     let title = v.style(words(FG, font(14.5, ui.FACE_SEMIBOLD)))
     let where_ = v.style(words(MUTED, font(13.0)))
-    v.row("root", ui.Box { style: page, h: .Fill }) { mut v =>
-        sidebar(s, mut v)
-        v.col("main", ui.Box { h: .Fill }) { mut v =>
-            if s.open.is_empty() {
-                welcome(s, mut v)
-            } else {
-                v.row("bar", ui.Box { style: bar, gap: 10.0, align: .Center }) { mut v =>
-                    v.text("title", if s.view.title.is_empty() { "New thread" } else { s.view.title }, title)
-                    v.text("where", folder_name(s.view.folder), where_)
+    let fg = v.style(words(FG, font(12.5)))
+
+    v.stack("frame", ui.Box { style: page_st, h: .Fill }) { mut v =>
+        v.row("root", ui.Box { h: .Fill }) { mut v =>
+            sidebar(s, mut v)
+            v.col("main", ui.Box { h: .Fill }) { mut v =>
+                match s.page {
+                    .Home => {
+                        home_view(s, mut v)
+                        composer(s, mut v)
+                    }
+                    .Usage => usage_view(s, mut v)
+                    .Settings => settings_view(s, mut v)
+                    .Thread => {
+                        v.row("bar", ui.Box { style: bar, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                            v.row("left", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                                v.text("title", if s.view.title.is_empty() { "New thread" } else { s.view.title }, title)
+                                v.text("where", folder_name(s.view.folder), where_)
+                            }
+                            let ch_btn = pill_style(mut v, s.show_changes)
+                            v.row("changes_btn", ui.Box { style: ch_btn, w: .Hug }) { mut v =>
+                                v.on_click(.ToggleChanges)
+                                let n = s.changes.files.len()
+                                v.text("t", if n > 0 { "Changes ($n)" } else { "Changes" }, fg)
+                            }
+                        }
+                        transcript(s, mut v)
+                        composer(s, mut v)
+                    }
                 }
-                transcript(s, mut v)
             }
-            composer(s, mut v)
+            if s.page == .Thread && s.show_changes {
+                changes_panel(s, mut v)
+            }
+        }
+        if s.overlay == .Search {
+            search_overlay(s, mut v)
+        } else if s.overlay == .Folders {
+            folder_overlay(s, mut v)
         }
     }
     v.key(.Escape, ui.Mods {}, .Dismiss)
     v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .New)
+    v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .OpenSearch)
+    v.key(.Char { ch: 'g' }, ui.Mods { cmd: true, shift: true }, .ToggleChanges)
 }
 
 // ---- Starting ----
@@ -528,37 +810,6 @@ struct Started {
     key: str = ""
     folder: str = ""
     open: str = ""
-}
-
-fn key_path(home: str) -> str { std.path.join(home, ".config/ichor/native.key") }
-
-/// Asks the server's own program for a sign-in link, which only who can run it here may do.
-fn sign_in(base: str, folder: str, home: str) -> str needs { std.sys.Process, std.sys.Fs, http.Client } fails { Trouble } {
-    let cmd = std.sys.command(std.path.join(folder, "target/ichor"))
-    cmd.cwd = folder.clone()
-    cmd.stderr = .Null
-    cmd.args.push("link")
-    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail Trouble { say: "Start this from Ichor's folder once, so that it can sign in." } }
-    for word in out.stdout.replace("\n", " ").split(" ") {
-        if (try word.find("#join=")).ok() is .Some(at) {
-            let key = claim(base, word[at + 6..word.len()].clone())?
-            let path = key_path(home)
-            let dir = std.path.join(home, ".config/ichor")
-            std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail Trouble { say: "Could not make $dir." } }
-            // An empty file that only this person can read comes first, so the key is never open to others.
-            let guard = std.sys.command("install")
-            for a in ["-m", "600", "/dev/null", path.clone()] {
-                guard.args.push(a.clone())
-            }
-            let made = std.sys.Process.run_status(guard) catch { std.sys.IoError { .. } => fail Trouble { say: "Could not make $path." } }
-            if !(made.status is .Code { code: 0 }) {
-                fail Trouble { say: "Could not make $path." }
-            }
-            std.sys.write_text(path, key) catch { std.sys.IoError { .. } => fail Trouble { say: "Could not save the key in $path." } }
-            return key
-        }
-    }
-    fail Trouble { say: "Ichor didn't give a sign-in link." }
 }
 
 /// How far down the thread is scrolled.
@@ -605,9 +856,19 @@ pub fn main() -> u8 {
         let config = http.ClientFetchConfig.default()
         config.allow_http = true
         config.allow_private_ips = true
-        provide { OnlyHere } {
+        provide { OnlyHere, tls.Unaudited } {
             provide { http.ClientFetch(config) } {
-                let s = App { base: start.base.clone(), key: start.key.clone(), folder: if start.folder.is_empty() { here.clone() } else { start.folder.clone() }, open: start.open.clone() }
+                // Auto-start the local Ichor server if it isn't running yet.
+                let _ = ensure_server(start.base, here, home)
+
+                let init_page = if start.open.is_empty() { Page.Home } else { Page.Thread }
+                let s = App {
+                    base: start.base.clone()
+                    key: start.key.clone()
+                    folder: if start.folder.is_empty() { here.clone() } else { start.folder.clone() }
+                    page: init_page
+                    open: start.open.clone()
+                }
                 if s.key.is_empty() {
                     s.key = (std.sys.Fs.read_text(key_path(home)) catch { _ => "" }).trim().clone()
                 }
@@ -623,20 +884,30 @@ pub fn main() -> u8 {
                 defer r.close()
                 while r.next(mut s,
                     { s, mut sh =>
-                        sh.window(ui.app.MAIN, "Ichor", 1180.0, 780.0)
+                        sh.window(ui.app.MAIN, "Ichor", 1280.0, 820.0)
                         sh.every("tick", std.time.millis(if s.view.busy { 120 } else { 400 }), .Tick)
                     },
                     { _, s, mut v => draw(s, mut v) },
                     { mut s, move msg, mut _cmds =>
                         match try act(mut s, move msg) {
                             .Ok(_) => ()
-                            .Err(t) => s.trouble = t.say
+                            .Err(t) => {
+                                if t.sign_in {
+                                    if (try sign_in(s.base, here, home)).ok() is .Some(new_key) {
+                                        s.key = new_key
+                                        s.trouble = ""
+                                    } else {
+                                        s.trouble = t.say
+                                    }
+                                } else {
+                                    s.trouble = t.say
+                                }
+                            }
                         }
                     },
                 ) {
-                    let log = ui.key("root").child("main").child("log")
+                    let log = ui.key("frame").child("root").child("main").child("log")
                     if s.follow || s.to_end {
-                        // A moment later, once the new words have a place; and again, for what grew meanwhile.
                         if s.to_end || scrolled(mut r, log) >= end - 60.0 { pins = 3 }
                         s.follow = false
                         s.to_end = false

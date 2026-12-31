@@ -16,7 +16,7 @@ fn sample() -> App {
 /// What pressing the thing with this id asks for.
 fn pressed(s: App, id: ui.Id) -> Vec<Msg> {
     let heard: Vec<Msg> = []
-    let w = ui.Scene.open<Msg>(512, 1180.0, 780.0)
+    let w = ui.Scene.open<Msg>(1024, 1280.0, 820.0)
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     w.input_with(mut heard, .Activate { id }, { _, mut v => draw(s, mut v) }, { mut heard, move m, move c =>
@@ -26,16 +26,21 @@ fn pressed(s: App, id: ui.Id) -> Vec<Msg> {
     heard
 }
 
-test "threads, the picker and the answers to a question can be pressed" {
+test "threads, nav, picker and permission answers can be pressed" {
     let s = sample()
-    let side = ui.key("root").child("side")
+    let root = ui.key("frame").child("root")
+    let side = root.child("side")
     assert pressed(s, side.child("list").child("ts2"))[0] is .Open { id: "s2" }
     assert pressed(s, side.child("head").child("new"))[0] is .New
+    assert pressed(s, side.child("nav").child("nusage"))[0] is .Nav { page: .Usage }
+    assert pressed(s, side.child("nav").child("nsettings"))[0] is .Nav { page: .Settings }
+    assert pressed(s, side.child("brand").child("find"))[0] is .OpenSearch
 
     s.open = "s1"
+    s.page = .Thread
     s.view = ThreadView { rev: "1", busy: true, asks: [Ask { id: 7, text: "bash rm x" }] }
     s.picking = true
-    let foot = ui.key("root").child("main").child("foot").child("composer")
+    let foot = root.child("main").child("foot").child("composer")
     assert pressed(s, foot.child("ask7").child("no"))[0] is .Answer { id: 7, allow: false }
     assert pressed(s, foot.child("box").child("stop"))[0] is .Stop
     let row = foot.child("picker").child("models").child("mcodex/astra")
@@ -50,6 +55,7 @@ test "picking another agent's model moves the thread there before the message" {
         http.ClientStubCtrl.on_get("/api/sessions/s1/view", 200, r#"{"rev":"2","harness":"codex","busy":true,"blocks":[{"kind":"you","text":"hi"}]}"#)
         let s = sample()
         s.open = "s1"
+        s.page = .Thread
         s.view = ThreadView { rev: "1" }
         act(mut s, .Choose { harness: "codex", model: "astra" })?
         act(mut s, .Level { level: "high" })?
@@ -67,6 +73,7 @@ test "a message that doesn't arrive stays in the field" {
     provide { http.Client.Stub(.empty()) } {
         let s = sample()
         s.open = "s1"
+        s.page = .Thread
         s.draft.set("hi")
         let sent = try act(mut s, .Send)
         assert sent.is_err() && s.draft.value == "hi"
@@ -76,13 +83,68 @@ test "a message that doesn't arrive stays in the field" {
 test "a long thread can be moved to its end" {
     let s = sample()
     s.open = "s1"
+    s.page = .Thread
     s.view = ThreadView { rev: "1" }
     for i in 0..80u64 {
         s.view.blocks.push(Block { kind: "text", text: "Line $i" })
     }
-    let w = ui.Scene.open<Msg>(2048, 1180.0, 780.0)
+    let w = ui.Scene.open<Msg>(2048, 1280.0, 820.0)
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     w.input_with(mut s, .Wheel { x: 700.0, y: 200.0, dy: 1000000.0 }, draw, { mut _s, move _m, move c => move c })
-    assert w.scroll_of(ui.key("root").child("main").child("log")) > 400.0
+    assert w.scroll_of(ui.key("frame").child("root").child("main").child("log")) > 400.0
+}
+
+test "search, folders, changes, usage, and settings actions talk to the server" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/api/search", 200, r#"[{"session_id":"s2","text":"found codex work"}]"#)
+        http.ClientStubCtrl.on_get("/api/folders", 200, r#"{"path":"/x","parent":"/","home":"/x","entries":[{"name":"site","path":"/x/site","git":true}]}"#)
+        http.ClientStubCtrl.on_get("/api/sessions/s1/changes", 200, r#"{"repo":true,"branch":"main","files":[{"path":"README.md","status":"M","add":4,"del":1}]}"#)
+        http.ClientStubCtrl.on_get("/api/sessions/s1/diff", 200, r#"{"path":"README.md","diff":"+new line\n-old line","cut":false}"#)
+        http.ClientStubCtrl.on_get("/api/limits", 200, r#"[{"id":"claude","name":"Claude Code","limits":[{"name":"5h","used":22}]}]"#)
+        http.ClientStubCtrl.on_get("/api/history", 200, r#"{"rows":[{"agent":"claude","calls":3,"input":1000,"output":500,"cost_input":2000,"cost_output":4000}],"read_at":"now"}"#)
+        http.ClientStubCtrl.on_get("/api/harnesses", 200, r#"[{"id":"claude","name":"Claude Code","protocol":"claude","available":true,"installed":true,"enabled":true}]"#)
+        http.ClientStubCtrl.on_get("/api/access", 200, r#"{"devices":[{"id":"d1","name":"Ichor native","online":1,"here":1}]}"#)
+
+        let s = sample()
+        s.search_query.set("codex")
+        act(mut s, .RunSearch)?
+        assert s.search_hits.len() == 1 && s.search_hits[0].session_id == "s2"
+
+        act(mut s, .OpenFolders)?
+        assert s.overlay == .Folders && s.folders.entries.len() == 1
+        act(mut s, .PickFolder { path: "/x/site" })?
+        assert s.overlay == .None && s.folder == "/x/site"
+
+        s.open = "s1"
+        s.page = .Thread
+        act(mut s, .ToggleChanges)?
+        assert s.show_changes && s.changes.branch == "main" && s.diff.path == "README.md"
+
+        act(mut s, .Nav { page: .Usage })?
+        assert s.page == .Usage && s.limits.len() == 1 && s.history.rows.len() == 1
+
+        act(mut s, .Nav { page: .Settings })?
+        assert s.page == .Settings && s.harnesses.len() == 1 && s.access.devices.len() == 1
+    }
+}
+
+test "a newer Ichor can be fetched from the sidebar" {
+    let s = sample()
+    s.update = UpdateView { version: "1.0.0" }
+    s.first_version = "1.0.0"
+    assert update_says(s).is_empty()
+    s.update.latest = "1.1.0"
+    let go = ui.key("frame").child("root").child("side").child("update").child("go")
+    assert update_says(s).contains("1.1.0") && pressed(s, go)[0] is .UpdateIchor
+    s.update.state = "building"
+    assert update_says(s).contains("Building") && pressed(s, go).is_empty()
+    s.update = UpdateView { version: "1.1.0" }
+    assert update_says(s).contains("Open this app again")
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/update/run", 202, "null")
+        http.ClientStubCtrl.on_get("/api/update", 200, r#"{"version":"1.0.0","latest":"1.1.0","url":"","on":true,"state":"getting","problem":""}"#)
+        act(mut s, .UpdateIchor)?
+        assert s.update.state == "getting"
+    }
 }

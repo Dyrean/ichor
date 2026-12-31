@@ -1,0 +1,117 @@
+namespace native
+
+// Finding and starting the local Ichor server automatically, so `ichor-native` works standalone without `ichor web`.
+
+pub fn is_there(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+/// The `ichor` server binary inside `folder`, whether built from source or unpacked.
+pub fn server_in(folder: str) -> Option<str> needs { std.sys.Fs } {
+    for name in ["target/ichor", "ichor"] {
+        let path = std.path.join(folder, name)
+        if is_there(path) {
+            return .Some(path)
+        }
+    }
+    .None
+}
+
+/// Finds Ichor's installation folder: `cwd`, `$ICHOR_HOME`, `~/.config/dev.ichor.app/home`, or `~/.local/share/ichor`.
+pub fn find_ichor_home(cwd: str, home: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if server_in(cwd).is_some() {
+        return .Some(cwd.clone())
+    }
+    if std.sys.Env.var("ICHOR_HOME") is .Some(env_dir) {
+        if !env_dir.is_empty() && server_in(env_dir).is_some() {
+            return .Some(env_dir)
+        }
+    }
+    let cfg = std.path.join(home, ".config/dev.ichor.app/home")
+    let saved = (std.sys.Fs.read_text(cfg) catch { _ => "" }).trim().clone()
+    if !saved.is_empty() && server_in(saved).is_some() {
+        return .Some(saved)
+    }
+    let managed = std.path.join(home, ".local/share/ichor")
+    if server_in(managed).is_some() {
+        return .Some(managed)
+    }
+    .None
+}
+
+/// Returns true if an Ichor server is responding at `base/api/health`.
+pub fn server_healthy(base: str) -> bool needs { http.Client } {
+    let req = http.ClientRequest.get("$base/api/health").with_timeout(http.ClientTimeout { connect_ms: 400, headers_ms: 1500, total_ms: 2000, idle_ms: 1500 })
+    let answer = http.Client.execute(req) catch { _ => return false }
+    answer.status == 200
+}
+
+/// Starts the local Ichor server in the background if it isn't already running, and waits until `/api/health` responds.
+pub fn ensure_server(base: str, cwd: str, home: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, http.Client } {
+    if server_healthy(base) {
+        return find_ichor_home(cwd, home)
+    }
+    // Only auto-start when talking to localhost.
+    if !base.starts_with("http://127.0.0.1") && !base.starts_with("http://localhost") {
+        return .None
+    }
+    let .Some(root) = find_ichor_home(cwd, home) else {
+        return .None
+    }
+    let .Some(program) = server_in(root) else {
+        return .None
+    }
+    let _ = try std.sys.Fs.make_dir_all(std.path.join(root, ".ichor"))
+    let log = std.path.join(root, ".ichor/server.log")
+    let cmd = std.sys.command("sh")
+    cmd.cwd = root.clone()
+    for a in ["-c", r#"log=$1; shift; setsid "$@" >"$log" 2>&1 </dev/null & echo $!"#, "sh", log, program, "serve"] {
+        cmd.args.push(a.clone())
+    }
+    let _ = try std.sys.Process.run_status(cmd)
+    for _ in 0..80 {
+        std.time.sleep(std.time.Duration { ns: 100000000 })
+        if server_healthy(base) {
+            return .Some(root)
+        }
+    }
+    .Some(root)
+}
+
+pub fn key_path(home: str) -> str { std.path.join(home, ".config/ichor/native.key") }
+
+/// Asks the local `ichor` binary for a one-time sign-in link and saves the resulting device key (mode 0600).
+pub fn sign_in(base: str, cwd: str, home: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, http.Client } fails { Trouble } {
+    let .Some(root) = find_ichor_home(cwd, home) else {
+        fail Trouble { say: "Could not find the Ichor installation. Run `ichor web` or start from Ichor's folder once." }
+    }
+    let .Some(program) = server_in(root) else {
+        fail Trouble { say: "Could not find the Ichor server binary in $root." }
+    }
+    let cmd = std.sys.command(program)
+    cmd.cwd = root.clone()
+    cmd.stderr = .Null
+    for a in ["link", "--url", base.clone()] {
+        cmd.args.push(a.clone())
+    }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail Trouble { say: "Could not run `ichor link` to sign in." } }
+    for word in out.stdout.replace("\n", " ").split(" ") {
+        if (try word.find("#join=")).ok() is .Some(at) {
+            let key = claim(base, word[at + 6..word.len()].clone())?
+            let path = key_path(home)
+            let dir = std.path.join(home, ".config/ichor")
+            std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail Trouble { say: "Could not make $dir." } }
+            let guard = std.sys.command("install")
+            for a in ["-m", "600", "/dev/null", path.clone()] {
+                guard.args.push(a.clone())
+            }
+            let made = std.sys.Process.run_status(guard) catch { std.sys.IoError { .. } => fail Trouble { say: "Could not make $path." } }
+            if !(made.status is .Code { code: 0 }) {
+                fail Trouble { say: "Could not make $path." }
+            }
+            std.sys.write_text(path, key) catch { std.sys.IoError { .. } => fail Trouble { say: "Could not save the key in $path." } }
+            return key
+        }
+    }
+    fail Trouble { say: "Ichor didn't give a sign-in link." }
+}

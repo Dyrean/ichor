@@ -65,6 +65,133 @@ pub struct Limit {
     pub used: i64
 }
 
+/// Detailed plan limit entry returned by `GET /api/limits`.
+@derive(std.Json, Eq, Show)
+pub struct PlanLimitItem {
+    pub group: str = ""
+    pub models: str = ""
+    pub name: str = ""
+    pub used: i64 = 0
+    pub resets: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PlanLimits {
+    pub id: str = ""
+    pub name: str = ""
+    pub limits: Vec<PlanLimitItem> = []
+    pub updated_at: str = ""
+}
+
+/// `GET /api/update`: whether there is a newer Ichor, and how far an update is.
+@derive(std.Json, Eq, Show)
+pub struct UpdateView {
+    pub version: str = ""
+    pub latest: str = ""
+    pub state: str = ""
+}
+
+/// Aggregated token/cost row from `GET /api/history`.
+@derive(std.Json, Eq, Show)
+pub struct Spent {
+    pub hour: i64 = 0
+    pub agent: str = ""
+    pub model: str = ""
+    pub calls: i64 = 0
+    pub input: i64 = 0
+    pub cached: i64 = 0
+    pub written: i64 = 0
+    pub output: i64 = 0
+    pub thinking: i64 = 0
+    pub cost_input: i64 = 0
+    pub cost_cached: i64 = 0
+    pub cost_written: i64 = 0
+    pub cost_output: i64 = 0
+    pub saved: i64 = 0
+    pub unpriced: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HistoryView {
+    pub rows: Vec<Spent> = []
+    pub read_at: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SearchHit {
+    pub session_id: str = ""
+    pub text: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FolderEntry {
+    pub name: str = ""
+    pub path: str = ""
+    pub git: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FolderListing {
+    pub path: str = ""
+    pub parent: str = ""
+    pub home: str = ""
+    pub entries: Vec<FolderEntry> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GitFileChange {
+    pub path: str = ""
+    pub status: str = ""
+    pub add: Option<i64> = .None
+    pub del: Option<i64> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GitChanges {
+    pub repo: bool = false
+    pub branch: str = ""
+    pub files: Vec<GitFileChange> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GitDiff {
+    pub path: str = ""
+    pub diff: str = ""
+    pub cut: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GitCommitResult {
+    pub commit: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HarnessInfo {
+    pub id: str = ""
+    pub name: str = ""
+    pub protocol: str = ""
+    pub available: bool = false
+    pub binary: str = ""
+    pub description: str = ""
+    pub installed: bool = false
+    pub enabled: bool = true
+    pub version: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Device {
+    pub id: str = ""
+    pub name: str = ""
+    pub seen_at: str = ""
+    pub online: i64 = 0
+    pub here: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AccessView {
+    pub devices: Vec<Device> = []
+}
+
 /// `GET /api/sessions/{id}/view`. With `same`, nothing changed and the rest is empty.
 @derive(std.Json, Eq, Show)
 pub struct ThreadView {
@@ -125,6 +252,28 @@ struct Switch {
 }
 
 @derive(std.Json)
+struct ModeBody {
+    mode: str
+}
+
+@derive(std.Json)
+struct CommitReq {
+    message: str
+    paths: Vec<str>
+}
+
+@derive(std.Json)
+struct ProviderToggle {
+    id: str
+    enabled: bool
+}
+
+@derive(std.Json)
+struct ApproveReq {
+    code: str
+}
+
+@derive(std.Json)
 struct Answer {
     id: str
     r#type: str
@@ -150,9 +299,27 @@ struct Failure {
     message: str = ""
 }
 
+/// Percent-encodes a query parameter value.
+pub fn url_encode(s: str) -> str {
+    let out = ""
+    let hex = "0123456789ABCDEF"
+    let hbytes = std.bytes.of_str(hex)
+    for b in std.bytes.of_str(s) {
+        let safe = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8 || b == 47u8
+        if safe {
+            out.push(std.text.from_utf8_lossy([b]))
+        } else {
+            let hi = hbytes[(b / 16u8).to_u64()]
+            let lo = hbytes[(b % 16u8).to_u64()]
+            out.push(std.text.from_utf8_lossy([37u8, hi, lo]))
+        }
+    }
+    out
+}
+
 fn call(req: http.ClientRequest, key: str) -> str needs { http.Client } fails { Trouble } {
     let signed = req.clone().with_bearer(key) catch { _ => fail Trouble { say: "The saved key is damaged.", sign_in: true } }
-    let timed = signed.with_timeout(http.ClientTimeout { connect_ms: 500, headers_ms: 4000, total_ms: 6000, idle_ms: 4000 })
+    let timed = signed.with_timeout(http.ClientTimeout { connect_ms: 500, headers_ms: 4000, total_ms: 8000, idle_ms: 4000 })
     let answer = http.Client.execute(timed) catch { _ => fail Trouble { say: "Ichor isn't running. Start it with `ichor web`." } }
     let text = std.text.from_utf8_lossy(answer.body.view_of())
     if answer.status == 401 {
@@ -199,6 +366,10 @@ pub fn switch_to(base: str, key: str, id: str, harness: str) needs { http.Client
     let _ = send<Switch>(base, "/api/sessions/$id/harness", key, Switch { harness: harness.clone() })?
 }
 
+pub fn set_mode(base: str, key: str, id: str, mode: str) needs { http.Client } fails { Trouble } {
+    let _ = send<ModeBody>(base, "/api/sessions/$id/mode", key, ModeBody { mode: mode.clone() })?
+}
+
 /// `model` is `provider/id`; empty keeps what the thread has.
 pub fn say(base: str, key: str, id: str, body: str, model: str, level: str) needs { http.Client } fails { Trouble } {
     let _ = send<NewMessage>(base, "/api/sessions/$id/messages", key, NewMessage { body: body.clone(), model: model.clone(), thinking: level.clone() })?
@@ -210,6 +381,64 @@ pub fn stop(base: str, key: str, id: str) needs { http.Client } fails { Trouble 
 
 pub fn answer(base: str, key: str, id: str, ask: i64, allow: bool) needs { http.Client } fails { Trouble } {
     let _ = send<Answer>(base, "/api/sessions/$id/command", key, Answer { id: "native-$ask", r#type: "answer_permission", permissionId: ask, allow, always: false, message: "" })?
+}
+
+pub fn search(base: str, key: str, query: str) -> Vec<SearchHit> needs { http.Client } fails { Trouble } {
+    read<Vec<SearchHit>>(base, "/api/search?q=${url_encode(query)}", key)?
+}
+
+pub fn folders(base: str, key: str, path: str) -> FolderListing needs { http.Client } fails { Trouble } {
+    read<FolderListing>(base, "/api/folders?path=${url_encode(path)}", key)?
+}
+
+pub fn changes(base: str, key: str, id: str) -> GitChanges needs { http.Client } fails { Trouble } {
+    read<GitChanges>(base, "/api/sessions/$id/changes", key)?
+}
+
+pub fn diff(base: str, key: str, id: str, path: str) -> GitDiff needs { http.Client } fails { Trouble } {
+    read<GitDiff>(base, "/api/sessions/$id/diff?path=${url_encode(path)}", key)?
+}
+
+pub fn commit(base: str, key: str, id: str, message: str, paths: Vec<str>) -> GitCommitResult needs { http.Client } fails { Trouble } {
+    let got = send<CommitReq>(base, "/api/sessions/$id/commit", key, CommitReq { message: message.clone(), paths: paths.clone() })?
+    std.json.decode<GitCommitResult>(got) catch { std.json.Bad { .. } => fail Trouble { say: "Could not read commit result." } }
+}
+
+pub fn update_news(base: str, key: str) -> UpdateView needs { http.Client } fails { Trouble } {
+    read<UpdateView>(base, "/api/update", key)?
+}
+
+pub fn start_update(base: str, key: str) needs { http.Client } fails { Trouble } {
+    let _ = call(http.ClientRequest.post("$base/api/update/run"), key)?
+}
+
+pub fn limits(base: str, key: str) -> Vec<PlanLimits> needs { http.Client } fails { Trouble } {
+    read<Vec<PlanLimits>>(base, "/api/limits", key)?
+}
+
+pub fn refresh_limits(base: str, key: str) needs { http.Client } fails { Trouble } {
+    let _ = call(http.ClientRequest.post("$base/api/limits/refresh"), key)?
+}
+
+pub fn history(base: str, key: str) -> HistoryView needs { http.Client } fails { Trouble } {
+    read<HistoryView>(base, "/api/history", key)?
+}
+
+pub fn harnesses(base: str, key: str) -> Vec<HarnessInfo> needs { http.Client } fails { Trouble } {
+    read<Vec<HarnessInfo>>(base, "/api/harnesses", key)?
+}
+
+pub fn set_provider_enabled(base: str, key: str, id: str, enabled: bool) needs { http.Client } fails { Trouble } {
+    let _ = send<ProviderToggle>(base, "/api/providers", key, ProviderToggle { id: id.clone(), enabled })?
+}
+
+pub fn access(base: str, key: str) -> AccessView needs { http.Client } fails { Trouble } {
+    read<AccessView>(base, "/api/access", key)?
+}
+
+pub fn approve_device(base: str, key: str, code: str) -> str needs { http.Client } fails { Trouble } {
+    let got = send<ApproveReq>(base, "/api/devices/approve", key, ApproveReq { code: code.clone() })?
+    got.replace("\"", "")
 }
 
 /// Turns the secret of a sign-in link into this app's own key.
