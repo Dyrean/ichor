@@ -189,6 +189,4 @@ On Linux, building `native/` requires a Vulkan driver, `wgpu-native` v29, and de
 
 ## Why *Ichor*?
 
-![A porcelain ring shatters against a red background and reforms with gold seams around the Ichor wordmark.](docs/ichor-mend.webp)
-
-In *Mend*, the porcelain ring stands for a coding thread. It shatters in a flash of Blood's signature red and reforms in one continuous shot with gold kintsugi seams—giving visible form to *ichor*, the blood of the Greek gods. That is how threads work in Ichor: they outlive restarts, crashes, and even the agent that started them, so another agent can pick up right where the last one left off.
+In Greek myth, *ichor* is the golden blood of the gods. Ichor is written in Blood, and your threads run through it: they outlive restarts, crashes, and even the agent that started them, so another agent can pick up where the last one left off.
