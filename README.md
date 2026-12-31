@@ -2,7 +2,7 @@
 
 **Ichor is a local workbench for coding agents, written in [Blood](https://blood-lang.org).** Start a fix with Codex, ask Claude Code to check it in the same thread, then review the diff before you commit.
 
-![Dark ropes snap and new ones pull in over glowing red words, while one white thread never breaks. Many agents, one thread. Switch agents, keep the thread.](docs/ichor-demo.webp)
+![Dark ropes snap and new ones pull in over glowing red words, while one white thread never breaks. Many agents, one thread. Switch agents, keep the thread.](docs/ichor-rope.webp)
 
 [Build the native client](#native-client-pure-blood-no-webkitgtk)
 
