@@ -1,0 +1,3 @@
+- Change only documentation and comments.
+- Try every command and example you touch, and say which ones you could not try.
+- Keep the voice and layout the docs already have.

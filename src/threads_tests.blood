@@ -1,5 +1,10 @@
 namespace ichor
 
+/// Makes Pi count as installed, also on a computer without it. No test here starts it.
+priv fn have_pi(owner: Participant) needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { RoamError } {
+    let _ = save_provider(owner, ProviderBody { id: "pi", bin: .Some("/bin/sh") })?
+}
+
 /// Runs a tool with arguments written as JSON.
 priv fn use_tool(actor: Participant, from: Session, name: str, json: str) -> Option<Result<str, RoamError>> needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, PiRpc } {
     thread_tool(actor, from, name, std.json.Cursor.new(std.bytes.of_str(json)))
@@ -10,6 +15,7 @@ test "agents read, start and message threads within bounds" {
         provide { FakePiRpc([]) } {
             init_schema()?
             let owner = ensure_owner()?
+            have_pi(owner)?
             let from = create_session(owner, "Main", "/tmp")?
             let other = create_session(owner, "Login bug", "/tmp")?
             let _ = post_message(owner, other.id, "why does it fail?")?
@@ -201,6 +207,7 @@ test "a Captain works on launched goals and within its budget" {
         provide { FakePiRpc([]) } {
             init_schema()?
             let owner = ensure_owner()?
+            have_pi(owner)?
             let made = create_session(owner, "Mobile", "/tmp")?
             assert use_tool(owner, made, "propose_goal", r#"{"title":"x","proof":"y"}"#) is .Some(.Err(_))
             set_captain_info(owner, made.id, SetCaptainInfoBody { about: "the app" })?
@@ -242,5 +249,20 @@ test "a Captain works on launched goals and within its budget" {
             assert captain_command(c, "/goal faster tests").contains("propose_goal") && captain_command(old, "/goal x") == "/goal x"
             assert captain_command(c, "/goals") == "/goals"
         }
+    }
+}
+
+test "a notice reaches the Inbox, with the way back to its thread" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.SseHub.None, FakePiRpc([]) } {
+        init_schema()?
+        let owner = ensure_owner()?
+        let s = create_session(owner, "Nightly", "")?
+        let sent = handle_mcp_request(owner, s, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"notify_person","arguments":{"title":"Tests fail","text":"2 of 9"}}}"#)
+        assert sent is .Some(said) && said.contains("in their Inbox")
+        let all = list_objects(owner.workspace_id, .Some("inbox"))?
+        assert all.len() == 1 && all[0].title == "Tests fail" && all[0].data_json.contains(s.id) && all[0].data_json.contains("Nightly") && all[0].data_json.contains("\"read\":false")
+        let empty = handle_mcp_request(owner, s, r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"notify_person","arguments":{"title":" "}}}"#)
+        assert empty is .Some(why) && why.contains("needs a title")
+        assert list_objects(owner.workspace_id, .Some("inbox"))?.len() == 1
     }
 }

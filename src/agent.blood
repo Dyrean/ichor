@@ -24,6 +24,8 @@ pub struct PiConfig {
     pub model: Option<str> = .None
     /// The database, for `ichor history` to see which logs it read.
     pub db_path: str = "ichor.db"
+    /// Ichor's own folder.
+    pub home: str = "."
     /// Ichor itself.
     pub program: str = ""
 }
@@ -198,6 +200,12 @@ pub service PiRpc default PiRpc.Disabled {
     fn read_pull(read: PullRead)
     /// Starts reading the logs of every agent. What is new goes to `keep_log`.
     fn read_history()
+    /// Runs `gh` in a folder. The browsers of the workspace get what it says as the answer to `qid`.
+    fn read_github(workspace_id: str, qid: str, cwd: str, args: Vec<str>) fails { RoamError }
+    /// Starts asking which release of Ichor is the newest. The answer goes to `note_release`.
+    fn read_release()
+    /// Starts an update of Ichor itself, which goes on after this server ends.
+    fn update_ichor(actor: Participant) fails { RoamError }
     /// The harnesses being asked now, and those whose last answer was an error.
     fn model_scans() -> Vec<ModelScan>
 }
@@ -232,6 +240,9 @@ pub layer PiRpc.Disabled: PiRpc {
     fn scan_limits(_harness: str) { () }
     fn read_pull(_read: PullRead) { () }
     fn read_history() { () }
+    fn read_github(_workspace_id: str, _qid: str, _cwd: str, _args: Vec<str>) fails { RoamError } { () }
+    fn read_release() { () }
+    fn update_ichor(_actor: Participant) fails { RoamError } { () }
     fn model_scans() -> Vec<ModelScan> { [] }
 }
 
@@ -246,6 +257,10 @@ priv enum Scan {
     Pull(str)
     /// What the logs of all agents say.
     History
+    /// Which release of Ichor is the newest.
+    Release
+    /// What a browser asked of GitHub: see `github_page.blood`.
+    GitHub(Asker)
     /// Which version of a harness is installed.
     Version
     /// Something with the files of a project: see `undo.blood`.
@@ -279,6 +294,8 @@ priv fn scan_id(scan: Scan, harness: str) -> str {
         .AntigravityLimits => "scan-antigravity-limits"
         .Pull(session_id) => "scan-pull-$session_id"
         .History => "scan-history"
+        .Release => "scan-release"
+        .GitHub(asker) => "scan-${asker.session_id}"
         .Version => "scan-version-$harness"
         .Files(job) => "scan-files-${job.asker.session_id}-${job.what}"
         .Checks(asker) => "scan-checks-${asker.session_id}"
@@ -387,12 +404,12 @@ pub fn pi_session_file(dir: str, session_id: str) -> str needs { std.sys.Fs } {
 }
 
 /// Starts Claude Code directly in native stream-json stdio mode (zero npx/Node).
-priv fn spawn_claude(config: PiConfig, req: AgentTurnRequest, mcp_url: str, mcp_token: str) -> std.sys.IoChild needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Env } fails { RoamError } {
+priv fn spawn_claude(config: PiConfig, req: AgentTurnRequest, servers: Vec<PluginServer>, mcp_url: str, mcp_token: str) -> std.sys.IoChild needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Env } fails { RoamError } {
     let launch = resolve_launch("claude")?
     launch.args.push("--permission-mode")
     launch.args.push(claude_permission_mode(req.mode))
     if !mcp_url.is_empty() && !mcp_token.is_empty() {
-        let mcp_cfg = "{\"mcpServers\":{\"ichor\":{\"type\":\"http\",\"url\":${std.json.encode(mcp_url)},\"headers\":{\"Authorization\":${std.json.encode("Bearer $mcp_token")}}}}}"
+        let mcp_cfg = "{\"mcpServers\":{\"ichor\":{\"type\":\"http\",\"url\":${std.json.encode(mcp_url)},\"headers\":{\"Authorization\":${std.json.encode("Bearer $mcp_token")}}}${plugin_servers_members(servers)}}}"
         launch.args.push("--mcp-config")
         launch.args.push(move mcp_cfg)
     }
@@ -408,12 +425,13 @@ priv fn spawn_claude(config: PiConfig, req: AgentTurnRequest, mcp_url: str, mcp_
 }
 
 /// Starts Pi for a session, with what Ichor adds to it.
-priv fn spawn_pi(config: PiConfig, req: AgentTurnRequest, extensions: Vec<str>, mcp_url: str, mcp_token: str) -> std.sys.IoChild needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Env } fails { RoamError } {
+priv fn spawn_pi(config: PiConfig, req: AgentTurnRequest, extensions: Vec<str>, servers: Vec<PluginServer>, mcp_url: str, mcp_token: str) -> std.sys.IoChild needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Env } fails { RoamError } {
     std.sys.Fs.make_dir_all(config.pi_dir) catch { std.sys.IoError { .. } => fail .Storage { message: "failed to create ${config.pi_dir}" } }
     let launch = resolve_launch(req.harness)?
     // Not as arguments, which every user of this computer can list.
     launch.env.push("ICHOR_MCP_URL=$mcp_url")
     launch.env.push("ICHOR_MCP_TOKEN=$mcp_token")
+    launch.env.push("ICHOR_PLUGIN_SERVERS=${std.json.encode(servers)}")
     for a in ["--session-dir", config.pi_dir.clone(), "--session-id", req.session_id.clone(), "--extension", config.extension_path.clone(), "--append-system-prompt", req.system_context.clone()] {
         launch.args.push(a.clone())
     }
@@ -554,8 +572,15 @@ priv fn ensure_proc(mut pool: PiPool, config: PiConfig, req: AgentTurnRequest) -
     let mcp_token = issue_mcp_token(req.session_id, req.workspace_id)?
     let mcp_url = "${config.server_url}/api/sessions/${req.session_id}/mcp"
     let seed_path = std.path.join(config.durable_dir, "${req.session_id}.seed.json")
-    let none: (Vec<str>, Vec<str>) = ([], [])
-    let (extensions, held_back) = if harness == "pi" { approved_extensions()? } else { none }
+    let (trusted, changed) = approved_code()?
+    let servers = plugin_servers(trusted, config.home, config.program, config.db_path, req.cwd)
+    // Pi extensions mean nothing to other agents.
+    let held_back: Vec<str> = []
+    for p in changed {
+        if harness == "pi" || !p.mcp.is_empty() {
+            held_back.push(p.title.clone())
+        }
+    }
     if harness == "pi" && req.import_path.is_empty() && pi_session_file(config.pi_dir, req.session_id).is_empty() && !(std.sys.Fs.exists(seed_path) catch { std.sys.IoError { .. } => false }) {
         // It worked here before Pi kept a file for it, or that file is gone.
         leave_history(req.session_id, before_last_question(list_messages(req.session_id)?))?
@@ -563,9 +588,9 @@ priv fn ensure_proc(mut pool: PiPool, config: PiConfig, req: AgentTurnRequest) -
     let seed_ctx = read_history(seed_path)
     let allowed = session_rules(req.session_id)?
     let child = if harness == "pi" {
-        spawn_pi(config, req, extensions, mcp_url, mcp_token)?
+        spawn_pi(config, req, extension_files(trusted), servers, mcp_url, mcp_token)?
     } else if harness == "claude" {
-        spawn_claude(config, req, mcp_url, mcp_token)?
+        spawn_claude(config, req, servers, mcp_url, mcp_token)?
     } else {
         spawn_in(config, req, resolve_launch(harness)?, config.durable_dir)?
     }
@@ -578,6 +603,7 @@ priv fn ensure_proc(mut pool: PiPool, config: PiConfig, req: AgentTurnRequest) -
     } else {
         acp_new(harness.clone(), req.cwd.clone(), req.mode.clone(), req.external_session_id.clone(), req.after_entry, req.session_id.clone(), req.workspace_id.clone(), mcp_url, mcp_token, seed_ctx)
     }
+    session.plugin_servers = servers
     let events: Vec<str> = if held_back.is_empty() { [] } else { ["{\"type\":\"held_back\",\"titles\":${std.json.encode(held_back)}}"] }
     pool.procs.push_linear(PiProc {
         child: .Some(move child)
@@ -928,6 +954,19 @@ priv fn keep_history(kind: str, line: str) needs { sql.Db, std.sys.Clock, std.sy
         if kind == "history" { keep_log(line)? } else if kind == "history_done" { note_history_read()? }
     } catch {
         err => std.sys.Stdio.eprintln("could not keep usage of a log: ${err.format()}")
+    }
+}
+
+/// Notes which release is the newest, and tells browsers when there is another newest one.
+priv fn keep_release(line: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio, http.SseHub } {
+    let changed = note_release(line) catch {
+        err => {
+            std.sys.Stdio.eprintln("could not note the newest release: ${err.format()}")
+            return
+        }
+    }
+    if changed {
+        publish_all("update.changed")
     }
 }
 
@@ -1368,6 +1407,17 @@ priv fn poll_scans(mu: std.sync.Mutex<PiPool>, config: PiConfig) needs { std.sys
                         keep_pull(session_id, line)
                     }
                     .History => keep_history(kind, line)
+                    .Release => keep_release(line)
+                    .GitHub(asker) => if kind == "github" && !pool.scans[i].listed {
+                        pool.scans[i].listed = true
+                        let data = match field(std.json.Cursor.new(std.bytes.of_str(line)), "data") {
+                            .Some(said) => raw_str(said)
+                            .None => "null"
+                        }
+                        reply(asker, "github", .Ok(data))
+                    } else if !pool.scans[i].listed && pool.scans[i].last_error.is_empty() {
+                        pool.scans[i].last_error = github_refusal(line)
+                    }
                     .Files(job) => if kind == "files" {
                         pool.scans[i].listed = true
                         take_files_answer(mut pool, config, job, line)
@@ -1418,6 +1468,14 @@ priv fn poll_scans(mu: std.sync.Mutex<PiPool>, config: PiConfig) needs { std.sys
                 note_pull_problem(session_id, if why.is_empty() { "gh could not read it." } else { why }) catch {
                     err => std.sys.Stdio.eprintln("could not note a pull request: ${err.format()}")
                 }
+            }
+            if done && scan is .GitHub(asker) {
+                if !pool.scans[i].listed {
+                    let why = if !pool.scans[i].last_error.is_empty() { pool.scans[i].last_error.clone() } else if p.exited { last_log_line(config, p.session_id) } else { "GitHub took too long to answer." }
+                    reply(asker, "github", .Err(if why.is_empty() { "gh could not do that." } else { why }))
+                }
+                // Each has a log of its own.
+                let _ = try std.sys.Fs.remove(stderr_path(config, p.session_id))
             }
             if !p.bound_external_id.is_empty() {
                 pool.scans[i].listed = true
@@ -1484,7 +1542,8 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
                 .Some(acp) => {
                     let imgs = load_acp_images(req.images)
                     let before = "${req.prefix}${if starts && plan_mode_on(req.session_id) { PLAN_NOTE } else { "" }}${if acp.pi.forgot { "" } else { taken_back }}"
-                    let text = with_note(before, expand_shortcut(settings, req.prompt), acp.commands)
+                    let plugin_cmds = (try all_plugin_commands()).ok() ?? []
+                    let text = with_note(before, expand_shortcut(settings, req.prompt, plugin_cmds), acp.commands)
                     acp.pi.forgot = false
                     if starts {
                         pool.procs[i].tries = 0
@@ -1750,6 +1809,20 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
         add_scan(mu, config, .Pull(read.session_id.clone()), "", .Ok(HarnessLaunch { bin: "sh", args: read.args.clone() }), .None, "")
     }
 
+    fn read_github(workspace_id: str, qid: str, cwd: str, args: Vec<str>) fails { RoamError } {
+        let argv: Vec<str> = ["-c", r#"cd "$1" && shift && export GH_PROMPT_DISABLED=1 NO_COLOR=1 && exec gh "$@""#, "sh", cwd.clone()]
+        for a in args {
+            argv.push(a.clone())
+        }
+        let started = mu.with { mut pool =>
+            pool.seq += 1
+            start_scan_in(mut pool, config, .GitHub(Asker { session_id: "github-${pool.seq}", workspace_id: workspace_id.clone(), qid: std.json.encode(qid) }), "", .Ok(HarnessLaunch { bin: "sh", args: argv.clone() }), .None, "")
+        }
+        if !started {
+            fail .Storage { message: "could not start gh" }
+        }
+    }
+
     fn read_history() {
         if config.program.is_empty() {
             return
@@ -1758,6 +1831,12 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
         let run = r#"cd "$1" && exec nice "$2" history --db "$3""#
         add_scan(mu, config, .History, "", .Ok(HarnessLaunch { bin: "sh", args: ["-c", run, "sh", std.path.join(config.durable_dir, "../.."), config.program.clone(), config.db_path.clone()] }), .None, "")
     }
+
+    fn read_release() {
+        add_scan(mu, config, .Release, "", .Ok(HarnessLaunch { bin: "sh", args: ["-c", READ_RELEASE, "sh", config.home.clone()] }), .None, "")
+    }
+
+    fn update_ichor(actor: Participant) fails { RoamError } { start_update(actor, config)? }
 
     fn model_scans() -> Vec<ModelScan> {
         mu.with { mut pool =>

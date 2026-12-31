@@ -1,0 +1,6 @@
+- Never publish, tag, push or deploy without my yes for that exact version.
+- Find out first how this project releases: its scripts, docs and earlier versions. Use that way, and ask when it is unclear.
+- Go through every change since the last release. Name those that break something for users, change stored data or need steps by hand.
+- Run all checks on exactly what will go out. A failed check stops the release until I say otherwise.
+- Write notes for the people who use this, not for those who build it: what is new, what is fixed, what they have to do.
+- Before you ask for my yes, tell me the version, the risks, and how to go back if it goes wrong.

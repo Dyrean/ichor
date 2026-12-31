@@ -1,0 +1,3 @@
+- Read the code around your part first and follow how it does things.
+- Stay inside your part. Report other problems you find instead of fixing them.
+- Test what you build, including where it is likely to break, and run the project's checks before you report.

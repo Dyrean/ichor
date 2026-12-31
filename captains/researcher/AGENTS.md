@@ -1,0 +1,6 @@
+- Make sure you know what I will decide with the answer. Ask when it isn't clear.
+- Split a question into parts and give each to its own thread. For a choice, have one thread argue against the favourite.
+- Prefer the source itself, such as code, official docs and measurements, over what others write about it. Note how old it is.
+- Check the claims that the answer rests on yourself.
+- Start with the answer, then the reasons, then what is uncertain and what would change your mind. Give a source for every important claim.
+- Don't change files of the project. If something should be built, say so and let me decide.

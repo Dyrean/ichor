@@ -1,0 +1,40 @@
+namespace ichor
+
+// Notices: what an agent wants a person to see, wherever they are in Ichor. They are shared objects of the kind
+// `inbox`, which the Inbox app in `plugins/inbox` shows, so any other app can show them too.
+
+priv const KEPT_NOTICES: i64 = 200
+
+@derive(std.Json, Eq, Show)
+priv struct NoticeData {
+    text: str
+    thread: str
+    thread_title: str
+    /// When it came, as reading it changes when the object was last updated.
+    at: str
+    read: bool = false
+}
+
+/// What browsers get at once.
+@derive(std.Json, Eq, Show)
+priv struct NoticeNews {
+    session_id: str
+    title: str
+    text: str
+}
+
+pub fn post_notice(actor: Participant, session: Session, title: str, text: str) needs { sql.Db, std.sys.Clock, http.SseHub } fails { RoamError } {
+    let head = cut(title.replace("\n", " "), 120)
+    if head.is_empty() {
+        fail .BadRequest { message: "a notice needs a title" }
+    }
+    let body = cut(text, 2000)
+    let data = NoticeData { text: body.clone(), thread: session.id.clone(), thread_title: thread_title(session), at: now_iso() }
+    let _ = upsert_object(actor, UpsertObjectBody { kind: "inbox", title: head.clone(), data_json: std.json.encode(data) })?
+    let _ = sql.exec(
+        "DELETE FROM chord_objects WHERE workspace_id = ?1 AND kind = 'inbox' AND id NOT IN (SELECT id FROM chord_objects WHERE workspace_id = ?1 AND kind = 'inbox' ORDER BY updated_at DESC, id DESC LIMIT ?2)",
+        [sql.text(actor.workspace_id), sql.int(KEPT_NOTICES)],
+    ) catch { err => fail map_sql_err(err) }
+    publish_sync(actor.workspace_id, "object.updated")
+    let _ = http.SseHub.publish("ws:${actor.workspace_id}", http.SseFrame { event: "notice", data: std.json.encode(NoticeNews { session_id: session.id.clone(), title: head, text: body }) })
+}

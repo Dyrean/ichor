@@ -2,5 +2,6 @@
   "id": "excalidraw",
   "title": "Draw",
   "description": "Excalidraw boards that belong to a session. You and the agent draw on the same ones.",
-  "version": "1.0.0"
+  "version": "1.0.0",
+  "examples": ["Draw how the main parts of this project fit together", "Draw the steps a request goes through here"]
 }

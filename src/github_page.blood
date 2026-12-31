@@ -1,0 +1,243 @@
+namespace ichor
+
+// The page with a project's issues and pull requests. Each question a browser has becomes one run of `gh`, with the
+// sign-in it has already, in a process of its own; the answer goes to browsers as an event, like those of agents.
+//
+// `gh` prints one line: `{"type":"github","data":...}`. Anything else means that it failed, and its log says why.
+
+/// What GitHub takes in one text.
+priv const MAX_GITHUB_TEXT: u64 = 65000
+
+priv const REPO_JQ: str = r#"{type:"github",data:{name:.nameWithOwner,url,issues:.hasIssuesEnabled,methods:[(if .squashMergeAllowed then "squash" else empty end),(if .mergeCommitAllowed then "merge" else empty end),(if .rebaseMergeAllowed then "rebase" else empty end)]}}"#
+/// Checks as `{n, s, u}`: name, address, and `failed`, `passed` or `running`.
+priv const CHECKS_JQ: str = r#"def checks:[.statusCheckRollup[]?|{n:(.name//.context//"check"),u:(.detailsUrl//.targetUrl//""),s:((if (.conclusion//"")!="" then .conclusion else (.state//.status//"") end)|if IN("FAILURE","ERROR","TIMED_OUT","STARTUP_FAILURE","ACTION_REQUIRED") then "failed" elif IN("SUCCESS","NEUTRAL","SKIPPED","CANCELLED","STALE") then "passed" else "running" end)}];"#
+priv const LABELS_JQ: str = r#"def tags:[.labels[]?|{name,color}];"#
+/// Lists are asked for in GraphQL: `gh pr list` reads every single check, which takes many times as long.
+priv const PULL_FIELDS: str = "number title url state isDraft author{login} updatedAt headRefName reviewDecision labels(first:10){nodes{name color}} commits(last:1){nodes{commit{statusCheckRollup{state}}}}"
+priv const ISSUE_FIELDS: str = "number title url state author{login} updatedAt labels(first:10){nodes{name color}} comments{totalCount}"
+priv const LIST_JQ: str = r#"{type:"github",data:[.data|(.repository.list//.search).nodes[]|select(.number)|{number,title,url,state,draft:(.isDraft//false),by:.author.login,at:.updatedAt,branch:.headRefName,decision:.reviewDecision,said:.comments.totalCount,labels:[.labels.nodes[]],checks:({"SUCCESS":"passed","FAILURE":"failed","ERROR":"failed","PENDING":"running","EXPECTED":"running"}[.commits.nodes[0].commit.statusCheckRollup.state//""]//"")}]}"#
+priv const SAID_JQ: str = r#"def said:[.comments[]?|{who:.author.login,body:.body[0:20000],at:.createdAt,state:""}];"#
+priv const PULL_JQ: str = r#"{type:"github",data:{number,title,url,state,draft:.isDraft,by:.author.login,at:.createdAt,body:.body[0:60000],branch:.headRefName,base:.baseRefName,head:.headRefOid,mergeable,decision:.reviewDecision,add:.additions,del:.deletions,files:.changedFiles,labels:tags,checks:checks,said:(said+[.reviews[]?|select(.body!="" or .state!="COMMENTED")|{who:.author.login,body:.body[0:20000],at:.submittedAt,state}]|sort_by(.at)|.[-100:])}}"#
+priv const ISSUE_JQ: str = r#"{type:"github",data:{number,title,url,state,by:.author.login,at:.createdAt,body:.body[0:60000],labels:tags,said:(said|.[-100:])}}"#
+priv const FILES_JQ: str = r#"{type:"github",data:[.[]|{path:.filename,status,add:.additions,del:.deletions,diff:((.patch//"")|.[0:20000]),cut:(((.patch//"")|length)>20000)}]}"#
+/// Comments on code. Only the first of a thread needs the lines it is about; `line` is null once they changed.
+priv const REVIEW_LINES_JQ: str = r#"{type:"github",data:[.[]|{id,to:.in_reply_to_id,who:.user.login,body:.body[0:20000],at:.created_at,path,line,was:.original_line,side:(.side//"RIGHT"),code:(if .in_reply_to_id or .subject_type=="file" then "" else (.diff_hunk|split("\n")|.[-4:]|join("\n")|.[0:2000]) end)}]}"#
+priv const DONE_JQ: str = r#"{type:"github",data:{number:(.number//0)}}"#
+
+/// What a browser asks. `what` says which of the rest matters.
+@derive(std.Json, Eq, Show)
+pub struct GitHubAsk {
+    /// The browser's own name for it, to know the answer by.
+    pub id: str
+    /// `repo`, `list`, `item`, `files` or `lines`, and the changes `comment`, `create`, `close`, `reopen`, `merge`,
+    /// `review`, `remark` (a comment on a line) and `reply` (to one).
+    pub what: str
+    /// For `repo`: a thread in the folder of which to find it.
+    pub session: str = ""
+    /// `owner/name`, for all else.
+    pub repo: str = ""
+    /// `pull` or `issue`.
+    pub kind: str = "issue"
+    pub number: i64 = 0
+    /// For a list: `open`, `closed` or `merged`.
+    pub state: str = "open"
+    pub query: str = ""
+    pub title: str = ""
+    pub body: str = ""
+    /// For a merge: `squash`, `merge` or `rebase`; for a review: `approve`, `changes` or `comment`.
+    pub method: str = ""
+    /// The commit that was looked at.
+    pub head: str = ""
+    /// For a remark: the file, and the line in it as it is now, or was when `old`.
+    pub path: str = ""
+    pub line: i64 = 0
+    pub old: bool = false
+    /// For a reply: the comment that began the thread.
+    pub to: i64 = 0
+}
+
+/// Whether it is `owner/name`, and so can be nothing else to `gh` or in an address.
+priv fn is_repo(name: str) -> bool {
+    let parts = name.split("/")
+    parts.len() == 2 && parse_pull("https://github.com/$name/pull/1") is .Some(_)
+}
+
+/// What to run `gh` with.
+pub fn github_args(ask: GitHubAsk) -> Vec<str> fails { RoamError } {
+    if ask.what == "repo" {
+        return ["repo", "view", "--json", "nameWithOwner,url,hasIssuesEnabled,mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed", "--jq", REPO_JQ.clone()]
+    }
+    if !is_repo(ask.repo) {
+        fail .BadRequest { message: "that is not a repository on GitHub" }
+    }
+    if ask.kind != "pull" && ask.kind != "issue" {
+        fail .BadRequest { message: "it must be an issue or a pull request" }
+    }
+    let pull = ask.kind == "pull"
+    if ask.what == "list" {
+        let known = ask.state == "open" || ask.state == "closed" || (pull && ask.state == "merged")
+        if !known || ask.query.len() > 256 {
+            fail .BadRequest { message: "that can't be searched for" }
+        }
+        let fields = if pull { PULL_FIELDS } else { ISSUE_FIELDS }
+        if ask.query.trim().is_empty() {
+            // The repository itself knows of a change at once, the search a little later.
+            let parts = ask.repo.split("/")
+            let list = if pull { "pullRequests" } else { "issues" }
+            let q = "query($$owner:String!,$$name:String!){repository(owner:$$owner,name:$$name){list:$list(first:50,states:${ask.state.upper()},orderBy:{field:UPDATED_AT,direction:DESC}){nodes{$fields}}}}"
+            return ["api", "graphql", "-f", "query=$q", "-f", "owner=${parts[0]}", "-f", "name=${parts[1]}", "--jq", LIST_JQ.clone()]
+        }
+        let q = "query($$q:String!){search(query:$$q,type:ISSUE,first:50){nodes{...on ${if pull { "PullRequest" } else { "Issue" }}{$fields}}}}"
+        let is = if pull && ask.state == "closed" { "is:closed is:unmerged" } else { "is:${ask.state}" }
+        return ["api", "graphql", "-f", "query=$q", "-f", "q=repo:${ask.repo} is:${if pull { "pr" } else { "issue" }} $is sort:updated-desc ${ask.query.trim()}", "--jq", LIST_JQ.clone()]
+    }
+    if ask.body.len() > MAX_GITHUB_TEXT || ask.title.len() > 1000 {
+        fail .BadRequest { message: "that is too long for GitHub" }
+    }
+    let api = "repos/${ask.repo}"
+    if ask.what == "create" {
+        if ask.title.trim().is_empty() {
+            fail .BadRequest { message: "an issue needs a title" }
+        }
+        // `-f` takes a text as it is; `-F` would read files.
+        return ["api", "$api/issues", "-f", "title=${ask.title.trim()}", "-f", "body=${ask.body}", "--jq", DONE_JQ.clone()]
+    }
+    if ask.number <= 0 {
+        fail .BadRequest { message: "which one?" }
+    }
+    let number = "${ask.number}"
+    match ask.what {
+        "item" => if pull {
+            ["pr", "view", number, "--repo=${ask.repo}", "--json", "number,title,url,state,isDraft,author,createdAt,body,headRefName,baseRefName,headRefOid,mergeable,reviewDecision,additions,deletions,changedFiles,labels,statusCheckRollup,comments,reviews", "--jq", "$LABELS_JQ$CHECKS_JQ$SAID_JQ$PULL_JQ"]
+        } else {
+            ["issue", "view", number, "--repo=${ask.repo}", "--json", "number,title,url,state,author,createdAt,body,labels,comments", "--jq", "$LABELS_JQ$SAID_JQ$ISSUE_JQ"]
+        }
+        "files" => ["api", "$api/pulls/$number/files?per_page=100", "--jq", FILES_JQ.clone()]
+        "lines" => ["api", "$api/pulls/$number/comments?per_page=100&sort=created&direction=desc", "--jq", REVIEW_LINES_JQ.clone()]
+        "comment" => {
+            if ask.body.trim().is_empty() {
+                fail .BadRequest { message: "the comment is empty" }
+            }
+            ["api", "$api/issues/$number/comments", "-f", "body=${ask.body}", "--jq", DONE_JQ.clone()]
+        }
+        "close" => ["api", "-X", "PATCH", "$api/issues/$number", "-f", "state=closed", "--jq", DONE_JQ.clone()]
+        "reopen" => ["api", "-X", "PATCH", "$api/issues/$number", "-f", "state=open", "--jq", DONE_JQ.clone()]
+        "merge" => {
+            // GitHub refuses when someone pushed since, so only what a person saw gets merged.
+            if (ask.method != "squash" && ask.method != "merge" && ask.method != "rebase") || ask.head.is_empty() {
+                fail .BadRequest { message: "say how to merge it, and which commit" }
+            }
+            ["api", "-X", "PUT", "$api/pulls/$number/merge", "-f", "merge_method=${ask.method}", "-f", "sha=${ask.head}", "--jq", DONE_JQ.clone()]
+        }
+        "review" => {
+            let event = match ask.method {
+                "approve" => "APPROVE"
+                "changes" => "REQUEST_CHANGES"
+                "comment" => "COMMENT"
+                _ => fail .BadRequest { message: "say what the review comes to" }
+            }
+            if ask.head.is_empty() || (event != "APPROVE" && ask.body.trim().is_empty()) {
+                fail .BadRequest { message: "the review is empty" }
+            }
+            ["api", "$api/pulls/$number/reviews", "-f", "event=$event", "-f", "body=${ask.body}", "-f", "commit_id=${ask.head}", "--jq", DONE_JQ.clone()]
+        }
+        "remark" => {
+            if ask.head.is_empty() || ask.path.is_empty() || ask.line <= 0 || ask.body.trim().is_empty() {
+                fail .BadRequest { message: "say which line, and what about it" }
+            }
+            // The line is a number of ours, so `-F` has nothing to read.
+            ["api", "$api/pulls/$number/comments", "-f", "body=${ask.body}", "-f", "commit_id=${ask.head}", "-f", "path=${ask.path}", "-F", "line=${ask.line}", "-f", "side=${if ask.old { "LEFT" } else { "RIGHT" }}", "--jq", DONE_JQ.clone()]
+        }
+        "reply" => {
+            if ask.to <= 0 || ask.body.trim().is_empty() {
+                fail .BadRequest { message: "the reply is empty" }
+            }
+            ["api", "$api/pulls/$number/comments/${ask.to}/replies", "-f", "body=${ask.body}", "--jq", DONE_JQ.clone()]
+        }
+        _ => fail .BadRequest { message: "that can't be asked of GitHub" }
+    }
+}
+
+/// Why GitHub refused, from the answer that `gh` passes on. Its log often has no more than a status. Empty when the line
+/// says nothing of the kind.
+pub fn github_refusal(line: str) -> str {
+    let cur = std.json.Cursor.new(std.bytes.of_str(line))
+    if field(cur, "errors") is .Some(list) {
+        let c = list
+        let first = c.next_elem() catch { std.json.Bad { .. } => .None }
+        if first is .Some(e) {
+            let said = json_str(e, "message")
+            return cut(if said.is_empty() { e.as_str() catch { std.json.Bad { .. } => "" } } else { said }, 400)
+        }
+    }
+    ""
+}
+
+/// Asks GitHub for a browser. The answer comes as an event.
+pub fn ask_github(actor: Participant, ask: GitHubAsk) needs { sql.Db, std.sys.Env, std.sys.Fs, PiRpc } fails { RoamError } {
+    // It uses the owner's sign-in, which reaches more than the folders that guests work in.
+    if !(Role.parse(actor.role) ?? .Viewer).can_decide() {
+        fail .Forbidden { message: "guests can't use GitHub here" }
+    }
+    if ask.id.is_empty() || ask.id.len() > 80 {
+        fail .BadRequest { message: "the question needs an id" }
+    }
+    let args = github_args(ask)?
+    if find_in_path("gh") is .None {
+        fail .BadRequest { message: "GitHub's command line tool isn't installed. Get gh from cli.github.com and run: gh auth login" }
+    }
+    let cwd = if ask.what == "repo" { session_root(get_session(actor, ask.session)?)? } else { "." }
+    PiRpc.read_github(actor.workspace_id, ask.id, cwd, args)?
+}
+
+test "questions for GitHub" {
+    let list = github_args(GitHubAsk { id: "a", what: "list", repo: "Dyrean/ichor", kind: "pull", state: "merged" })?
+    assert list[3].starts_with("query=query($$owner:String!,$$name:String!){repository(owner:$$owner,name:$$name){list:pullRequests(first:50,states:MERGED,")
+    assert list.contains("owner=Dyrean")
+    // What someone looks for is a value, and never a part of the query or an option.
+    let found = github_args(GitHubAsk { id: "a", what: "list", repo: "a/b", kind: "pull", state: "closed", query: " \"}) --web " })?
+    assert found[5] == "q=repo:a/b is:pr is:closed is:unmerged sort:updated-desc \"}) --web"
+    assert !found[3].contains("--web")
+    let said = github_args(GitHubAsk { id: "a", what: "comment", repo: "a/b", number: 3, body: "@/etc/passwd" })?
+    assert said[1] == "repos/a/b/issues/3/comments"
+    assert said[2] == "-f"
+    assert said[3] == "body=@/etc/passwd"
+    let merged = github_args(GitHubAsk { id: "a", what: "merge", repo: "a/b", kind: "pull", number: 3, method: "squash", head: "abc" })?
+    assert merged.contains("sha=abc")
+    let remark = github_args(GitHubAsk { id: "a", what: "remark", repo: "a/b", kind: "pull", number: 3, head: "abc", path: "src/a.c", line: 12, old: true, body: "why?" })?
+    assert remark[1] == "repos/a/b/pulls/3/comments"
+    assert remark.contains("line=12")
+    assert remark.contains("side=LEFT")
+    assert github_args(GitHubAsk { id: "a", what: "reply", repo: "a/b", number: 3, to: 9, body: "so" })?[1] == "repos/a/b/pulls/3/comments/9/replies"
+    // Approving needs no words.
+    assert github_args(GitHubAsk { id: "a", what: "review", repo: "a/b", number: 3, method: "approve", head: "abc" })?.contains("event=APPROVE")
+}
+
+test "why GitHub refused" {
+    assert github_refusal(r#"{"message":"Unprocessable Entity","errors":["Can not approve your own pull request"],"status":"422"}"#) == "Can not approve your own pull request"
+    assert github_refusal(r#"{"message":"Validation Failed","errors":[{"code":"custom","message":"line must be part of the diff"}]}"#) == "line must be part of the diff"
+    assert github_refusal(r#"{"message":"Not Found"}"#) == ""
+    assert github_refusal("no json") == ""
+}
+
+test "questions that GitHub is not asked" {
+    for bad in [
+        GitHubAsk { id: "a", what: "list", repo: "a" }
+        GitHubAsk { id: "a", what: "list", repo: "a/b/c" }
+        GitHubAsk { id: "a", what: "list", repo: "../b" }
+        GitHubAsk { id: "a", what: "list", repo: "a/b?x" }
+        GitHubAsk { id: "a", what: "list", repo: "a/b", state: "merged" }
+        GitHubAsk { id: "a", what: "list", repo: "a/b", kind: "gist" }
+        GitHubAsk { id: "a", what: "item", repo: "a/b" }
+        GitHubAsk { id: "a", what: "comment", repo: "a/b", number: 1, body: "  " }
+        GitHubAsk { id: "a", what: "create", repo: "a/b" }
+        GitHubAsk { id: "a", what: "merge", repo: "a/b", kind: "pull", number: 1, method: "squash" }
+        GitHubAsk { id: "a", what: "review", repo: "a/b", number: 1, method: "changes", head: "abc" }
+        GitHubAsk { id: "a", what: "review", repo: "a/b", number: 1, method: "dismiss", head: "abc", body: "x" }
+        GitHubAsk { id: "a", what: "remark", repo: "a/b", number: 1, head: "abc", path: "a", body: "x" }
+        GitHubAsk { id: "a", what: "reply", repo: "a/b", number: 1, body: "x" }
+        GitHubAsk { id: "a", what: "delete", repo: "a/b", number: 1 }
+    ] {
+        assert (try github_args(bad)).is_err()
+    }
+}

@@ -525,7 +525,7 @@ priv fn copy_aside(path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Cl
 }
 
 /// `ichor history`: prints the logs that changed since they were last read, one on a line.
-pub fn read_logs(db_path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+pub fn read_logs(db_path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, sql.Db } {
     let home = std.sys.Env.var_non_empty("HOME") ?? return
     let prices: std.Map<str, Prices> = std.Map.new<str, Prices>()
     let sums = COUNTING
@@ -542,16 +542,14 @@ pub fn read_logs(db_path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
     let known: std.Map<str, str> = std.Map.new<str, str>()
     let off: Vec<str> = []
     let asked = try {
-        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
-            for row in sql.query_as<LogRow>("SELECT id AS log, '' AS mark FROM provider_configs WHERE usage_access = 0", [])? {
-                off.push(row.log.clone())
-            }
-            for row in sql.query_as<LogRow>("SELECT log, mark FROM history_logs", [])? {
-                known.insert(row.log.clone(), row.mark.clone())
-            }
-            if !off.contains("pi") {
-                own_pi(prices, known, sums)?
-            }
+        for row in sql.query_as<LogRow>("SELECT id AS log, '' AS mark FROM provider_configs WHERE usage_access = 0", [])? {
+            off.push(row.log.clone())
+        }
+        for row in sql.query_as<LogRow>("SELECT log, mark FROM history_logs", [])? {
+            known.insert(row.log.clone(), row.mark.clone())
+        }
+        if !off.contains("pi") {
+            own_pi(prices, known, sums)?
         }
     }
     // Without knowing which logs may be read, none are.

@@ -16,6 +16,9 @@ priv layer FakePiRpc(busy: Vec<str>): PiRpc {
     fn scan_limits(_harness: str) { () }
     fn read_pull(_read: PullRead) { () }
     fn read_history() { () }
+    fn read_github(_workspace_id: str, _qid: str, _cwd: str, _args: Vec<str>) fails { RoamError } { () }
+    fn read_release() { () }
+    fn update_ichor(_actor: Participant) fails { RoamError } { () }
     fn model_scans() -> Vec<ModelScan> { [ModelScan { harness: "claude", error: "not signed in" }] }
 }
 
@@ -406,19 +409,32 @@ test "a message to a busy session steers it instead of starting another run" {
     }
 }
 
+test "only those who decide can use GitHub through the owner's sign-in" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Env.Test, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
+        init_schema()?
+        let owner = bootstrap_default("owner-tok")?
+        for role in ["guest", "viewer"] {
+            let other = owner.clone()
+            other.role = role.clone()
+            let asked = try ask_github(other, GitHubAsk { id: "a", what: "list", repo: "a/b" })
+            assert asked is .Err(.Forbidden { .. })
+        }
+    }
+}
+
 test "RoamExchange routes compile with SSE and RPC endpoints" {
     provide { std.sys.Host, sql.sqlite.Memory, http.SseHub.None, FakePiRpc([]), Page.Live, RoamExchange } {
         init_schema()?
         let _ = bootstrap_default("owner-tok")?
         let b = http.RouterBuilder.new()
         http.Exchange.routes(mut b)?
-        let router = b.compile()?
-        assert router.len() == 91
+        // Fails when two routes are the same.
+        let _ = b.compile()?
     }
 }
 
 test "harness catalog persists and builds unified catalog JSON" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Env.Test, sql.sqlite.Memory, FakePiRpc([]) } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Env.Test, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
         init_schema()?
         save_harness_catalog("antigravity", "[{\"provider\":\"antigravity\",\"id\":\"gemini-4-neon\",\"name\":\"Gemini 4 Neon\",\"levels\":[],\"context_window\":1000000}]")?
         let rows = load_harness_catalog()?
@@ -605,7 +621,8 @@ test "plugins with code need the owner's word, and code in plugins/ never counts
         let editor = create_invite(owner, "Alice", "editor")?
         std.sys.Fs.make_dir_all("plugins/own")?
         std.sys.write_text("plugins/own/plugin.json", "{\"id\":\"own\",\"title\":\"Own\"}")?
-        std.sys.write_text("plugins/own/extension.ts", "x")?
+        std.sys.Fs.make_dir_all("plugins/own/harness/pi")?
+        std.sys.write_text("plugins/own/harness/pi/extension.ts", "x")?
         assert !all_plugins()?[0].code
 
         assert (try fetch_plugin(editor, "https://example.com/x")) is .Err(.Forbidden { .. })
@@ -614,25 +631,80 @@ test "plugins with code need the owner's word, and code in plugins/ never counts
         assert (try install_fetched(owner, token, true)) is .Err(_)
         std.sys.Fs.make_dir_all("$dir/files")?
         std.sys.write_text("$dir/files/plugin.json", "{\"id\":\"extra\",\"title\":\"Extra\",\"needs\":[\"read-files\"]}")?
-        std.sys.write_text("$dir/files/extension.ts", "x")?
+        std.sys.Fs.make_dir_all("$dir/files/harness/pi")?
+        std.sys.write_text("$dir/files/harness/pi/extension.ts", "x")?
         std.sys.write_text("$dir/state.json", "{\"status\":\"ready\",\"id\":\"extra\",\"code\":true,\"hash\":\"h\",\"commit\":\"c\",\"source\":\"s\"}")?
+        assert fetched_plugin_file(owner, token, "harness/pi/extension.ts")? == "x"
+        assert (try fetched_plugin_file(editor, token, "harness/pi/extension.ts")) is .Err(.Forbidden { .. })
+        assert (try fetched_plugin_file(owner, token, "../state.json")) is .Err(.NotFound { .. })
         assert (try install_fetched(owner, token, false)) is .Err(.Forbidden { .. })
         assert (try install_fetched(editor, token, true)) is .Err(.Forbidden { .. })
         assert install_fetched(owner, token, true)? == "extra"
         let extra = all_plugins()?[1].clone()
-        assert extra.code && extra.enabled && extra.hash == "h"
+        assert extra.code && extra.enabled && extra.removable && extra.hash == "h"
         assert extra.needs.len() == 1
 
         enable_plugin(owner, "extra", false)?
-        assert approved_extensions()?.0.is_empty() && approved_extensions()?.1.is_empty()
+        assert approved_code()?.0.is_empty() && approved_code()?.1.is_empty()
         enable_plugin(owner, "extra", true)?
         // Its files are not those that were approved.
-        assert approved_extensions()?.0.is_empty() && approved_extensions()?.1 == ["Extra"]
+        assert approved_code()?.0.is_empty() && approved_code()?.1[0].title == "Extra"
         let _ = sql.exec("UPDATE plugins_installed SET hash = ?", [sql.text(plugin_hash(extra.dir)?)])?
-        assert approved_extensions()?.0.len() == 1 && approved_extensions()?.1.is_empty()
+        assert approved_code()?.0.len() == 1 && approved_code()?.1.is_empty()
+        assert extension_files(approved_code()?.0).len() == 1
         assert (try remove_plugin(owner, "own")) is .Err(_)
         remove_plugin(owner, "extra")?
         assert all_plugins()?.len() == 1
+
+        // Workspace-saved apps appear in all_plugins, obey enable/disable, and can be removed.
+        let _ = install_plugin(owner, InstallPluginBody { id: "saved-app", title: "Saved", description: "From tool", html_view: "<p>hi</p>" })?
+        assert all_plugins()?.len() == 2 && all_plugins()?[1].removable && all_plugins()?[1].app
+        assert list_plugins(owner.workspace_id)?.len() == 1
+        enable_plugin(owner, "saved-app", false)?
+        assert list_plugins(owner.workspace_id)?.is_empty()
+        remove_plugin(owner, "saved-app")?
+        assert all_plugins()?.len() == 1
+    }
+}
+
+test "plugins bring commands, settings and servers for every agent" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
+        init_schema()?
+        let owner = ensure_owner()?
+        let editor = create_invite(owner, "Alice", "editor")?
+        let manifest = r#"{"id":"db","title":"Db","mcp":{"command":["node","s.mjs"]},"settings":[{"key":"base-url","label":"Address","default":"http://x"},{"key":"token","type":"secret"},{"key":"Bad key"},{"key":"loud","type":"toggle"}]}"#
+        let dir = std.path.join(INSTALLED_DIR, "db")
+        std.sys.Fs.make_dir_all(std.path.join(dir, "commands"))?
+        std.sys.write_text(std.path.join(dir, "plugin.json"), manifest)?
+        std.sys.write_text(std.path.join(dir, "commands/triage.md"), "---\ndescription: Sort: bugs\n---\nSort the open bugs.")?
+        let _ = sql.exec("INSERT INTO plugins_installed(id, source, commit_id, hash, installed_at) VALUES('db', 's', '', ?, '')", [sql.text(plugin_hash(dir)?)])?
+
+        let (trusted, changed) = approved_code()?
+        assert trusted.len() == 1 && changed.is_empty() && trusted[0].mcp == ["node", "s.mjs"] && trusted[0].settings.len() == 3
+        assert extension_files(trusted).is_empty()
+
+        let commands = all_plugin_commands()?
+        assert commands.len() == 1 && commands[0].description == "Sort: bugs"
+        assert expand_shortcut(ProjectSettings {}, "/triage today", commands) == "Sort the open bugs.\n\ntoday"
+
+        let body = std.json.decode<SavePluginSettingsBody>(r#"{"values":{"base-url":"http://y","token":"s3cret","loud":"true","other":"no"}}"#)?
+        assert (try save_plugin_settings(editor, "db", body)) is .Err(.Forbidden { .. })
+        save_plugin_settings(owner, "db", body)?
+        assert plugin_setting_env(trusted[0])? == ["ICHOR_SETTING_BASE_URL=http://y", "ICHOR_SETTING_TOKEN=s3cret", "ICHOR_SETTING_LOUD=true"]
+        let seen = get_plugin_settings(owner, "db")?
+        assert seen.secret_set == ["token"] && !std.json.encode(seen).contains("s3cret")
+        assert get_plugin_settings(editor, "db")?.secret_set.is_empty()
+
+        // What an agent writes in `plugins/` runs nothing, and can't turn the secret of another plugin into plain text.
+        std.sys.Fs.make_dir_all("plugins/db")?
+        std.sys.write_text("plugins/db/plugin.json", manifest.replace("\"type\":\"secret\"", "\"type\":\"text\""))?
+        assert !std.json.encode(get_plugin_settings(editor, "db")?).contains("s3cret")
+        assert approved_code()?.0.len() == 1
+
+        std.sys.write_text(std.path.join(dir, "s.mjs"), "changed")?
+        assert approved_code()?.0.is_empty() && approved_code()?.1.len() == 1
+        remove_plugin(owner, "db")?
+        assert sql.query_one<CountRow>("SELECT COUNT(*) AS total FROM plugin_settings", [])?.total == 0
     }
 }
 

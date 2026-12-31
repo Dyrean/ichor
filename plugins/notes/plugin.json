@@ -1,0 +1,7 @@
+{
+  "id": "notes",
+  "title": "Notes",
+  "description": "Notes that belong to a session. You and the agent write in the same ones.",
+  "version": "1.0.0",
+  "examples": ["Keep a note with the decisions we make here", "Write a note that explains this project to someone new"]
+}

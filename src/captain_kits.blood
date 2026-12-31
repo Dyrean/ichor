@@ -1,0 +1,195 @@
+namespace ichor
+
+// Captains to start from. Ichor has some in `captains/`, and plugins bring more, each a folder of plain words:
+//
+//   captains/release-manager/captain.md   what it is for, after `title`, and maybe `description`, `budget` and `crew`
+//   captains/release-manager/AGENTS.md    its own rules (optional)
+//   captains/release-manager/CREW.md      rules for its crew (optional)
+//
+// Making a Captain from it copies the words. So a later update of the plugin never changes a Captain that works here,
+// and neither the agent nor what it may do or spend is up to the plugin: the limits are only proposed.
+
+priv const SHARED_DIR: str = ".ichor/shared"
+
+@derive(std.Json, Eq, Show)
+pub struct CaptainKit {
+    /// The plugin that brings it; empty for those of Ichor.
+    pub plugin: str = ""
+    pub name: str
+    pub title: str
+    /// In a few words, to choose by.
+    pub description: str = ""
+    pub about: str = ""
+    pub rules: str = ""
+    pub crew_rules: str = ""
+    /// Proposed limits; 0 for none.
+    pub budget_micros: i64 = 0
+    pub crew: i64 = 0
+}
+
+@derive(std.Json)
+pub struct ShareCaptainBody {
+    /// The id of the plugin to make.
+    pub id: str
+    pub title: str
+    pub about: str = ""
+    pub rules: str = ""
+    pub crew_rules: str = ""
+    /// Limits to propose, in whole dollars and threads; 0 for none.
+    pub budget: u64 = 0
+    pub crew: u64 = 0
+}
+
+/// What stands before the text of a Markdown file between two lines of `---`, and the text itself.
+priv fn front_matter(raw: str) -> (str, str) {
+    let text = raw.replace("\r\n", "\n")
+    let parts = text.split("\n---\n")
+    if !text.starts_with("---\n") || parts.len() < 2 {
+        return ("", text.trim().clone())
+    }
+    (parts[0][4..parts[0].len()].clone(), text[parts[0].len() + 5..text.len()].trim().clone())
+}
+
+priv fn front_value(head: str, key: str) -> str {
+    for line in head.split("\n") {
+        let name = line.split(":")[0].clone()
+        if name.trim() == key && line.len() > name.len() {
+            return line[name.len() + 1..line.len()].trim().replace("\"", "")
+        }
+    }
+    ""
+}
+
+priv fn front_number(head: str, key: str, most: u64) -> i64 {
+    let n = std.num.parse_u64(front_value(head, key)) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    if n > most { 0 } else { n.to_i64() }
+}
+
+priv fn kit_file(dir: str, name: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(dir, name)) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    cut(text, MAX_NOTE)
+}
+
+/// The Captains in a plugin's folder.
+pub fn kits_in(dir: str, plugin: str) -> Vec<CaptainKit> needs { std.sys.Fs } {
+    let out: Vec<CaptainKit> = []
+    let all = std.path.join(dir, "captains")
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(all) catch { std.sys.IoError { .. } => [] } {
+        names.push(e.name.clone())
+    }
+    names.sort()
+    for name in names {
+        let at = std.path.join(all, name)
+        let (head, about) = front_matter(kit_file(at, "captain.md"))
+        if !is_plugin_id(name) || about.is_empty() {
+            continue
+        }
+        let title = cut(front_value(head, "title"), 60)
+        let said = front_value(head, "description")
+        out.push(CaptainKit {
+            plugin: plugin.clone()
+            title: if title.is_empty() { name.clone() } else { title }
+            name: name.clone()
+            description: cut(if said.is_empty() { about.split("\n")[0].clone() } else { said }, 90)
+            about: cut(about, MAX_ABOUT)
+            rules: kit_file(at, "AGENTS.md")
+            crew_rules: kit_file(at, "CREW.md")
+            budget_micros: front_number(head, "budget", 100000) * 1000000
+            crew: front_number(head, "crew", MOST_CREW.to_u64())
+        })
+    }
+    out
+}
+
+/// Every Captain to start from: those of Ichor, then those of the plugins in use.
+pub fn all_kits() -> Vec<CaptainKit> needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    let out = kits_in(".", "")
+    for p in all_plugins()? {
+        if p.enabled && !p.dir.is_empty() {
+            for kit in kits_in(p.dir, p.id) {
+                out.push(kit.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Writes a Captain as a plugin to give to others, and returns its folder. The words come from the person, who saw them
+/// just before: a Captain's plan, goals and chat never get in. Sharing it again changes only these files, so what else
+/// was put in the folder stays.
+pub fn share_captain(actor: Participant, body: ShareCaptainBody) -> str needs { std.sys.Fs } fails { RoamError } {
+    need_owner(actor)?
+    let title = body.title.replace("\n", " ").replace("\"", "").trim().clone()
+    if !is_plugin_id(body.id) {
+        fail .BadRequest { message: "The id must be small letters, digits and dashes." }
+    }
+    if title.is_empty() || title.str_width() > 60 {
+        fail .BadRequest { message: "It needs a title of at most 60 letters." }
+    }
+    if body.about.trim().is_empty() || body.about.len() > MAX_ABOUT {
+        fail .BadRequest { message: "Say in at most $MAX_ABOUT letters what it is for." }
+    }
+    if body.rules.len() > MAX_NOTE || body.crew_rules.len() > MAX_NOTE {
+        fail .BadRequest { message: "Rules can have at most $MAX_NOTE letters." }
+    }
+    let limits = "${if body.budget > 0 { "budget: ${body.budget}\n" } else { "" }}${if body.crew > 0 { "crew: ${body.crew}\n" } else { "" }}"
+    let plugin = std.path.join(SHARED_DIR, body.id)
+    let dir = std.path.join(plugin, std.path.join("captains", body.id))
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        if !has_file(plugin, "plugin.json") {
+            std.sys.write_text(std.path.join(plugin, "plugin.json"), "{\n  \"id\": ${std.json.encode(body.id)},\n  \"title\": ${std.json.encode(title)},\n  \"description\": \"A Captain for Ichor\",\n  \"version\": \"1.0.0\"\n}\n")?
+        }
+        std.sys.write_text(std.path.join(dir, "captain.md"), "---\ntitle: $title\n${limits}---\n${body.about.trim()}\n")?
+        std.sys.write_text(std.path.join(dir, "AGENTS.md"), body.rules)?
+        std.sys.write_text(std.path.join(dir, "CREW.md"), body.crew_rules)?
+        std.sys.Fs.resolve(plugin)?
+    } catch {
+        std.sys.IoError { .. } => fail .Storage { message: "could not write to $plugin" }
+    }
+}
+
+test "a shared Captain is a plugin that brings the same one" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_schema()?
+        let owner = ensure_owner()?
+        let editor = create_invite(owner, "Alice", "editor")?
+        let body = ShareCaptainBody { id: "releases", title: "Release: \"manager\"", about: "Ships it.\n---\nWeekly.", rules: "Ask first.", crew_rules: "", budget: 10, crew: 4 }
+        assert (try share_captain(editor, body)) is .Err(.Forbidden { .. })
+        assert (try share_captain(owner, ShareCaptainBody { id: "../x", title: "X", about: "x" })) is .Err(.BadRequest { .. })
+        let _ = share_captain(owner, body)?
+        let dir = std.path.join(SHARED_DIR, "releases")
+        let kits = kits_in(dir, "releases")
+        assert kits.len() == 1 && kits[0].title == "Release: manager" && kits[0].about == "Ships it.\n---\nWeekly." && kits[0].rules == "Ask first." && kits[0].crew_rules.is_empty() && kits[0].budget_micros == 10000000 && kits[0].crew == 4
+        assert describe_plugin(dir)?.captains.len() == 1 && !describe_plugin(dir)?.code
+
+        // Sharing again leaves the person's own changes to the plugin alone.
+        std.sys.write_text(std.path.join(dir, "plugin.json"), "{\"id\":\"releases\",\"title\":\"Mine\"}")?
+        let _ = share_captain(owner, body)?
+        assert describe_plugin(dir)?.title == "Mine"
+
+        std.sys.Fs.make_dir_all("plugins/p/captains/lead")?
+        std.sys.Fs.make_dir_all("plugins/p/captains/empty")?
+        std.sys.write_text("plugins/p/plugin.json", "{\"id\":\"p\",\"title\":\"P\"}")?
+        std.sys.write_text("plugins/p/captains/lead/captain.md", "---\nbudget: 5\ncrew: 99\n---\nLeads.")?
+        let found = all_kits()?
+        assert found.len() == 1 && found[0].title == "lead" && found[0].plugin == "p" && found[0].budget_micros == 5000000 && found[0].crew == 0
+        assert found[0].description == "Leads."
+        std.sys.Fs.make_dir_all("captains/scout")?
+        std.sys.write_text("captains/scout/captain.md", "---\ntitle: Scout\ndescription: Looks\n---\nLook around.")?
+        assert all_kits()?[0].title == "Scout" && all_kits()?[0].plugin.is_empty() && all_kits()?[0].description == "Looks"
+        enable_plugin(owner, "p", false)?
+        assert all_kits()?.len() == 1
+    }
+}
+
+test "the Captains that come with Ichor are whole" {
+    provide { std.sys.Host } {
+        let kits = kits_in(".", "")
+        assert kits.len() >= 6
+        for k in kits {
+            assert k.title != k.name && !k.description.is_empty() && !k.rules.is_empty() && !k.crew_rules.is_empty()
+        }
+    }
+}

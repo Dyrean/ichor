@@ -1,5 +1,6 @@
 import { face } from "/faces.js";
 import { esc, markdown, useHighlighter } from "/markdown.js";
+import { githubPage } from "/github.js";
 import * as picker from "/picker.js";
 import { count as tokens, dollars as money, usagePage } from "/usage.js";
 import { codeColors, KINDS_OF_CODE, themeId, themeInFile, themesInVsix } from "/vscode-theme.js";
@@ -73,7 +74,7 @@ applyTheme(themeNow()?.theme);
 function useTheme(one) {
   if (one) localStorage.setItem("ichor_theme", JSON.stringify(one)); else localStorage.removeItem("ichor_theme");
   applyTheme(one?.theme);
-  if (view.kind === "app") openApp();
+  syncFrameThemes();
 }
 
 // ---- Notifications, for when you look elsewhere ----
@@ -98,6 +99,7 @@ let toColour = new Map();
 /** Draws all code again, once more of it has colours. */
 function recolor() {
   rendered = new WeakMap(); doneParts = new WeakMap();
+  if (view.kind === "github") github.recolor();
   if (view.kind === "chat") { paint(); if (panel === "changes") drawChanges(); if (!$("file-view").hidden) openFile($("file-name").textContent).catch(() => {}); }
 }
 /** Asks for the colours of everything that was drawn since the last time. */
@@ -146,6 +148,8 @@ let sessions = [];
 let harnesses = [];
 const heldBack = new Set(); // plugins the person was told about
 let plugins = [];
+let pluginCommands = [];
+const appNews = new Set(); // apps with something new in them
 let apps = [];
 let view = { kind: "home" };
 const busy = new Set();
@@ -158,6 +162,7 @@ function session(id) {
   return store.get(id);
 }
 const canWrite = () => me && me.role !== "viewer";
+const canDecide = () => ["owner", "editor"].includes(me?.role);
 const meta = (id) => sessions.find((s) => s.id === id);
 /** How a session is doing, as its face shows it. */
 function mood(id) {
@@ -225,7 +230,7 @@ async function setWanted(id, models) {
   if (want.level && want.levels.includes(want.level)) await pi(id, "set_thinking_level", { level: want.level });
 }
 async function loadApps() {
-  [apps, plugins] = await Promise.all([api("/api/plugins"), api("/api/plugins/all")]);
+  [apps, plugins, pluginCommands] = await Promise.all([api("/api/plugins"), api("/api/plugins/all"), api("/api/plugin-commands")]);
   drawSide();
   if (view.kind === "app") openApp();
 }
@@ -276,15 +281,18 @@ async function loadRun(id) {
 // ---- Pi commands: sent over HTTP, answered on the event stream ---------------------------------
 
 const waiting = new Map();
-async function pi(id, type, args = {}, ms = 20000) {
+const pi = (id, type, args = {}, ms = 20000) => answered((key) => api(`/api/sessions/${id}/command`, { method: "POST", body: { id: key, type, ...args } }), ms, "The agent didn't answer in time.");
+const askGitHub = (question) => answered((key) => api("/api/github", { method: "POST", body: { ...question, id: key } }), 100000, "GitHub didn't answer in time.");
+/** Sends something under a key of its own, and waits for the event that answers it. */
+async function answered(send, ms, late) {
   const key = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
   const reply = new Promise((resolve, reject) => {
     waiting.set(key, { resolve, reject });
-    setTimeout(() => { if (waiting.delete(key)) reject(new Error("The agent didn't answer in time.")); }, ms);
+    setTimeout(() => { if (waiting.delete(key)) reject(new Error(late)); }, ms);
   });
   reply.catch(() => {});
   try {
-    await api(`/api/sessions/${id}/command`, { method: "POST", body: { id: key, type, ...args } });
+    await send(key);
   } catch (err) {
     waiting.delete(key);
     throw err;
@@ -366,7 +374,9 @@ const heard = {
     if (busy.size) for (const r of await api("/api/runs")) if (r.status === "running") session(r.session_id).since = Date.parse(r.created_at);
     // Requests made while this browser was away.
     if (canWrite()) for (const id of busy) if (view.id !== id) pi(id, "get_state").then((state) => { for (const q of state.questions) askUser(id, q); }).catch(() => {});
+    loadUpdate().catch(() => {});
     await Promise.all([loadSessions(), loadApps()]);
+    if (view.kind === "github") github.back();
     if (view.kind === "chat") {
       const id = view.id;
       await Promise.all([sync(id), loadRun(id)]);
@@ -378,11 +388,12 @@ const heard = {
     if (kind === "device.joined") { if (me.role === "owner") toast("A new device signed in. See Settings."); }
     else if (kind === "providers.changed") await loadCatalog();
     else if (kind === "limits.changed") { await loadLimits(); if (view.kind === "usage") usage.limitsChanged(); }
+    else if (kind === "update.changed") await loadUpdate();
     else if (kind === "history.changed") { if (view.kind === "usage") await usage.changed(); }
     else if (kind === "automations.changed") { if (view.kind === "automations") await loadAutomations(); }
     else if (kind === "models.changed") { me = await api("/api/me"); if (view.kind === "chat" && session(view.id).pi) await loadModels(view.id); drawBar(); picker.refresh(); }
-    else if (kind.startsWith("object.")) $("frame").contentWindow?.postMessage({ ichor: "change" }, "*");
-    else if (kind.startsWith("plugin.")) { await loadApps(); drawHeader(); if (panelPlugin() && !plugins.some((p) => p.enabled && p.id === panelPlugin())) showPanel(null); }
+    else if (kind.startsWith("object.")) { for (const [frame] of frames) if (frame.isConnected) frame.contentWindow?.postMessage({ ichor: "change" }, "*"); }
+    else if (kind.startsWith("plugin.")) { await loadApps(); drawHeader(); if (view.kind === "plugins") drawExplore(); if (panelPlugin() && !plugins.some((p) => p.enabled && p.id === panelPlugin())) showPanel(null); }
     else {
       await loadSessions();
       if (view.kind === "chat" && ["message.created", "queue.changed"].includes(kind) && !sending) await sync(view.id);
@@ -402,6 +413,13 @@ const heard = {
       else if (of.session === session_id && of.plugin.id === plugin) frame.contentWindow.postMessage({ ichor: "document", name, version }, "*");
     }
     if (view.kind === "chat" && view.id === session_id && panelPlugin() !== plugin && version) { session(session_id).news.add(plugin); drawHeader(); }
+  }),
+  notice: guard((e) => {
+    const { session_id, title, text } = JSON.parse(e.data);
+    tell(session_id, title, text);
+    if (view.kind === "app" && view.id === "inbox") return;
+    if (apps.some((a) => a.id === "inbox")) { appNews.add("inbox"); drawSide(); }
+    if (!(view.kind === "chat" && view.id === session_id)) toast(title);
   }),
   signed_out: signOut,
 };
@@ -454,6 +472,11 @@ async function connect() {
 const textOf = (result) => (result?.content ?? []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
 
 async function onPi(id, ev) {
+  if (ev.command === "github") {
+    const w = waiting.get(ev.id);
+    waiting.delete(ev.id);
+    return ev.success ? w?.resolve(ev.data) : w?.reject(new Error(ev.error));
+  }
   const s = session(id);
   switch (ev.type) {
     case "response": {
@@ -946,13 +969,17 @@ $("log").addEventListener("keydown", (e) => {
   if (box && e.target.matches("input") && e.target.value.trim()) { e.preventDefault(); guard(answerPermission)(box, "no"); }
 });
 $("jump").onclick = () => { stick = true; $("jump").hidden = true; $("scroll").scrollTop = $("scroll").scrollHeight; };
-$("log").onclick = guard(async (e) => {
+/** The Copy button of a block of code. */
+async function copyCode(e) {
   const copy = e.target.closest("[data-copy]");
-  if (copy) {
-    await navigator.clipboard.writeText(copy.previousSibling.textContent);
-    copy.textContent = "Copied";
-    setTimeout(() => { copy.textContent = "Copy"; }, 1500);
-  }
+  if (!copy) return;
+  await navigator.clipboard.writeText(copy.previousSibling.textContent);
+  copy.textContent = "Copied";
+  setTimeout(() => { copy.textContent = "Copy"; }, 1500);
+}
+$("github-page").onclick = guard(copyCode);
+$("log").onclick = guard(async (e) => {
+  await copyCode(e);
   const run = e.target.closest("[data-run]");
   if (run) { run.disabled = true; stick = true; await api(`/api/sessions/${view.id}/messages`, { method: "POST", body: { body: run.dataset.run } }); await sync(view.id); }
   const answer = e.target.closest("[data-answer]");
@@ -1238,6 +1265,7 @@ function drawSide() {
   $("me").textContent = me.name;
   $("apps").replaceChildren(...(apps.length ? [el("div", { className: "side-sec" }, el("h2", { textContent: "Apps" }))] : []),
     ...apps.map((p) => link(`#/app/${encodeURIComponent(p.id)}`, p.title, view.kind === "app" && view.id === p.id)));
+  for (const a of $("apps").querySelectorAll("a")) a.classList.toggle("news", appNews.has(decodeURIComponent(a.hash.slice(6))));
   const own = sessions.filter((s) => !s.archived);
   const archived = sessions.filter((s) => s.archived);
   const leads = (s) => s.is_lead === 1;
@@ -1250,6 +1278,9 @@ function drawSide() {
   const nested = (c) => { const b = sessionRow(c); b.classList.add("helper"); return b; };
   $("go-automations").hidden = !canWrite();
   $("go-automations").toggleAttribute("aria-current", view.kind === "automations");
+  $("go-plugins").toggleAttribute("aria-current", view.kind === "plugins");
+  $("go-github").hidden = !canDecide();
+  $("go-github").toggleAttribute("aria-current", view.kind === "github");
   $("go-usage").hidden = !canWrite();
   $("go-usage").toggleAttribute("aria-current", view.kind === "usage");
   $("settings").toggleAttribute("aria-current", view.kind === "settings");
@@ -1314,7 +1345,7 @@ function threadActions(id) {
         act(picker.SIGNS.rename, "Rename…", () => renameThread(id)),
         act(picker.SIGNS.fork, "Fork", async () => { const made = await api(`/api/sessions/${id}/fork`, { method: "POST", body: { message_id: 0 } }); await loadSessions(); location.hash = `#/s/${made.id}`; }),
       ] : []),
-      ...(own && s.is_lead ? [act(picker.SIGNS.crown, "Captain's rules and notes…", () => editCaptain(id)), act(picker.SIGNS.crown, "Turn back into a thread", post("lead", { on: false }))]
+      ...(own && s.is_lead ? [act(picker.SIGNS.crown, "Captain's rules and notes…", () => editCaptain(id)), ...(me.role === "owner" ? [act(picker.SIGNS.crown, "Share this Captain…", () => shareCaptain(id))] : []), act(picker.SIGNS.crown, "Turn back into a thread", post("lead", { on: false }))]
         : own && s.parent_id ? [act(picker.SIGNS.crown, meta(s.parent_id)?.is_lead ? "Remove from the crew" : "Separate from its thread", post("crew", { captain: "" }))]
         : own ? [act(picker.SIGNS.crown, "Make it a Captain…", () => newCaptain(id)), ...(captains.length ? [picker.action({ sign: picker.SIGNS.crown, title: "Add to a crew", more: true, pick: () => { page = "crew"; picker.refresh(); } })] : [])] : []),
       picker.rule(), ...open, picker.rule(),
@@ -1354,28 +1385,88 @@ function folderChoice(start) {
   node.value = start;
   return { node, read: () => node.value };
 }
+/** What a Captain that writes its own rules is asked first. Any agent can do it, as all have the tool. */
+const SET_UP = "Set yourself up for your purpose. Look around this project first, just enough to know what it is and how it is built and checked. Then use write_note to write your rules in AGENTS.md and the rules for your crew in CREW.md: a handful of short ones each, made for this project and your purpose, and say what needs my word first. Change nothing else, and start no threads yet. End with a short summary of your rules, and ask me what you still need to know.";
 /** Makes a Captain: a new thread, or `from`, which keeps what was said in it. */
 const newCaptain = guard(async (from = "") => {
+  const kits = await api("/api/captains");
   const name = el("input", { placeholder: "Mobile", value: from ? titleOf(meta(from)) : "", ariaLabel: "Name", required: true });
   const about = el("textarea", { rows: 3, placeholder: "The iOS app: split the work, keep track of it, and tell me what needs a decision.", ariaLabel: "What it is for" });
+  const rules = el("div");
+  const starts = [{ title: "Write it for me", description: "Say what you need. It looks at the project and writes its own rules", write: true }, { title: "Blank", description: "Give it rules yourself, or as you go" }, ...kits];
+  let start = starts[0], filled = ["", ""];
+  const go = el("button", { value: "ok", className: "primary" });
+  const choose = (k) => {
+    start = k;
+    // What someone wrote themselves stays.
+    const next = k.name ? [k.title, k.about] : ["", ""];
+    [name, about].forEach((box, n) => { if (!box.value || box.value === filled[n]) box.value = next[n]; });
+    filled = next;
+    about.required = Boolean(k.write);
+    go.textContent = k.write ? "Create and set up" : from ? "Make it a Captain" : "Create";
+    rules.replaceChildren(...(k.name ? kitRules(k, false) : k.write ? [el("p", { className: "g-note", textContent: "It starts right away with a first turn, only to write its rules. You can read and change them after." })] : []));
+  };
+  const cards = el("div", { className: "kits", role: "radiogroup", ariaLabel: "Start from" }, ...starts.map((k, n) => {
+    const radio = el("input", { type: "radio", name: "start", checked: !n, onchange: () => choose(k) });
+    const source = k.plugin && (plugins.find((p) => p.id === k.plugin)?.title ?? k.plugin);
+    return el("label", { className: "kit" }, radio, el("b", { textContent: k.title }), el("small", { textContent: [k.description, source && `from ${source}`].filter(Boolean).join(" · ") }));
+  }));
   const pick = from ? null : agentChoice({ harness: newHarness });
   const folder = from ? null : folderChoice(newFolder ?? "");
-  const yes = await dialog((form) => form.append(
+  choose(start);
+  const yes = await dialog((form) => { form.className = "captain"; form.append(
     el("h3", { textContent: from ? "Make it a Captain" : "New Captain" }),
     el("p", { textContent: "A Captain is a thread that lasts. It starts other threads for the work, reads their reports, and tells you only what needs you." }),
-    field("Name", name), field("What it is for", about),
+    cards, field("Name", name), field("What it is for", about), rules,
     ...(from ? [] : [field("Agent", pick.node), field("Folder", folder.node)]),
-    row(cancel(), el("button", { value: "ok", className: "primary", textContent: from ? "Make it a Captain" : "Create" }))));
+    row(cancel(), go)); });
   if (!yes) return;
   let id = from;
   if (!id) id = (await api("/api/sessions", { method: "POST", body: { title: name.value.trim(), cwd: folder.read(), mode: newMode, harness: pick.read().harness } })).id;
   else if (name.value.trim() !== titleOf(meta(id))) await api(`/api/sessions/${id}/title`, { method: "POST", body: { title: name.value } });
   await api(`/api/sessions/${id}/lead`, { method: "POST", body: { on: true, about: about.value } });
+  const used = start.name ? start : null;
+  // Someone who makes a thread a Captain may have given it rules before.
+  for (const [note, text] of used ? [["AGENTS.md", used.rules], ["CREW.md", used.crew_rules]] : []) if (text) await api(`/api/sessions/${id}/notes`, { method: "POST", body: { name: note, text } });
   await loadSessions();
   // The model is chosen in the thread, as for any other.
   const chosen = pick?.read();
   if (chosen?.model) { const [provider, ...rest] = chosen.model.split("/"); const known = harnesses.find((h) => h.id === chosen.harness)?.models?.find((m) => modelKey(m) === chosen.model); session(id).want = { harness: chosen.harness, provider, id: rest.join("/"), name: chosen.model_name, levels: known?.levels ?? [], level: chosen.effort }; }
   location.hash = `#/s/${id}`;
+  if (start.write) await api(`/api/sessions/${id}/messages`, { method: "POST", body: { body: SET_UP, model: chosen?.model ?? "", thinking: chosen?.effort ?? "" } });
+  if (used?.budget_micros || used?.crew) {
+    await loadGoals(id);
+    const limits = await askLimits(id, `Limits for ${name.value.trim()}`, [`${used.title} proposes these. Change them as you like.`], "Set limits", { ask_micros: used.budget_micros, ask_crew: used.crew });
+    if (limits) { await api(`/api/sessions/${id}/limits`, { method: "POST", body: limits }); await loadGoals(id); }
+  }
+});
+/** The rules a Captain to start from brings, to read before using it. */
+function kitRules(k, open = true) {
+  const parts = [["Its rules", k.rules], ["Rules for its crew", k.crew_rules]].filter(([, text]) => text);
+  return parts.map(([label, text]) => el("details", { className: "plugin-files", open }, el("summary", { textContent: label }), el("pre", { className: "plugin-preview", textContent: text })));
+}
+/** Saves a Captain as a plugin for others. Its plan, goals and chat stay here. */
+const shareCaptain = guard(async (id) => {
+  const notes = await api(`/api/sessions/${id}/notes`);
+  const area = (label, value, rows) => el("textarea", { rows, value, ariaLabel: label });
+  const noteOf = (name) => notes.find((n) => n.name === name)?.text ?? "";
+  const title = el("input", { value: titleOf(meta(id)).slice(0, 60), ariaLabel: "Name", required: true, maxLength: 60 });
+  const slug = el("input", { value: titleOf(meta(id)).toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 41).replace(/^-|-$/g, ""), ariaLabel: "Id", required: true, pattern: "[a-z0-9][a-z0-9\\-]{0,40}", title: "Small letters, digits and dashes" });
+  const about = area("What it is for", meta(id).about, 3), rules = area("Its rules", noteOf("AGENTS.md"), 6), crew = area("Rules for its crew", noteOf("CREW.md"), 6);
+  about.required = true;
+  await loadGoals(id);
+  const limits = session(id).goals.limits;
+  const number = (label, value, max) => el("input", { type: "number", min: 0, max, step: 1, value: value || "", placeholder: "None", ariaLabel: label });
+  const budget = number("Proposed budget", Math.round(limits.budget_micros / 1e6), 100000), most = number("Proposed threads at once", limits.crew, 16);
+  const yes = await dialog((form) => { form.className = "captain"; form.append(el("h3", { textContent: "Share this Captain" }),
+    el("p", { textContent: "This is all that others get. Take out names, addresses and anything private. Changes here don't change your Captain, and its plan, goals and chat are left out." }),
+    field("Name", title), field("Plugin id", slug), field("What it is for", about), field("Its rules · AGENTS.md", rules), field("Rules for its crew · CREW.md", crew),
+    field("Proposed budget in dollars", budget, "Whoever uses it decides."), field("Proposed threads at once", most),
+    row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Save as a plugin" }))); });
+  if (!yes) return;
+  const folder = await api("/api/captains", { method: "POST", body: { id: slug.value, title: title.value, about: about.value, rules: rules.value, crew_rules: crew.value, budget: Number(budget.value), crew: Number(most.value) } });
+  await dialog((form) => form.append(el("h3", { textContent: "Saved as a plugin" }), el("p", { textContent: "Put this folder in a git repository, and others can add its address in Settings → Plugins." }), el("pre", { className: "plugin-preview", textContent: folder }),
+    row(el("button", { value: "ok", className: "primary", textContent: "Done" }))));
 });
 const NOTES = { "AGENTS.md": ["Its rules", "What it must keep to, such as what needs your word first."], "CREW.md": ["Rules for its crew", "Every thread it starts reads these."], "NOTES.md": ["Its plan", "It keeps this itself."] };
 const editCaptain = guard(async (id) => {
@@ -1734,7 +1825,7 @@ function drawHeader() {
   const app = view.kind === "app" && apps.find((p) => p.id === view.id);
   document.body.classList.toggle("is-home", view.kind === "home");
   const settingsPart = view.kind === "settings" ? (SETTINGS.find(([id]) => id === view.id) ?? SETTINGS[0])?.[1] : "";
-  const title = s ? titleOf(s) : app ? app.title : view.kind === "home" ? "Home" : view.kind === "settings" ? (settingsPart ? `Settings / ${settingsPart}` : "Settings") : { automations: "Automations", usage: "Usage" }[view.kind] ?? "";
+  const title = s ? titleOf(s) : app ? app.title : view.kind === "home" ? "Home" : view.kind === "settings" ? (settingsPart ? `Settings / ${settingsPart}` : "Settings") : { automations: "Automations", plugins: "Plugins", usage: "Usage", github: "Issues & PRs" }[view.kind] ?? "";
   $("title").textContent = title;
   $("project-icon").replaceChildren(...(s ? [tagOf(s)] : []));
   document.title = title && title !== "Home" ? `${title} · Ichor` : "Ichor";
@@ -2052,6 +2143,38 @@ async function loadLimits() {
   drawPlans();
   picker.refresh();
 }
+const UPDATING = { getting: "Getting the new version…", building: "Building it. This can take a few minutes, and you can go on working.", waiting: "Ready. Ichor restarts when no thread is working.", restarting: "Restarting…" };
+let pageVersion = ""; // of the server this page came from
+let updateLook;
+/** Says in the sidebar that there is a newer Ichor, and how far an update is. Only its owner can get it. */
+async function loadUpdate() {
+  if (me.role !== "owner") return;
+  clearTimeout(updateLook);
+  let v;
+  try { v = await api("/api/update"); } catch (err) {
+    // The server is away for a moment while it is replaced. The stream looks again once it is back.
+    if (!$("update").dataset.state) throw err;
+    updateLook = setTimeout(() => loadUpdate().catch(() => {}), 2000);
+    return;
+  }
+  const { version, latest, url, state, problem } = v;
+  pageVersion ||= version;
+  const box = $("update"), going = UPDATING[state], done = version !== pageVersion;
+  box.dataset.state = going ? state : "";
+  if (going) updateLook = setTimeout(() => loadUpdate().catch(() => {}), 2000);
+  box.hidden = !going && !done && (!latest || localStorage.getItem("ichor_update_seen") === latest);
+  if (box.hidden) return box.replaceChildren();
+  const button = (textContent, onclick) => el("button", { type: "button", className: "primary", textContent, onclick });
+  if (going) return box.replaceChildren(el("b", { textContent: "Updating Ichor" }), el("p", { textContent: going }));
+  if (done) return box.replaceChildren(el("b", { textContent: `Ichor ${version} is running` }), el("p", { textContent: "Reload to see what is new." }), button("Reload", () => location.reload()));
+  const failed = state === "failed";
+  box.replaceChildren(
+    el("b", { textContent: failed ? "The update failed" : `Ichor ${latest} is available` }),
+    el("button", { type: "button", className: "quiet gone", textContent: "×", title: "Hide until the next version", ariaLabel: "Hide until the next version", onclick: () => { localStorage.setItem("ichor_update_seen", latest); box.hidden = true; } }),
+    ...(failed ? [el("details", {}, el("summary", { textContent: "What it said" }), el("pre", { textContent: problem || "Nothing. See .ichor/update-app.log in Ichor's folder." }))] : []),
+    button(failed ? "Try again" : "Update", guard(async () => { await api("/api/update/run", { method: "POST" }); await loadUpdate(); })),
+    el("a", { href: url, target: "_blank", rel: "noreferrer", textContent: "What's new" }));
+}
 let limitsAsked = 0;
 /** Asks the agents again when what is known is older than `minutes`. They answer in a few seconds. */
 async function freshLimits(minutes) {
@@ -2163,6 +2286,12 @@ function usageMenu(only = "") {
   };
 }
 const usage = usagePage($("usage-page").firstElementChild, { api, guard, plans: () => plans, left: (limit) => left(limit), icon: (id) => harnessIcon(id), owner: () => me?.role === "owner", freshLimits: async () => { limitsAsked = Date.now(); await api("/api/limits/refresh", { method: "POST" }); } });
+const github = githubPage($("github-page").firstElementChild, {
+  ask: askGitHub, guard, ago: shortAgo, toast, dialog: (build) => dialog(build), row: (...b) => row(...b), cancel: () => cancel(), field, diff: diffHtml,
+  folders: () => [...new Map(sessions.filter((s) => !s.folder_gone && !ownCopy(s.id)).map((s) => [s.cwd, { cwd: s.cwd, name: folderName(s.cwd), session: s.id }])).values()],
+  watchers: (url) => sessions.filter((s) => s.pull_url === url).map((s) => ({ id: s.id, title: titleOf(s) })),
+  start: (cwd, text) => { newFolder = cwd; addEventListener("hashchange", () => { input.value = text; fit(); drawBar(); input.focus(); }, { once: true }); startThread(); },
+});
 const modelKey = (m) => (m ? `${m.provider}/${m.id}` : "");
 const catalogKey = (e) => `${e.harness}:${e.provider}/${e.id}`;
 let modelQuery = "";
@@ -2551,6 +2680,7 @@ const suggest = guard(async () => {
     const q = slash[1].toLowerCase();
     const sc = [...(meta(id)?.is_lead ? CAPTAIN_COMMANDS : []), ...(session(id).project?.shortcuts ?? []).map((s) => ({ name: s.name, description: s.prompt.slice(0, 90) }))];
     const seen = new Set(sc.map((s) => s.name.toLowerCase()));
+    for (const c of pluginCommands) if (!seen.has(c.name)) { seen.add(c.name); sc.push(c); }
     const all = [...sc, ...(session(id).pi?.commands ?? []).filter((c) => !seen.has(c.name.toLowerCase()))];
     items = all.filter((c) => c.name.toLowerCase().includes(q)).slice(0, 30)
       .map((c) => ({ label: `/${c.name}`, hint: c.description ?? "", from: 0, text: `/${c.name} ` }));
@@ -2772,6 +2902,20 @@ function drawArtifacts(id) {
   $("artifact-title").textContent = active ? active.title : "Artifacts";
   $("artifact-save").hidden = !active;
   $("artifact-delete").hidden = !active || !canWrite();
+  $("artifact-keep").hidden = active?.kind !== "html" || !canWrite();
+  $("artifact-keep").onclick = guard(async () => {
+    const name = el("input", { value: active.title.slice(0, 60), ariaLabel: "Name", required: true, maxLength: 60 });
+    const yes = await dialog((form) => form.append(el("h3", { textContent: "Keep as an app" }), el("p", { textContent: "It gets a place in the sidebar, for everyone here. The artifact stays in this thread, and later changes to it don't change the app." }),
+      field("Name", name), row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Keep" }))));
+    if (!yes) return;
+    // One that is there already keeps its place.
+    const base = name.value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 36).replace(/-$/, "") || "app";
+    let app = base;
+    for (let n = 2; plugins.some((p) => p.id === app); n++) app = `${base}-${n}`;
+    await api("/api/plugins", { method: "POST", body: { id: app, title: name.value.trim(), description: `Made in “${titleOf(meta(id))}”`, html_view: active.content } });
+    await loadApps();
+    location.hash = `#/app/${app}`;
+  });
   $("artifact-tabs").replaceChildren(...arts.map((a) => el("button", {
     type: "button",
     className: `art-tab${a.id === active?.id ? " on" : ""}`,
@@ -3124,7 +3268,7 @@ const lookUp = guard(async () => {
   const low = q.toLowerCase();
   const place = (s) => folderName(s.cwd);
   const named = sessions.filter((s) => !q || `${titleOf(s)} ${folderName(s.cwd)}`.toLowerCase().includes(low)).slice(0, q ? 12 : 8).map((s) => ({ id: s.id, href: `#/s/${s.id}`, title: titleOf(s), where: place(s) }));
-  const places = [{ href: "#/", title: "New session", where: "" }, ...apps.map((a) => ({ href: `#/app/${encodeURIComponent(a.id)}`, title: a.title, where: "App" }))].filter((p) => q && p.title.toLowerCase().includes(low));
+  const places = [{ href: "#/", title: "New session", where: "" }, ...(canDecide() ? [{ href: "#/github", title: "Issues & PRs", where: "" }] : []), ...apps.map((a) => ({ href: `#/app/${encodeURIComponent(a.id)}`, title: a.title, where: "App" }))].filter((p) => q && p.title.toLowerCase().includes(low));
   hits = [...named, ...places];
   hitAt = 0;
   drawHits(q, q.length > 1);
@@ -3183,7 +3327,7 @@ function drawSettings() {
   guard(() => part[3](box))();
 }
 async function drawGeneral(box) {
-  const { version } = await api("/api/health");
+  const { version, latest, on } = await api("/api/update");
   box.replaceChildren(
     ...(canWrite() ? [
       setting("Agent for new threads", "You can still pick another one for each thread.", pickOne("Agent for new threads", harnesses.filter((h) => h.available).map((h) => [h.id, h.name]), newHarness, (id) => { newHarness = id; localStorage.setItem("ichor_harness", id); })),
@@ -3195,7 +3339,8 @@ async function drawGeneral(box) {
       localStorage.setItem("ichor_notify", on ? "on" : "off");
     }, !canNotify())),
     ...(native ? [setting("Server", "Open the Ichor of another computer.", el("button", { type: "button", textContent: "Switch server", onclick: guard(() => native.home()) }))] : []),
-    el("p", { className: "dlg-hint" }, `Ichor ${version}. To get the newest one, run `, el("code", { textContent: "ichor update" }), " on the computer it runs on. The choices here are kept on this device."),
+    ...(me.role === "owner" ? [setting("Look for new versions", "Asks GitHub once a day which release is the newest. Nothing about you is sent.", onOff("Look for new versions", on, async (want) => { await api("/api/update", { method: "POST", body: { on: want } }); }))] : []),
+    el("p", { className: "dlg-hint" }, `Ichor ${version}. ${latest ? `Version ${latest} is available: update in the sidebar` : "To get the newest one"}, ${latest ? "or " : ""}run `, el("code", { textContent: "ichor update" }), " on the computer it runs on. Your other choices here are kept on this device."),
   );
 }
 async function drawLook(box) {
@@ -3481,26 +3626,37 @@ const deleteThread = guard(async (id) => {
 
 // Apps and panels are written by agents and strangers, so they run in frames of no origin with no network. The only
 // way out is this bridge, which is why they never see this device's key.
-const BRIDGE = `(()=>{let n=0;const wait=new Map(),subs=[],docs=[],agents=[];
+const BRIDGE = `(()=>{let n=0;const wait=new Map(),subs=[],docs=[],agents=[],themes=[];
 const call=(op,...args)=>new Promise((ok,no)=>{wait.set(++n,{ok,no});parent.postMessage({ichor:"call",n,op,args},"*")});
 addEventListener("message",(e)=>{if(e.source!==parent)return;const m=e.data||{};
 if(m.ichor==="change")subs.forEach((f)=>f());
 else if(m.ichor==="agent"){ichor.agent=m.name;agents.forEach((f)=>f(m.name))}
+else if(m.ichor==="theme"){const r=document.documentElement.style;r.colorScheme=m.scheme||"light dark";for(const[k,v]of Object.entries(m.vars||{}))r.setProperty(k,v);ichor.theme=m.theme;themes.forEach((f)=>f(m.theme))}
 else if(m.ichor==="document")docs.forEach((f)=>f({name:m.name,version:m.version}));
 else if(m.ichor==="reply"){const w=wait.get(m.n);wait.delete(m.n);if(w)m.error?w.no(new Error(m.error)):w.ok(m.value)}});
 const off=(l,f)=>(l.push(f),()=>{const at=l.indexOf(f);if(at>=0)l.splice(at,1)});
-window.ichor={...FACTS,list:(kind)=>call("list",kind),save:(o)=>call("save",o),remove:(id)=>call("remove",id),onChange:(f)=>off(subs,f),onAgent:(f)=>off(agents,f),
+window.ichor={...FACTS,list:(kind)=>call("list",kind),save:(o)=>call("save",o),remove:(id)=>call("remove",id),onChange:(f)=>off(subs,f),onAgent:(f)=>off(agents,f),onTheme:(f)=>off(themes,f),settings:()=>call("settings"),toast:(msg)=>call("toast",msg),openThread:(id)=>call("openThread",id),
 docs:{list:()=>call("docs.list"),read:(name)=>call("docs.read",name),write:(name,text,more)=>call("docs.write",name,text,more),remove:(name)=>call("docs.remove",name),onChange:(f)=>off(docs,f)},
 files:{list:()=>call("files.list"),read:(path)=>call("files.read",path)},
-attach:(image,text)=>call("attach",image,text),saveToProject:(name,text)=>call("saveToProject",name,text)};})()`;
-/** A whole page around a plugin's HTML: sealed, in this theme's colours, with the bridge. */
-function sealed(html, agent = "your agent") {
+attach:(image,text)=>call("attach",image,text),draft:(text)=>call("draft",text),saveToProject:(name,text)=>call("saveToProject",name,text)};})()`;
+const THEME_VARS = ["bg", "fg", "muted", "line", "panel", "accent", "on-accent"];
+function currentThemeState() {
   const css = getComputedStyle(document.documentElement);
-  const vars = ["bg", "fg", "muted", "line", "panel", "accent", "on-accent"].map((v) => `--${v}:${css.getPropertyValue(`--${v}`)}`).join(";");
+  const vars = Object.fromEntries(THEME_VARS.map((v) => [`--${v}`, css.getPropertyValue(`--${v}`)]));
   const scheme = document.documentElement.style.colorScheme;
   const theme = scheme || (matchMedia("(prefers-color-scheme:dark)").matches ? "dark" : "light");
+  return { theme, scheme, vars };
+}
+function syncFrameThemes() {
+  const msg = { ichor: "theme", ...currentThemeState() };
+  for (const [frame] of frames) if (frame.isConnected) frame.contentWindow?.postMessage(msg, "*");
+}
+/** A whole page around a plugin's HTML: sealed, in this theme's colours, with the bridge. */
+function sealed(html, agent = "your agent") {
+  const { theme, scheme, vars } = currentThemeState();
+  const cssVars = Object.entries(vars).map(([k, v]) => `${k}:${v}`).join(";");
   const facts = JSON.stringify({ theme, canWrite: canWrite(), agent });
-  return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline';img-src data: blob:;font-src data:;media-src data: blob:;form-action 'none'"><style>:root{color-scheme:${scheme || "light dark"};${vars}}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}</style><script>${BRIDGE.replace("FACTS", () => facts)}<\/script>${html}`;
+  return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline';img-src data: blob:;font-src data:;media-src data: blob:;form-action 'none'"><style>:root{color-scheme:${scheme || "light dark"};${cssVars}}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}</style><script>${BRIDGE.replace("FACTS", () => facts)}<\/script>${html}`;
 }
 const frames = new Map(); // frame -> { plugin, session }: what it is, and so what it may ask for
 let appShown = "";
@@ -3522,7 +3678,7 @@ async function openPanel(p) {
   if (view.id !== id || panelPlugin() !== p.id) return;
   // A new frame each time, so a late message can never count for another session.
   const frame = el("iframe", { title: p.title });
-  frame.setAttribute("sandbox", "allow-scripts");
+  frame.setAttribute("sandbox", "allow-scripts allow-forms");
   frames.set(frame, { plugin: p, session: id });
   frame.srcdoc = sealed(html, agentName(id));
   $("plugin-frame").replaceChildren(frame);
@@ -3536,6 +3692,18 @@ const CALLS = {
   list: async (_, kind) => (await api(`/api/objects${kind ? `?kind=${encodeURIComponent(kind)}` : ""}`)).map(readObject),
   save: async (_, o) => readObject(await api("/api/objects", { method: "POST", body: { id: String(o.id ?? ""), kind: String(o.kind), title: String(o.title ?? ""), data_json: JSON.stringify(o.data ?? {}) } })),
   remove: async (_, id) => { await api(`/api/objects/${encodeURIComponent(id)}`, { method: "DELETE" }); return true; },
+  settings: async (of) => (of.plugin.settings?.length ? (await api(`/api/plugins/${encodeURIComponent(of.plugin.id)}/settings`)).values : {}),
+  openThread: (_, id) => { if (!meta(String(id))) throw new Error("That thread is gone."); location.hash = `#/s/${id}`; return true; },
+  draft: (of, text) => {
+    // From an app it starts a new thread, which the person still has to send. An app that isn't in view may not.
+    if (of.session ? view.id !== of.session : view.kind !== "app" || view.id !== of.plugin.id) throw new Error("That is not open.");
+    if (!of.session) { draftHome(String(text ?? "").slice(0, 4000)); return true; }
+    input.value = String(text ?? "").slice(0, 4000);
+    fit();
+    input.focus();
+    return true;
+  },
+  toast: (_, msg) => { const text = String(msg ?? "").trim().slice(0, 200); if (text) toast(text); return true; },
 };
 const docPath = (of, name) => `/api/sessions/${of.session}/document?${new URLSearchParams({ plugin: of.plugin.id, name: String(name) })}`;
 const mayRead = (of) => { if (!of.plugin.needs.includes("read-files")) throw new Error("This plugin may not read files."); };
@@ -3579,12 +3747,57 @@ addEventListener("message", async (e) => {
   if (m.ichor !== "call") return;
   const [frame, of] = [...frames].find(([f]) => f.isConnected && f.contentWindow === e.source) ?? [];
   if (!frame) return;
-  const reply = (r) => e.source.postMessage({ ichor: "reply", n: m.n, ...r }, "*");
+  const reply = (r) => e.source?.postMessage({ ichor: "reply", n: m.n, ...r }, "*");
   const own = (calls) => (Object.hasOwn(calls, m.op) ? calls[m.op] : undefined);
   const fn = own(CALLS) ?? (of.session ? own(PANEL_CALLS) : undefined);
   try { reply(fn ? { value: await fn(of, ...(Array.isArray(m.args) ? m.args : [])) } : { error: "Unknown call" }); } catch (err) { reply({ error: err.message }); }
 });
-matchMedia("(prefers-color-scheme:dark)").addEventListener("change", () => { if (view.kind === "app") openApp(); });
+matchMedia("(prefers-color-scheme:dark)").addEventListener("change", syncFrameThemes);
+
+// ---- Plugins: finding out what there is, and trying it ----
+
+let homeDraft = "", panelWanted = "";
+/** Opens a new thread with this written down, for the person to choose an agent and send it. */
+function draftHome(text) {
+  homeDraft = text;
+  if (view.kind === "home") route(); else location.hash = "#/";
+}
+function pluginIcon(p) {
+  const box = el("span", { className: "x-icon", ariaHidden: "true" });
+  // As a mask it takes the theme's colour, and nothing in it can run.
+  if (p.icon) box.append(Object.assign(el("i"), { style: `mask-image:url("data:image/svg+xml,${encodeURIComponent(p.icon).replace(/'/g, "%27")}")` }));
+  else box.textContent = p.title.slice(0, 1).toUpperCase();
+  return box;
+}
+/** Opens a plugin's panel in the thread used last. */
+function openInThread(p) {
+  const last = sessions.find((s) => !s.archived && !readOnly(s.id));
+  if (!last) { toast(`Start a thread first. ${p.title} is at its top then.`); location.hash = "#/"; return; }
+  panelWanted = p.id;
+  location.hash = `#/s/${last.id}`;
+}
+function drawExplore() {
+  const owner = me.role === "owner";
+  const card = (p) => {
+    const has = [p.app && "App", p.panel && "Beside each thread", p.mcp.length && "Tools for agents", (p.guide || p.panel) && "Agents can use it"].filter(Boolean);
+    const open = !p.enabled ? (owner ? el("button", { type: "button", textContent: "Turn on", onclick: guard(async () => { await api(`/api/plugins/${p.id}/enabled`, { method: "POST", body: { on: true } }); await loadApps(); drawExplore(); }) }) : null)
+      : p.app ? el("a", { className: "btn", href: `#/app/${encodeURIComponent(p.id)}`, textContent: "Open" }) : p.panel ? el("button", { type: "button", textContent: "Open in a thread", onclick: () => openInThread(p) }) : null;
+    return el("article", { className: `x-card${p.enabled ? "" : " off"}` },
+      el("div", { className: "x-head" }, pluginIcon(p), el("div", {}, el("b", { textContent: p.title }), el("small", { textContent: has.join(" · ") })), ...(open ? [open] : [])),
+      ...(p.description ? [el("p", { textContent: p.description })] : []),
+      ...(p.enabled && canWrite() && p.examples.length ? [el("div", { className: "x-try" }, ...p.examples.map((text) => el("button", { type: "button", className: "quiet", title: "Write this in a new thread", textContent: `“${text}”`, onclick: () => draftHome(text) })))] : []));
+  };
+  const idea = el("input", { placeholder: "A habit tracker, a map of our servers, a timer…", ariaLabel: "What the plugin should do", required: true });
+  const make = el("form", { className: "x-make" }, idea, el("button", { className: "primary", textContent: "Make it" }));
+  make.onsubmit = (e) => { e.preventDefault(); draftHome(`Make me a plugin for Ichor: ${idea.value.trim()}\n\nRead Ichor's plugin docs first. Give it a guide.md, so that you and other agents can use it with me, and tell me how to try it.`); };
+  const on = plugins.filter((p) => p.enabled), off = plugins.filter((p) => !p.enabled);
+  $("plugins-page").firstElementChild.replaceChildren(
+    el("div", { className: "x-top" }, el("h2", { textContent: "Plugins" }), ...(owner ? [el("button", { type: "button", textContent: "Add from git", onclick: () => addPlugin() }), el("a", { className: "btn", href: "#/settings/plugins", textContent: "Manage" })] : [])),
+    el("p", { className: "x-about", textContent: "Things you and your agents use together. Open one yourself, or pick a line to try it with an agent." }),
+    el("div", { className: "x-grid" }, ...on.map(card)),
+    ...(off.length ? [el("h3", { textContent: "Turned off" }), el("div", { className: "x-grid" }, ...off.map(card))] : []),
+    ...(canWrite() ? [el("h3", { textContent: "Make your own" }), el("p", { className: "x-about", textContent: "Say what you want, and an agent builds it. A page an agent made in a chat can be kept too: open it under Artifacts and choose Keep as app." }), make] : []));
+}
 
 // ---- Plugins: turning them on, adding and removing them ----
 
@@ -3594,7 +3807,8 @@ function contents(p) {
   const some = (l, one, many) => (l?.length ? [`${l.length} ${l.length === 1 ? one : many}: ${l.join(", ")}`] : []);
   return [
     ...(p.app ? ["An app in the sidebar"] : []), ...(p.panel ? ["A panel beside each session"] : []), ...(p.guide ? ["Instructions for agents"] : []),
-    ...some(p.roles, "role for threads", "roles for threads"), ...some(p.themes, "theme", "themes"), ...p.needs.map((n) => CAN[n] ?? n),
+    ...some(p.roles, "role for threads", "roles for threads"), ...some(p.themes, "theme", "themes"),
+    ...some(p.commands?.map((c) => `/${c}`), "command", "commands"), ...some(p.captains?.map((k) => k.title), "Captain", "Captains"), ...some(p.settings, "setting", "settings"), ...p.needs.map((n) => CAN[n] ?? n),
   ];
 }
 async function drawPlugins(box) {
@@ -3611,10 +3825,33 @@ async function drawPlugins(box) {
   box.replaceChildren(el("ul", { className: "access plugins" }, ...plugins.map((p) => {
     const on = el("input", { type: "checkbox", checked: p.enabled, ariaLabel: `Use ${p.title}` });
     on.onchange = guard(async () => { await api(`/api/plugins/${p.id}/enabled`, { method: "POST", body: { on: on.checked } }); });
-    return el("li", {}, on, el("div", {}, el("b", { textContent: p.title }), el("small", { textContent: [p.description.replace(/\.$/, ""), p.code && "contains code", p.source && `from ${p.source}`].filter(Boolean).join(" · ") })),
-      ...(p.source ? [el("button", { type: "button", className: "quiet", textContent: "Update", onclick: () => { $("dialog").close(""); addPlugin(p.source); } }), remove(p)] : []));
+    return el("li", {}, on, el("div", {}, el("b", { textContent: p.title }), el("small", { textContent: [p.description.replace(/\.$/, ""), p.mcp.length > 0 && "tools for agents", p.code && "contains code", p.source && `from ${p.source}`].filter(Boolean).join(" · ") })),
+      ...(p.settings.length ? [el("button", { type: "button", className: "quiet", textContent: "Configure", onclick: () => { $("dialog").close(""); configurePlugin(p); } })] : []),
+      ...(p.source ? [el("button", { type: "button", className: "quiet", textContent: "Update", onclick: () => { $("dialog").close(""); addPlugin(p.source); } })] : []),
+      ...(p.removable || p.source ? [remove(p)] : []));
   })), el("button", { type: "button", textContent: "Add a plugin", onclick: () => { $("dialog").close(""); addPlugin(); } }));
 }
+/** A form for what a plugin lets its owner set. Secrets never come back from the server, only whether there is one. */
+const configurePlugin = guard(async (p) => {
+  const now = await api(`/api/plugins/${encodeURIComponent(p.id)}/settings`);
+  const answer = await dialog((form) => form.append(el("h3", { textContent: `Configure ${p.title}` }),
+    ...p.settings.flatMap((s) => {
+      const value = now.values[s.key] ?? "";
+      const saved = now.secret_set.includes(s.key);
+      const about = s.description ? [el("p", { textContent: s.description })] : [];
+      if (s.kind === "toggle") return [el("label", { className: "tick" }, el("input", { type: "checkbox", name: s.key, checked: value === "true" }), s.label), ...about];
+      const input = s.kind === "select"
+        ? el("select", { name: s.key }, ...[...new Set([value, ...s.options])].map((o) => el("option", { value: o, textContent: o || "Choose…", selected: o === value })))
+        : el("input", { name: s.key, type: s.kind === "secret" ? "password" : "text", autocomplete: "off", value, placeholder: saved ? "Saved. Type to replace it." : s.placeholder });
+      return [el("label", {}, s.label, input), ...(saved ? [el("label", { className: "tick" }, el("input", { type: "checkbox", name: `${s.key} clear` }), `Forget the saved ${s.label}`)] : []), ...about];
+    }),
+    row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Save" }))));
+  if (!answer) return;
+  const field = (name) => answer.form.elements.namedItem(name);
+  const values = Object.fromEntries(p.settings.map((s) => [s.key, s.kind === "toggle" ? String(field(s.key).checked) : field(s.key).value]));
+  await api(`/api/plugins/${encodeURIComponent(p.id)}/settings`, { method: "POST", body: { values, clear: p.settings.map((s) => s.key).filter((k) => field(`${k} clear`)?.checked) } });
+  toast(`${p.title} is set up.`);
+});
 const addPlugin = guard(async (source) => {
   if (!source) {
     const answer = await dialog((form) => form.append(el("h3", { textContent: "Add a plugin" }), el("p", { textContent: "A git address, or a folder on the server's computer. You see what is in it before anything is installed." }),
@@ -3637,8 +3874,36 @@ const addPlugin = guard(async (source) => {
     const agree = el("input", { type: "checkbox", name: "code" });
     const go = el("button", { value: "ok", className: "primary", textContent: old ? "Update" : "Install", disabled: found.code });
     agree.onchange = () => { go.disabled = !agree.checked; };
+    const files = Array.isArray(found.files) ? found.files : [];
+    const isCode = (f) => /^harness\/pi\/extension\.(ts|mjs|js)$/.test(f) || found.mcp.some((word) => word.replace(/^\.\//, "") === f);
+    const preview = el("pre", { className: "plugin-preview", hidden: true });
+    let shownFile = "";
+    const inspect = async (path) => {
+      if (shownFile === path && !preview.hidden) { preview.hidden = true; return; }
+      shownFile = path;
+      preview.hidden = false;
+      preview.textContent = "Loading…";
+      try {
+        preview.textContent = await api(`/api/plugin-downloads/${token}/file?${new URLSearchParams({ path })}`, { text: true });
+      } catch (err) {
+        preview.textContent = err.message;
+      }
+    };
+    const fileList = files.length ? el("details", { className: "plugin-files", open: found.code },
+      el("summary", { textContent: `Inspect files (${files.length})` }),
+      el("div", { className: "plugin-file-list" }, ...files.map((f) => el("button", {
+        type: "button",
+        className: isCode(f) ? "quiet loud" : "quiet",
+        textContent: f,
+        onclick: () => inspect(f),
+      }))),
+      preview,
+    ) : null;
     form.append(el("h3", { textContent: `${old ? "Update" : "Install"} ${found.title}?` }), el("p", { textContent: [found.description, found.version && `Version ${found.version}.`, found.commit && `Commit ${found.commit.slice(0, 10)}.`].filter(Boolean).join(" ") }),
-      el("ul", { className: "contains" }, ...contents(found).map((c) => el("li", { textContent: c })), ...(found.code ? [el("li", { className: "danger", textContent: "Contains code that runs with all of your rights on this computer: it can read, change and send anything you can." })] : [])),
+      el("ul", { className: "contains" }, ...contents(found).map((c) => el("li", { textContent: c })), ...(found.mcp.length ? [el("li", { textContent: `Tools for every agent, by running: ${found.mcp.join(" ")}` })] : []), ...(found.pi_code ? [el("li", { textContent: "An extension that only Pi threads use" })] : []),
+        ...(found.code ? [el("li", { className: "danger", textContent: "Contains code that runs with all of your rights on this computer: it can read, change and send anything you can." })] : [])),
+      ...found.captains.flatMap((k) => [el("p", { textContent: `${k.title}: ${k.about}` }), ...kitRules(k)]),
+      ...(fileList ? [fileList] : []),
       ...(found.code ? [el("label", { className: "tick" }, agree, "I trust whoever made this")] : []),
       row(cancel(), go));
   });
@@ -3662,18 +3927,26 @@ const route = guard(async () => {
     }
     history.replaceState(null, "", "#/");
   }
-  view = kind === "s" && id ? { kind: "chat", id } : kind === "app" && id ? { kind: "app", id: decodeURIComponent(id) } : ["automations", "usage"].includes(kind) ? { kind } : kind === "settings" ? { kind, id } : { kind: "home" };
+  view = kind === "s" && id ? { kind: "chat", id } : kind === "app" && id ? { kind: "app", id: decodeURIComponent(id) } : ["automations", "usage", "plugins"].includes(kind) ? { kind } : kind === "github" ? { kind, path: pathPart.split("/").slice(2) } : kind === "settings" ? { kind, id } : { kind: "home" };
   document.body.classList.remove("nav");
   showPanel(null);
   closeMenu();
-  for (const [k, page] of [["home", "home"], ["chat", "chat"], ["app", "app"], ["automations", "automations"], ["usage", "usage-page"], ["settings", "settings-page"]]) $(page).hidden = view.kind !== k;
+  for (const [k, page] of [["home", "home"], ["chat", "chat"], ["app", "app"], ["automations", "automations"], ["plugins", "plugins-page"], ["usage", "usage-page"], ["github", "github-page"], ["settings", "settings-page"]]) $(page).hidden = view.kind !== k;
   drawSide(); drawHeader();
-  if (view.kind === "app") return openApp();
+  if (view.kind === "app") { if (appNews.delete(view.id)) drawSide(); return openApp(); }
   if (view.kind === "automations") return loadAutomations();
+  if (view.kind === "plugins") return drawExplore();
   if (view.kind === "usage") return usage.open();
+  if (view.kind === "github") {
+    const [owner, name, what, number] = view.path;
+    // Answers come on the event stream, which is only there once this is done.
+    github.open(owner && name && `${owner}/${name}`, what, number, Boolean($("offline").dataset.first));
+    return;
+  }
   if (view.kind === "settings") return drawSettings();
   $(view.kind === "home" ? "home-slot" : "chat-slot").append($("composer"));
-  input.value = view.kind === "chat" ? session(view.id).draft : "";
+  input.value = view.kind === "chat" ? session(view.id).draft : homeDraft;
+  homeDraft = "";
   drawQueue();
   drawGoals();
   drawPlan(view.id);
@@ -3690,6 +3963,9 @@ const route = guard(async () => {
     paint();
     await Promise.all([sync(here), loadRun(here), loadUsage(here), ...(meta(here).is_lead ? [loadGoals(here)] : [])]);
     drawHeader(); // it may tell of a pull request
+    const wanted = view.id === here && plugins.find((p) => p.id === panelWanted && p.enabled);
+    panelWanted = "";
+    if (wanted) await openPanel(wanted);
     if (matchMedia("(hover:hover)").matches) input.focus();
     const waits = session(here).question;
     if (waits && session(here).pi) {
@@ -3810,7 +4086,7 @@ async function start() {
     return;
   }
   let catalogRes = null;
-  [sessions, apps, plugins, catalogRes] = await Promise.all([api("/api/sessions"), api("/api/plugins"), api("/api/plugins/all"), api("/api/catalog").catch(() => null)]);
+  [sessions, apps, plugins, pluginCommands, catalogRes] = await Promise.all([api("/api/sessions"), api("/api/plugins"), api("/api/plugins/all"), api("/api/plugin-commands"), api("/api/catalog").catch(() => null)]);
   harnesses = Array.isArray(catalogRes?.harnesses) ? catalogRes.harnesses : await api("/api/harnesses").catch(() => []);
   keepHarness();
   $("offline").dataset.first = "1"; // the stream's first "ready" loads the open session's Pi state

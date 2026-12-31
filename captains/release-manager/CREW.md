@@ -1,0 +1,2 @@
+- Look and test, but publish, tag, push and deploy nothing.
+- Report problems with how bad they are for users and whether they should stop the release.

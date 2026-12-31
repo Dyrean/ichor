@@ -3,17 +3,55 @@ namespace ichor
 // A plugin is a folder with a `plugin.json` and any of:
 //   index.html   an app in the sidebar, in a sealed frame
 //   panel.html   a panel beside a session, in a sealed frame, with documents of its own
-//   guide.md     what Pi should know to work with it
+//   guide.md     what agents should know to work with it
 //   roles/       roles for threads that agents start
 //   themes/      colour themes
-//   extension.ts a Pi extension: real code, with all of the owner's rights
+//   icon.svg     a picture of one colour, for lists
+//   commands/    `/commands` for every agent
+//   captains/    Captains to start from: see `captain_kits.blood`
+//   harness/     what only one agent can use, such as `harness/pi/extension.ts`: real code, with all of the owner's rights
+// Its `plugin.json` can also name `settings`, which the owner fills in, and an `mcp` server with tools for every agent,
+// which is code too.
 //
-// `plugins/` holds the ones that come with Ichor and the apps Pi writes. Their code never runs.
-// Installed ones are in `.ichor/plugins/`, exactly as the owner approved them: Pi
-// compares a hash before it runs any code.
+// `plugins/` holds the ones that come with Ichor and what agents write. Their code never runs.
+// Installed ones are in `.ichor/plugins/`, exactly as the owner approved them: a
+// hash is compared before any of their code runs.
 
 pub const INSTALLED_DIR: str = ".ichor/plugins"
 priv const FETCHED_DIR: str = ".ichor/plugins-new"
+
+@derive(std.Json, Eq, Show)
+pub struct PluginSettingDef {
+    pub key: str
+    pub label: str
+    /// One of: "text", "secret", "toggle", "select".
+    pub kind: str = "text"
+    pub description: str = ""
+    pub placeholder: str = ""
+    pub default_value: str = ""
+    pub options: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PluginCommand {
+    pub plugin: str
+    pub name: str
+    pub description: str = ""
+    pub prompt: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PluginSettingsView {
+    pub values: std.Map<str, str>
+    pub secret_set: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SavePluginSettingsBody {
+    pub values: std.Map<str, str>
+    /// Keys of secret settings to clear explicitly.
+    pub clear: Vec<str> = []
+}
 
 @derive(std.Json, Eq, Show)
 pub struct Plugin {
@@ -22,11 +60,21 @@ pub struct Plugin {
     pub description: str = ""
     pub version: str = ""
     pub needs: Vec<str> = []
+    pub settings: Vec<PluginSettingDef> = []
+    pub mcp: Vec<str> = []
     pub app: bool = false
     pub panel: bool = false
+    /// Whether it tells agents how to work with it.
+    pub guide: bool = false
+    /// Things to ask an agent for, to try it out.
+    pub examples: Vec<str> = []
+    /// Its `icon.svg`, or empty. Only ever shown as a picture.
+    pub icon: str = ""
     pub code: bool = false
     pub enabled: bool = true
-    /// Where it was installed from; empty for one that lives in `plugins/`.
+    /// True for installed plugins and workspace-saved apps that owners can remove.
+    pub removable: bool = false
+    /// Where it was installed from; empty for one that lives in `plugins/` or was saved via tool.
     pub source: str = ""
     pub commit: str = ""
     pub hash: str = ""
@@ -57,6 +105,79 @@ priv struct InstalledRow {
     hash: str
 }
 
+@derive(sql.Row)
+priv struct SavedAppRow {
+    id: str
+    title: str
+    description: str
+}
+
+@derive(sql.Row)
+priv struct PluginSettingRow {
+    key: str
+    value: str
+}
+
+priv fn is_setting_key(key: str) -> bool {
+    let ok = !key.is_empty() && key.len() <= 40
+    for b in std.bytes.of_str(key) {
+        ok = ok && ((b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8)
+    }
+    ok
+}
+
+priv fn parse_plugin_settings_defs(cur: std.json.Cursor) -> Vec<PluginSettingDef> {
+    let out: Vec<PluginSettingDef> = []
+    let arr = cur.opt_field("settings") catch { std.json.Bad { .. } => .None }
+    let .Some(list) = arr else { return out }
+    while out.len() < 32 {
+        let next = list.next_elem() catch { std.json.Bad { .. } => .None }
+        let .Some(item) = next else { break }
+        let key = json_str(item, "key").trim().lower()
+        if !is_setting_key(key) {
+            continue
+        }
+        let raw_kind = json_str(item, "type").trim().lower()
+        let kind = if raw_kind == "secret" || raw_kind == "toggle" || raw_kind == "select" { raw_kind } else { "text" }
+        let label = cut(json_str(item, "label"), 60)
+        let opts: Vec<str> = []
+        if field(item, "options") is .Some(o) {
+            let decoded = o.decode<Vec<str>>() catch { std.json.Bad { .. } => [] }
+            for v in decoded {
+                if opts.len() < 32 && !v.trim().is_empty() {
+                    opts.push(cut(v, 80))
+                }
+            }
+        }
+        out.push(PluginSettingDef {
+            key: key.clone()
+            label: if label.is_empty() { key } else { label }
+            kind
+            description: cut(json_str(item, "description"), 200)
+            placeholder: cut(json_str(item, "placeholder"), 120)
+            default_value: cut(json_str(item, "default"), 200)
+            options: opts
+        })
+    }
+    out
+}
+
+priv fn parse_plugin_mcp(cur: std.json.Cursor) -> Vec<str> {
+    let mcp_field = cur.opt_field("mcp") catch { std.json.Bad { .. } => .None }
+    let .Some(m) = mcp_field else { return [] }
+    let cmd_field = m.opt_field("command") catch { std.json.Bad { .. } => .None }
+    let .Some(c) = cmd_field else { return [] }
+    let raw = c.decode<Vec<str>>() catch { std.json.Bad { .. } => return [] }
+    if raw.is_empty() || raw.len() > 16 || raw[0].trim().is_empty() {
+        return []
+    }
+    let out: Vec<str> = []
+    for arg in raw {
+        out.push(arg.clone())
+    }
+    out
+}
+
 priv fn need_owner(actor: Participant) fails { RoamError } {
     if !participant_role(actor).can_admin() {
         fail .Forbidden { message: "only owners can manage plugins" }
@@ -75,6 +196,24 @@ priv fn has_file(dir: str, name: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(std.path.join(dir, name)) catch { std.sys.IoError { .. } => false }
 }
 
+priv const MAX_PLUGIN_ICON: u64 = 8000
+
+priv fn plugin_icon(dir: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(dir, "icon.svg")) catch { std.sys.IoError { .. } | std.Malformed { .. } => return "" }
+    if text.len() > MAX_PLUGIN_ICON { "" } else { text }
+}
+
+priv fn plugin_examples(cur: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = field(cur, "examples") else { return out }
+    for one in list.decode<Vec<str>>() catch { std.json.Bad { .. } => [] } {
+        if out.len() < 4 && !one.trim().is_empty() {
+            out.push(cut(one, 200))
+        }
+    }
+    out
+}
+
 /// The plugin in `dir`, or `None` when its manifest can't be read.
 priv fn plugin_in(dir: str, folder: str) -> Option<Plugin> needs { std.sys.Fs } {
     let raw = std.sys.Fs.read_text(std.path.join(dir, "plugin.json")) catch {
@@ -89,15 +228,23 @@ priv fn plugin_in(dir: str, folder: str) -> Option<Plugin> needs { std.sys.Fs } 
         let text = field.raw() catch { std.json.Bad { .. } => return .None }
         needs_list = std.json.decode_bytes<Vec<str>>(text) catch { std.json.Bad { .. } => return .None }
     }
+    let settings_defs = parse_plugin_settings_defs(cur)
+    let mcp_cmd = parse_plugin_mcp(cur)
+    let has_pi_ext = !pi_extension(dir).is_empty()
     .Some(Plugin {
         title: (cur.opt_str("title") catch { std.json.Bad { .. } => .None }) ?? id.clone()
         description: (cur.opt_str("description") catch { std.json.Bad { .. } => .None }) ?? ""
         version: (cur.opt_str("version") catch { std.json.Bad { .. } => .None }) ?? ""
         id
         needs: needs_list
+        settings: settings_defs
+        mcp: mcp_cmd.clone()
         app: has_file(dir, "index.html")
         panel: has_file(dir, "panel.html")
-        code: has_file(dir, "extension.ts") || has_file(dir, "extension.mjs") || has_file(dir, "extension.js")
+        guide: has_file(dir, "guide.md")
+        examples: plugin_examples(cur)
+        icon: plugin_icon(dir)
+        code: has_pi_ext || !mcp_cmd.is_empty()
         dir: dir.clone()
     })
 }
@@ -106,12 +253,15 @@ priv fn plugin_in(dir: str, folder: str) -> Option<Plugin> needs { std.sys.Fs } 
 pub fn all_plugins() -> Vec<Plugin> needs { sql.Db, std.sys.Fs } fails { RoamError } {
     let off = sql.query_as<TextRow>("SELECT id AS value FROM plugins_off", []) catch { err => fail map_sql_err(err) }
     let out: Vec<Plugin> = []
+    let seen: Vec<str> = []
     let entries = std.sys.Fs.list("plugins") catch { std.sys.IoError { .. } => [] }
     for entry in entries {
         if plugin_in(std.path.join("plugins", entry.name), entry.name) is .Some(found) {
             let p = found
-            // Pi can write here without asking, so code here doesn't count.
+            // Agents can write here without asking, so code here doesn't count.
             p.code = false
+            p.mcp = []
+            seen.push(p.id.clone())
             out.push(p)
         }
     }
@@ -119,10 +269,25 @@ pub fn all_plugins() -> Vec<Plugin> needs { sql.Db, std.sys.Fs } fails { RoamErr
     for row in installed {
         if plugin_in(std.path.join(INSTALLED_DIR, row.id), row.id) is .Some(found) {
             let p = found
+            p.removable = true
             p.source = row.source.clone()
             p.commit = row.commit_id.clone()
             p.hash = row.hash.clone()
+            seen.push(p.id.clone())
             out.push(p)
+        }
+    }
+    let saved = sql.query_as<SavedAppRow>("SELECT id, title, description FROM plugins ORDER BY created_at ASC", []) catch { err => fail map_sql_err(err) }
+    for row in saved {
+        if !seen.contains(row.id) {
+            seen.push(row.id.clone())
+            out.push(Plugin {
+                id: row.id.clone()
+                title: row.title.clone()
+                description: row.description.clone()
+                app: true
+                removable: true
+            })
         }
     }
     for p in mut out {
@@ -135,40 +300,187 @@ pub fn all_plugins() -> Vec<Plugin> needs { sql.Db, std.sys.Fs } fails { RoamErr
     out
 }
 
-/// The code of plugins that Pi loads, and the titles of those that changed since the owner approved them.
-pub fn approved_extensions() -> (Vec<str>, Vec<str>) needs { sql.Db, std.sys.Fs } fails { RoamError } {
-    let load: Vec<str> = []
-    let changed: Vec<str> = []
+/// The plugins in use whose code may run, and those that changed since the owner approved them.
+pub fn approved_code() -> (Vec<Plugin>, Vec<Plugin>) needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    let trusted: Vec<Plugin> = []
+    let changed: Vec<Plugin> = []
     for p in all_plugins()? {
         if !p.enabled || !p.code {
             continue
         }
         // What was approved is exactly these files. Anything else, such as an edit made later, needs a new approval.
         let now: Option<str> = try plugin_hash(p.dir)
-        if now != .Some(p.hash.clone()) {
-            changed.push(p.title.clone())
+        if now == .Some(p.hash.clone()) {
+            trusted.push(p.clone())
+        } else {
+            changed.push(p.clone())
+        }
+    }
+    (trusted, changed)
+}
+
+/// What a plugin adds to Pi alone, by its path in the plugin, or empty.
+priv fn pi_extension(dir: str) -> str needs { std.sys.Fs } {
+    for name in ["harness/pi/extension.ts", "harness/pi/extension.mjs", "harness/pi/extension.js"] {
+        if has_file(dir, name) {
+            return name.clone()
+        }
+    }
+    ""
+}
+
+/// The files of `plugins` that Pi loads.
+pub fn extension_files(plugins: Vec<Plugin>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for p in plugins {
+        let file = pi_extension(p.dir)
+        if !file.is_empty() {
+            out.push(std.sys.Fs.resolve(std.path.join(p.dir, file)) catch { std.sys.IoError { .. } => continue })
+        }
+    }
+    out
+}
+
+priv fn parse_plugin_command(plugin_id: str, name: str, raw: str) -> PluginCommand {
+    let (head, prompt) = front_matter(raw)
+    let said = cut(front_value(head, "description"), 120)
+    let description = if said.is_empty() { cut(prompt.split("\n")[0], 90) } else { said }
+    PluginCommand { plugin: plugin_id.clone(), name: name.clone(), description, prompt: cut(prompt, 4000) }
+}
+
+/// Every slash command bundled by enabled plugins (`commands/*.md`).
+pub fn all_plugin_commands() -> Vec<PluginCommand> needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    let out: Vec<PluginCommand> = []
+    let seen: Vec<str> = []
+    for p in all_plugins()? {
+        if !p.enabled || p.dir.is_empty() {
             continue
         }
-        for name in ["extension.ts", "extension.mjs", "extension.js"] {
-            if has_file(p.dir, name) {
-                load.push(std.sys.Fs.resolve(std.path.join(p.dir, name)) catch { std.sys.IoError { .. } => continue })
-                break
+        let dir = std.path.join(p.dir, "commands")
+        for e in std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] } {
+            if !e.name.ends_with(".md") {
+                continue
+            }
+            let name = e.name[0..e.name.len() - 3].lower()
+            if name.is_empty() || seen.contains(name) {
+                continue
+            }
+            let text = std.sys.Fs.read_text(std.path.join(dir, e.name)) catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+            let cmd = parse_plugin_command(p.id.clone(), name.clone(), text)
+            if !cmd.prompt.is_empty() {
+                seen.push(name)
+                out.push(cmd)
             }
         }
     }
-    (load, changed)
+    out
+}
+
+/// An installed one comes before one in `plugins/` with the same id: agents write those, and must not be able to say
+/// that a secret of another plugin is none.
+priv fn plugin_by_id(id: str) -> Option<Plugin> needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    let out: Option<Plugin> = .None
+    for p in all_plugins()? {
+        if p.id == id && (out.is_none() || !p.hash.is_empty()) {
+            out = .Some(p.clone())
+        }
+    }
+    out
+}
+
+priv fn saved_setting_rows(plugin_id: str) -> std.Map<str, str> needs { sql.Db } fails { RoamError } {
+    let rows = sql.query_as<PluginSettingRow>(
+        "SELECT key, value FROM plugin_settings WHERE plugin_id = ?",
+        [sql.text(plugin_id)],
+    ) catch { err => fail map_sql_err(err) }
+    let map: std.Map<str, str> = std.Map.new()
+    for r in rows {
+        map.insert(r.key.clone(), r.value.clone())
+    }
+    map
+}
+
+/// Settings for a plugin. Owners see which secrets are set (never their raw values); everyone gets non-secret values with defaults.
+pub fn get_plugin_settings(actor: Participant, id: str) -> PluginSettingsView needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    let .Some(p) = plugin_by_id(id)? else { fail .NotFound { message: "no such plugin" } }
+    let stored = saved_setting_rows(id)?
+    let values: std.Map<str, str> = std.Map.new()
+    let secret_set: Vec<str> = []
+    let is_owner = participant_role(actor).can_admin()
+    for def in p.settings {
+        let got: Option<str> = (try stored.get(def.key)).ok()
+        if def.kind == "secret" {
+            if is_owner {
+                if got is .Some(v) && !v.is_empty() {
+                    secret_set.push(def.key.clone())
+                }
+            }
+        } else {
+            let val = match got {
+                .Some(v) => v.clone()
+                .None => def.default_value.clone()
+            }
+            values.insert(def.key.clone(), val)
+        }
+    }
+    PluginSettingsView { values, secret_set }
+}
+
+/// Saves owner-configured settings for a plugin. Secret fields omitted or empty keep their existing value unless listed in `clear`.
+pub fn save_plugin_settings(actor: Participant, id: str, body: SavePluginSettingsBody) needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    need_owner(actor)?
+    let .Some(p) = plugin_by_id(id)? else { fail .NotFound { message: "no such plugin" } }
+    for def in p.settings {
+        if body.clear.contains(def.key) {
+            let _ = sql.exec("DELETE FROM plugin_settings WHERE plugin_id = ? AND key = ?", [sql.text(id), sql.text(def.key)]) catch { err => fail map_sql_err(err) }
+            continue
+        }
+        let next: Option<str> = (try body.values.get(def.key)).ok()
+        let .Some(raw) = next else { continue }
+        if def.kind == "secret" && raw.is_empty() {
+            continue
+        }
+        let clean = if def.kind == "toggle" {
+            if raw == "true" || raw == "1" { "true" } else { "false" }
+        } else {
+            cut(raw, 4000)
+        }
+        let _ = sql.exec(
+            "INSERT OR REPLACE INTO plugin_settings(plugin_id, key, value) VALUES(?, ?, ?)",
+            [sql.text(id), sql.text(def.key), sql.text(clean)],
+        ) catch { err => fail map_sql_err(err) }
+    }
+}
+
+/// Environment variables `ICHOR_SETTING_<KEY>=<value>` (including secrets & defaults) for an approved plugin's MCP server.
+pub fn plugin_setting_env(p: Plugin) -> Vec<str> needs { sql.Db } fails { RoamError } {
+    let out: Vec<str> = []
+    if p.settings.is_empty() {
+        return out
+    }
+    let stored = saved_setting_rows(p.id)?
+    for def in p.settings {
+        let val = match (try stored.get(def.key)).ok() {
+            .Some(v) => v.clone()
+            .None => def.default_value.clone()
+        }
+        let env_key = def.key.upper().replace("-", "_")
+        out.push("ICHOR_SETTING_$env_key=$val")
+    }
+    out
 }
 
 /// What the plugins in use say an agent should know to work with them.
 pub fn plugin_guides() -> str needs { sql.Db, std.sys.Fs } fails { RoamError } {
     let out: Vec<str> = []
     for p in all_plugins()? {
-        if p.enabled && has_file(p.dir, "guide.md") {
+        if p.enabled && !p.dir.is_empty() && has_file(p.dir, "guide.md") {
             let text = std.sys.Fs.read_text(std.path.join(p.dir, "guide.md")) catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
             out.push("## ${p.title} (plugin \"${p.id}\")\n${cut(text, 12000)}")
         }
     }
-    std.text.join(out, "\n\n")
+    // Some agents get this as an argument, and Linux allows no longer ones than 128 KB.
+    cut(std.text.join(out, "\n\n"), 60000)
 }
 
 /// The page of a plugin's panel.
@@ -210,6 +522,7 @@ pub fn fetch_plugin(actor: Participant, source: str) -> str needs { std.sys.Fs, 
 
 priv const MAX_PLUGIN_FILES: u64 = 2000
 priv const MAX_PLUGIN_BYTES: u64 = 30000000
+priv const MAX_PREVIEW_BYTES: u64 = 200000
 /// What a panel or app may ask for besides its own data.
 priv const PLUGIN_NEED: str = "read-files"
 
@@ -228,8 +541,15 @@ priv struct FetchedPlugin {
     panel: bool = false
     guide: bool = false
     code: bool = false
+    pi_code: bool = false
+    mcp: Vec<str> = []
     roles: Vec<str> = []
+    commands: Vec<str> = []
+    /// With all their words, as they steer an agent that starts others.
+    captains: Vec<CaptainKit> = []
     themes: Vec<str> = []
+    settings: Vec<str> = []
+    files: Vec<str> = []
     commit: str = ""
     hash: str = ""
 }
@@ -269,7 +589,7 @@ priv fn walk_plugin(dir: str, inside: str, to_copy: bool, mut out: Vec<str>, mut
     }
 }
 
-/// Changes whenever any file of the plugin does. It is worked out again each time before Pi gets a plugin's code.
+/// Changes whenever any file of the plugin does. It is worked out again each time before a plugin's code runs.
 priv fn plugin_hash(dir: str) -> str needs { std.sys.Fs } fails { RoamError } {
     let all = std.bytes.Bytes.new()
     for file in plugin_files(dir)? {
@@ -318,9 +638,17 @@ priv fn describe_plugin(dir: str) -> FetchedPlugin needs { std.sys.Fs } fails { 
     out.app = has_file(dir, "index.html")
     out.panel = has_file(dir, "panel.html")
     out.guide = has_file(dir, "guide.md")
-    out.code = has_file(dir, "extension.ts") || has_file(dir, "extension.mjs") || has_file(dir, "extension.js")
+    out.pi_code = !pi_extension(dir).is_empty()
+    out.mcp = parse_plugin_mcp(cur)
+    out.code = out.pi_code || !out.mcp.is_empty()
     out.roles = plugin_names(dir, "roles", ".md")
+    out.commands = plugin_names(dir, "commands", ".md")
+    out.captains = kits_in(dir, out.id)
     out.themes = plugin_names(dir, "themes", ".json")
+    for s in parse_plugin_settings_defs(cur) {
+        out.settings.push(s.label.clone())
+    }
+    out.files = plugin_files(dir)?
     out
 }
 
@@ -447,6 +775,25 @@ pub fn fetched_plugin(actor: Participant, token: str) -> str needs { std.sys.Fs 
     }
 }
 
+/// Reads one text file from a downloaded plugin so the owner can inspect it before installing.
+pub fn fetched_plugin_file(actor: Participant, token: str, rel: str) -> str needs { std.sys.Fs } fails { RoamError } {
+    need_owner(actor)?
+    let files_dir = std.path.join(fetched_dir(token)?, "files")
+    let allowed = plugin_files(files_dir)?
+    if !allowed.contains(rel) {
+        fail .NotFound { message: "no such file in this plugin" }
+    }
+    let full = std.path.join(files_dir, rel)
+    let info = std.sys.Fs.lstat(full) catch { std.sys.IoError { .. } => fail .NotFound { message: "no such file in this plugin" } }
+    if info.len > MAX_PREVIEW_BYTES {
+        fail .BadRequest { message: "that file is too large to preview (${info.len} bytes)" }
+    }
+    std.sys.Fs.read_text(full) catch {
+        std.sys.IoError { .. } => fail .Storage { message: "that file could not be read" }
+        std.Malformed { .. } => fail .BadRequest { message: "that file is not plain text" }
+    }
+}
+
 /// Puts a downloaded plugin in use, in place of an older one with the same id.
 pub fn install_fetched(actor: Participant, token: str, allow_code: bool) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { RoamError } {
     need_owner(actor)?
@@ -483,16 +830,23 @@ pub fn enable_plugin(actor: Participant, id: str, on: bool) needs { sql.Db } fai
     let _ = sql.exec(statement, [sql.text(id)]) catch { err => fail map_sql_err(err) }
 }
 
-/// Removes an installed plugin. Documents its panel made stay with their sessions.
+/// Removes an installed plugin or workspace-saved app. Documents its panel made stay with their sessions.
 pub fn remove_plugin(actor: Participant, id: str) needs { sql.Db, std.sys.Fs } fails { RoamError } {
     need_owner(actor)?
     if !is_plugin_id(id) {
         fail .BadRequest { message: "not a plugin" }
     }
     let gone = sql.exec("DELETE FROM plugins_installed WHERE id = ?", [sql.text(id)]) catch { err => fail map_sql_err(err) }
-    if gone == 0 {
+    if gone > 0 {
+        let _ = sql.exec("DELETE FROM plugins_off WHERE id = ?", [sql.text(id)]) catch { err => fail map_sql_err(err) }
+        let _ = sql.exec("DELETE FROM plugin_settings WHERE plugin_id = ?", [sql.text(id)]) catch { err => fail map_sql_err(err) }
+        std.sys.Fs.remove_tree(std.path.join(INSTALLED_DIR, id)) catch { std.sys.IoError { .. } => fail .Storage { message: "could not delete the plugin's folder" } }
+        return ()
+    }
+    let saved_gone = sql.exec("DELETE FROM plugins WHERE id = ?", [sql.text(id)]) catch { err => fail map_sql_err(err) }
+    if saved_gone == 0 {
         fail .NotFound { message: "only plugins you installed can be removed; turn this one off instead" }
     }
     let _ = sql.exec("DELETE FROM plugins_off WHERE id = ?", [sql.text(id)]) catch { err => fail map_sql_err(err) }
-    std.sys.Fs.remove_tree(std.path.join(INSTALLED_DIR, id)) catch { std.sys.IoError { .. } => fail .Storage { message: "could not delete the plugin's folder" } }
+    let _ = sql.exec("DELETE FROM plugin_settings WHERE plugin_id = ?", [sql.text(id)]) catch { err => fail map_sql_err(err) }
 }

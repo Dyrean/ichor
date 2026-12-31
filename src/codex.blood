@@ -47,7 +47,7 @@ priv fn codex_mcp_config_field(s: AcpSession) -> str {
     }
     let url = json_quote(s.mcp_url)
     let auth = json_quote("Bearer ${s.mcp_token}")
-    ",\"config\":{\"mcp_servers\":{\"ichor\":{\"url\":$url,\"http_headers\":{\"Authorization\":$auth}}}}"
+    ",\"config\":{\"mcp_servers\":{\"ichor\":{\"url\":$url,\"http_headers\":{\"Authorization\":$auth}}${plugin_servers_members(s.plugin_servers)}}}"
 }
 
 priv fn codex_thread_req(mut s: AcpSession) -> str {
@@ -188,7 +188,7 @@ pub fn codex_abort(mut s: AcpSession) -> AcpStep {
     s.pending_prompts.clear()
     let perms = std.mem.replace(mut s.pending_permissions, [])
     for p in perms {
-        step.outgoing.push("{\"jsonrpc\":\"2.0\",\"id\":${p.rpc_id_raw},\"result\":{\"decision\":\"decline\"}}")
+        step.outgoing.push(codex_answer(p, false, false))
         step.events.push("{\"type\":\"permission_done\",\"id\":${p.id}}")
     }
     if s.external_session_id.is_empty() || (s.holding && !s.codex.active_turn) {
@@ -297,6 +297,43 @@ priv fn codex_handle_approval(mut s: AcpSession, rpc_id_raw: str, method: str, p
     step.events.push("{\"type\":\"permission_request\",\"request\":$req_json}")
 }
 
+/// What tells Codex a person's answer. It asks about MCP tools in the form of an elicitation, and about others by itself.
+priv fn codex_answer(p: AcpPendingPermission, allow: bool, always: bool) -> str {
+    let result = if p.tool_name.starts_with("mcp__") {
+        if !allow { "{\"action\":\"decline\"}" } else if always { "{\"action\":\"accept\",\"content\":{},\"_meta\":{\"persist\":\"session\"}}" } else { "{\"action\":\"accept\",\"content\":{}}" }
+    } else {
+        "{\"decision\":\"${if !allow { "decline" } else if always { "acceptForSession" } else { "accept" }}\"}"
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":${p.rpc_id_raw},\"result\":$result}"
+}
+
+/// An MCP server wants something of the person. Codex also asks this way whether it may use a tool of one, and waits.
+priv fn codex_handle_elicitation(mut s: AcpSession, rpc_id_raw: str, params: std.json.Cursor, mut step: AcpStep) {
+    let message = json_str(params, "message")
+    let kind = if field(params, "_meta") is .Some(m) { json_str(m, "codex_approval_kind") } else { "" }
+    // The tool is only named in the question: Allow the x MCP server to run tool "y"?
+    let quoted = message.split("\"")
+    let tool = if quoted.len() >= 3 { quoted[quoted.len() - 2].clone() } else { "tool" }
+    let ask = AcpPendingPermission { id: s.next_rpc_id, rpc_id_raw: rpc_id_raw.clone(), tool_name: "mcp__${json_str(params, "serverName")}__$tool", title: message, raw_input_json: "{}", options: [] }
+    if kind != "mcp_tool_call" {
+        // A form or a page of the server itself, which can't be shown here. Without an answer Codex would wait for ever.
+        step.outgoing.push(codex_answer(ask, false, false))
+        return
+    }
+    if s.mode == "full" || is_free_tool(s.mode, ask.tool_name) {
+        step.outgoing.push(codex_answer(ask, true, false))
+        return
+    }
+    if field(params, "_meta") is .Some(m) {
+        if field(m, "tool_params") is .Some(given) {
+            ask.raw_input_json = raw_str(given)
+        }
+    }
+    s.next_rpc_id += 1
+    step.events.push("{\"type\":\"permission_request\",\"request\":${format_permission_request_json("codex", ask.id, ask.tool_name, ask.title, ask.raw_input_json)}}")
+    s.pending_permissions.push(ask)
+}
+
 /// Handles one JSON-RPC line from `codex app-server`'s stdout.
 pub fn codex_handle_line(mut s: AcpSession, line: str) -> AcpStep {
     let step = AcpStep {}
@@ -314,6 +351,14 @@ pub fn codex_handle_line(mut s: AcpSession, line: str) -> AcpStep {
             if id_field is .Some(idf) {
                 if params is .Some(p) {
                     codex_handle_approval(mut s, raw_str(idf), method, p, mut step)
+                }
+            }
+            return step
+        }
+        if method == "mcpServer/elicitation/request" {
+            if field(cur, "id") is .Some(idf) {
+                if params is .Some(p) {
+                    codex_handle_elicitation(mut s, raw_str(idf), p, mut step)
                 }
             }
             return step
@@ -612,7 +657,7 @@ pub fn codex_command(mut s: AcpSession, cmd_type: str, cur: std.json.Cursor, qid
             if mode == "full" {
                 let perms = std.mem.replace(mut s.pending_permissions, [])
                 for p in perms {
-                    step.outgoing.push("{\"jsonrpc\":\"2.0\",\"id\":${p.rpc_id_raw},\"result\":{\"decision\":\"accept\"}}")
+                    step.outgoing.push(codex_answer(p, true, false))
                     step.events.push("{\"type\":\"permission_done\",\"id\":${p.id}}")
                 }
             }
@@ -634,8 +679,7 @@ pub fn codex_command(mut s: AcpSession, cmd_type: str, cur: std.json.Cursor, qid
         if found_idx is .Some(i) {
             let taken = try s.pending_permissions.swap_remove(i)
             if taken is .Ok(perm) {
-                let dec = if !allow { "decline" } else if always { "acceptForSession" } else { "accept" }
-                step.outgoing.push("{\"jsonrpc\":\"2.0\",\"id\":${perm.rpc_id_raw},\"result\":{\"decision\":\"$dec\"}}")
+                step.outgoing.push(codex_answer(perm, allow, always))
                 step.events.push("{\"type\":\"permission_done\",\"id\":$perm_id}")
             }
         }
@@ -675,4 +719,16 @@ test "codex app-server handshake, model/list, thread/start, streaming, and turn 
     assert st5.events.len() == 2
     assert st5.events[0].contains("\"type\":\"message_end\"")
     assert st5.events[1].contains("\"type\":\"agent_settled\"")
+}
+
+test "codex asks about tools of MCP servers, and never waits for an answer that can't come" {
+    let (s, _) = codex_new("/tmp/proj", "edit", "", 0)
+    let ask = "{\"id\":7,\"method\":\"mcpServer/elicitation/request\",\"params\":{\"threadId\":\"t\",\"serverName\":\"SERVER\",\"mode\":\"form\",\"message\":\"Allow the SERVER MCP server to run tool \\\"TOOL\\\"?\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{}},\"_meta\":{\"codex_approval_kind\":\"mcp_tool_call\",\"tool_params\":{\"a\":1}}}}"
+    let free = codex_handle_line(mut s, ask.replace("SERVER", "ichor").replace("TOOL", "write_note"))
+    assert free.events.is_empty() && free.outgoing[0] == "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"action\":\"accept\",\"content\":{}}}"
+    let asked = codex_handle_line(mut s, ask.replace("SERVER", "plugin-x").replace("TOOL", "write_note"))
+    assert asked.outgoing.is_empty() && asked.events[0].contains("mcp__plugin-x__write_note") && s.pending_permissions[0].raw_input_json == "{\"a\":1}"
+    assert codex_answer(s.pending_permissions[0], true, true).contains("\"persist\":\"session\"") && codex_answer(s.pending_permissions[0], false, false).contains("\"decline\"")
+    let form = codex_handle_line(mut s, ask.replace("\"codex_approval_kind\":\"mcp_tool_call\",", ""))
+    assert form.outgoing[0].contains("\"decline\"") && s.pending_permissions.len() == 1
 }

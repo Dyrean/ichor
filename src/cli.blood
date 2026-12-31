@@ -2,7 +2,7 @@ namespace ichor
 
 // What `ichor status`, `ichor threads` and `ichor usage` print.
 
-/// This version of Ichor. The desktop app replaces a running server whose version isn't the built one's.
+/// This version of Ichor, which `tools/release.sh` raises. The desktop app replaces a running server whose version isn't the built one's.
 pub const VERSION: str = "0.20.0"
 
 /// Text for a terminal, plain when colours aren't wanted.
@@ -72,7 +72,7 @@ pub fn help_text(color: bool) -> str {
 
       ${p.bold("Run")}
         ichor start | stop | restart
-        ichor update           get the latest version and restart
+        ichor update           get the latest release and restart; --main gets the newest code instead
         ichor uninstall        remove Ichor; --all also removes settings and data
 
       ${p.bold("Devices")}
@@ -109,6 +109,8 @@ priv fn folder_label(path: str) -> str {
 pub struct Launcher {
     /// The version of the server that answers, or empty.
     pub running: str = ""
+    /// A release that is newer than this Ichor, or empty.
+    pub newest: str = ""
     pub url: str = ""
     pub folder: str = ""
     pub color: bool = false
@@ -138,6 +140,9 @@ pub fn status_text(l: Launcher, threads: Vec<Session>, agents: Vec<HarnessInfo>)
         "${p.good("running")}  ${l.url}"
     }
     out.push(row(p, "Server", server))
+    if !l.newest.is_empty() {
+        out.push(row(p, "Update", "${p.warn("${l.newest} is available")}  ${p.dim("get it with: ichor update")}"))
+    }
     let count = "$total"
     if working > 0 { count.push("  ${p.blood("$working working")}") }
     if failed > 0 { count.push("  ${p.warn("$failed didn't finish")}") }
@@ -261,7 +266,9 @@ test "status says what to do when the server is stopped or old" {
     l.running = "0.1.0"
     assert status_text(l, [], agents).contains("ichor restart")
     l.running = VERSION
-    assert status_text(l, [], agents).contains("running  http://here")
+    assert status_text(l, [], agents).contains("running  http://here") && !status_text(l, [], agents).contains("available")
+    l.newest = "9.0.0"
+    assert status_text(l, [], agents).contains("9.0.0 is available  get it with: ichor update")
 
     one.title = "A title\nthat is much longer than the room there is for it here"
     let list = threads_text(l, [one.clone(), one.clone()], 1)

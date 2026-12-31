@@ -1,0 +1,93 @@
+<style>
+  body{display:flex;flex-direction:column;height:100vh}
+  .bar{display:flex;gap:6px;padding:8px 10px;border-bottom:1px solid var(--line)}
+  select,input,button{font:inherit;font-size:13.5px;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:7px;padding:5px 9px;min-width:0}
+  select,input{flex:1}
+  button{cursor:pointer}
+  button:hover{background:var(--panel)}
+  textarea{flex:1;resize:none;border:0;outline:0;padding:16px 18px;font:14.5px/1.6 ui-monospace,monospace;color:inherit;background:var(--bg)}
+  .empty{margin:auto;padding:24px;max-width:300px;text-align:center;color:var(--muted)}
+  small{padding:4px 12px;color:var(--muted);border-top:1px solid var(--line)}
+  [hidden]{display:none!important}
+</style>
+<div class="bar"><select id="pick" aria-label="Note"></select><button id="add">New</button><button id="drop">Delete</button></div>
+<form class="bar" id="new" hidden><input id="name" aria-label="Name of the note" placeholder="Name of the note" maxlength="80" required><button>Add</button></form>
+<textarea id="text" aria-label="Note" spellcheck="false" hidden></textarea>
+<p class="empty" id="none">No notes yet. Add one, or ask the agent to write one for you.</p>
+<small id="state" aria-live="polite" hidden></small>
+<script>
+  const $ = (id) => document.getElementById(id), box = $("text"), { docs } = ichor;
+  // `base` is the text as last saved or read; anything else in the box is not saved yet.
+  let name = "", version = 0, base = "", timer = 0, work = Promise.resolve();
+  const say = (text) => { $("state").textContent = text; $("state").hidden = !text; };
+  // One thing at a time, so a save never crosses a change from someone else.
+  const inTurn = (fn) => (work = work.then(fn).catch((err) => say(err.message)));
+
+  async function list() {
+    const all = await docs.list();
+    $("pick").replaceChildren(...all.map((d) => new Option(d.name, d.name, false, d.name === name)));
+    $("pick").hidden = $("drop").hidden = !all.length;
+    $("drop").hidden ||= !ichor.canWrite;
+    $("none").hidden = all.length > 0;
+    if (!all.length) { name = ""; box.hidden = true; say(""); }
+    return all;
+  }
+  async function show(next) {
+    const d = await docs.read(next);
+    [name, version, base] = [d.name, d.version, d.text];
+    const at = box.selectionStart;
+    box.value = d.text;
+    box.setSelectionRange(at, at);
+    box.hidden = false;
+    $("pick").value = name;
+  }
+  async function save() {
+    const text = box.value;
+    if (!name || text === base) return;
+    try {
+      version = await docs.write(name, text, { version });
+      base = text;
+      say("Saved");
+    } catch (err) {
+      if (!/meanwhile/.test(err.message)) throw err;
+      // Someone else was faster. Both texts are kept.
+      const mine = `${name.slice(0, 60)} (yours ${new Date().toLocaleTimeString()})`;
+      await docs.write(mine, text, { version: 0 });
+      await show(name);
+      await list();
+      say(`Someone changed this note too. Your text is in "${mine}".`);
+    }
+  }
+  box.oninput = () => { say("Writing…"); clearTimeout(timer); timer = setTimeout(() => inTurn(save), 600); };
+  box.onblur = () => inTurn(save);
+  $("pick").onchange = () => { const next = $("pick").value; inTurn(async () => { await save(); await show(next); say(""); }); };
+  $("add").onclick = () => { $("new").hidden = !$("new").hidden; $("name").focus(); };
+  $("new").onsubmit = (e) => {
+    e.preventDefault();
+    const next = $("name").value.trim();
+    if (!next) return;
+    inTurn(async () => {
+      await save();
+      if (!(await docs.list()).some((d) => d.name === next)) await docs.write(next, "", { version: 0 });
+      $("name").value = ""; $("new").hidden = true;
+      await show(next); await list(); say(""); box.focus();
+    });
+  };
+  let sure = 0;
+  $("drop").onclick = () => {
+    if (Date.now() - sure > 4000) { sure = Date.now(); $("drop").textContent = "Sure?"; setTimeout(() => { $("drop").textContent = "Delete"; }, 4000); return; }
+    sure = 0; $("drop").textContent = "Delete";
+    inTurn(async () => { await docs.remove(name); name = ""; const all = await list(); if (all.length) await show(all[0].name); });
+  };
+  docs.onChange((d) => inTurn(async () => {
+    const all = await list();
+    if (!name && all.length) return show(all[0].name);
+    if (d.name !== name) return;
+    if (!d.version) { name = ""; if (all.length) await show(all[0].name); return; }
+    // What isn't saved yet stays; saving it finds out about the change.
+    if (d.version !== version && box.value === base) { await show(name); say("Changed just now"); }
+  }));
+  box.readOnly = !ichor.canWrite;
+  $("add").hidden = !ichor.canWrite;
+  inTurn(async () => { const all = await list(); if (all.length) await show(all[0].name); });
+</script>

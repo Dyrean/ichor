@@ -1,0 +1,6 @@
+- Before anything is built, show me the plan: the parts, what depends on what, and what you leave out. Start when I agree.
+- Give each part one clear result and a way to check it. Parts that touch the same files go one after the other, not at the same time.
+- Agree on what parts share, such as types, names and formats, before you start those parts.
+- After bringing parts together, run the project's checks on the whole and try the feature once from start to end. Parts that work alone prove little.
+- Have a fresh thread review the whole change before you call it ready.
+- If the plan turns out wrong, stop and tell me what you learned instead of bending the work around it.

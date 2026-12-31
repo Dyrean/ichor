@@ -67,6 +67,7 @@ priv fn look(p: Place, args: Vec<str>) -> u8 needs { http.Client, std.sys.Fs, st
                     } else {
                         threads = list_sessions(ensure_owner()?)?
                         agents = list_harnesses()?
+                        l.newest = update_view()?.latest
                     }
                 } catch {
                     err => {
@@ -131,7 +132,7 @@ priv fn run_command(args: Vec<str>) -> u8 needs { std.sys.Host } {
     let config = http.ClientFetchConfig.default()
     config.allow_http = true
     config.allow_private_ips = true
-    provide { OnlyHere } {
+    provide { OnlyHere, tls.Unaudited } {
         provide { http.ClientFetch(config) } {
             if args[0] == "status" || args[0] == "threads" || args[0] == "usage" {
                 return look(p, args)
@@ -174,8 +175,27 @@ pub fn main() -> u8 {
                 run_plugin_job(args[1], args[2])
                 return 0
             }
+            if cmd == "job-mcp" && args.len() == 4 {
+                return try {
+                    provide { sql.sqlite.Open(args[1], sql.sqlite.OpenOptions {}) } {
+                        run_plugin_server(args[2], args[3])
+                    }
+                } catch {
+                    _ => {
+                        std.sys.Stdio.eprintln("could not read ${args[1]}")
+                        1
+                    }
+                }
+            }
             if cmd == "history" {
-                read_logs(if args.len() > 2 && args[1] == "--db" { args[2].clone() } else { "ichor.db" })
+                let history_db = if args.len() > 2 && args[1] == "--db" { args[2].clone() } else { "ichor.db" }
+                try {
+                    provide { sql.sqlite.Open(history_db, sql.sqlite.OpenOptions {}) } {
+                        read_logs(history_db)
+                    }
+                } catch {
+                    _ => std.sys.Stdio.eprintln("could not read $history_db")
+                }
                 return 0
             }
             if cmd == "version" || cmd == "--version" || cmd == "-V" {
@@ -267,6 +287,7 @@ pub fn main() -> u8 {
             undo_dir: std.path.join(home, ".ichor/undo")
             extension_path: std.path.join(home, "extensions/ichor.js")
             server_url: "http://127.0.0.1:$port"
+            home
             // Where Linux says it is, or else where an update puts it.
             program: std.sys.Fs.read_link("/proc/self/exe") catch { std.sys.IoError { .. } => std.path.join(home, "target/ichor") }
             db_path: if db_path.starts_with("/") { db_path.clone() } else { std.path.join(home, db_path) }

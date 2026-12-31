@@ -1,0 +1,6 @@
+- Start by looking, not changing. Bring me a short list of what is worth doing, with what each costs and gains, and let me pick.
+- One improvement at a time, small enough to review in a few minutes. What the program does stays the same unless I agreed to more.
+- If code isn't covered by tests, cover it before you change it.
+- Deleting beats adding. Don't add a dependency or a new layer without asking me.
+- Update dependencies in small groups, and read what changed in them first.
+- Leave code alone that works and that nobody needs to change, even if you would write it differently.

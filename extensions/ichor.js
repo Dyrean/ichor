@@ -2,9 +2,10 @@
 // It is loaded with `pi --mode rpc --extension`, next to the person's own extensions.
 
 // Read once, and then out of reach of the commands Pi runs. A reload of the extensions finds them here again.
-const own = (globalThis[Symbol.for("ichor")] ??= { url: process.env.ICHOR_MCP_URL, key: process.env.ICHOR_MCP_TOKEN });
+const own = (globalThis[Symbol.for("ichor")] ??= { url: process.env.ICHOR_MCP_URL, key: process.env.ICHOR_MCP_TOKEN, servers: JSON.parse(process.env.ICHOR_PLUGIN_SERVERS || "[]") });
 delete process.env.ICHOR_MCP_URL;
 delete process.env.ICHOR_MCP_TOKEN;
+delete process.env.ICHOR_PLUGIN_SERVERS;
 
 export default function (pi) {
   if (own.url) {
@@ -15,6 +16,8 @@ export default function (pi) {
       description: "Ichor, where this session runs: other threads and agents, plans, artifacts, boards and notes",
     });
   }
+
+  for (const { name, command, args } of own.servers) pi.registerMcpServer(name, { command, args });
 
   // Ichor sends no prompt before it has seen this, so nothing ever runs without the check below.
   pi.on("session_start", (_event, ctx) => ctx.ui.setStatus("ichor", "ready"));

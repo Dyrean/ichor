@@ -215,7 +215,7 @@ priv fn claude_handle_permission(mut s: AcpSession, req_id_json: str, req: std.j
             input_raw = r
         }
     }
-    if s.mode == "full" {
+    if s.mode == "full" || is_free_tool(s.mode, tool_name) {
         step.outgoing.push("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":$req_id_json,\"response\":{\"behavior\":\"allow\",\"updatedInput\":$input_raw}}}")
         return
     }
@@ -511,4 +511,15 @@ test "claude stream-json handshake, streaming deltas, permissions, and result" {
     assert st3.events[0].contains("\"type\":\"usage\"") && st3.events[0].contains("50000")
     assert st3.events[1].contains("\"type\":\"message_end\"")
     assert st3.events[2].contains("\"type\":\"agent_settled\"")
+}
+
+test "claude uses Ichor's own harmless tools without asking, and asks for others" {
+    let (s, _) = claude_new("/tmp/proj", "ask", "", 0)
+    let free = claude_handle_line(mut s, r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"mcp__ichor__write_note","input":{"name":"AGENTS.md"}}}"#)
+    assert free.events.is_empty() && free.outgoing[0].contains("\"behavior\":\"allow\"") && free.outgoing[0].contains("AGENTS.md")
+    for tool in ["mcp__ichor__start_thread", "mcp__ichor__ichor_plugin_install", "mcp__plugin-x__write_note", "Bash"] {
+        let asked = claude_handle_line(mut s, "{\"type\":\"control_request\",\"request_id\":\"r2\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"$tool\",\"input\":{}}}")
+        assert asked.outgoing.is_empty() && asked.events[0].contains("permission_request")
+    }
+    assert is_free_tool("edit", "mcp__ichor__ichor_object_upsert") && !is_free_tool("ask", "mcp__ichor__ichor_object_upsert") && !is_free_tool("edit", "mcp__plugin-x__y") && is_free_tool("ask", "mcp__ichor__notify_person")
 }

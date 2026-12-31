@@ -1,0 +1,237 @@
+namespace ichor
+
+// Tells the owner that there is a newer Ichor. Once a day GitHub is asked which release is the newest, the same
+// one that `ichor update` goes by. That says nothing about the person or this Ichor, and can be switched off. When it
+// fails, as without a network, nobody hears of it and it is tried again an hour later.
+//
+// The owner can also start `tools/update.sh` from the app. It outlives this server, as it replaces it, and writes how
+// far it is to a file: its number, and one word.
+
+priv const CHECK_NS: i64 = 86400000000000
+priv const RETRY_NS: i64 = 3600000000000
+/// In Ichor's folder. `tools/update.sh` writes the first one.
+priv const STATE_FILE: str = ".ichor/update.state"
+priv const STEP_LOG: str = ".ichor/update.log"
+priv const RELEASES_URL: str = "https://github.com/Dyrean/ichor/releases/tag/v"
+
+/// Prints one line: "release", and the tag of the newest one if there is any. $1 is Ichor's folder.
+pub const READ_RELEASE: str = r#"tag=$("$1/tools/newest-release.sh") && echo "release $tag""#
+
+@derive(std.Json, Eq, Show)
+pub struct UpdateView {
+    pub version: str
+    /// The newest release when it is newer than this Ichor, or empty.
+    pub latest: str = ""
+    /// What is new in it.
+    pub url: str = ""
+    /// Whether Ichor looks for new versions.
+    pub on: bool = true
+    /// Of an update that goes on: `getting`, `building`, `waiting` for threads to finish or `restarting`. `failed` when
+    /// the last one did, and otherwise empty.
+    pub state: str = ""
+    /// The end of what a failed update said.
+    pub problem: str = ""
+}
+
+@derive(std.Json, Copy)
+pub struct UpdateBody {
+    pub on: bool
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct CheckRow {
+    off: i64 = 0
+    latest: str = ""
+    asked_ns: i64 = 0
+    checked_ns: i64 = 0
+}
+
+/// The numbers of `1.2.3`, or None for anything else.
+priv fn version_parts(version: str) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for part in version.split(".") {
+        let n: Option<u64> = try std.num.parse_u64(part)
+        out.push(n ?? return .None)
+    }
+    if out.len() == 3 { .Some(out) } else { .None }
+}
+
+/// Whether version `a` came after version `b`.
+priv fn is_newer(a: str, b: str) -> bool {
+    let .Some(x) = version_parts(a) else { return false }
+    let .Some(y) = version_parts(b) else { return true }
+    for i in 0..3 {
+        if x[i] != y[i] {
+            return x[i] > y[i]
+        }
+    }
+    false
+}
+
+priv fn check_row() -> CheckRow needs { sql.Db } fails { RoamError } {
+    let row = sql.query_opt<CheckRow>("SELECT off, latest, asked_ns, checked_ns FROM update_check WHERE id = 1", []) catch { err => fail map_sql_err(err) }
+    row ?? CheckRow {}
+}
+
+priv fn save_check(row: CheckRow) needs { sql.Db } fails { RoamError } {
+    let _ = sql.exec(
+        "INSERT OR REPLACE INTO update_check(id, off, latest, asked_ns, checked_ns) VALUES(1, ?, ?, ?, ?)",
+        [sql.int(row.off), sql.text(row.latest), sql.int(row.asked_ns), sql.int(row.checked_ns)],
+    ) catch { err => fail map_sql_err(err) }
+}
+
+/// Whether it is time to look for releases. When it is, that counts as having tried.
+pub fn due_update_check() -> bool needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    let row = check_row()?
+    let now = std.sys.Clock.wall().ns
+    if row.off != 0 || now - row.checked_ns < CHECK_NS || now - row.asked_ns < RETRY_NS {
+        return false
+    }
+    row.asked_ns = now
+    save_check(row)?
+    true
+}
+
+/// Takes in what `READ_RELEASE` printed. Returns whether another release is the newest now.
+pub fn note_release(line: str) -> bool needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    let words = line.trim().split(" ")
+    if words[0] != "release" {
+        return false
+    }
+    let latest = if words.len() == 2 { words[1].replace("v", "") } else { "" }
+    let row = check_row()?
+    let changed = row.latest != latest
+    row.latest = latest
+    row.checked_ns = std.sys.Clock.wall().ns
+    save_check(row)?
+    changed
+}
+
+pub fn update_view() -> UpdateView needs { sql.Db } fails { RoamError } {
+    let row = check_row()?
+    let v = UpdateView { version: VERSION, on: row.off == 0 }
+    if v.on && is_newer(row.latest, VERSION) {
+        v.url = "$RELEASES_URL${row.latest}"
+        v.latest = row.latest.clone()
+    }
+    v
+}
+
+/// Whether an update with this number still goes on. After the computer was restarted, something else may have it.
+priv fn is_updating(pid: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !is_alive(pid) {
+        return false
+    }
+    // Without /proc, as on macOS, the number has to do.
+    let line = std.sys.Fs.read("/proc/$pid/cmdline") catch { std.sys.IoError { .. } => return true }
+    std.text.from_utf8_lossy(line).contains("update.sh")
+}
+
+/// Adds how far an update is that was started here or in a terminal.
+pub fn with_progress(v: UpdateView) -> UpdateView needs { std.sys.Fs, std.sys.Process } {
+    let out = v.clone()
+    let words = (std.sys.Fs.read_text(STATE_FILE) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }).trim().split(" ")
+    if words.len() != 2 {
+        return out
+    }
+    if words[1] == "failed" {
+        out.state = "failed"
+        out.problem = last_lines(std.sys.Fs.read_text(STEP_LOG) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }, 12)
+        return out
+    }
+    let pid: Option<u64> = try std.num.parse_u64(words[0])
+    if pid is .Some(n) {
+        if is_updating(n) {
+            out.state = words[1].clone()
+        }
+    }
+    out
+}
+
+/// Starts an update that goes on by itself. It ends this server once the new one is built and no thread works.
+pub fn start_update(actor: Participant, config: PiConfig) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { RoamError } {
+    if !(Role.parse(actor.role) ?? .Viewer).can_admin() {
+        fail .Forbidden { message: "only the owner can update Ichor" }
+    }
+    let script = std.path.join(config.home, "tools/update.sh")
+    // It starts the usual server again, so one that was started in another way would not come back as it was.
+    let usual = config.program.replace(" (deleted)", "") == std.path.join(config.home, "target/ichor") && config.db_path == std.path.join(config.home, "ichor.db")
+    if !usual || !(std.sys.Fs.exists(script) catch { std.sys.IoError { .. } => false }) {
+        fail .BadRequest { message: "This Ichor was started in a way of its own. Update it on its computer with: ichor update" }
+    }
+    let now = with_progress(UpdateView { version: VERSION }).state
+    if !now.is_empty() && now != "failed" {
+        fail .Conflict { message: "Ichor is being updated already" }
+    }
+    let url = config.server_url.split(":")
+    let pid = launch([
+        "env"
+        "PATH=${std.text.join(program_dirs(), ":")}"
+        "ICHOR_PORT=${url[url.len() - 1]}"
+        "ICHOR_UPDATE_WAIT=1"
+        script
+        "--pull"
+    ], std.path.join(config.home, ".ichor/update-app.log"))
+    if pid == 0 {
+        fail .Storage { message: "the update could not be started" }
+    }
+    // Until the script says so itself.
+    let _ = try std.sys.write_text(STATE_FILE, "$pid getting\n")
+}
+
+/// Switches the look for new versions on or off. Switched on, it looks right away.
+pub fn set_update_check(actor: Participant, on: bool) needs { sql.Db } fails { RoamError } {
+    if !(Role.parse(actor.role) ?? .Viewer).can_admin() {
+        fail .Forbidden { message: "only the owner can change how Ichor looks for new versions" }
+    }
+    save_check(CheckRow { off: if on { 0 } else { 1 } })?
+}
+
+test "which version is newer" {
+    assert is_newer("0.21.0", "0.20.9") && is_newer("0.100.0", "0.21.0") && is_newer("1.0.0", "0.99.9") && is_newer("0.1.0", "")
+    assert !is_newer("0.20.0", "0.20.0") && !is_newer("0.19.9", "0.20.0") && !is_newer("", "0.1.0") && !is_newer("1.0", "0.1.0") && !is_newer("1.0.0-rc1", "0.1.0")
+}
+
+test "a new release is told once a day, until it is switched off" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_schema()?
+        let owner = bootstrap_default("owner-tok")?
+        assert update_view()? == UpdateView { version: VERSION }
+        // Tried, but nothing came back: not again right away.
+        assert due_update_check()? && !due_update_check()?
+        assert !note_release("fatal: no network")? && update_view()?.latest.is_empty()
+
+        assert note_release("release v99.10.0")? && !note_release("release v99.10.0")?
+        let v = update_view()?
+        assert v.latest == "99.10.0" && v.url.ends_with("/v99.10.0")
+        assert !due_update_check()?
+        // A release that was taken back.
+        assert note_release("release ")? && update_view()?.latest.is_empty()
+        assert note_release("release v$VERSION")? && update_view()?.latest.is_empty()
+
+        set_update_check(owner, false)?
+        assert !due_update_check()? && !update_view()?.on
+        set_update_check(owner, true)?
+        assert due_update_check()?
+        assert (try set_update_check(Participant { role: "viewer", ..owner }, false)).is_err()
+    }
+}
+
+test "how far an update is" {
+    provide { std.sys.Host } {
+        // Only a number that belongs to an update counts.
+        assert !is_updating(1)
+        provide { std.sys.MemFs } {
+            let v = UpdateView { version: VERSION }
+            assert with_progress(v) == v
+            std.sys.Fs.make_dir_all(".ichor")?
+            std.sys.write_text(STEP_LOG, "a\nerror: no\n")?
+            std.sys.write_text(STATE_FILE, "12 failed\n")?
+            let failed = with_progress(v)
+            assert failed.state == "failed" && failed.problem == "a\nerror: no\n"
+            // One that ended without a word, as when the computer was switched off.
+            std.sys.write_text(STATE_FILE, "4194999 building\n")?
+            assert with_progress(v) == v
+        }
+    }
+}

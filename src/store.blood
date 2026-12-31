@@ -151,6 +151,12 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
         installed_at TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS plugins_off (id TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS plugin_settings (
+        plugin_id TEXT NOT NULL,
+        key TEXT NOT NULL,
+        value TEXT NOT NULL,
+        PRIMARY KEY (plugin_id, key)
+    );
     CREATE TABLE IF NOT EXISTS archived_sessions (session_id TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS session_harnesses (
         session_id TEXT PRIMARY KEY,
@@ -210,6 +216,7 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
     );
     CREATE TABLE IF NOT EXISTS file_trees (run_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, before_tree TEXT NOT NULL, after_tree TEXT NOT NULL, undone INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS undos (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, run_id TEXT NOT NULL, now_tree TEXT NOT NULL, paths_json TEXT NOT NULL, state TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS update_check (id INTEGER PRIMARY KEY, off INTEGER NOT NULL, latest TEXT NOT NULL, asked_ns INTEGER NOT NULL, checked_ns INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS harness_versions (harness TEXT PRIMARY KEY, version TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS history_logs (log TEXT PRIMARY KEY, mark TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS history (
@@ -956,7 +963,14 @@ pub fn delete_object(actor: Participant, id: str) needs { sql.Db } fails { RoamE
 pub fn list_plugins(workspace_id: str) -> Vec<PluginRecord> needs { sql.Db, std.sys.Fs } fails { RoamError } {
     let result: Vec<PluginRecord> = []
     let seen_ids: Vec<str> = []
+    let disabled_ids: Vec<str> = []
     for p in all_plugins()? {
+        if !p.enabled {
+            disabled_ids.push(p.id.clone())
+        }
+        if p.dir.is_empty() {
+            continue
+        }
         seen_ids.push(p.id.clone())
         if !p.enabled || !p.app {
             continue
@@ -982,7 +996,7 @@ pub fn list_plugins(workspace_id: str) -> Vec<PluginRecord> needs { sql.Db, std.
         [sql.text(workspace_id)],
     ) catch { err => fail map_sql_err(err) }
     for p in db_plugins {
-        if !seen_ids.contains(p.id) {
+        if !seen_ids.contains(p.id) && !disabled_ids.contains(p.id) {
             result.push(p.clone())
         }
     }
@@ -1062,16 +1076,20 @@ pub fn list_runs(workspace_id: str) -> Vec<AgentRun> needs { sql.Db } fails { Ro
     ) catch { err => fail map_sql_err(err) }
 }
 
-/// Builds the workspace context appended to Pi's system prompt.
-pub fn build_agent_context(actor: Participant) -> str needs { sql.Db, std.sys.Fs } fails { RoamError } {
+/// Whether Ichor can add to the system prompt of this agent. Others read the same with their first message. Codex has a
+/// place for it too, but that would put the person's own `developer_instructions` out of use.
+pub fn takes_system_prompt(harness: str) -> bool { harness == "pi" || harness == "claude" }
+
+/// What every agent should know about Ichor and the plugins in use.
+pub fn build_agent_context(workspace_id: str) -> str needs { sql.Db, std.sys.Fs } fails { RoamError } {
     let plugins_dir = std.sys.Fs.resolve("plugins") catch { std.sys.IoError { .. } => "plugins" }
     let docs = std.sys.Fs.resolve("docs/plugins.md") catch { std.sys.IoError { .. } => "docs/plugins.md" }
     let plugin_names: Vec<str> = []
-    for p in list_plugins(actor.workspace_id)? {
+    for p in list_plugins(workspace_id)? {
         plugin_names.push("${p.id} (${p.title})")
     }
     let people: Vec<str> = []
-    for p in list_participants(actor.workspace_id)? {
+    for p in list_participants(workspace_id)? {
         people.push("${p.name} (${p.role})")
     }
     let lines: Vec<str> = [
@@ -1081,7 +1099,7 @@ pub fn build_agent_context(actor: Participant) -> str needs { sql.Db, std.sys.Fs
         "Apps are the simplest plugins. Plugins can also add a panel beside each session with its own documents, roles, themes and more: read $docs before you build one."
         "An app is a folder $plugins_dir/<id>/ with plugin.json ({\"id\",\"title\",\"description\"}) and index.html, a full page or a fragment with its own <style> and <script>. Write those files to create or change an app; it reloads for everyone when your turn ends."
         "For a dashboard, chart, diagram, prototype or report, use create_artifact, so it shows beside the chat; for numbers, a small table or chart, or choices inside your answer, use render_widget. Both can use the theme's CSS variables."
-        "Apps run in a sandboxed iframe without network, cookies or localStorage. They keep shared data through these async globals: ichor.list(kind) returns [{id, kind, title, data}], ichor.save({id?, kind, title, data}) creates or updates, ichor.remove(id), and ichor.onChange(fn) runs fn when anyone changes data. Colours follow the theme through the CSS variables --bg, --fg, --muted, --line, --panel and --accent."
+        "Apps run in a sandboxed iframe without network, cookies or localStorage. They keep shared data through these async globals: ichor.list(kind) returns [{id, kind, title, data}], ichor.save({id?, kind, title, data}) creates or updates, ichor.remove(id), ichor.onChange(fn) runs fn when anyone changes data, ichor.onTheme(fn) runs fn on theme change, and ichor.toast(msg) shows a short notice. Colours follow the theme through the CSS variables --bg, --fg, --muted, --line, --panel, --accent and --on-accent."
     ]
     let guides = plugin_guides()?
     if !guides.is_empty() {
@@ -1187,7 +1205,7 @@ pub fn turn_request(actor: Participant, session_id: str) -> AgentTurnRequest nee
     AgentTurnRequest {
         session_id: session.id.clone()
         workspace_id: actor.workspace_id.clone()
-        system_context: if session.harness == "pi" { build_agent_context(actor)? } else { "" }
+        system_context: if takes_system_prompt(session.harness) { build_agent_context(actor.workspace_id)? } else { "" }
         cwd: session_root(session)?
         after_entry: last_entry(session_id)?
         import_path: pi_source(session)?

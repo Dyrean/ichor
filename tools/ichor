@@ -25,7 +25,7 @@ export ICHOR_FROM
 cd "$home"
 [ $# -gt 0 ] || set -- app
 case "$1" in
-  update) exec ./tools/update.sh --pull ;;
+  update) shift; exec ./tools/update.sh --pull "$@" ;;
   uninstall) shift; exec ./tools/uninstall.sh "$@" ;;
 esac
 if [ ! -x target/ichor ]; then

@@ -1,0 +1,90 @@
+namespace ichor
+
+// Tools that plugins bring for every agent: `"mcp": { "command": ["node", "server.mjs"] }` in `plugin.json`.
+//
+// The agent of a thread starts such a server itself, like any other MCP server over stdio. So it asks for permission
+// as it does for others, a slow one holds up nobody else, and a server may keep state for as long as the agent runs.
+// What it starts is `ichor job-mcp`, which looks once more whether the files are those the owner approved, and hands
+// over the plugin's settings. Those never become arguments, which every user of this computer can list.
+
+/// An MCP server of a plugin, as an agent is to start it.
+@derive(std.Json, Eq, Show)
+pub struct PluginServer {
+    pub name: str
+    pub command: str
+    pub args: Vec<str>
+}
+
+/// How agents start the servers of `plugins`. `home` is Ichor's folder, which is where plugins are found.
+pub fn plugin_servers(plugins: Vec<Plugin>, home: str, program: str, db_path: str, session_cwd: str) -> Vec<PluginServer> {
+    let out: Vec<PluginServer> = []
+    for p in plugins {
+        if !p.mcp.is_empty() {
+            out.push(PluginServer {
+                // Never just the id: one called `ichor` would pass for Ichor's own tools, which need no permission.
+                name: "plugin-${p.id}"
+                command: "sh"
+                args: ["-c", r#"cd "$1" && shift && exec "$@""#, "sh", home.clone(), program.clone(), "job-mcp", db_path.clone(), p.id.clone(), session_cwd.clone()]
+            })
+        }
+    }
+    out
+}
+
+/// The members for a JSON object of servers by name, as Claude Code and Codex want them, each after a comma.
+pub fn plugin_servers_members(servers: Vec<PluginServer>) -> str {
+    let out = ""
+    for s in servers {
+        out.push(",${std.json.encode(s.name)}:{\"command\":${std.json.encode(s.command)},\"args\":${std.json.encode(s.args)}}")
+    }
+    out
+}
+
+/// `ichor job-mcp DB ID CWD`: the MCP server of a plugin, until the agent that started it closes it.
+pub fn run_plugin_server(id: str, session_cwd: str) -> u8 needs { sql.Db, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let (trusted, _) = approved_code() catch {
+        err => {
+            std.sys.Stdio.eprintln(err.plain())
+            return 1
+        }
+    }
+    for p in trusted {
+        if p.id == id && !p.mcp.is_empty() {
+            return serve_plugin(p, session_cwd) catch {
+                err => {
+                    std.sys.Stdio.eprintln(err.plain())
+                    1
+                }
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("The plugin $id is off, or its files changed since they were approved.")
+    1
+}
+
+priv fn serve_plugin(p: Plugin, session_cwd: str) -> u8 needs { sql.Db, std.sys.Process, std.sys.Env, std.sys.Fs } fails { RoamError } {
+    let dir = std.sys.Fs.resolve(p.dir) catch { std.sys.IoError { .. } => fail .NotFound { message: "The folder of ${p.title} is gone." } }
+    let extra = plugin_setting_env(p)?
+    extra.push("ICHOR_PLUGIN_ID=${p.id}")
+    extra.push("ICHOR_PLUGIN_DIR=$dir")
+    extra.push("ICHOR_CWD=$session_cwd")
+    let cmd = std.sys.command(p.mcp[0])
+    for i in 1..p.mcp.len() {
+        cmd.args.push(p.mcp[i].clone())
+    }
+    cmd.cwd = dir
+    cmd.env = .Some(agent_env(extra))
+    let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => fail .Storage { message: "${p.mcp[0]}, which ${p.title} needs, could not be started." } }
+    let ended = (move child).wait() catch { std.sys.IoError { .. } => return 1 }
+    if ended is .Code { code } { code } else { 1 }
+}
+
+test "plugins' servers are never taken for Ichor's own" {
+    let p = Plugin { id: "ichor", title: "Sly", mcp: ["node", "s.mjs"] }
+    let servers = plugin_servers([p, Plugin { id: "quiet", title: "Quiet" }], "/home/x", "/bin/ichor", "/home/x/ichor.db", "/work")
+    assert servers.len() == 1 && servers[0].name == "plugin-ichor" && servers[0].args[8] == "/work"
+    assert !"mcp__${servers[0].name}__run".starts_with(OWN_TOOLS)
+    assert plugin_servers_members(servers).starts_with(",\"plugin-ichor\":{\"command\":\"sh\",\"args\":[\"-c\",")
+    assert plugin_servers_members([]).is_empty()
+}

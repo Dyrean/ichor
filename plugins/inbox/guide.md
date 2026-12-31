@@ -1,0 +1,1 @@
+notify_person puts a notice in the person's Inbox and shows it wherever they are in Ichor. Use it when they ask to be told, or when long work ended or got stuck and they need to act. One notice for one matter, with the result in the title. Never use it for progress, or for what they are reading in the chat anyway.

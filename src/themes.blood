@@ -12,7 +12,7 @@ pub fn list_themes() -> str needs { sql.Db, std.sys.Fs } fails { RoamError } {
         parts.push(one.clone())
     }
     for p in all_plugins()? {
-        if p.enabled {
+        if p.enabled && !p.dir.is_empty() {
             for one in themes_in(std.path.join(p.dir, "themes"), "${p.id}.") {
                 parts.push(one.clone())
             }

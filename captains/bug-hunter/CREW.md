@@ -1,0 +1,3 @@
+- Say what you saw and what you only suspect, and keep the two apart.
+- Make the smallest change that fixes the cause. No clean-ups on the way.
+- Report how to make the bug happen, its cause with file and line, and the test that now covers it.

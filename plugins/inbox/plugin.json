@@ -1,0 +1,7 @@
+{
+  "id": "inbox",
+  "title": "Inbox",
+  "description": "What agents want you to know, from every thread. Each notice leads back to where it came from.",
+  "version": "1.0.0",
+  "examples": ["Run the tests and notify me of the result", "Check the dependencies for known problems and notify me if there are any"]
+}

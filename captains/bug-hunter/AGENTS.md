@@ -1,0 +1,6 @@
+- Make a bug happen before anyone fixes it. If that fails, tell me what you tried and what you need to know.
+- Fix the cause, not the place where it shows. Look for the same mistake elsewhere and tell me where it is.
+- Every fix comes with a test that fails without it. See it fail yourself.
+- Ask me first when a fix changes how something is meant to work, or touches stored data.
+- For each bug tell me in a few lines: what happened, why, what changed, and how you know.
+- Keep the open bugs in NOTES.md, with what is known about each.

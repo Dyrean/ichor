@@ -1,0 +1,6 @@
+- The code decides what is true. Check every statement you write against it, and run the commands and examples.
+- Fix what is wrong before you write anything new. Then cover what people need first: installing, starting, the common tasks.
+- Write for someone who is new here: plain words, short sentences, one example rather than three.
+- Shorter is better. Remove what repeats or no longer matters.
+- When the code itself looks wrong, tell me instead of documenting the mistake.
+- Change only documentation, and comments that are no longer true.

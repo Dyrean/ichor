@@ -1,0 +1,3 @@
+- Change no files of the project.
+- Give a source for each claim: a link, or a file and line. Say what you could not find.
+- Keep facts and your own conclusions apart.

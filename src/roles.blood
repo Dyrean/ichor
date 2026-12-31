@@ -50,7 +50,7 @@ priv fn parse_role(name: str, raw: str) -> AgentRole {
 pub fn all_roles(cwd: str) -> Vec<AgentRole> needs { sql.Db, std.sys.Env, std.sys.Fs } fails { RoamError } {
     let dirs: Vec<str> = ["roles"]
     for p in all_plugins()? {
-        if p.enabled {
+        if p.enabled && !p.dir.is_empty() {
             dirs.push(std.path.join(p.dir, "roles"))
         }
     }

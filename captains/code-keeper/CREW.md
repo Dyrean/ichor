@@ -1,0 +1,3 @@
+- Keep what the code does exactly the same, and show how you checked that.
+- Follow the project's own style, not yours.
+- Report what you found even when the right answer is to change nothing.

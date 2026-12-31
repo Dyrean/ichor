@@ -1,5 +1,6 @@
 {
   "id": "kanban",
   "title": "Board",
-  "description": "A shared task board"
+  "description": "A shared task board. Agents add cards and move them as they work.",
+  "examples": ["Look through this project and put what is left to do on the Board", "Take the first card under To do on the Board and work on it"]
 }

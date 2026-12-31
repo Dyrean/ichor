@@ -91,6 +91,28 @@ priv const ROUTE_PROVIDERS: u32 = 104
 priv const ROUTE_PROVIDER_SAVE: u32 = 105
 priv const ROUTE_PROVIDER_REMOVE: u32 = 106
 priv const ROUTE_ICON: u32 = 107
+priv const ROUTE_CHANGES: u32 = 108
+priv const ROUTE_DIFF: u32 = 109
+priv const ROUTE_COMMIT: u32 = 110
+priv const ROUTE_PLUGIN_FETCHED_FILE: u32 = 111
+priv const ROUTE_PLUGIN_COMMANDS: u32 = 112
+priv const ROUTE_PLUGIN_SETTINGS_GET: u32 = 113
+priv const ROUTE_PLUGIN_SETTINGS_SAVE: u32 = 114
+priv const ROUTE_CAPTAIN_KITS: u32 = 123
+priv const ROUTE_CAPTAIN_SHARE: u32 = 124
+priv const ROUTE_UPDATE: u32 = 120
+priv const ROUTE_UPDATE_SET: u32 = 121
+priv const ROUTE_UPDATE_RUN: u32 = 122
+priv const ROUTE_GITHUB: u32 = 125
+
+@derive(std.Json)
+priv struct CommitBody {
+    message: str
+    paths: Vec<str> = []
+}
+
+/// What may wait to be sent to one browser.
+priv const MAX_WAITING_BYTES: u64 = 16777216
 
 priv fn query_param(req: http.Request, key: str) -> Option<str> {
     let raw = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => return .None }
@@ -305,7 +327,9 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
             event: "ready"
             data: "{\"busy\":${std.json.encode(PiRpc.busy_sessions())}}"
         })
-        return .Sse { head: http.ResponseHead {} }
+        // A browser that lets more than this wait hears nothing any more. One answer, such as the files of a large pull
+        // request, can be some megabytes.
+        return .Sse { head: http.ResponseHead {}, config: http.SseConfig { max_queue_bytes: MAX_WAITING_BYTES } }
     }
     if rid == ROUTE_ME {
         // A device never learns its owner's key, or removing the device would not end its access.
@@ -329,6 +353,19 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         let admin = (Role.parse(actor.role) ?? .Viewer).can_admin()
         refresh_catalog(query_param(req, "harness") ?? "")?
         return .Reply(http.Response.text(200, build_catalog_json(admin)?).with_content_type("application/json"))
+    }
+    if rid == ROUTE_UPDATE {
+        return .Reply(http.Response.json(200, with_progress(update_view()?)))
+    }
+    if rid == ROUTE_UPDATE_SET {
+        set_update_check(actor, decode_json_body<UpdateBody>(req)?.on)?
+        publish_all("update.changed")
+        return .Reply(http.Response.json(200, with_progress(update_view()?)))
+    }
+    if rid == ROUTE_UPDATE_RUN {
+        PiRpc.update_ichor(actor)?
+        publish_all("update.changed")
+        return .Reply(http.Response.json(202, with_progress(update_view()?)))
     }
     if rid == ROUTE_PROVIDERS {
         return .Reply(http.Response.json(200, list_providers(actor)?))
@@ -531,6 +568,10 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         publish_sync(actor.workspace_id, "session.updated")
         return .Reply(http.Response.json(200, "ok"))
     }
+    if rid == ROUTE_GITHUB {
+        ask_github(actor, decode_json_body<GitHubAsk>(req)?)?
+        return .Reply(http.Response.json(202, "ok"))
+    }
     if rid == ROUTE_GOALS {
         return .Reply(http.Response.json(200, goals_view(get_session(actor, req.param(0) ?? "")?.id)?))
     }
@@ -654,6 +695,27 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         PiRpc.send_command(session_id, raw)?
         return .Reply(http.Response.json(202, "ok"))
     }
+    if rid == ROUTE_CHANGES {
+        require_write(actor)?
+        let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
+        let root = session_root(get_session(actor, session_id)?)?
+        return .Reply(http.Response.json(200, git_changes(root)?))
+    }
+    if rid == ROUTE_DIFF {
+        require_write(actor)?
+        let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
+        let root = session_root(get_session(actor, session_id)?)?
+        let path = query_param(req, "path") ?? fail .BadRequest { message: "missing path" }
+        return .Reply(http.Response.json(200, git_diff(root, path)?))
+    }
+    if rid == ROUTE_COMMIT {
+        require_write(actor)?
+        require_decide(actor, "commit changes")?
+        let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
+        let root = session_root(get_session(actor, session_id)?)?
+        let body = decode_json_body<CommitBody>(req)?
+        return .Reply(http.Response.json(200, git_commit(root, body.message, body.paths)?))
+    }
     if rid == ROUTE_FILES_LIST {
         require_write(actor)?
         let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
@@ -705,6 +767,28 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     }
     if rid == ROUTE_PLUGIN_FETCHED {
         return .Reply(http.Response.text(200, fetched_plugin(actor, req.param(0) ?? "")?).with_content_type("application/json"))
+    }
+    if rid == ROUTE_PLUGIN_FETCHED_FILE {
+        return .Reply(http.Response.text(200, fetched_plugin_file(actor, req.param(0) ?? "", query_param(req, "path") ?? "")?))
+    }
+    if rid == ROUTE_PLUGIN_COMMANDS {
+        return .Reply(http.Response.json(200, all_plugin_commands()?))
+    }
+    if rid == ROUTE_CAPTAIN_KITS {
+        return .Reply(http.Response.json(200, all_kits()?))
+    }
+    if rid == ROUTE_CAPTAIN_SHARE {
+        return .Reply(http.Response.json(200, share_captain(actor, decode_json_body<ShareCaptainBody>(req)?)?))
+    }
+    if rid == ROUTE_PLUGIN_SETTINGS_GET {
+        return .Reply(http.Response.json(200, get_plugin_settings(actor, req.param(0) ?? "")?))
+    }
+    if rid == ROUTE_PLUGIN_SETTINGS_SAVE {
+        save_plugin_settings(actor, req.param(0) ?? "", decode_json_body<SavePluginSettingsBody>(req)?)?
+        // Servers of plugins get their settings when they start.
+        PiRpc.refresh()
+        publish_sync(actor.workspace_id, "plugin.changed")
+        return .Reply(http.Response.json(200, "ok"))
     }
     if rid == ROUTE_PLUGIN_INSTALL || rid == ROUTE_PLUGIN_ENABLE || rid == ROUTE_PLUGIN_REMOVE {
         let what = req.param(0) ?? ""
@@ -771,7 +855,11 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Get, "/api/sessions/{id}/view", ROUTE_VIEW)?
         b.add(.Get, "/api/sessions/{id}/usage", ROUTE_USAGE)?
         b.add(.Get, "/api/limits", ROUTE_LIMITS)?
+        b.add(.Get, "/api/update", ROUTE_UPDATE)?
+        b.add(.Post, "/api/update", ROUTE_UPDATE_SET)?
+        b.add(.Post, "/api/update/run", ROUTE_UPDATE_RUN)?
         b.add(.Get, "/api/history", ROUTE_HISTORY)?
+        b.add(.Post, "/api/github", ROUTE_GITHUB)?
         b.add(.Post, "/api/history/read", ROUTE_HISTORY_READ)?
         b.add(.Post, "/api/sessions/{id}/title", ROUTE_TITLE)?
         b.add(.Post, "/api/sessions/{id}/pin", ROUTE_PIN)?
@@ -808,9 +896,15 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Post, "/api/themes/{id}", ROUTE_THEME_SAVE)?
         b.add(.Delete, "/api/themes/{id}", ROUTE_THEME_REMOVE)?
         b.add(.Get, "/api/plugins/all", ROUTE_PLUGINS_ALL)?
+        b.add(.Get, "/api/plugin-commands", ROUTE_PLUGIN_COMMANDS)?
+        b.add(.Get, "/api/captains", ROUTE_CAPTAIN_KITS)?
+        b.add(.Post, "/api/captains", ROUTE_CAPTAIN_SHARE)?
         b.add(.Get, "/api/plugins/{id}/panel", ROUTE_PANEL)?
+        b.add(.Get, "/api/plugins/{id}/settings", ROUTE_PLUGIN_SETTINGS_GET)?
+        b.add(.Post, "/api/plugins/{id}/settings", ROUTE_PLUGIN_SETTINGS_SAVE)?
         b.add(.Post, "/api/plugin-downloads", ROUTE_PLUGIN_FETCH)?
         b.add(.Get, "/api/plugin-downloads/{token}", ROUTE_PLUGIN_FETCHED)?
+        b.add(.Get, "/api/plugin-downloads/{token}/file", ROUTE_PLUGIN_FETCHED_FILE)?
         b.add(.Post, "/api/plugin-downloads/{token}/install", ROUTE_PLUGIN_INSTALL)?
         b.add(.Post, "/api/plugins/{id}/enabled", ROUTE_PLUGIN_ENABLE)?
         b.add(.Delete, "/api/plugins/{id}", ROUTE_PLUGIN_REMOVE)?
@@ -852,6 +946,9 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Post, "/api/plugins", ROUTE_PLUGINS_INSTALL)?
         b.add(.Get, "/api/runs", ROUTE_RUNS_LIST)?
         b.add(.Post, "/api/runs/{id}/retry", ROUTE_RUNS_RETRY)?
+        b.add(.Get, "/api/sessions/{id}/changes", ROUTE_CHANGES)?
+        b.add(.Get, "/api/sessions/{id}/diff", ROUTE_DIFF)?
+        b.add(.Post, "/api/sessions/{id}/commit", ROUTE_COMMIT)?
         b.add(.Get, "/api/sessions/{id}/files", ROUTE_FILES_LIST)?
         b.add(.Get, "/api/sessions/{id}/file", ROUTE_FILE_READ)?
     }
@@ -906,6 +1003,9 @@ pub fn follow_up() -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.St
 /// Starts what the clock makes due: timers of threads, automations and a look at pull requests.
 priv fn follow_clock() needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, http.SseHub, PiRpc } {
     let news = try {
+        if due_update_check()? {
+            PiRpc.read_release()
+        }
         let woken = ring_timers()?
         for read in due_pulls(0)? {
             PiRpc.read_pull(read)

@@ -77,7 +77,7 @@ ichor — local-first workspace for coding agents
 Usage:
   ichor [web|app]          Start Ichor if needed and open it in your browser
   ichor . | ichor <dir>    Open a new session rooted in <dir>
-  ichor update             Pull latest changes, rebuild server, restart
+  ichor update [--main]    Get the latest release (--main: the newest code), rebuild, restart
   ichor uninstall [--all]  Remove Ichor CLI (--all removes data/config too)
   ichor serve [opts]       Run the Ichor server in the foreground
   ichor link [opts]        Print a one-time device sign-in link
@@ -115,7 +115,14 @@ switch ($Command) {
         Push-Location $HomeDir
         try {
             Write-Host "Updating Ichor in $HomeDir..."
-            git pull --ff-only
+            # The newest release. With --main, or before there is one, the newest code.
+            $Tag = $null
+            if ($Rest -notcontains "--main") {
+                git fetch --tags origin
+                try { $Tag = (Invoke-RestMethod "https://api.github.com/repos/Dyrean/ichor/releases/latest" -TimeoutSec 20).tag_name } catch {}
+                if ($Tag -notmatch '^v\d+\.\d+\.\d+$') { $Tag = $null }
+            }
+            if ($Tag) { git merge --ff-only "$Tag" } else { git pull --ff-only }
             New-Item -ItemType Directory -Force -Path "target" | Out-Null
             blood pkg fetch
             blood build -o "target\ichor-next.exe"

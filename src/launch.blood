@@ -224,6 +224,14 @@ pub fn run_launcher(p: Place, args: Vec<str>) -> Option<u8> needs { std.sys.Fs, 
         return .Some(0)
     }
     if cmd == "app" {
+        let native_bin = std.path.join(p.home, "target/ichor-native")
+        if find_in_path(native_bin).is_some() {
+            start_server(p)?
+            let folder = folder_of(p, ".") ?? p.home.clone()
+            if launch([native_bin, "--url", p.url(), "--folder", folder], std.path.join(p.home, ".ichor/native.log")) != 0 {
+                return .Some(0)
+            }
+        }
         let app = std.path.join(std.sys.Env.var_non_empty("HOME") ?? "/", ".local/bin/ichor-app")
         if find_in_path(app).is_some() && launch([app], "/dev/null") != 0 {
             return .Some(0)

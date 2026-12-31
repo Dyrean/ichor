@@ -69,6 +69,7 @@ pub struct AcpSession {
     pub mode: str = "edit"
     pub mcp_url: str = ""
     pub mcp_token: str = ""
+    pub plugin_servers: Vec<PluginServer> = []
     pub http_mcp_supported: bool = false
     pub image_supported: bool = false
     pub quota_supported: bool = false
@@ -156,12 +157,17 @@ priv fn json_quote(s: str) -> str {
 }
 
 priv fn acp_mcp_servers_json(s: AcpSession) -> str {
-    if !s.http_mcp_supported || s.mcp_url.is_empty() || s.mcp_token.is_empty() {
-        return "[]"
+    let out: Vec<str> = []
+    if s.http_mcp_supported && !s.mcp_url.is_empty() && !s.mcp_token.is_empty() {
+        let url = json_quote(s.mcp_url)
+        let auth = json_quote("Bearer ${s.mcp_token}")
+        out.push("{\"type\":\"http\",\"name\":\"ichor\",\"url\":$url,\"headers\":[{\"name\":\"Authorization\",\"value\":$auth}]}")
     }
-    let url = json_quote(s.mcp_url)
-    let auth = json_quote("Bearer ${s.mcp_token}")
-    "[{\"type\":\"http\",\"name\":\"ichor\",\"url\":$url,\"headers\":[{\"name\":\"Authorization\",\"value\":$auth}]}]"
+    // Every ACP agent can start servers over stdio.
+    for p in s.plugin_servers {
+        out.push("{\"name\":${json_quote(p.name)},\"command\":${json_quote(p.command)},\"args\":${std.json.encode(p.args)},\"env\":[]}")
+    }
+    "[${std.text.join(out, ",")}]"
 }
 
 priv fn acp_session_new_req(mut s: AcpSession) -> str {
@@ -1339,7 +1345,7 @@ test "acp session/load ignores replayed history until load completes" {
 }
 
 test "acp permission never escalates on plain Allow and abort cancels pending permissions" {
-    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Live, sql.sqlite.Memory, http.SseHub.None } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, http.SseHub.None } {
         let (s_edit, _) = acp_new("antigravity", "/tmp/proj", "edit", "", 0)
         // allow_always appears BEFORE allow_once (like Claude exit-plan prompt): plain Allow must pick allow_once (H1).
         let ask = acp_handle_line(mut s_edit, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"ext_1\",\"toolCall\":{\"toolCallId\":\"t2\",\"title\":\"Edit file\",\"kind\":\"edit\"},\"options\":[{\"optionId\":\"bypass\",\"name\":\"Bypass\",\"kind\":\"allow_always\"},{\"optionId\":\"once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"}]}}")
@@ -1359,12 +1365,14 @@ test "acp permission never escalates on plain Allow and abort cancels pending pe
 
 test "acp passes HTTP MCP server to session/new when agent advertises http mcpCapabilities" {
     let (s, _) = acp_new("antigravity", "/tmp/proj", "edit", "", 0, "sess_1", "ws_1", "http://127.0.0.1:7777/api/sessions/sess_1/mcp", "mcp_secret")
+    s.plugin_servers = [PluginServer { name: "plugin-x", command: "sh", args: ["-c"] }]
     let step = acp_handle_line(mut s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"mcpCapabilities\":{\"http\":true}}}}")
     assert s.http_mcp_supported
     assert step.outgoing.len() == 1
     assert step.outgoing[0].contains("\"type\":\"http\"")
     assert step.outgoing[0].contains("/api/sessions/sess_1/mcp")
     assert step.outgoing[0].contains("Bearer mcp_secret")
+    assert step.outgoing[0].contains("{\"name\":\"plugin-x\",\"command\":\"sh\",\"args\":[\"-c\"],\"env\":[]}")
 }
 
 test "acp splits models from efforts, and sends both before the prompt" {

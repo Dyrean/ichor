@@ -32,14 +32,26 @@ need() {
 
 need git "Install git first."
 need blood "Install the Blood compiler first: https://blood-lang.org"
+need clang "Blood needs it to build. Debian, Ubuntu: sudo apt install clang lld. Arch: sudo pacman -S clang lld. Fedora: sudo dnf install clang lld. macOS: xcode-select --install"
+
+# The newest release, or nothing when there is none.
+newest() { [ ! -x "$HOME_DIR/tools/newest-release.sh" ] || "$HOME_DIR/tools/newest-release.sh"; }
+# Gets the Blood that Ichor asks for when it is another one.
+export BLOOD_TOOLCHAIN_AUTO=1
 
 if [ -d "$HOME_DIR/.git" ]; then
   echo "Updating Ichor in $HOME_DIR..."
-  git -C "$HOME_DIR" pull --ff-only || true
+  if git -C "$HOME_DIR" fetch --tags origin; then
+    tag=$(newest)
+    if [ -n "$tag" ]; then git -C "$HOME_DIR" merge --ff-only "$tag^{commit}" || true; else git -C "$HOME_DIR" pull --ff-only || true; fi
+  fi
 elif [ ! -d "$HOME_DIR" ]; then
   echo "Cloning Ichor into $HOME_DIR..."
   mkdir -p "$(dirname "$HOME_DIR")"
   git clone "$REPO_URL" "$HOME_DIR"
+  # Still on the main branch, but where the newest release is. `ichor update` goes on from there.
+  tag=$(newest)
+  [ -z "$tag" ] || git -C "$HOME_DIR" reset --quiet --hard "$tag^{commit}"
 fi
 
 cd "$HOME_DIR"

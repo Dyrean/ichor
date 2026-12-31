@@ -6,7 +6,8 @@
   h2 span{color:var(--muted);font-weight:400;margin-left:6px}
   .cards{flex:1;overflow-y:auto}
   .card{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin-bottom:8px;cursor:grab;overflow-wrap:anywhere}
-  .card div{display:flex;gap:4px;margin-top:6px}
+  .card small{display:block;margin-top:3px;color:var(--muted);white-space:pre-wrap}
+  .card div{flex-wrap:wrap;display:flex;gap:4px;margin-top:6px}
   .card button{border:0;background:none;color:var(--muted);font:inherit;font-size:13px;padding:2px 6px;cursor:pointer;border-radius:5px}
   .card button:hover{color:var(--fg);background:var(--panel)}
   input{width:100%;box-sizing:border-box;font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
@@ -47,7 +48,7 @@
   function button(label, action) {
     const b = document.createElement("button");
     b.textContent = label;
-    if (label !== "Delete") b.title = `Move to ${label}`;
+    if (COLS.some(([, l]) => l === label)) b.title = `Move to ${label}`;
     b.onclick = action;
     return b;
   }
@@ -64,10 +65,12 @@
         el.draggable = true;
         el.ondragstart = (e) => e.dataTransfer.setData("text/plain", c.id);
         el.append(c.title);
+        if (c.data.note) el.append(Object.assign(document.createElement("small"), { textContent: c.data.note }));
         const row = document.createElement("div");
         const at = COLS.findIndex(([k]) => k === key);
         if (at < 2) row.append(button(COLS[at + 1][1], () => move(c, COLS[at + 1][0])));
         if (at > 0) row.append(button(COLS[at - 1][1], () => move(c, COLS[at - 1][0])));
+        if (key !== "done" && ichor.canWrite) row.append(button("Ask an agent", () => ichor.draft(`Work on the card “${c.title}” (id ${c.id}) from the Board.${c.data.note ? `\n\n${c.data.note}` : ""}`)));
         row.append(button("Delete", async () => { await ichor.remove(c.id); await load(); }));
         el.append(row);
         return el;

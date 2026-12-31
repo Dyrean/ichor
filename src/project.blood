@@ -163,14 +163,20 @@ pub fn suggested_checks(cwd: str) -> Vec<Check> needs { std.sys.Fs } {
     out
 }
 
-/// What `/name more words` stands for, when the project has such a shortcut.
-pub fn expand_shortcut(s: ProjectSettings, message: str) -> str {
+/// What `/name more words` stands for, when the project has such a shortcut or an enabled plugin bundles that command.
+pub fn expand_shortcut(s: ProjectSettings, message: str, plugin_commands: Vec<PluginCommand> = []) -> str {
     let said = message.trim()
     if !said.starts_with("/") {
         return message.clone()
     }
     let first = said.split("\n")[0].split(" ")[0].clone()
     for c in s.shortcuts {
+        if "/${c.name.lower()}" == first.lower() {
+            let more = said[first.len()..said.len()].trim()
+            return if more.is_empty() { c.prompt.clone() } else { "${c.prompt}\n\n$more" }
+        }
+    }
+    for c in plugin_commands {
         if "/${c.name.lower()}" == first.lower() {
             let more = said[first.len()..said.len()].trim()
             return if more.is_empty() { c.prompt.clone() } else { "${c.prompt}\n\n$more" }

@@ -25,13 +25,24 @@ function Require-Tool($Name, $Hint) {
 Require-Tool "git" "Install Git for Windows first: https://git-scm.com"
 Require-Tool "blood" "Install the Blood compiler first: https://blood-lang.org"
 
+# The newest published release, or nothing when there is none.
+function Get-NewestRelease {
+    try { $Tag = (Invoke-RestMethod "https://api.github.com/repos/Dyrean/ichor/releases/latest" -TimeoutSec 20).tag_name } catch { return $null }
+    if ($Tag -match '^v\d+\.\d+\.\d+$') { $Tag }
+}
+
 if (Test-Path (Join-Path $HomeDir ".git")) {
     Write-Host "Updating Ichor in $HomeDir..."
-    git -C $HomeDir pull --ff-only
+    git -C $HomeDir fetch --tags origin
+    $Tag = Get-NewestRelease
+    if ($Tag) { git -C $HomeDir merge --ff-only "$Tag" } else { git -C $HomeDir pull --ff-only }
 } elseif (-not (Test-Path $HomeDir)) {
     Write-Host "Cloning Ichor into $HomeDir..."
     New-Item -ItemType Directory -Force -Path (Split-Path $HomeDir) | Out-Null
     git clone $RepoUrl $HomeDir
+    # Still on the main branch, but where the newest release is. `ichor update` goes on from there.
+    $Tag = Get-NewestRelease
+    if ($Tag) { git -C $HomeDir reset --quiet --hard "$Tag" }
 }
 
 Push-Location $HomeDir

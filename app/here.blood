@@ -14,13 +14,13 @@ priv fn running_version() -> Option<str> needs { std.sys.Net, std.sys.Clock, std
     let config = http.ClientFetchConfig.default()
     config.allow_http = true
     config.allow_private_ips = true
-    provide { http.ClientFetch(config) } {
+    provide { tls.Unaudited } { provide { http.ClientFetch(config) } {
         let options = http.RequestOptions { timeout: .Some(http.ClientTimeout { connect_ms: 1000, headers_ms: 3000, total_ms: 4000, idle_ms: 3000 }) }
         let answer = http.Client.get("$HERE/api/health", options) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None }
         let cur = std.json.Cursor.new(answer.body)
         let engine = (cur.opt_str("engine") catch { std.json.Bad { .. } => return .None }) ?? ""
         if engine == "ichor" || engine.contains("pi-durable") { cur.opt_str("version") catch { std.json.Bad { .. } => .None } } else { .None }
-    }
+    } }
 }
 
 /// The program in Ichor's folder, whether it was built there or unpacked.
