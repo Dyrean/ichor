@@ -1,12 +1,12 @@
 # ![Ichor](docs/ichor-banner.svg)
 
-**Ichor is a local workbench for coding agents, written in [Blood](https://blood-lang.org).** Start a fix with Codex, ask Claude Code to check it in the same thread, then review the diff before you commit.
+**Ichor is a local, multi-agent workbench, written in [Blood](https://blood-lang.org).** Start a fix with Codex, ask Claude Code to check it in the same thread, then review the diff before you commit.
 
 ![Dark ropes snap and new ones pull in over glowing red words, while one white thread never breaks. Many agents, one thread. Switch agents, keep the thread.](docs/ichor-rope.webp)
 
 [Build the native client](#native-client-pure-blood-no-webkitgtk)
 
-Ichor runs Pi, Claude Code, Codex, Antigravity, OpenCode, Grok Build, Muse Code, and other ACP agents on your machine with your existing sign-ins and plans. Connect from another device over Tailscale.
+Ichor runs Codex, Claude Code, Pi, Antigravity, OpenCode, Grok Build, Muse Code, and other ACP agents on your machine with your existing sign-ins and plans. Connect from another device over Tailscale.
 
 > [!WARNING]
 > **Ichor is in early development.** Expect bugs and breaking changes between releases. Agents can edit files and run commands on your machine—commit or back up your work before starting a thread, and review changes before merging.
@@ -23,15 +23,15 @@ Ichor runs Pi, Claude Code, Codex, Antigravity, OpenCode, Grok Build, Muse Code,
                                 Ichor server (Blood + Blood SQLite)
                                 ├── ichor.db: threads, messages, devices, automations, usage counts
                                 ├── /api/sessions/{id}/mcp: shared Streamable HTTP MCP tools
-                                ├── Pi: native RPC driver (pi --mode rpc)
                                 ├── Codex: native app-server driver (codex app-server)
                                 ├── Claude Code: native stream-json driver (claude)
+                                ├── Pi: native RPC driver (pi --mode rpc)
                                 ├── Antigravity, OpenCode, Grok Build, Muse Code, custom: ACP
                                 ├── gh: pull requests that threads watch
                                 └── background workers: models, plan limits, checks, usage logs
 ```
 
-- **Your own agents, driven natively by Blood.** Ichor launches the agents you already have installed, with your own settings and sign-ins: Pi via `pi --mode rpc` ([`src/pi.blood`](src/pi.blood)), Codex via `codex app-server` ([`src/codex.blood`](src/codex.blood)), Claude Code via `claude` stream-json ([`src/claude.blood`](src/claude.blood)), and Antigravity, OpenCode, Grok Build, Muse Code, plus custom agents via the [Agent Client Protocol](https://agentclientprotocol.com) ([`src/acp.blood`](src/acp.blood)).
+- **Your own agents, driven natively by Blood.** Ichor launches the agents you already have installed, with your own settings and sign-ins: Codex via `codex app-server` ([`src/codex.blood`](src/codex.blood)), Claude Code via `claude` stream-json ([`src/claude.blood`](src/claude.blood)), Pi via `pi --mode rpc` ([`src/pi.blood`](src/pi.blood)), and Antigravity, OpenCode, Grok Build, Muse Code, plus custom agents via the [Agent Client Protocol](https://agentclientprotocol.com) ([`src/acp.blood`](src/acp.blood)).
 - **One set of tools across every agent.** Ichor exposes its own tools over local Streamable HTTP MCP (with a per-thread key), so any agent can spawn threads, read others, set timers, write artifacts, and propose plans.
 - **Persistent and non-blocking.** Threads are stored in **Blood SQLite** and survive restarts, crashes, and agent switches. Model discovery, plan limits, PR polling, checks, and log scanning all run in background processes.
 
@@ -41,7 +41,8 @@ Ichor runs Pi, Claude Code, Codex, Antigravity, OpenCode, Grok Build, Muse Code,
 
 ### Multi-Agent Threads
 - **Unified picker:** Browse every installed agent and model in one place, with favorites, search, and reasoning-effort levels pulled directly from the agents.
-- **Switch agents mid-thread:** Hand off an active thread to another agent—it gets the conversation context so far, and Pi resumes where it left off if you switch back.
+- **Switch agents mid-thread.** Hand off a conversation to another agent with recent context intact. Pick your default in Settings → General.
+- **Bring your own history.** On first use or in Settings → Import, workspace owners can copy projects or individual threads from Codex, Claude Code and Pi. Imported threads are shared with the workspace. The originals stay on disk and changes don’t sync. Codex and Claude Code start fresh sessions with recent conversation text. The sidebar keeps your Ichor threads, imports and existing pins.
 - **Granular permissions:** Set *Ask first*, *Edit freely*, or *Full access* per thread. For Pi, Ichor evaluates every tool call—including those inside Code Mode scripts ([`src/permissions.blood`](src/permissions.blood))—to guard against accidents.
 - **Configure or add agents:** Toggle agents, override binaries, control log access, or register any ACP-speaking executable under **Settings → Agents** (owner-only).
 
@@ -80,7 +81,7 @@ Ichor runs Pi, Claude Code, Codex, Antigravity, OpenCode, Grok Build, Muse Code,
 
 ### One-Line Install
 
-Requires [Blood](https://blood-lang.org), `git` and Clang 16 or newer with `lld` (on macOS, `xcode-select --install`), plus at least one installed and signed-in agent: Pi 1.12+ (`npm install -g @earendil-works/pi-coding-agent`), Claude Code (`claude`), Codex (`codex`), Antigravity (`agy`), OpenCode (`opencode`), Grok Build (`grok`), or Muse Code (`muse`).
+Requires [Blood](https://blood-lang.org), `git` and Clang 16 or newer with `lld` (on macOS, `xcode-select --install`), plus at least one installed and signed-in agent: Codex (`codex`), Claude Code (`claude`), Pi 1.12+ (`npm install -g @earendil-works/pi-coding-agent`), Antigravity (`agy`), OpenCode (`opencode`), Grok Build (`grok`), or Muse Code (`muse`).
 
 **Linux & macOS:**
 ```sh

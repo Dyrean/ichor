@@ -1132,7 +1132,8 @@ function projectTag(cwd, id) {
   if (typeof known === "string") show(known); else known.then(show);
   return tag;
 }
-const tagOf = (s) => projectTag(projectOf(s), s.id);
+const captainAvatar = (id) => el("span", { className: "s-tag captain-avatar", innerHTML: face(id) });
+const tagOf = (s) => s.is_lead ? captainAvatar(s.id) : projectTag(projectOf(s), s.id);
 function timeOf(s) {
   const since = busy.has(s.id) && session(s.id).since;
   return el("time", { className: "s-time", textContent: since ? `${Math.max(1, Math.floor((Date.now() - since) / 60000))}m` : shortAgo(s.active_at) });
@@ -1393,7 +1394,7 @@ const newCaptain = guard(async (from = "") => {
   const name = el("input", { placeholder: "Mobile", value: from ? titleOf(meta(from)) : "", ariaLabel: "Name", required: true });
   const about = el("textarea", { rows: 3, placeholder: "The iOS app: split the work, keep track of it, and tell me what needs a decision.", ariaLabel: "What it is for" });
   const rules = el("div");
-  const starts = [{ title: "Write it for me", description: "Say what you need. It looks at the project and writes its own rules", write: true }, { title: "Blank", description: "Give it rules yourself, or as you go" }, ...kits];
+  const starts = [{ title: "Draft my rules", description: "Say what you need. It looks at the project and writes its own rules", write: true }, { title: "Blank", description: "Write your own rules now or later" }, ...kits];
   let start = starts[0], filled = ["", ""];
   const go = el("button", { value: "ok", className: "primary" });
   const choose = (k) => {
@@ -1409,14 +1410,14 @@ const newCaptain = guard(async (from = "") => {
   const cards = el("div", { className: "kits", role: "radiogroup", ariaLabel: "Start from" }, ...starts.map((k, n) => {
     const radio = el("input", { type: "radio", name: "start", checked: !n, onchange: () => choose(k) });
     const source = k.plugin && (plugins.find((p) => p.id === k.plugin)?.title ?? k.plugin);
-    return el("label", { className: "kit" }, radio, el("b", { textContent: k.title }), el("small", { textContent: [k.description, source && `from ${source}`].filter(Boolean).join(" · ") }));
+    return el("label", { className: "kit" }, radio, captainAvatar(k.name || k.title), el("b", { textContent: k.title }), el("small", { textContent: [k.description, source && `from ${source}`].filter(Boolean).join(" · ") }));
   }));
   const pick = from ? null : agentChoice({ harness: newHarness });
   const folder = from ? null : folderChoice(newFolder ?? "");
   choose(start);
   const yes = await dialog((form) => { form.className = "captain"; form.append(
     el("h3", { textContent: from ? "Make it a Captain" : "New Captain" }),
-    el("p", { textContent: "A Captain is a thread that lasts. It starts other threads for the work, reads their reports, and tells you only what needs you." }),
+    el("p", { textContent: "Give your Captain a job. It delegates work to other threads, reviews their reports and brings decisions back to you." }),
     cards, field("Name", name), field("What it is for", about), rules,
     ...(from ? [] : [field("Agent", pick.node), field("Folder", folder.node)]),
     row(cancel(), go)); });
@@ -1825,7 +1826,7 @@ function drawHeader() {
   const app = view.kind === "app" && apps.find((p) => p.id === view.id);
   document.body.classList.toggle("is-home", view.kind === "home");
   const settingsPart = view.kind === "settings" ? (SETTINGS.find(([id]) => id === view.id) ?? SETTINGS[0])?.[1] : "";
-  const title = s ? titleOf(s) : app ? app.title : view.kind === "home" ? "Home" : view.kind === "settings" ? (settingsPart ? `Settings / ${settingsPart}` : "Settings") : { automations: "Automations", plugins: "Plugins", usage: "Usage", github: "Issues & PRs" }[view.kind] ?? "";
+  const title = s ? titleOf(s) : app ? app.title : view.kind === "home" ? "Home" : view.kind === "settings" ? (settingsPart ? `Settings / ${settingsPart}` : "Settings") : { welcome: "Welcome", automations: "Automations", plugins: "Plugins", usage: "Usage", github: "Issues & PRs" }[view.kind] ?? "";
   $("title").textContent = title;
   $("project-icon").replaceChildren(...(s ? [tagOf(s)] : []));
   document.title = title && title !== "Home" ? `${title} · Ichor` : "Ichor";
@@ -2343,8 +2344,8 @@ function modelEntries(p, activeHarness, inChat) {
 /** The agent for new threads is the one chosen last, unless it was switched off or removed since. */
 function keepHarness() {
   if (!harnesses.length) return;
-  const chosen = localStorage.getItem("ichor_harness") ?? "pi";
-  newHarness = (harnesses.find((h) => h.id === chosen && h.available) ?? harnesses.find((h) => h.available))?.id ?? "pi";
+  const chosen = localStorage.getItem("ichor_harness") ?? "codex";
+  newHarness = (harnesses.find((h) => h.id === chosen && h.available) ?? harnesses.find((h) => h.available))?.id ?? "codex";
 }
 let catalogAsked = 0, catalogShown = 0;
 /** Gets the agents and their models. An answer that comes after that of a later question is out of date. */
@@ -2467,7 +2468,7 @@ function modelMenu(inChat) {
     modelQuery = "";
     if (inChat && mpFilter !== "favorites") mpFilter = "all";
     const filters = [["all", "All models", picker.SIGNS.all], ["favorites", "Favorites", picker.SIGNS.star],
-      ...(inChat && !canSwitch(view.id) ? [] : (harnesses.length ? shownHarnesses(inChat ? meta(view.id)?.harness || "pi" : "") : [harnessInfo("pi")]).map((h) => [h.id, h.available ? h.name : `${h.name} (not installed)`, harnessIcon(h.id), !h.available]))];
+      ...(inChat && !canSwitch(view.id) ? [] : (harnesses.length ? shownHarnesses(inChat ? meta(view.id)?.harness || "pi" : "") : [harnessInfo(newHarness)]).map((h) => [h.id, h.available ? h.name : `${h.name} (not installed)`, harnessIcon(h.id), !h.available]))];
     rail = el("div", { className: "mp-pane mp-rail" }, ...filters.map(([id, title, html, dim]) => {
       const b = button(`mp-rail-btn${dim ? " dim" : ""}`, title, html, () => { mpFilter = id; mpHoverKey = null; picker.refresh(); });
       b.dataset.filter = id;
@@ -2595,7 +2596,7 @@ function modelMenu(inChat) {
   };
 }
 let newPlan = false;
-let newHarness = localStorage.getItem("ichor_harness") ?? "pi";
+let newHarness = localStorage.getItem("ichor_harness") ?? "codex";
 let newMode = localStorage.getItem("ichor_mode") ?? "edit";
 if (!Object.hasOwn(MODE, newMode)) newMode = "edit";
 const setMode = guard(async (mode) => {
@@ -2833,7 +2834,7 @@ $("composer").onsubmit = guard(async (e) => {
     const body = { body: text, queue, threads: mentionedIn(text) };
     if (from.kind === "home") {
       const cwd = newFolder || "";
-      const chosenHarness = newHarness || "pi";
+      const chosenHarness = newHarness || "codex";
       const made = await api("/api/sessions", { method: "POST", body: { cwd, mode: newMode, harness: chosenHarness } });
       id = made.id;
       if (newPlan) {
@@ -3308,6 +3309,7 @@ const SETTINGS = [
   ["general", "General", () => true, drawGeneral],
   ["look", "Appearance", () => true, drawLook],
   ["agents", "Agents", canWrite, drawAgents],
+  ["import", "Import", () => me.role === "owner", drawImports],
   ["plugins", "Plugins", () => me.role === "owner", drawPlugins],
   ["devices", "Devices", () => me.role === "owner", drawAccess],
 ];
@@ -3326,11 +3328,122 @@ function drawSettings() {
     el("nav", { ariaLabel: "Settings" }, ...parts.map(([id, name]) => { const a = el("a", { href: `#/settings/${id}`, textContent: name }); if (id === part[0]) a.setAttribute("aria-current", "page"); return a; })), box));
   guard(() => part[3](box))();
 }
+const agentPreference = () => pickOne("Agent for new threads", harnesses.filter((h) => h.available).map((h) => [h.id, h.name]), newHarness, (id) => { newHarness = id; localStorage.setItem("ichor_harness", id); });
+
+async function drawImports(box, welcome = false) {
+  const ready = harnesses.filter((h) => h.available);
+  const finish = () => { history.replaceState(null, "", "#/"); return route(); };
+  const leave = el("button", { textContent: "Skip for now", onclick: guard(finish) });
+  const submit = el("button", { className: "primary", disabled: true, textContent: "Import selected" });
+  const status = el("p", { role: "status", textContent: "Looking for conversations on this computer…" });
+  const list = el("div");
+  const filter = el("input", { type: "search", placeholder: "Find a project, thread or agent", ariaLabel: "Filter threads", hidden: true });
+  box.classList.add("imports");
+  box.replaceChildren(
+    el("h2", { textContent: welcome ? "Welcome to Ichor" : "Import threads" }),
+    ...(welcome ? [ready.length ? el("div", { className: "welcome-agents" }, ...ready.map((h) =>
+      el("span", {}, el("i", { className: "set-mark", innerHTML: harnessIcon(h.id) }), h.name))) :
+      el("a", { href: "#/settings/agents", textContent: "Set up your first agent" }),
+      ...(ready.length ? [setting("Start new threads with", "You can switch agents at any time.", agentPreference())] : []),
+      el("h3", { textContent: "Bring in earlier work?" })] : []),
+    el("p", { textContent: "Select whole projects or individual threads. Everyone in this workspace can read imported copies. Your original conversations stay untouched." }),
+    el("div", { className: "import-actions" }, submit, ...(welcome ? [leave] : [])),
+    status, filter, list);
+  let items;
+  try { items = await api("/api/imports"); }
+  catch (err) {
+    status.textContent = err.message;
+    submit.disabled = false;
+    submit.textContent = "Try again";
+    submit.onclick = guard(() => drawImports(box, welcome));
+    return;
+  }
+  const selected = new Set();
+  const update = () => {
+    submit.disabled = !selected.size;
+    submit.textContent = selected.size ? `Import ${selected.size} thread${selected.size === 1 ? "" : "s"}` : "Import selected";
+  };
+  function draw() {
+    const query = filter.value.toLowerCase().trim();
+    const groups = new Map();
+    for (const t of items) {
+      if (!`${t.cwd} ${t.title} ${harnessInfo(t.harness).name}`.toLowerCase().includes(query)) continue;
+      if (!groups.has(t.cwd)) groups.set(t.cwd, []);
+      groups.get(t.cwd).push(t);
+    }
+    filter.hidden = !items.length;
+    status.textContent = !items.length ? "No new threads found. Check agent access in Settings → Agents." :
+      !groups.size ? "No matches." : `${groups.size} project${groups.size === 1 ? "" : "s"} · Expand a project to choose threads.`;
+    list.replaceChildren();
+    for (const [cwd, rows] of groups) {
+      const all = el("input", { type: "checkbox", ariaLabel: `Select ${cwd}` });
+      const checks = [];
+      const sync = () => {
+        const n = rows.filter((t) => selected.has(t.id)).length;
+        all.checked = n === rows.length;
+        all.indeterminate = n > 0 && n < rows.length;
+        update();
+      };
+      const names = [...new Set(rows.map((t) => harnessInfo(t.harness).name))].join(", ");
+      const details = el("details", { open: Boolean(query) },
+        el("summary", {}, el("b", { textContent: folderName(cwd) || cwd }), el("small", { textContent: `${rows.length} thread${rows.length === 1 ? "" : "s"} · ${names} · ${shortAgo(rows[0].active_at)}` })),
+        el("small", { textContent: cwd }));
+      for (const t of rows) {
+        const check = el("input", { type: "checkbox", checked: selected.has(t.id) });
+        check.onchange = () => { if (check.checked) selected.add(t.id); else selected.delete(t.id); sync(); };
+        checks.push(check);
+        details.append(el("label", {}, check, el("span", { textContent: t.title }),
+          el("small", { textContent: `${harnessInfo(t.harness).name} · ${shortAgo(t.active_at)}` })));
+      }
+      all.onchange = () => {
+        rows.forEach((t, i) => {
+          checks[i].checked = all.checked;
+          if (all.checked) selected.add(t.id); else selected.delete(t.id);
+        });
+        sync();
+      };
+      sync();
+      list.append(el("div", { className: "import-project" }, all, details));
+    }
+  }
+  items.sort((a, b) => Date.parse(b.active_at) - Date.parse(a.active_at));
+  filter.oninput = draw;
+  draw();
+  submit.onclick = guard(async () => {
+    const ids = [...selected];
+    submit.disabled = leave.disabled = filter.disabled = list.inert = true;
+    let done = 0;
+    const failed = [];
+    try {
+      for (const id of ids) {
+        status.textContent = `Importing ${++done} of ${ids.length}…`;
+        try {
+          await api("/api/imports", { method: "POST", body: { id } });
+          selected.delete(id);
+        } catch (err) { failed.push(err.message); }
+      }
+      await loadSessions();
+      if (!box.isConnected) return;
+      if (failed.length) {
+        for (let i = items.length - 1; i >= 0; i--) if (ids.includes(items[i].id) && !selected.has(items[i].id)) items.splice(i, 1);
+        draw();
+        status.textContent = `${failed.length} failed. ${failed[0]}`;
+      } else {
+        toast(`Imported ${done} thread${done === 1 ? "" : "s"}.`);
+        if (welcome) await finish(); else await drawImports(box);
+      }
+    } finally {
+      leave.disabled = filter.disabled = list.inert = false;
+      update();
+    }
+  });
+}
+
 async function drawGeneral(box) {
   const { version, latest, on } = await api("/api/update");
   box.replaceChildren(
     ...(canWrite() ? [
-      setting("Agent for new threads", "You can still pick another one for each thread.", pickOne("Agent for new threads", harnesses.filter((h) => h.available).map((h) => [h.id, h.name]), newHarness, (id) => { newHarness = id; localStorage.setItem("ichor_harness", id); })),
+      setting("Agent for new threads", "You can still pick another one for each thread.", agentPreference()),
       setting("What agents may do", "For new threads, until you change it there.", pickOne("What agents may do", Object.entries(MODE).map(([id, [name]]) => [id, name]), newMode, (mode) => { newMode = mode; localStorage.setItem("ichor_mode", mode); })),
     ] : []),
     setting("Order of threads", "How the sidebar lists them.", pickOne("Order of threads", [["recent", "Newest first"], ["project", "By project"]], sideBy, (by) => { sideBy = by; localStorage.setItem("ichor_side_by", by); drawSide(); })),
@@ -3363,7 +3476,7 @@ async function drawLook(box) {
     grid);
 }
 // The Agents page: every agent in a list, and what can be changed of the one that is open beside it.
-let agentOpen = "pi";
+let agentOpen = "";
 let redrawAgents = () => {};
 async function drawAgents(box) {
   const owner = me.role === "owner";
@@ -3393,7 +3506,7 @@ async function drawAgents(box) {
     // Someone is typing here: what changed elsewhere can wait.
     const typing = side.contains(document.activeElement) && document.activeElement.matches("input:not([type=checkbox]),textarea");
     const shown = harnesses.filter((h) => h.added);
-    if (!shown.some((h) => h.id === agentOpen)) agentOpen = shown[0]?.id ?? "pi";
+    if (!shown.some((h) => h.id === agentOpen)) agentOpen = shown.find((h) => h.id === newHarness)?.id ?? shown[0]?.id ?? "codex";
     list.replaceChildren(...shown.map((h) => {
       const open = el("button", { type: "button", className: "ag-open", onclick: () => { agentOpen = h.id; draw(); }, innerHTML: `<span class="set-mark">${harnessIcon(h.id)}</span>` });
       open.append(el("span", {}, el("b", { textContent: h.name }), el("code", { textContent: h.version ? `v${h.version}` : "" }), el("small", { className: h.error && h.enabled ? "bad" : "", textContent: says(h) })));
@@ -3927,11 +4040,11 @@ const route = guard(async () => {
     }
     history.replaceState(null, "", "#/");
   }
-  view = kind === "s" && id ? { kind: "chat", id } : kind === "app" && id ? { kind: "app", id: decodeURIComponent(id) } : ["automations", "usage", "plugins"].includes(kind) ? { kind } : kind === "github" ? { kind, path: pathPart.split("/").slice(2) } : kind === "settings" ? { kind, id } : { kind: "home" };
+  view = kind === "welcome" && me.role === "owner" ? { kind } : kind === "s" && id ? { kind: "chat", id } : kind === "app" && id ? { kind: "app", id: decodeURIComponent(id) } : ["automations", "usage", "plugins"].includes(kind) ? { kind } : kind === "github" ? { kind, path: pathPart.split("/").slice(2) } : kind === "settings" ? { kind, id } : { kind: "home" };
   document.body.classList.remove("nav");
   showPanel(null);
   closeMenu();
-  for (const [k, page] of [["home", "home"], ["chat", "chat"], ["app", "app"], ["automations", "automations"], ["plugins", "plugins-page"], ["usage", "usage-page"], ["github", "github-page"], ["settings", "settings-page"]]) $(page).hidden = view.kind !== k;
+  for (const [k, page] of [["home", "home"], ["chat", "chat"], ["app", "app"], ["automations", "automations"], ["plugins", "plugins-page"], ["usage", "usage-page"], ["github", "github-page"], ["settings", "settings-page"]]) $(page).hidden = (view.kind === "welcome" ? "settings" : view.kind) !== k;
   drawSide(); drawHeader();
   if (view.kind === "app") { if (appNews.delete(view.id)) drawSide(); return openApp(); }
   if (view.kind === "automations") return loadAutomations();
@@ -3942,6 +4055,11 @@ const route = guard(async () => {
     // Answers come on the event stream, which is only there once this is done.
     github.open(owner && name && `${owner}/${name}`, what, number, Boolean($("offline").dataset.first));
     return;
+  }
+  if (view.kind === "welcome") {
+    const box = el("div", { className: "welcome-import" });
+    $("settings-page").firstElementChild.replaceChildren(box);
+    return guard(() => drawImports(box, true))();
   }
   if (view.kind === "settings") return drawSettings();
   $(view.kind === "home" ? "home-slot" : "chat-slot").append($("composer"));
@@ -4090,6 +4208,10 @@ async function start() {
   harnesses = Array.isArray(catalogRes?.harnesses) ? catalogRes.harnesses : await api("/api/harnesses").catch(() => []);
   keepHarness();
   $("offline").dataset.first = "1"; // the stream's first "ready" loads the open session's Pi state
+  if (me.role === "owner" && ["", "#/"].includes(location.hash) && !localStorage.getItem(`ichor_welcome_import_${me.workspace_id}`)) {
+    localStorage.setItem(`ichor_welcome_import_${me.workspace_id}`, "1");
+    history.replaceState(null, "", "#/welcome");
+  }
   await route();
   connect();
   delete $("offline").dataset.first;

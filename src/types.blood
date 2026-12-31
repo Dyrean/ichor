@@ -209,7 +209,7 @@ pub struct CreateSessionBody {
     pub title: str = ""
     pub cwd: str = ""
     pub mode: str = "edit"
-    pub harness: str = "pi"
+    pub harness: str = ""
 }
 
 @derive(Copy, std.Json, Eq, Show)

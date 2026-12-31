@@ -468,8 +468,8 @@ pub fn list_participants(workspace_id: str) -> Vec<Participant> needs { sql.Db }
     ) catch { err => fail map_sql_err(err) }
 }
 
-/// The sessions the actor can see, most recently active first. Pi's own sessions are the owner's
-/// private history, so only owners see them. `cwd` is empty for the server's folder.
+/// Workspace threads and the owner's existing external pins, most recently active first.
+/// `cwd` is empty for the server's folder.
 pub fn list_sessions(actor: Participant) -> Vec<Session> needs { sql.Db } fails { RoamError } {
     visible_sessions(actor, .None)?
 }
@@ -511,6 +511,9 @@ priv fn visible_sessions(actor: Participant, id: Option<str>) -> Vec<Session> ne
         FROM pi_index i
         WHERE ? = 1 AND i.id <> '' AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = i.id)
         """
+    if id.is_none() {
+        query = "SELECT * FROM ($query) WHERE source = '' OR pinned = 1"
+    }
     if id is .Some(value) {
         params.push(sql.text(value))
         query = "SELECT * FROM ($query) WHERE id = ?"

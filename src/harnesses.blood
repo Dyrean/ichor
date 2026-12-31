@@ -56,6 +56,24 @@ priv const CUSTOM: str = "custom-"
 priv fn presets() -> Vec<Preset> {
     [
         Preset {
+            id: "codex"
+            name: "Codex"
+            cli: "codex"
+            args: ["app-server"]
+            has_logs: true
+            description: "OpenAI Codex directly via native 'codex app-server' JSON-RPC (zero npx/Node)."
+            install_hint: "Install Codex CLI ('codex') and sign in."
+        }
+        Preset {
+            id: "claude"
+            name: "Claude Code"
+            cli: "claude"
+            args: ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio"]
+            has_logs: true
+            description: "Anthropic Claude Code directly via native stream-json stdio (zero npx/Node)."
+            install_hint: "Install Claude Code ('claude') and sign in."
+        }
+        Preset {
             id: "pi"
             name: "Pi"
             cli: "pi"
@@ -72,24 +90,6 @@ priv fn presets() -> Vec<Preset> {
             has_logs: true
             description: "Google Antigravity via official native ACP server (agy acp)."
             install_hint: "Install the Antigravity CLI ('agy') and sign in."
-        }
-        Preset {
-            id: "claude"
-            name: "Claude Code"
-            cli: "claude"
-            args: ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio"]
-            has_logs: true
-            description: "Anthropic Claude Code directly via native stream-json stdio (zero npx/Node)."
-            install_hint: "Install Claude Code ('claude') and sign in."
-        }
-        Preset {
-            id: "codex"
-            name: "Codex"
-            cli: "codex"
-            args: ["app-server"]
-            has_logs: true
-            description: "OpenAI Codex directly via native 'codex app-server' JSON-RPC (zero npx/Node)."
-            install_hint: "Install Codex CLI ('codex') and sign in."
         }
         Preset {
             id: "opencode"
@@ -656,7 +656,7 @@ test "agents can be switched off, and given another program" {
         let bad = try normalize_harness("unsupported")
         assert bad.is_err()
         let hs = list_harnesses()?
-        assert hs.len() == 7 && hs[0].id == "pi" && hs[0].has_logs
+        assert hs.len() == 7 && hs[0].id == "codex" && hs[0].has_logs
 
         // Pi is like any other, and here for sure.
         let _ = save_provider(owner, ProviderBody { id: "pi", bin: .Some("/bin/sh") })?

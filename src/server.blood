@@ -5,6 +5,8 @@ priv const ROUTE_ASSET: u32 = 23
 priv const ROUTE_HIGHLIGHT: u32 = 24
 priv const ROUTE_HEALTH: u32 = 2
 priv const ROUTE_ME: u32 = 3
+priv const ROUTE_IMPORTS: u32 = 126
+priv const ROUTE_IMPORT: u32 = 127
 priv const ROUTE_SESSIONS_LIST: u32 = 5
 priv const ROUTE_SESSIONS_CREATE: u32 = 6
 priv const ROUTE_MESSAGES_LIST: u32 = 7
@@ -396,10 +398,17 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         remove_device(actor, req.param(0) ?? "")?
         return .Reply(http.Response.no_content())
     }
+    if rid == ROUTE_IMPORTS {
+        return .Reply(http.Response.json(200, local_imports(actor, "")?))
+    }
+    if rid == ROUTE_IMPORT {
+        let id = decode_json_body<ImportBody>(req)?.id
+        if id.is_empty() { fail .BadRequest { message: "Choose a thread." } }
+        let imported = local_imports(actor, id)?
+        publish_sync(actor.workspace_id, "session.created")
+        return .Reply(http.Response.json(201, imported))
+    }
     if rid == ROUTE_SESSIONS_LIST {
-        if (Role.parse(actor.role) ?? .Viewer).can_admin() {
-            refresh_pi_index(pi_sessions_dir())?
-        }
         let sessions = list_sessions(actor)?
         let home = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "." }
         for s in mut sessions {
@@ -413,6 +422,12 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     }
     if rid == ROUTE_SESSIONS_CREATE {
         let body = decode_json_body<CreateSessionBody>(req)?
+        if body.harness.is_empty() {
+            for h in list_harnesses()? {
+                if h.available { body.harness = h.id.clone(); break }
+            }
+            if body.harness.is_empty() { fail .BadRequest { message: "Set up an agent in Settings first." } }
+        }
         let created = create_session(actor, body.title, body.cwd, body.harness)?
         if (Role.parse(actor.role) ?? .Viewer).can_decide() {
             set_mode(actor, created.id, body.mode)?
@@ -929,6 +944,8 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Get, "/api/folders", ROUTE_FOLDERS)?
         b.add(.Get, "/api/stream", ROUTE_SSE_STREAM)?
         b.add(.Get, "/api/me", ROUTE_ME)?
+        b.add(.Get, "/api/imports", ROUTE_IMPORTS)?
+        b.add(.Post, "/api/imports", ROUTE_IMPORT)?
         b.add(.Get, "/api/sessions", ROUTE_SESSIONS_LIST)?
         b.add(.Post, "/api/sessions", ROUTE_SESSIONS_CREATE)?
         b.add(.Get, "/api/sessions/{id}/messages", ROUTE_MESSAGES_LIST)?

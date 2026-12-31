@@ -153,7 +153,7 @@ test "Pi sessions are the owner's until continued, and the original stays" {
         refresh_pi_index("/pi")?
         refresh_pi_index("/pi")?
 
-        assert list_sessions(owner)?.len() == 2
+        assert list_sessions(owner)?.len() == 1
         assert list_sessions(guest)?.len() == 1
         let found = get_session(owner, "pi_abc")?
         assert found.source == "pi"
@@ -259,6 +259,10 @@ test "search finds what was said, by anyone, in any case" {
         assert search(owner, "1_0")?.is_empty()
         assert search(owner, "\"née\"")?.len() == 1
         assert search(owner, "message_end")?.is_empty()
+        assert search(owner, "fix login")?.is_empty()
+        set_pinned(owner, "pi_abc", true)?
+        assert list_sessions(owner)?.len() == 2
+        assert list_sessions(guest)?.len() == 1
         assert search(owner, "fix login")?[0].session_id == "pi_abc"
         assert search(guest, "fix login")?.is_empty()
         assert search(owner, "x")?.is_empty()
@@ -792,5 +796,52 @@ test "a session goes on with another harness, and Pi hears only what it missed" 
             let busy = try switch_harness(owner, made.id, "pi")
             assert busy.is_err()
         }
+    }
+}
+
+test "only owners import selected copies once, with fresh agent context" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Env.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        std.sys.Env.Test.set("HOME", "/user")
+        init_schema()?
+        let owner = bootstrap_default("owner-tok")?
+        let guest = create_invite(owner, "Alice", "editor")?
+        let codex = "/user/.codex/sessions/2026/12/30"
+        let claude = "/user/.claude/projects/-proj"
+        let pi = "/user/.pi/agent/sessions/--proj--"
+        for dir in [codex.clone(), claude.clone(), pi.clone(), "/proj"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text("$pi/a.jsonl", pi_file())?
+        std.sys.write_text("$codex/a.jsonl", """
+            {"type":"session_meta","payload":{"cwd":"/proj"}}
+            {"type":"event_msg","payload":{"type":"user_message","message":"Hello"}}
+            {"type":"response_item","payload":{"type":"reasoning","text":"private"}}
+            {"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","content":[{"type":"Text","text":"Hi"}]}}}
+            """)?
+        std.sys.write_text("$claude/a.jsonl", """
+            {"type":"user","cwd":"/proj","message":{"content":"Hello"}}
+            {"type":"user","message":{"content":[{"type":"tool_result","content":"private"}]}}
+            {"type":"assistant","message":{"content":[{"type":"text","text":"Hi"}]}}
+            """)?
+        assert (try local_imports(guest, "")).is_err()
+        set_external_session_id("sess_welcome", "claude", "a")?
+        assert local_imports(owner, "")?.len() == 2
+        set_external_session_id("sess_welcome", "claude", "")?
+        let choices = local_imports(owner, "")?
+        assert choices.len() == 3
+        assert list_sessions(owner)?.len() == 1
+        for item in choices {
+            assert (try local_imports(guest, item.id)).is_err()
+            let _ = local_imports(owner, item.id)?
+            assert (try local_imports(owner, item.id)).is_err()
+            let s = get_session(owner, item.id)?
+            assert s.harness == item.harness && s.cwd == "/proj"
+            if s.harness != "pi" {
+                let msgs = list_messages(s.id)?
+                assert msgs.len() == 2 && msgs[0].body == "Hello" && msgs[1].body == "Hi"
+                let seed = std.sys.Fs.read_text(".ichor/durable/${s.id}.seed.json")?
+                assert seed.contains("Hello") && seed.contains("Hi") && !seed.contains("private")
+            }
+        }
+        assert local_imports(owner, "")?.is_empty()
+        assert list_sessions(owner)?.len() == 4
     }
 }

@@ -1016,3 +1016,30 @@ select,dialog select{appearance:none;padding-right:26px!important;background-ima
 .proj-grid label{display:grid;gap:4px;font-size:13px;color:var(--muted)}
 .proj-grid label:last-child{grid-column:1/-1}
 .proj-grid select,.proj-grid input{margin:0!important;font-size:13.5px;color:var(--fg)}
+
+.s-tag.captain-avatar{background:none}
+.captain-avatar .face{width:100%;height:100%;border-radius:inherit}
+dialog .kit{padding-left:52px}
+.kit .captain-avatar{position:absolute;left:11px;top:11px;width:31px;height:31px;border-radius:8px}
+.imports{min-width:0}
+.imports h2{margin:0 0 6px;font-size:23px;letter-spacing:-.03em}
+.imports h3{margin:24px 0 5px}
+.imports p,.imports small{color:var(--muted);line-height:1.5;font-size:13px;overflow-wrap:anywhere}
+.imports p{margin:6px 0 14px}
+.import-actions{display:flex;gap:8px;position:sticky;top:0;background:var(--bg);padding:10px 0;z-index:1}
+.imports input[type=search]{width:100%;margin:0 0 10px}
+.imports input[type=checkbox]{flex:none;width:15px;height:15px;margin:3px 0;accent-color:var(--accent);cursor:pointer}
+.import-project{display:flex;align-items:flex-start;gap:12px;padding:13px 0;border-bottom:1px solid var(--line)}
+.import-project details{flex:1;min-width:0}
+.import-project summary,.import-project label{cursor:pointer;font-size:14px;overflow-wrap:anywhere;line-height:21px}
+.import-project summary small{margin-left:12px}
+.import-project label{display:flex;align-items:center;gap:10px;padding:8px 6px;border-radius:6px}
+.import-project label:hover{background:var(--panel)}
+.import-project label span{flex:1}
+.import-project label small{max-width:40%}
+.welcome-import{max-width:650px;margin:3vh auto 0}
+.welcome-import h2{font-size:34px}
+.welcome-agents{display:flex;gap:10px 18px;flex-wrap:wrap;margin:15px 0;color:var(--muted)}
+.welcome-agents>span{display:flex;align-items:center;gap:6px;font-size:14px}
+.welcome-agents .set-mark{padding:0}
+@media(max-width:520px){.welcome-import .set-row{align-items:stretch;flex-direction:column;gap:8px}.welcome-import .set-row select{width:100%}.import-project summary small{display:block;margin:0}}
