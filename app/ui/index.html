@@ -9,26 +9,44 @@
 </head>
 <body>
 <main>
-  <header class="brand">
-    <h1><svg viewBox="20 22 88 84" aria-hidden="true"><path d="M39 43 54 26H104L89 43H79L66 85H89L74 102H24L39 85H49L62 43Z"/></svg>Ichor</h1>
-    <p class="sub">Your durable Pi harness, here or over Tailscale.</p>
-  </header>
+  <!-- The sign is a glass of blood, which fills while Ichor starts. -->
+  <svg class="sign" viewBox="20 22 88 84" aria-hidden="true">
+    <defs><clipPath id="glass"><path id="shape" d="M39 43 54 26H104L89 43H79L66 85H89L74 102H24L39 85H49L62 43Z"/></clipPath></defs>
+    <use href="#shape" class="empty"/>
+    <g clip-path="url(#glass)"><g class="level">
+      <path class="wave back" d="M-68 4q11-6 22 0t22 0 22 0 22 0 22 0 22 0 22 0 22 0V120H-68Z"/>
+      <path class="wave" d="M-68 4q11 6 22 0t22 0 22 0 22 0 22 0 22 0 22 0 22 0V120H-68Z"/>
+    </g></g>
+  </svg>
+  <h1>Your coding agents,<br>in one place</h1>
+  <p class="sub">Claude Code, Codex, Pi and others work here together, on your computer and with your own sign-ins.</p>
   <p id="trouble" role="alert" hidden></p>
-  <section id="known" class="card" hidden>
-    <h2>Your servers</h2>
-    <ul id="servers"></ul>
-  </section>
-  <section class="card">
-    <h2>Connect to another device</h2>
-    <p class="hint">Reach your Ichor over Tailscale (<code>tailscale serve 7777</code>) or paste a one-time sign-in link.</p>
-    <form id="connect"><input id="address" aria-label="Address" placeholder="server.your-net.ts.net, or a sign-in link" autocomplete="off" spellcheck="false" required><button class="primary">Connect</button></form>
-  </section>
-  <section class="card">
-    <h2>Use this computer</h2>
-    <p class="hint">Start Ichor locally from its folder and sign in automatically.</p>
-    <form id="here"><input id="folder" aria-label="Ichor's folder" placeholder="Ichor's folder, such as ~/Projects/ichor" autocomplete="off" spellcheck="false" required><button>Start</button></form>
-    <label class="keep"><input type="checkbox" id="keep"> Keep it working when I close this window</label>
-  </section>
+
+  <div id="choices">
+    <p id="starting" role="status"></p>
+    <form id="here">
+      <div id="where" hidden>
+        <label for="folder">Where is Ichor on this computer?</label>
+        <input id="folder" placeholder="~/Projects/ichor" autocomplete="off" spellcheck="false" required>
+      </div>
+      <button class="primary big">Start Ichor</button>
+      <p id="found" class="hint" hidden>Found in <code id="path"></code> <button type="button" id="change" class="link">Change</button></p>
+      <label class="keep"><input type="checkbox" id="keep"> Agents go on working when I close this window</label>
+    </form>
+
+    <section id="known" hidden>
+      <h2>Your other computers</h2>
+      <ul id="servers"></ul>
+    </section>
+    <details id="other">
+      <summary>Connect to another computer</summary>
+      <ol>
+        <li>Start Ichor there, and run <code>tailscale serve 7777</code>.</li>
+        <li>Enter the address it shows, or paste a sign-in link.</li>
+      </ol>
+      <form id="connect"><input id="address" aria-label="Address or sign-in link" placeholder="computer.your-net.ts.net" autocomplete="off" spellcheck="false" required><button>Connect</button></form>
+    </details>
+  </div>
 </main>
 <!--script-->
 </body>

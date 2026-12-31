@@ -22,29 +22,55 @@ async function attempt(button, fn) {
   button.textContent = label;
   for (const b of document.querySelectorAll("button")) b.disabled = false;
 }
+let late;
+/** Shows that Ichor starts, or what one can do here. */
+function starting(on) {
+  document.body.classList.toggle("starting", on);
+  clearTimeout(late);
+  document.body.classList.add("ready");
+  $("starting").textContent = "";
+  if (!on) return;
+  $("starting").textContent = "Starting Ichor…";
+  late = setTimeout(() => { $("starting").textContent = "Still starting. This takes longer than usual."; }, 8000);
+}
+/** Asks for Ichor's folder, or only says which one it is. */
+function askFolder(on) {
+  $("where").hidden = !on;
+  $("found").hidden = on;
+  // A hidden field that must be filled in would keep the form from being sent without a word.
+  $("folder").required = on;
+}
 async function refresh() {
   const s = await call("state");
   if (s.trouble) say(s.trouble);
-  $("known").hidden = !s.servers.length;
-  $("servers").replaceChildren(...s.servers.map((address) => {
+  const others = s.servers.filter((address) => address !== s.here);
+  $("known").hidden = !others.length;
+  $("servers").replaceChildren(...others.map((address) => {
     const li = document.createElement("li");
-    const isLocal = address === s.here;
     const go = Object.assign(document.createElement("button"), { className: "go" });
-    const dot = Object.assign(document.createElement("i"), { className: isLocal ? "dot local" : "dot" });
-    const label = Object.assign(document.createElement("span"), { textContent: isLocal ? "This computer" : address.replace(/^https:\/\//, "") });
-    go.append(dot, label);
-    const local = isLocal && s.folder;
-    go.onclick = () => attempt(go, () => (local ? call("start_here", { folder: s.folder }) : call("open_server", { address })));
+    go.append(Object.assign(document.createElement("span"), { textContent: address.replace(/^https:\/\//, "") }));
+    go.onclick = () => attempt(go, () => call("open_server", { address }));
     const no = Object.assign(document.createElement("button"), { className: "no", textContent: "Remove", ariaLabel: `Remove ${address}` });
     no.onclick = () => attempt(no, async () => { await call("forget_server", { address }); await refresh(); });
     li.append(go, no);
     return li;
   }));
-  $("folder").value ||= s.folder;
+  const short = s.home && s.folder.startsWith(`${s.home}/`) ? `~${s.folder.slice(s.home.length)}` : s.folder;
+  $("folder").value ||= short;
+  $("path").textContent = short;
+  askFolder(!s.folder);
   $("keep").checked = s.keep_running;
+  starting(s.starting);
 }
 window.refresh = refresh;
+$("change").onclick = () => { askFolder(true); $("folder").select(); };
 $("connect").onsubmit = (e) => { e.preventDefault(); attempt(e.submitter ?? e.target.querySelector("button"), () => call("open_server", { address: $("address").value })); };
-$("here").onsubmit = (e) => { e.preventDefault(); attempt(e.submitter ?? e.target.querySelector("button"), () => call("start_here", { folder: $("folder").value })); };
+$("here").onsubmit = async (e) => {
+  e.preventDefault();
+  say("");
+  starting(true);
+  // When it works, the page of Ichor takes the place of this one.
+  try { await call("start_here", { folder: $("folder").value }); } catch (err) { starting(false); say(String(err)); }
+};
 $("keep").onchange = () => call("keep_running", { on: $("keep").checked }).catch((err) => say(String(err)));
 refresh();

@@ -26,7 +26,12 @@ struct Saved {
 @derive(std.Json)
 struct Shown {
     servers: Vec<str>
+    /// Where Ichor is on this computer, or empty when it was not found.
     folder: str
+    /// The person's own folder, to show paths shorter.
+    home: str
+    /// Whether Ichor is being started right now.
+    starting: bool
     keep_running: bool
     trouble: str
     here: str
@@ -180,7 +185,7 @@ fn look_at_job(mut app: App) needs { Gtk, std.sys.Env, std.sys.Fs, std.sys.Proce
         }
     }
     if app.job_for == 0 {
-        app.trouble = "This computer: ${done.error}"
+        app.trouble = done.error.clone()
         run_script(app.view, "window.refresh?.()")
     } else {
         refuse(app, app.job_for, done.error)
@@ -232,7 +237,7 @@ fn is_key(text: str) -> bool {
 fn from_own_page(mut app: App, asked: Asked) needs { Gtk, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     match asked.name {
         "state" => {
-            let shown = Shown { servers: app.saved.servers.clone(), folder: app.saved.folder.clone(), keep_running: app.saved.keep_running, trouble: app.trouble.clone(), here: HERE }
+            let shown = Shown { servers: app.saved.servers.clone(), folder: find_folder(app.saved.folder, folder_of(settings_path())), home: std.sys.Env.var("HOME") ?? "", starting: !app.job.is_empty(), keep_running: app.saved.keep_running, trouble: app.trouble.clone(), here: HERE }
             app.trouble = ""
             answer(app, asked.id, true, std.json.encode(shown))
         }
@@ -414,8 +419,8 @@ pub fn main() -> u8 {
         let app = App { saved: load_saved(), view, window, page: read_page(own_key), own_key, server_key, clicks }
         show_own(mut app)
         Gtk.show_all(window)
-        if app.saved.last == HERE && !app.saved.folder.is_empty() {
-            let folder = app.saved.folder.clone()
+        let folder = find_folder(app.saved.folder, folder_of(settings_path()))
+        if app.saved.last == HERE && !folder.is_empty() {
             begin_start(mut app, 0, folder)
         } else if parse_address(app.saved.last) is .Ok(to) {
             show_server(mut app, to)

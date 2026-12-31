@@ -37,6 +37,20 @@ pub fn program_in(folder: str) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
+/// Where Ichor is on this computer: the folder used before, or else the places `tools/ichor` looks in, first of all the
+/// one that the installer noted in `config`. Empty when it is in none of them.
+pub fn find_folder(before: str, config: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let data = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? std.path.join(home, ".local/share")
+    let noted = std.sys.Fs.read_text(std.path.join(config, "home")) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    for folder in [before.clone(), std.sys.Env.var("ICHOR_HOME") ?? "", noted.trim().clone(), std.path.join(data, "ichor"), std.path.join(home, "Projects/ichor")] {
+        if !folder.is_empty() && program_in(folder) is .Some(_) {
+            return folder.clone()
+        }
+    }
+    ""
+}
+
 /// The folder a path is in.
 pub fn folder_of(path: str) -> str {
     let up = std.path.parent(path) catch { std.NotFound { .. } => return "." }
