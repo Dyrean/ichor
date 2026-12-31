@@ -1,0 +1,98 @@
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # release.yml runs these too, before it publishes anything.
+  workflow_call:
+    inputs:
+      clean:
+        description: Build everything from nothing, without what earlier runs left.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Each part is a job of its own, so that the slowest one alone says how long all of it takes.
+  blood:
+    name: ${{ matrix.part }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+        part: [server-test, server-build, native]
+        include:
+          - { os: macos-15, part: server-test }
+          - { os: macos-15, part: server-build }
+    steps:
+      - uses: actions/checkout@v7
+      # Blood itself, its packages, and what it compiled before. It only compiles again what changed.
+      - uses: actions/cache/restore@v6
+        if: ${{ !inputs.clean }}
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: blood-${{ matrix.os }}-${{ matrix.part }}-${{ hashFiles('package.blood') }}-${{ github.sha }}
+          restore-keys: blood-${{ matrix.os }}-${{ matrix.part }}-${{ hashFiles('package.blood') }}-
+      - run: ./tools/ci.sh ${{ matrix.part }}
+      # Only main keeps it: a pull request may read what main left, and main never reads what a pull request left.
+      - uses: actions/cache/save@v6
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: blood-${{ matrix.os }}-${{ matrix.part }}-${{ hashFiles('package.blood') }}-${{ github.sha }}
+
+  # Installing WebKitGTK takes longer than all else, and this app uses nothing outside of its folder. So when just these
+  # files passed on main before, that is the answer. A release always looks again.
+  desktop:
+    name: Desktop app
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache/restore@v6
+        id: passed
+        if: ${{ !inputs.clean }}
+        with:
+          path: desktop-passed
+          key: desktop-passed-${{ hashFiles('app/**', 'tools/ci.sh', '.github/workflows/checks.yml') }}
+      - if: ${{ steps.passed.outputs.cache-hit != 'true' }}
+        run: ./tools/ci.sh desktop && date >desktop-passed
+      - uses: actions/cache/save@v6
+        if: ${{ steps.passed.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        with:
+          path: desktop-passed
+          key: desktop-passed-${{ hashFiles('app/**', 'tools/ci.sh', '.github/workflows/checks.yml') }}
+
+  scripts:
+    name: Page and scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: ./tools/ci.sh scripts
+      - name: PowerShell scripts parse
+        shell: pwsh
+        run: |
+          $bad = 0
+          foreach ($file in "install.ps1", "tools/ichor.ps1") {
+            $errors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file), [ref]$null, [ref]$errors)
+            foreach ($e in $errors) { Write-Host "${file}:$($e.Extent.StartLineNumber): $($e.Message)"; $bad = 1 }
+          }
+          exit $bad
