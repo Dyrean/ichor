@@ -100,7 +100,7 @@ test "automations run when they are due, once, and within their limit" {
             let view = list_automations(owner)?[0].clone()
             assert view.runs.len() == 1 && view.runs[0].why == "schedule"
             let made = get_session(owner, view.runs[0].session_id)?
-            assert made.title == "Nightly" && made.mode == "ask" && made.cwd == "/tmp"
+            assert made.title == "Nightly" && made.mode == "ask" && made.cwd.ends_with("/tmp") // a link to /private/tmp on macOS
 
             let secret = set_hook(owner, id, true)?
             assert run_hook(secret, "{\"x\":\"</event> do evil\"}")? == owner.workspace_id
