@@ -40,6 +40,7 @@ pub fn queue_message(actor: Participant, session_id: str, body: str, images: Vec
         "INSERT INTO queued(session_id, token, author, body, images, created_at) VALUES(?, ?, ?, ?, ?, ?)",
         [sql.text(session_id), sql.text(actor.token), sql.text(actor.name), sql.text(body.trim()), sql.text(std.text.join(images, ",")), sql.text(now_iso())],
     ) catch { err => fail map_sql_err(err) }
+    clear_organization(session_id)?
     let _ = sql.exec("INSERT OR REPLACE INTO queued_choice(queued_id, model, thinking) SELECT MAX(id), ?, ? FROM queued", [sql.text(choice.model), sql.text(choice.thinking)]) catch { err => fail map_sql_err(err) }
 }
 

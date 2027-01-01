@@ -30,7 +30,7 @@ pub enum Msg {
     Picking
     Choose { harness: str, model: str }
     Level { level: str }
-    SetMode { mode: str }
+    SetDefaultMode { mode: str }
     ToggleChanges
     OpenDiff { path: str }
     CommitDraft { change: ui.FieldChange }
@@ -82,6 +82,7 @@ pub struct App {
     pub first_version: str = ""
     pub history: HistoryView = HistoryView {}
     pub harnesses: Vec<HarnessInfo> = []
+    pub default_mode: str = ""
     pub access: AccessView = AccessView {}
     pub pair_code: ui.TextField = ui.TextField {}
     pub pair_note: str = ""
@@ -199,6 +200,7 @@ fn load_page_data(mut s: App, page: Page) needs { http.Client } fails { Trouble 
         }
         .Settings => {
             s.harnesses = harnesses(s.base, s.key)?
+            s.default_mode = (try default_mode(s.base, s.key)).ok() ?? ""
             s.access = (try access(s.base, s.key)).ok() ?? AccessView {}
         }
         .Thread => ()
@@ -289,11 +291,9 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             s.choice.level = level
             s.picking = false
         }
-        .SetMode { mode } => {
-            if !s.open.is_empty() {
-                set_mode(s.base, s.key, s.open, mode)?
-                load_view(mut s)?
-            }
+        .SetDefaultMode { mode } => {
+            set_default_mode(s.base, s.key, mode)?
+            s.default_mode = mode.clone()
         }
         .ToggleChanges => {
             s.show_changes = !s.show_changes
@@ -734,14 +734,6 @@ fn composer(s: App, mut v: ui.View<Msg>) {
                     let level = if picked { s.choice.level } else { s.view.level }
                     if !level.is_empty() {
                         v.text("l", level_name(level), quiet)
-                    }
-                }
-                if s.page == .Thread && !s.open.is_empty() {
-                    let next_mode = if s.view.mode == "ask" { "edit" } else if s.view.mode == "edit" { "full" } else { "ask" }
-                    let mode_btn = button_style(mut v, false)
-                    v.row("mode", ui.Box { style: mode_btn, w: .Hug }) { mut v =>
-                        v.on_click(.SetMode { mode: next_mode })
-                        v.text("t", if s.view.mode == "ask" { "Asks first" } else if s.view.mode == "full" { "Full access" } else { "Edits freely" }, quiet)
                     }
                 }
                 if !s.trouble.is_empty() {

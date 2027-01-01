@@ -266,3 +266,59 @@ test "a notice reaches the Inbox, with the way back to its thread" {
         assert list_objects(owner.workspace_id, .Some("inbox"))?.len() == 1
     }
 }
+
+test "explicit organization survives a reply but new work reopens the thread" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        provide { FakePiRpc([]) } {
+            init_schema()?
+            let owner = ensure_owner()?
+            have_pi(owner)?
+            let s = create_session(owner, "Main", "/tmp")?
+            let viewer = create_invite(owner, "Reader", "viewer")?
+            let settle = OrganizeBody { action: "settle" }
+            assert (try organize_thread(viewer, s.id, settle)).is_err()
+            assert use_tool(owner, s, "organize_thread", "{}") is .Some(.Err(_))
+            assert use_tool(owner, s, "organize_thread", r#"{"action":"settle"}"#) is .Some(.Ok(_))
+            record_command_output(s.id, "Done", "info")?
+            assert get_session(owner, s.id)?.settled == 1
+            let _ = post_message(owner, s.id, "One more thing")?
+            assert get_session(owner, s.id)?.settled == 0
+            assert use_tool(owner, s, "organize_thread", r#"{"action":"snooze","minutes":0}"#) is .Some(.Err(_))
+            assert use_tool(owner, s, "organize_thread", r#"{"action":"snooze","minutes":60}"#) is .Some(.Ok(_))
+            let asleep = get_session(owner, s.id)?
+            assert asleep.settled == 0 && asleep.snoozed_until > std.sys.Clock.wall().ns / 1000000
+            assert asleep.timer_at.is_empty()
+            let _ = organize_thread(owner, s.id, OrganizeBody { action: "reopen" })?
+            assert get_session(owner, s.id)?.snoozed_until == 0
+            let _ = organize_thread(owner, s.id, settle)?
+            set_archived(owner, s.id, true)?
+            set_archived(owner, s.id, false)?
+            assert get_session(owner, s.id)?.settled == 0
+            set_pinned(owner, s.id, true)?
+            assert (try organize_thread(owner, s.id, settle)).is_err()
+        }
+    }
+}
+
+test "new thread defaults are personal, separate for shared workspaces and never retroactive" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_schema()?
+        let owner = bootstrap_default("owner-tok")?
+        // serve --token can give Host a second key.
+        let _ = bootstrap_default("second-owner-key")?
+        let viewer = create_invite(owner, "Reader", "viewer")?
+        assert agent_default(owner)? == AgentDefault { mode: "full", saved: false }
+        assert (try agent_default(viewer, .Some("full"))).is_err()
+        assert (try agent_default(owner, .Some("invalid"))).is_err()
+        let _ = agent_default(owner, .Some("ask"))?
+        assert agent_default(owner)? == AgentDefault { mode: "ask", saved: true }
+        assert get_session(owner, "sess_welcome")?.mode == "edit"
+        let _ = agent_default(owner, .Some("full"))?
+        let guest = create_invite(owner, "Guest", "guest")?
+        assert (try agent_default(guest, .Some("full"))).is_err()
+        assert agent_default(owner)? == AgentDefault { mode: "edit", saved: false }
+        let editor = create_invite(owner, "Editor", "editor")?
+        let _ = agent_default(editor, .Some("ask"))?
+        assert agent_default(owner)?.mode == "edit" && agent_default(editor)?.mode == "ask"
+    }
+}

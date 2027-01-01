@@ -1,0 +1,209 @@
+namespace ichor
+
+// models.dev quotes USD per million tokens. Keep the provider alongside the id
+// so a reseller with the same model name cannot overwrite a direct API rate.
+@derive(std.Json, Eq, Show)
+pub struct ModelRate {
+    pub provider: str
+    pub id: str
+    pub price: Prices
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct RateCache {
+    rates: str
+    checked_ns: i64
+    asked_ns: i64
+}
+
+priv fn rate_cache(with_rates: bool = true) -> RateCache needs { sql.Db } fails { RoamError } {
+    let value = if with_rates { "rates" } else { "''" }
+    sql.query_opt<RateCache>("SELECT $value AS rates, checked_ns, asked_ns FROM model_rates WHERE id = 1", []) catch { err => fail map_sql_err(err) } ?? RateCache { rates: "", checked_ns: 0, asked_ns: 0 }
+}
+
+pub fn prices_due() -> bool needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    let cache = rate_cache(false)?
+    let now = std.sys.Clock.wall().ns
+    if now - cache.checked_ns < 24 * HOUR_NS || now - cache.asked_ns < HOUR_NS { return false }
+    let _ = sql.exec("INSERT INTO model_rates VALUES(1, '', 0, ?) ON CONFLICT(id) DO UPDATE SET asked_ns = excluded.asked_ns", [sql.int(now)]) catch { err => fail map_sql_err(err) }
+    true
+}
+
+priv fn dev_price(cost: std.json.Cursor) -> Option<Price> {
+    let input = number(cost, "input") ?? return .None
+    let output = number(cost, "output") ?? return .None
+    let cached = number(cost, "cache_read") ?? input
+    let written = number(cost, "cache_write") ?? input
+    for rate in [input, output, cached, written] {
+        if !(rate >= 0.0 && rate <= 100000.0) { return .None }
+    }
+    .Some(Price { input, output, cached, written })
+}
+
+priv fn dev_rates(text: str) -> Vec<ModelRate> {
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    let out: Vec<ModelRate> = []
+    for provider in ["openai", "anthropic", "google", "xai", "meta"] {
+        let p = field(root, provider) ?? continue
+        let models = field(p, "models") ?? continue
+        while true {
+            let m = (models.next_field() catch { std.json.Bad { .. } => return [] }) ?? break
+            let id = json_str(m.value, "id")
+            if id.is_empty() || id.len() > 160 { continue }
+            let cost = field(m.value, "cost") ?? continue
+            let usual = dev_price(cost) ?? continue
+            let price = Prices { usual }
+            if field(cost, "tiers") is .Some(tiers) {
+                let t = tiers
+                let tier = (t.next_elem() catch { std.json.Bad { .. } => .None }) ?? continue
+                let rule = field(tier, "tier") ?? continue
+                if json_str(rule, "type") != "context" { continue }
+                price.above = count_field(rule, "size")
+                if price.above == 0 || (t.next_elem() catch { std.json.Bad { .. } => .None }).is_some() { continue }
+                price.long = dev_price(tier) ?? continue
+            } else if field(cost, "context_over_200k") is .Some(long) {
+                price.above = 200000
+                price.long = dev_price(long) ?? continue
+            }
+            out.push(ModelRate { provider: provider.clone(), id, price })
+        }
+    }
+    out
+}
+
+// Runs in a worker. No credentials, prompts, usage or model selections leave Ichor.
+pub fn fetch_rates() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    cmd.args = ["-q", "-fsS", "--max-time", "15", "--max-filesize", "25165824", "https://models.dev/api.json"]
+    let result = std.sys.Process.run(cmd) catch { _ => return "" }
+    let rates = dev_rates(result.stdout)
+    if rates.is_empty() { "" } else { std.json.encode(rates) }
+}
+
+pub fn save_rates(line: str) -> bool needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    let rates = std.json.decode<Vec<ModelRate>>(line) catch { std.json.Bad { .. } => return false }
+    let providers: std.Map<str, bool> = std.Map.new()
+    for r in rates { providers.insert(r.provider.clone(), true) }
+    for name in ["openai", "anthropic", "google", "xai", "meta"] {
+        if !providers.contains(name) { return false }
+    }
+    let now = std.sys.Clock.wall().ns
+    let _ = sql.exec("INSERT OR REPLACE INTO model_rates VALUES(1, ?, ?, ?)", [sql.text(line), sql.int(now), sql.int(now)]) catch { err => fail map_sql_err(err) }
+    true
+}
+
+pub fn rate_json() -> str needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    let cache = rate_cache()?
+    if !cache.rates.is_empty() { return cache.rates }
+    std.sys.Fs.read_text("data/models-dev.json") catch { _ => "[]" }
+}
+
+priv fn rate_map(text: str) -> std.Map<str, Prices> {
+    let prices: std.Map<str, Prices> = std.Map.new()
+    let rates = std.json.decode<Vec<ModelRate>>(text) catch { std.json.Bad { .. } => return prices }
+    for r in rates {
+        prices.insert("${r.provider}/${r.id}", r.price)
+        if r.provider == "openai" { prices.insert("openai-codex/${r.id}", r.price) }
+        prices.insert(r.id.clone(), r.price)
+    }
+    prices
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct Sample {
+    model: str
+    input: i64
+    cached: i64
+    written: i64
+    output: i64
+}
+
+priv fn record_sample(id: str, source: str, ev: UsageEvent) needs { sql.Db } fails { sql.Error } {
+    // Codex includes cache hits in input, Claude includes writes, Pi counts
+    // all three separately. Only accept a breakdown that reconciles to total.
+    let all_input = ev.total - ev.output
+    if ev.output < 0 || ev.cached < 0 || ev.written < 0 || all_input < ev.cached + ev.written { return }
+    if all_input != ev.input && all_input != ev.input + ev.cached && all_input != ev.input + ev.cached + ev.written { return }
+    let total = ev.total
+    let cached = ev.cached
+    let output = ev.output
+    let written = ev.written
+    if !ev.adds {
+        let old = sql.query_opt<UsageRow>("SELECT $USAGE_FIELDS FROM session_usage WHERE session_id = ? AND source = ?", [sql.text(id), sql.text(source)])?
+        if old is .Some(prev) {
+            if prev.cost_micros >= 0 || prev.total >= total { return }
+            total -= prev.total
+            cached -= prev.cached
+            output -= prev.output
+            if written > 0 {
+                written -= prev.total - prev.input - prev.cached - prev.output
+            }
+        }
+    }
+    let input = total - cached - written - output
+    if input < 0 || cached < 0 || written < 0 || output < 0 { return }
+    let _ = sql.exec("INSERT INTO usage_samples VALUES(?, ?, ?, ?, ?, ?, ?)", [sql.text(id), sql.text(source), sql.text(ev.model), sql.int(input), sql.int(cached), sql.int(written), sql.int(output)])?
+}
+
+// Only the display endpoint calls this. Limits and budgets use reported costs.
+pub fn priced_usage(id: str, harness: str) -> ThreadUsage needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    let out = if id.is_empty() { all_usage()? } else { thread_usage(id, harness)? }
+    if out.unpriced_tokens == 0 { return out }
+    let query = "SELECT s.model, s.input, s.cached, s.written, s.output FROM usage_samples s JOIN session_usage u USING(session_id, source) WHERE u.cost_micros < 0"
+    let rows = if id.is_empty() {
+        sql.query_as<Sample>(query, []) catch { err => fail map_sql_err(err) }
+    } else {
+        sql.query_as<Sample>("$query AND s.session_id = ?", [sql.text(id)]) catch { err => fail map_sql_err(err) }
+    }
+    if rows.is_empty() { return out }
+    let prices = rate_map(rate_json()?)
+    let estimate: i64 = 0
+    let covered: i64 = 0
+    for r in rows {
+        let known = price_of(prices, r.model) ?? continue
+        let read = r.input + r.cached + r.written
+        let p = call_price(known, read)
+        estimate += micros(r.input, p.input) + micros(r.cached, p.cached) + micros(r.written, p.written) + micros(r.output, p.output)
+        covered += read + r.output
+    }
+    if covered > 0 && covered <= out.unpriced_tokens {
+        out.estimated_micros = estimate
+        out.unpriced_tokens -= covered
+    }
+    out
+}
+
+test "models.dev prices by call, with cache hits, model changes and missing prices" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_schema()?
+        assert prices_due()? && !prices_due()?
+        let rates = dev_rates(r#"{"openai":{"models":{"a":{"id":"a","cost":{"input":2,"cache_read":1,"output":5,"tiers":[{"tier":{"type":"context","size":100},"input":4,"output":10,"cache_read":2}]}},"bad":{"id":"bad","cost":{"input":1}}}},"google":{"models":{"b":{"id":"b","cost":{"input":1,"output":2}}}}}"#)
+        assert rates.len() == 2
+        std.sys.Fs.make_dir_all("data")?
+        std.sys.write_text("data/models-dev.json", std.json.encode(rates))?
+        assert !save_rates("[]")?
+        record_usage("s", "codex:x", UsageEvent { model: "a", adds: true, total: 110, input: 100, cached: 30, output: 10 })?
+        record_usage("s", "codex:x", UsageEvent { model: "a", adds: true, total: 111, input: 101, cached: 30, output: 10 })?
+        record_usage("s", "codex:x", UsageEvent { model: "b", adds: true, total: 12, input: 10, output: 2 })?
+        record_usage("s", "codex:x", UsageEvent { model: "unknown", adds: true, total: 5, input: 5 })?
+        let result = priced_usage("s", "codex")?
+        assert result.estimated_micros == 220 + 444 + 14 && result.unpriced_tokens == 5
+        assert result.cost_micros == -1 && thread_usage("s", "codex")?.cost_micros == -1
+        let event = UsageEvent { model: "google/b", total: 10, input: 8, output: 2 }
+        record_usage("s", "pi:y", event)?
+        record_usage("s", "pi:y", event)?
+        assert priced_usage("s", "pi")?.estimated_micros == 690
+        record_usage("s", "pi:y", UsageEvent { cost_micros: 50 })?
+        let mixed = priced_usage("s", "pi")?
+        assert mixed.cost_micros == 50 && mixed.estimated_micros == 678
+        assert history_view(1)?.threads.estimated_micros == 678
+        let complete: Vec<ModelRate> = []
+        for provider in ["openai", "anthropic", "google", "xai", "meta"] {
+            complete.push(ModelRate { provider: provider.clone(), id: "model-$provider", price: rates[0].price })
+        }
+        let json = std.json.encode(complete)
+        assert save_rates(json)? && !prices_due()?
+        assert !save_rates("invalid")? && !save_rates(std.json.encode(rates))?
+        assert rate_json()? == json
+    }
+}

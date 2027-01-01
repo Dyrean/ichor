@@ -4,8 +4,7 @@ namespace ichor
 // a log of their own, also of work done outside of Ichor, and `ichor history` reads those: in a process of its own,
 // as there can be gigabytes. Only counts leave the logs. What was read stays known after an agent deletes a log.
 //
-// Costs are what the same tokens cost through the API, by the price list of the Pi that is installed, and beside it by
-// the one in `data/prices.json`. A plan costs less.
+// Estimate API costs from models.dev, falling back to Pi and data/prices.json.
 
 /// Raised when logs have to be read again because something here counts differently.
 priv const COUNTING: str = "1"
@@ -60,22 +59,23 @@ pub struct SessionSpan {
 @derive(std.Json, Eq, Show)
 pub struct HistoryView {
     pub rows: Vec<Spent>
+    pub threads: ThreadUsage = ThreadUsage {}
     pub sessions: Vec<SessionSpan>
     /// When the logs were last read, or empty.
     pub read_at: str
 }
 
 /// Dollars for a million tokens, which is millionths for each.
-@derive(Eq, Show, Copy)
-priv struct Price {
+@derive(std.Json, Eq, Show, Copy)
+pub struct Price {
     input: f64 = 0.0
     output: f64 = 0.0
     cached: f64 = 0.0
     written: f64 = 0.0
 }
 
-@derive(Eq, Show, Copy)
-priv struct Prices {
+@derive(std.Json, Eq, Show, Copy)
+pub struct Prices {
     usual: Price
     /// For calls that read more than `above` tokens; 0 when the price is always the same.
     above: i64 = 0
@@ -114,6 +114,10 @@ priv fn price_of(prices: std.Map<str, Prices>, model: str) -> Option<Prices> {
     prices.lookup(plain)
 }
 
+priv fn call_price(known: Prices, read: i64) -> Price {
+    if known.above > 0 && read > known.above { known.long } else { known.usual }
+}
+
 priv fn count_call(mut t: Tally, prices: std.Map<str, Prices>, c: Call) {
     let hour = c.at_ns / HOUR_NS
     let all = c.input + c.cached + c.written + c.output
@@ -140,7 +144,7 @@ priv fn count_call(mut t: Tally, prices: std.Map<str, Prices>, c: Call) {
         t.rows[place].unpriced += all
         return
     }
-    let p = if known.above > 0 && c.input + c.cached + c.written > known.above { known.long } else { known.usual }
+    let p = call_price(known, c.input + c.cached + c.written)
     t.rows[place].cost_input += micros(c.input, p.input)
     t.rows[place].cost_cached += micros(c.cached, p.cached)
     t.rows[place].cost_written += micros(c.written - c.written_hour, p.written) + micros(c.written_hour, p.input * 2.0)
@@ -527,8 +531,9 @@ priv fn copy_aside(path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Cl
 /// `ichor history`: prints the logs that changed since they were last read, one on a line.
 pub fn read_logs(db_path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, sql.Db } {
     let home = std.sys.Env.var_non_empty("HOME") ?? return
-    let prices: std.Map<str, Prices> = std.Map.new<str, Prices>()
-    let sums = COUNTING
+    let rates = rate_json() catch { _ => "[]" }
+    let prices = rate_map(rates)
+    let sums = key_hash("$COUNTING $rates")
     for name in ["anthropic", "openai", "google", "openai-codex", "opencode"] {
         let text = std.sys.Fs.read_text(std.path.join(pi_package(), "$PRICES_DIR/$name.json")) catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
         add_prices(mut prices, text)
@@ -696,7 +701,7 @@ pub fn note_history_read() needs { sql.Db, std.sys.Clock } fails { RoamError } {
     let _ = sql.exec("INSERT OR REPLACE INTO history_logs(log, mark) VALUES('read', ?)", [sql.text(now_iso())]) catch { err => fail map_sql_err(err) }
 }
 
-pub fn history_view(days: i64) -> HistoryView needs { sql.Db, std.sys.Clock } fails { RoamError } {
+pub fn history_view(days: i64) -> HistoryView needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { RoamError } {
     let since = std.sys.Clock.wall().ns / HOUR_NS - days * 24
     let rows = sql.query_as<Spent>(
         """
@@ -709,7 +714,7 @@ pub fn history_view(days: i64) -> HistoryView needs { sql.Db, std.sys.Clock } fa
     ) catch { err => fail map_sql_err(err) }
     let sessions = sql.query_as<SessionSpan>("SELECT agent, MIN(hour) AS first, MAX(hour) AS last FROM history WHERE hour >= ? GROUP BY agent, session", [sql.int(since)]) catch { err => fail map_sql_err(err) }
     let read = sql.query_opt<LogRow>("SELECT log, mark FROM history_logs WHERE log = 'read'", []) catch { err => fail map_sql_err(err) }
-    HistoryView { rows, sessions, read_at: match read { .Some(r) => r.mark, .None => "" } }
+    HistoryView { rows, sessions, threads: priced_usage("", "")?, read_at: match read { .Some(r) => r.mark, .None => "" } }
 }
 
 test "logs of each agent are counted once, with their price" {

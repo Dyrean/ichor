@@ -366,8 +366,12 @@ pub fn switch_to(base: str, key: str, id: str, harness: str) needs { http.Client
     let _ = send<Switch>(base, "/api/sessions/$id/harness", key, Switch { harness: harness.clone() })?
 }
 
-pub fn set_mode(base: str, key: str, id: str, mode: str) needs { http.Client } fails { Trouble } {
-    let _ = send<ModeBody>(base, "/api/sessions/$id/mode", key, ModeBody { mode: mode.clone() })?
+pub fn default_mode(base: str, key: str) -> str needs { http.Client } fails { Trouble } {
+    read<ModeBody>(base, "/api/default-mode", key)?.mode
+}
+
+pub fn set_default_mode(base: str, key: str, mode: str) needs { http.Client } fails { Trouble } {
+    let _ = send<ModeBody>(base, "/api/default-mode", key, ModeBody { mode: mode.clone() })?
 }
 
 /// `model` is `provider/id`; empty keeps what the thread has.

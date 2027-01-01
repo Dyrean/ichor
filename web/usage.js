@@ -204,7 +204,7 @@ export function usagePage(host, io) {
     if (is !== barIs) {
       barIs = is;
       top.replaceChildren(
-        ...(io.owner() ? [choices("Show", [["cost", "Cost"], ["tokens", "Tokens"], ["limits", "Limits"]], show, (v) => set(() => { show = v; })())] : []),
+        ...(io.owner() ? [choices("Show", [["cost", "API estimate"], ["tokens", "Tokens"], ["limits", "Limits"]], show, (v) => set(() => { show = v; })())] : []),
         ...(what() === "limits" ? [] : [choices("Time", RANGES, days, (v) => set(() => { days = v; localStorage.setItem("ichor_usage_days", v); })())]),
         el("span", { className: "grow" }), again);
     }
@@ -221,7 +221,14 @@ export function usagePage(host, io) {
     });
   }
   function numbers(cost) {
-    if (!data?.rows.length) return [el("p", { className: "u-none", textContent: waiting || !data ? "Reading your agents' logs…" : "No agent on this computer has used anything in the last 90 days." })];
+    const threads = data?.threads;
+    const totals = cost && threads?.total ? [el("section", {},
+      el("h3", { textContent: "Ichor threads · all time" }),
+      el("div", { className: "u-tiles" }, tile("Agent reported", threads.cost_micros >= 0 ? dollars(threads.cost_micros) : "—"),
+        tile("Estimated API cost", threads.estimated_micros >= 0 ? dollars(threads.estimated_micros) : "—"),
+        tile("Unpriced tokens", count(threads.unpriced_tokens))),
+      el("p", { className: "u-note", textContent: "Only usage without a reported cost is estimated here. Thread totals can overlap with agent logs." }))] : [];
+    if (!data?.rows.length) return [...totals, el("p", { className: "u-none", textContent: waiting || !data ? "Reading your agents' logs…" : "No usage found in supported agent logs in the last 90 days." })];
     const n = Number(days), hourly = n === 1, of = cost ? costOf : tokensOf, say = cost ? dollars : count;
     const since = slots([], n, of)[0].at.getTime() / HOUR;
     const inRange = data.rows.filter((r) => r.hour >= Math.floor(since));
@@ -233,25 +240,26 @@ export function usagePage(host, io) {
     const all = slots(rows, n, of), total = sum(rows, of), whole = sum(inRange, of);
     const sessions = (id) => spans.filter((s) => !id || s.agent === id).length;
     const many = (k) => `${k} ${k === 1 ? "session" : "sessions"}`;
+    const priced = (list) => list.some((r) => r.unpriced < tokensOf(r));
     const list = there.map(([id, name]) => {
       const mine = inRange.filter((r) => r.agent === id), part = sum(mine, of);
       const b = el("button", { type: "button", className: "u-agent", title: only === id ? "Show all agents" : `Show only ${name}`, onclick: set(() => { only = only === id ? "" : id; }) }, el("i", { className: `ag-${id}` }));
       b.insertAdjacentHTML("beforeend", io.icon(id));
-      b.append(el("span", { textContent: name }), el("b", { textContent: say(part) }), el("small", { textContent: `${percent(part, whole)} · ${many(sessions(id))}` }), el("small", { textContent: cost ? count(sum(mine, tokensOf)) : dollars(sum(mine, costOf)) }));
+      b.append(el("span", { textContent: name }), el("b", { textContent: cost && !priced(mine) ? "No price" : say(part) }), el("small", { textContent: `${percent(part, whole)} · ${many(sessions(id))}` }), el("small", { textContent: cost ? count(sum(mine, tokensOf)) : priced(mine) ? dollars(sum(mine, costOf)) : "No price" }));
       b.setAttribute("aria-pressed", only === id);
       b.classList.toggle("off", Boolean(only) && only !== id);
       return b;
     });
-    const tile = (name, value) => el("div", {}, el("span", { textContent: name }), el("b", { textContent: value }));
+    function tile(name, value) { return el("div", {}, el("span", { textContent: name }), el("b", { textContent: value })); }
     const unpriced = [...new Set(rows.filter((r) => r.unpriced > 0).map((r) => r.model))];
     return [el("div", {},
       el("div", { className: "u-lead" },
-        el("div", {}, el("strong", { className: "u-hero", textContent: say(total) }), el("p", { textContent: `${many(sessions(only))}${cost ? " · at API prices" : ""}` }), el("div", { className: "u-agents" }, ...list)),
+        el("div", {}, el("strong", { className: "u-hero", textContent: cost && !priced(rows) ? "Unavailable" : say(total) }), el("p", { textContent: `${many(sessions(only))}${cost ? " · estimated API cost" : ""}` }), el("div", { className: "u-agents" }, ...list)),
         el("div", {}, el("h3", { textContent: `${cost ? "Cost" : "Tokens"} by ${hourly ? "hour" : "day"}` }), columns(all, { agents, hourly, show: say, axis: cost ? (v) => `$${count(v / 1e6)}`.replace(/^\$0$/, "0") : count, label: `${cost ? "Cost" : "Tokens"} by ${hourly ? "hour" : "day"}` }))),
-      el("section", { className: "u-tiles" }, tile("Tokens", count(sum(rows, tokensOf))), tile("From cache", count(sum(rows, (r) => r.cached))), tile("New input", count(sum(rows, (r) => r.input + r.written))), tile("Output", count(sum(rows, (r) => r.output))), tile("Saved by the cache", dollars(sum(rows, (r) => r.saved)))),
+      el("section", { className: "u-tiles" }, tile("Tokens", count(sum(rows, tokensOf))), tile("From cache", count(sum(rows, (r) => r.cached))), tile("New input", count(sum(rows, (r) => r.input + r.written))), tile("Output", count(sum(rows, (r) => r.output))), tile("Saved by the cache", priced(rows) ? dollars(sum(rows, (r) => r.saved)) : "—")),
       ...(total > 0 ? [kinds(rows, cost, say)] : []),
       breakdown(rows, all, hourly, cost, by, (v) => set(() => { by = v; })(), io.icon),
-      el("p", { className: "u-note", textContent: `Counted from the logs your agents keep on this computer, also of work outside Ichor. Costs are what the tokens would cost through the API, not what your plans charge.${unpriced.length ? ` No price is known for ${unpriced.join(", ")}.` : ""}` }))];
+      el("p", { className: "u-note", textContent: `Counted from the logs your agents keep on this computer, also of work outside Ichor. API estimates use models.dev and local fallback rates. Subscription charges may differ.${unpriced.length ? ` No price is known for ${unpriced.join(", ")}.` : ""}` })), ...totals];
   }
   const load = async () => { data = await io.api("/api/history"); };
   return {

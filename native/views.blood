@@ -309,6 +309,19 @@ pub fn settings_view(s: App, mut v: ui.View<Msg>) {
                 // Agents
                 v.col("agents", ui.Box { style: card, gap: 10.0 }) { mut v =>
                     v.text("h", "AGENTS", head)
+                    if !s.default_mode.is_empty() {
+                        v.text("perm", "Permissions for new threads", bold)
+                        v.row("modes", ui.Box { gap: 8.0 }) { mut v =>
+                            for mode in ["ask", "edit", "full"] {
+                                let st = pill_style(mut v, mode == s.default_mode)
+                                v.row(mode, ui.Box { style: st, w: .Hug }) { mut v =>
+                                    v.on_click(.SetDefaultMode { mode: mode.clone() })
+                                    v.text("label", if mode == "ask" { "Ask first" } else if mode == "edit" { "Allow edits" } else { "Full access" }, fg)
+                                }
+                            }
+                        }
+                        v.text("hint", "Full access allows edits and commands without Ichor asking for approval.", muted)
+                    }
                     for h in s.harnesses {
                         let toggle_st = pill_style(mut v, h.enabled)
                         v.row("ha_${h.id}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>

@@ -460,6 +460,7 @@ pub fn codex_handle_line(mut s: AcpSession, line: str) -> AcpStep {
                         let ctx = opt_cursor_i64(u, "modelContextWindow") ?? 0
                         step.events.push(std.json.encode(UsageEvent {
                             adds: true
+                            model: s.current_model_id.clone()
                             total
                             input: inp
                             output: out

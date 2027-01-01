@@ -24,6 +24,8 @@ priv const ROUTE_RPC_ABORT: u32 = 19
 priv const ROUTE_RPC_COMMAND: u32 = 20
 priv const ROUTE_FILES_LIST: u32 = 21
 priv const ROUTE_FILE_READ: u32 = 22
+priv const ROUTE_AGENT_DEFAULT: u32 = 134
+priv const ROUTE_AGENT_DEFAULT_SET: u32 = 135
 priv const ROUTE_MODE: u32 = 32
 priv const ROUTE_IMAGE_SAVE: u32 = 33
 priv const ROUTE_IMAGE: u32 = 34
@@ -95,6 +97,7 @@ priv const ROUTE_PROVIDER_REMOVE: u32 = 106
 priv const ROUTE_ICON: u32 = 107
 priv const ROUTE_CHANGES: u32 = 108
 priv const ROUTE_DIFF: u32 = 109
+priv const ROUTE_ORGANIZE: u32 = 133
 priv const ROUTE_SETTLED: u32 = 130
 priv const ROUTE_BRANCHES: u32 = 128
 priv const ROUTE_EDITOR: u32 = 131
@@ -109,6 +112,7 @@ priv const ROUTE_CAPTAIN_SHARE: u32 = 124
 priv const ROUTE_UPDATE: u32 = 120
 priv const ROUTE_UPDATE_SET: u32 = 121
 priv const ROUTE_UPDATE_RUN: u32 = 122
+priv const ROUTE_PRICES: u32 = 132
 priv const ROUTE_GITHUB: u32 = 125
 
 @derive(std.Json)
@@ -362,6 +366,9 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         }
         return .Reply(http.Response.json(200, list))
     }
+    if rid == ROUTE_PRICES {
+        return .Reply(http.Response.text(200, rate_json()?).with_content_type("application/json"))
+    }
     if rid == ROUTE_CATALOG {
         let admin = (Role.parse(actor.role) ?? .Viewer).can_admin()
         return .Reply(http.Response.text(200, build_catalog_json(admin)?).with_content_type("application/json"))
@@ -428,7 +435,6 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         let sessions = list_sessions(actor)?
         let home = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "." }
         for s in mut sessions {
-            if is_settled(s) { s.settled = 1 }
             if s.cwd.is_empty() {
                 s.cwd = home.clone()
             } else if !(std.sys.Fs.exists(s.cwd) catch { std.sys.IoError { .. } => false }) {
@@ -445,9 +451,15 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
             }
             if body.harness.is_empty() { fail .BadRequest { message: "Set up an agent in Settings first." } }
         }
+        let decide = participant_role(actor).can_decide()
+        if decide {
+            if body.mode.is_empty() { body.mode = agent_default(actor)?.mode }
+            validate_mode(body.mode)?
+        }
         let created = create_session(actor, body.title, body.cwd, body.harness)?
-        if (Role.parse(actor.role) ?? .Viewer).can_decide() {
+        if decide {
             set_mode(actor, created.id, body.mode)?
+            created.mode = body.mode
         }
         publish_sync(actor.workspace_id, "session.created")
         return .Reply(http.Response.json(201, created))
@@ -491,13 +503,24 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         PiRpc.abort(session_id)?
         return .Reply(http.Response.json(202, "ok"))
     }
+    if rid == ROUTE_ORGANIZE {
+        require_write(actor)?
+        let id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
+        let body = decode_json_body<OrganizeBody>(req)?
+        if body.action != "reopen" && PiRpc.busy_sessions().contains(id) {
+            fail .Conflict { message: "Wait for this thread to finish working." }
+        }
+        let result = organize_thread(actor, id, body)?
+        publish_sync(actor.workspace_id, "session.updated")
+        return .Reply(http.Response.json(200, result))
+    }
     if rid == ROUTE_SETTLED {
         require_write(actor)?
         let body = decode_json_body<ArchiveBatch>(req)?
         let busy = PiRpc.busy_sessions()
         let archived: Vec<str> = []
         for s in list_sessions(actor)? {
-            if body.ids.contains(s.id) && !busy.contains(s.id) && is_settled(s) {
+            if body.ids.contains(s.id) && !busy.contains(s.id) && can_archive_settled(s) {
                 set_archived(actor, s.id, true)?
                 archived.push(s.id.clone())
             }
@@ -676,7 +699,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     }
     if rid == ROUTE_USAGE {
         let session = get_session(actor, req.param(0) ?? "")?
-        return .Reply(http.Response.json(200, thread_usage(session.id, session.harness)?))
+        return .Reply(http.Response.json(200, priced_usage(session.id, session.harness)?))
     }
     if rid == ROUTE_HISTORY || rid == ROUTE_HISTORY_READ {
         // It tells of all work on this computer, also outside of Ichor.
@@ -714,6 +737,13 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         switch_harness(actor, session_id, decode_json_body<SetHarnessBody>(req)?.harness)?
         publish_sync(actor.workspace_id, "session.updated")
         return .Reply(http.Response.json(200, "ok"))
+    }
+    if rid == ROUTE_AGENT_DEFAULT {
+        return .Reply(http.Response.json(200, agent_default(actor)?))
+    }
+    if rid == ROUTE_AGENT_DEFAULT_SET {
+        let mode = decode_json_body<SetModeBody>(req)?.mode
+        return .Reply(http.Response.json(200, agent_default(actor, .Some(mode))?))
     }
     if rid == ROUTE_MODE {
         let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
@@ -918,6 +948,8 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Get, "/", ROUTE_INDEX)?
         b.add(.Get, "/{name}", ROUTE_ASSET)?
         b.add(.Post, "/api/highlight", ROUTE_HIGHLIGHT)?
+        b.add(.Get, "/api/default-mode", ROUTE_AGENT_DEFAULT)?
+        b.add(.Post, "/api/default-mode", ROUTE_AGENT_DEFAULT_SET)?
         b.add(.Post, "/api/sessions/{id}/mode", ROUTE_MODE)?
         b.add(.Post, "/api/sessions/{id}/harness", ROUTE_SWITCH)?
         b.add(.Get, "/api/sessions/{id}/view", ROUTE_VIEW)?
@@ -950,6 +982,7 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Post, "/api/automations/{id}/hook", ROUTE_AUTOMATION_HOOK)?
         b.add(.Post, "/api/hooks/{secret}", ROUTE_HOOK)?
         b.add(.Post, "/api/limits/refresh", ROUTE_LIMITS_REFRESH)?
+        b.add(.Post, "/api/sessions/{id}/organize", ROUTE_ORGANIZE)?
         b.add(.Post, "/api/archive-settled", ROUTE_SETTLED)?
         b.add(.Post, "/api/sessions/{id}/archive", ROUTE_ARCHIVE)?
         b.add(.Post, "/api/sessions/{id}/fork", ROUTE_FORK)?
@@ -990,6 +1023,7 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Delete, "/api/devices/{id}", ROUTE_DEVICE_REMOVE)?
         b.add(.Get, "/api/health", ROUTE_HEALTH)?
         b.add(.Get, "/api/harnesses", ROUTE_HARNESSES)?
+        b.add(.Get, "/api/prices", ROUTE_PRICES)?
         b.add(.Get, "/api/catalog", ROUTE_CATALOG)?
         b.add(.Post, "/api/catalog/refresh", ROUTE_CATALOG_REFRESH)?
         b.add(.Get, "/api/providers", ROUTE_PROVIDERS)?
@@ -1077,6 +1111,7 @@ pub fn follow_up() -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.St
 /// Starts what the clock makes due: timers of threads, automations and a look at pull requests.
 priv fn follow_clock() needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, http.SseHub, PiRpc } {
     let news = try {
+        if prices_due()? { PiRpc.read_prices() }
         if due_update_check()? {
             PiRpc.read_release()
         }

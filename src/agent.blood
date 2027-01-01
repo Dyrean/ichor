@@ -203,6 +203,7 @@ pub service PiRpc default PiRpc.Disabled {
     /// Runs `gh` in a folder. The browsers of the workspace get what it says as the answer to `qid`.
     fn read_github(workspace_id: str, qid: str, cwd: str, args: Vec<str>) fails { RoamError }
     /// Starts asking which release of Ichor is the newest. The answer goes to `note_release`.
+    fn read_prices()
     fn read_release()
     /// Starts an update of Ichor itself, which goes on after this server ends.
     fn update_ichor(actor: Participant) fails { RoamError }
@@ -241,6 +242,7 @@ pub layer PiRpc.Disabled: PiRpc {
     fn read_pull(_read: PullRead) { () }
     fn read_history() { () }
     fn read_github(_workspace_id: str, _qid: str, _cwd: str, _args: Vec<str>) fails { RoamError } { () }
+    fn read_prices() { () }
     fn read_release() { () }
     fn update_ichor(_actor: Participant) fails { RoamError } { () }
     fn model_scans() -> Vec<ModelScan> { [] }
@@ -257,6 +259,7 @@ priv enum Scan {
     Pull(str)
     /// What the logs of all agents say.
     History
+    Prices
     /// Which release of Ichor is the newest.
     Release
     /// What a browser asked of GitHub: see `github_page.blood`.
@@ -294,6 +297,7 @@ priv fn scan_id(scan: Scan, harness: str) -> str {
         .AntigravityLimits => "scan-antigravity-limits"
         .Pull(session_id) => "scan-pull-$session_id"
         .History => "scan-history"
+        .Prices => "scan-prices"
         .Release => "scan-release"
         .GitHub(asker) => "scan-${asker.session_id}"
         .Version => "scan-version-$harness"
@@ -1414,6 +1418,7 @@ priv fn poll_scans(mu: std.sync.Mutex<PiPool>, config: PiConfig) needs { std.sys
                         keep_pull(session_id, line)
                     }
                     .History => keep_history(kind, line)
+                    .Prices => if (save_rates(line) catch { _ => false }) { publish_all("prices.changed") }
                     .Release => keep_release(line)
                     .GitHub(asker) => if kind == "github" && !pool.scans[i].listed {
                         pool.scans[i].listed = true
@@ -1837,6 +1842,12 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
         // Started from Ichor's folder, where the price list is.
         let run = r#"cd "$1" && exec nice "$2" history --db "$3""#
         add_scan(mu, config, .History, "", .Ok(HarnessLaunch { bin: "sh", args: ["-c", run, "sh", std.path.join(config.durable_dir, "../.."), config.program.clone(), config.db_path.clone()] }), .None, "")
+    }
+
+    fn read_prices() {
+        if !config.program.is_empty() {
+            add_scan(mu, config, .Prices, "", .Ok(HarnessLaunch { bin: config.program.clone(), args: ["job-prices"] }), .None, "")
+        }
     }
 
     fn read_release() {

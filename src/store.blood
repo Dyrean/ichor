@@ -105,6 +105,10 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
         path TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS session_rules (session_id TEXT NOT NULL, rule TEXT NOT NULL, PRIMARY KEY (session_id, rule));
+    CREATE TABLE IF NOT EXISTS agent_defaults (
+        participant_hash TEXT NOT NULL, shared INTEGER NOT NULL,
+        mode TEXT NOT NULL, PRIMARY KEY(participant_hash, shared)
+    );
     CREATE TABLE IF NOT EXISTS session_modes (
         session_id TEXT PRIMARY KEY,
         mode TEXT NOT NULL
@@ -163,6 +167,7 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
         harness TEXT NOT NULL DEFAULT 'pi',
         external_session_id TEXT NOT NULL DEFAULT ''
     );
+    CREATE TABLE IF NOT EXISTS thread_organization (session_id TEXT PRIMARY KEY, until_ms INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS pinned_sessions (session_id TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS thread_parents (child_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS thread_children ON thread_parents(parent_id);
@@ -271,6 +276,12 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
         last_local TEXT NOT NULL DEFAULT ''
     );
     CREATE TABLE IF NOT EXISTS automation_runs (automation_id TEXT NOT NULL, at TEXT NOT NULL, why TEXT NOT NULL, session_id TEXT NOT NULL, problem TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS usage_samples (
+        session_id TEXT NOT NULL, source TEXT NOT NULL, model TEXT NOT NULL,
+        input INTEGER NOT NULL, cached INTEGER NOT NULL, written INTEGER NOT NULL, output INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS samples_by_session ON usage_samples(session_id, source);
+    CREATE TABLE IF NOT EXISTS model_rates (id INTEGER PRIMARY KEY, rates TEXT NOT NULL, checked_ns INTEGER NOT NULL, asked_ns INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS session_usage (
         session_id TEXT NOT NULL,
         source TEXT NOT NULL,
@@ -495,7 +506,9 @@ priv fn visible_sessions(actor: Participant, id: Option<str>) -> Vec<Session> ne
                COALESCE((SELECT x.title FROM goals x WHERE x.session_id = s.id AND x.status = 'active' ORDER BY x.id LIMIT 1), '') AS goal,
                COALESCE((SELECT CASE WHEN x.kind = 'metric' THEN MAX(0.0, MIN(1.0, (x.value - x.baseline) / (x.target - x.baseline))) ELSE -1.0 END FROM goals x WHERE x.session_id = s.id AND x.status = 'active' ORDER BY x.id LIMIT 1), -1.0) AS goal_share,
                (SELECT COUNT(*) FROM goals x WHERE x.session_id = s.id AND x.status = 'proposed') AS proposed,
-               0 AS settled, COALESCE((SELECT SUM(u.total) FROM session_usage u WHERE u.session_id = s.id), 0) AS tokens_used,
+               EXISTS (SELECT 1 FROM thread_organization o WHERE o.session_id = s.id AND o.until_ms = 0) AS settled,
+               COALESCE((SELECT o.until_ms FROM thread_organization o WHERE o.session_id = s.id), 0) AS snoozed_until,
+               COALESCE((SELECT SUM(u.total) FROM session_usage u WHERE u.session_id = s.id), 0) AS tokens_used,
                (EXISTS (SELECT 1 FROM queued q WHERE q.session_id = s.id)
                 OR EXISTS (SELECT 1 FROM automations a WHERE a.session_id = s.id AND a.enabled = 1)
                 OR EXISTS (SELECT 1 FROM session_plans p WHERE p.session_id = s.id AND p.plan_json <> 'null')
@@ -512,7 +525,7 @@ priv fn visible_sessions(actor: Participant, id: Option<str>) -> Vec<Session> ne
                '' AS about,
                '' AS timer_at,
                '' AS pull_url, 0 AS pull_number, '' AS pull_status, '' AS goal, -1.0 AS goal_share, 0 AS proposed,
-               0 AS settled, 0 AS tokens_used, 0 AS pending_work, 'pi' AS harness
+               0 AS settled, 0 AS snoozed_until, 0 AS tokens_used, 0 AS pending_work, 'pi' AS harness
         FROM pi_index i
         WHERE ? = 1 AND i.id <> '' AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = i.id)
         """
@@ -612,12 +625,13 @@ pub fn delete_session(actor: Participant, session_id: str) needs { sql.Db, std.s
     for statement in [
         "DELETE FROM message_images WHERE message_id IN (SELECT id FROM messages WHERE session_id = ?1)"
         "DELETE FROM run_messages WHERE message_id IN (SELECT id FROM messages WHERE session_id = ?1)"
+        "DELETE FROM usage_samples WHERE session_id = ?1 OR session_id = 'gone:' || ?1"
         "DELETE FROM session_usage WHERE session_id = ?1 OR session_id = 'gone:' || ?1"
         "DELETE FROM sessions WHERE id = ?1"
     ] {
         let _ = sql.exec(statement, [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     }
-    for table in ["documents", "queued", "undone_messages", "session_modes", "session_rules", "messages", "agent_runs", "session_entries", "pi_imports", "session_dirs", "archived_sessions", "session_harnesses", "pi_parked", "session_artifacts", "session_plans", "mcp_tokens"] {
+    for table in ["documents", "queued", "undone_messages", "session_modes", "session_rules", "messages", "agent_runs", "session_entries", "pi_imports", "session_dirs", "archived_sessions", "thread_organization", "session_harnesses", "pi_parked", "session_artifacts", "session_plans", "mcp_tokens"] {
         let _ = sql.exec("DELETE FROM $table WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     }
 }
@@ -629,6 +643,7 @@ pub fn set_archived(actor: Participant, session_id: str, on: bool) needs { sql.D
     }
     let _ = get_session(actor, session_id)?
     if on {
+        clear_organization(session_id)?
         let _ = sql.exec("INSERT OR IGNORE INTO archived_sessions(session_id) VALUES(?)", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     } else {
         let _ = sql.exec("DELETE FROM archived_sessions WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
@@ -880,6 +895,8 @@ pub fn post_message(actor: Participant, session_id: str, body: str) -> Vec<Messa
         "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, ?, ?, ?, ?)",
         [sql.text(session_id), sql.text(actor.name), sql.text("human"), sql.text(clean), sql.text(now)],
     ) catch { err => fail map_sql_err(err) }
+
+    clear_organization(session_id)?
 
     // Built-in agentic slash commands so the workspace is immediately interactive
     if clean.starts_with("/kanban ") {
@@ -1263,6 +1280,7 @@ pub fn start_lead_turn(lead: Participant, session_id: str, prompt: str, choice: 
 }
 
 priv fn start_turn(actor: Participant, mut req: AgentTurnRequest) -> Option<AgentRun> needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } fails { RoamError } {
+    clear_organization(req.session_id)?
     if PiRpc.busy_sessions().contains(req.session_id) {
         PiRpc.send_prompt(req)?
         return .None
@@ -1350,9 +1368,9 @@ pub fn retry_run(actor: Participant, run_id: str) -> Option<AgentRun> needs { sq
     start_durable_turn(actor, prev.session_id, prev.prompt, ModelChoice {}, run_images(prev)?)?
 }
 
-/// Only finished standalone threads with no scheduled or pending work.
-pub fn is_settled(s: Session) -> bool {
-    s.run_status == "completed" && s.archived == 0 && s.pinned == 0 && s.is_lead == 0 &&
+/// Bulk archiving needs an explicit choice and must still spare pending work.
+pub fn can_archive_settled(s: Session) -> bool {
+    s.settled == 1 && s.run_status != "running" && s.archived == 0 && s.pinned == 0 && s.is_lead == 0 &&
         s.pending_work == 0 && s.parent_id.is_empty() && s.timer_at.is_empty() &&
         s.goal.is_empty() && s.proposed == 0 &&
         (s.pull_url.is_empty() || s.pull_status == "merged" || s.pull_status == "closed")

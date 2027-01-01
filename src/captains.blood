@@ -64,6 +64,7 @@ pub fn set_captain_info(actor: Participant, session_id: str, body: SetCaptainInf
         if body.about.len() > MAX_ABOUT {
             fail .BadRequest { message: "that is too long. Put details in its rules" }
         }
+        clear_organization(session_id)?
         let _ = sql.exec("INSERT INTO captain_threads(session_id, about) VALUES(?1, ?2) ON CONFLICT(session_id) DO UPDATE SET about = ?2", [sql.text(session_id), sql.text(body.about.trim())]) catch { err => fail map_sql_err(err) }
     } else {
         let _ = sql.exec("DELETE FROM captain_threads WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
@@ -96,6 +97,7 @@ pub fn set_crew(actor: Participant, session_id: str, captain: str) needs { sql.D
         shift_spent(s.parent_id, session_id, -1)?
         shift_spent(captain, session_id, 1)?
     }
+    clear_organization(session_id)?
     let _ = sql.exec("INSERT OR REPLACE INTO thread_parents(child_id, parent_id) VALUES(?, ?)", [sql.text(session_id), sql.text(captain)]) catch { err => fail map_sql_err(err) }
 }
 

@@ -25,13 +25,13 @@ irm https://raw.githubusercontent.com/Dyrean/ichor/main/install.ps1 | iex
 Run `ichor .` in a project folder, or use `ichor web` to open the browser interface.
 
 > [!WARNING]
-> Ichor is in early development. Agents can change files and run commands. Back up your work, choose a permission level and review changes before merging.
+> Ichor is in early development. New personal threads default to **Full access**. Agents can change files and run commands without Ichor asking first. For untrusted projects, choose **Ask first** in **Settings → Agents** before starting a thread.
 
 ## Start a project
 
 - **Bring in earlier work.** Owners can copy selected Codex, Claude Code and Pi conversations from **Settings → Import**. Imports are shared with the workspace. The originals stay untouched.
-- **Organize threads.** Group by project, open a folder in your editor, or archive completed threads together under **Settled**. Use **Settings → Shortcuts** to change key bindings.
-- **Work around limits.** When a provider reports a quota countdown, choose another model or snooze the thread until reset. **Settings → General** controls the default duration and reminders. Snooze is local to this device and never retries a request.
+- **Organize threads.** Threads stay active when an agent finishes. Right-click a thread or open its tools menu to **Settle**, **Reopen** or **Snooze** it. You can also ask the agent to “settle this thread” or “snooze this thread for an hour.” Sending a message reopens it. Archive settled threads separately when you’re ready. Use **Settings → Shortcuts** to change key bindings.
+- **Work around limits.** When a provider reports a quota countdown, choose another model or snooze the thread until reset. **Settings → General** controls the default duration and reminders. Menu snoozes apply on this device. Snoozes requested through an agent apply across the workspace. Neither retries a request.
 - **Delegate work.** A Captain coordinates other threads and reviews their results. Try the UI reviewer preset for layout, accessibility and usability checks.
 - **Review and commit.** Create a branch, inspect changes and ask Codex, Claude Code or Pi to draft a commit subject from selected files or staged changes.
 

@@ -161,6 +161,7 @@ pub fn main() -> u8 {
                 return write_out_line(help_text(place_here().color))
             }
             // Work that would hold up the server, in processes of its own. What to do comes as a line of JSON.
+            if cmd == "job-prices" { return write_out_line("${fetch_rates()}\n") }
             if cmd == "job-files" {
                 return write_out_line("${std.json.encode(answer_files(first_line()))}\n")
             }

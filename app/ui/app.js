@@ -22,7 +22,7 @@ async function attempt(button, fn) {
   button.textContent = label;
   for (const b of document.querySelectorAll("button")) b.disabled = false;
 }
-let late;
+let late, editingFolder = false;
 /** Shows that Ichor starts, or what one can do here. */
 function starting(on) {
   document.body.classList.toggle("starting", on);
@@ -56,14 +56,15 @@ async function refresh() {
     return li;
   }));
   const short = s.home && s.folder.startsWith(`${s.home}/`) ? `~${s.folder.slice(s.home.length)}` : s.folder;
-  $("folder").value ||= short;
+  if (!editingFolder) $("folder").value = short;
   $("path").textContent = short;
-  askFolder(!s.folder);
+  askFolder(editingFolder || !s.folder);
   $("keep").checked = s.keep_running;
   starting(s.starting);
 }
 window.refresh = refresh;
-$("change").onclick = () => { askFolder(true); $("folder").select(); };
+$("folder").oninput = () => { editingFolder = true; };
+$("change").onclick = () => { editingFolder = true; askFolder(true); $("folder").select(); };
 $("connect").onsubmit = (e) => { e.preventDefault(); attempt(e.submitter ?? e.target.querySelector("button"), () => call("open_server", { address: $("address").value })); };
 $("here").onsubmit = async (e) => {
   e.preventDefault();

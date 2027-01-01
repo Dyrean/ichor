@@ -379,7 +379,7 @@ pub fn claude_handle_line(mut s: AcpSession, line: str) -> AcpStep {
             step.bound_external_id = sid
         }
         let usage = cur.opt_field("usage") catch { std.json.Bad { .. } => .None }
-        let cost_usd = (cur.opt_f64("total_cost_usd") catch { std.json.Bad { .. } => .None }) ?? 0.0
+        let cost_usd = (cur.opt_f64("total_cost_usd") catch { std.json.Bad { .. } => .None }) ?? -1.0
         if usage is .Some(u) {
             let inp = opt_cursor_i64(u, "input_tokens") ?? 0
             let cached = opt_cursor_i64(u, "cache_read_input_tokens") ?? 0
@@ -391,7 +391,9 @@ pub fn claude_handle_line(mut s: AcpSession, line: str) -> AcpStep {
                 input: inp + written
                 output: out
                 cached
-                cost_micros: (cost_usd * 1000000.0).to_i64()
+                model: s.current_model_id.clone()
+                written
+                cost_micros: to_micros(cost_usd)
             }))
         }
         let is_err = json_bool(cur, "is_error", false)

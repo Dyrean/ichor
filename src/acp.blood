@@ -625,7 +625,7 @@ priv fn handle_session_update(mut s: AcpSession, update: std.json.Cursor, mut st
     if kind == "usage_update" {
         // The total so far, when it is given, also counts what `token_usage` adds up.
         let ev = match field(update, "cumulativeUsage") {
-            .Some(all) => acp_counts(all, false)
+            .Some(all) => acp_counts(all, false, s.current_model_id)
             .None => UsageEvent {}
         }
         ev.used = (opt_cursor_i64(update, "used")) ?? -1
@@ -642,7 +642,7 @@ priv fn handle_session_update(mut s: AcpSession, update: std.json.Cursor, mut st
     if kind == "token_usage" {
         if !s.counts_total && s.harness != "claude" {
             if field(update, "usage") is .Some(usage) {
-                step.events.push(std.json.encode(acp_counts(usage, true)))
+                step.events.push(std.json.encode(acp_counts(usage, true, s.current_model_id)))
             }
         }
         return
@@ -1013,7 +1013,7 @@ pub fn acp_handle_line(mut s: AcpSession, line: str) -> AcpStep {
         let stop_reason = json_str(res, "stopReason")
         // Agents that don't report each call may sum up the turn here.
         if field(res, "usage") is .Some(usage) {
-            let ev = acp_counts(usage, true)
+            let ev = acp_counts(usage, true, s.current_model_id)
             if ev.total > 0 && !s.counts_total {
                 step.events.push(std.json.encode(ev))
             }

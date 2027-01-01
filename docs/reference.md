@@ -2,6 +2,40 @@
 
 [Back to Ichor](../README.md)
 
+## Agent permissions
+
+Choose **Settings → Agents → Permissions for new threads**. Your choice applies
+across paired devices. Existing threads keep their permissions. Plan mode remains
+a separate composer control.
+
+- **Full access** lets agents edit files and run commands without Ichor asking for approval. This is the default for a sole owner with no other writers.
+- **Allow edits** permits project edits and routine commands. This is the default when another participant can send prompts.
+- **Ask first** requires approval for changes and commands. Choose this before opening an untrusted project.
+
+Personal and shared preferences are saved separately. Automations keep their own
+permission settings, and delegated threads inherit their parent’s permissions.
+
+## Model prices and usage
+
+The model picker shows USD per million input and output tokens for matching
+OpenAI, Anthropic, Google, xAI and Meta models. Ichor downloads the public
+[models.dev catalog](https://models.dev/api.json) with curl once a day. The
+request contains no conversation, model choice or usage data. Failed refreshes
+retry after an hour. Ichor keeps the last successful rates in SQLite and ships
+an offline snapshot in `data/models-dev.json`.
+
+Thread usage keeps agent-reported costs separate from estimated API costs.
+Only reported costs count toward spending limits. Estimates use current rates,
+including cache reads, writes and supported long-context tiers. A missing cache
+rate uses the regular input rate. Each token report is priced separately, so
+agents that combine several calls in one report may give a less precise estimate.
+Unknown models and older totals without model details stay unpriced.
+
+The Usage dashboard shows all-time Ichor thread totals separately from the
+date-filtered estimates for local agent logs. These can overlap. Log estimates
+also use Pi and `data/prices.json` when a model is absent from models.dev.
+Subscription charges may differ from API estimates.
+
 ## Desktop dependencies
 
 <details>
@@ -76,7 +110,7 @@ GitHub runs the same script on every push to `main` and every pull request. To r
 
 It includes:
 - **Home & Folder picker:** Active threads, plan limit vials, and project folder browsing.
-- **Threads & Changes/Diff:** Live streaming with Blood-native syntax highlighting, agent/model/effort switching, permission mode toggling, permission prompts, and a built-in Git Changes/Diff side panel with commit support (`Ctrl+Shift+G`).
+- **Threads & Changes/Diff:** Live streaming with Blood-native syntax highlighting, agent/model/effort switching, permission prompts, and a built-in Git Changes/Diff side panel with commit support (`Ctrl+Shift+G`).
 - **Usage, Settings & Search:** Plan limits & local log usage summary, Agents enable/disable, Tailscale device pairing approval, and global search (`Ctrl+K`).
 - **Updates:** See when a newer Ichor is out and install it from the sidebar.
 

@@ -154,6 +154,7 @@ pub struct Session {
     pub tokens_used: i64 = 0
     pub pending_work: i64 = 0
     pub settled: i64 = 0
+    pub snoozed_until: i64 = 0
     /// Which harness runs this session: `pi`, `antigravity`, `opencode`, `claude`, or `codex`.
     pub harness: str = "pi"
 }
@@ -211,7 +212,7 @@ pub struct CountRow {
 pub struct CreateSessionBody {
     pub title: str = ""
     pub cwd: str = ""
-    pub mode: str = "edit"
+    pub mode: str = ""
     pub harness: str = ""
 }
 
@@ -230,7 +231,7 @@ pub struct SetHarnessBody {
     pub harness: str
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, sql.Row, Eq, Show)
 pub struct SetModeBody {
     pub mode: str
 }

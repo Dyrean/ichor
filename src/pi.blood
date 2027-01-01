@@ -325,7 +325,10 @@ priv fn pi_answer(mut s: AcpSession, kind: str, cur: std.json.Cursor, mut step: 
     let data = field(cur, "data")
     if kind == "stats" {
         if data is .Some(d) {
-            step.events.push(std.json.encode(read_pi_stats(d)))
+            let ev = read_pi_stats(d)
+            ev.model = s.current_model_id.clone()
+            if field(d, "tokens") is .Some(t) { ev.written = count_field(t, "cacheWrite") }
+            step.events.push(std.json.encode(ev))
         }
         end_run(mut s, mut step)
         return

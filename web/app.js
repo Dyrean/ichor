@@ -1,4 +1,5 @@
-import { quotaNotice, snoozeActive } from "/snooze.js";
+import { modelRate, priceLabel } from "/pricing.js";
+import { quotaNotice, snoozeActive, canSettle, isSettled } from "/snooze.js";
 import { face } from "/faces.js";
 import { esc, markdown, useHighlighter } from "/markdown.js";
 import { githubPage } from "/github.js";
@@ -394,6 +395,10 @@ const heard = {
     else if (kind === "providers.changed") await loadCatalog();
     else if (kind === "limits.changed") { await loadLimits(); if (view.kind === "usage") usage.limitsChanged(); }
     else if (kind === "update.changed") await loadUpdate();
+    else if (kind === "prices.changed") {
+      await loadPrices();
+      if (view.kind === "chat") await loadUsage(view.id);
+    }
     else if (kind === "history.changed") { if (view.kind === "usage") await usage.changed(); }
     else if (kind === "automations.changed") { if (view.kind === "automations") await loadAutomations(); }
     else if (kind === "models.changed") { me = await api("/api/me"); if (view.kind === "chat" && session(view.id).pi) await loadModels(view.id); drawBar(); picker.refresh(); }
@@ -858,11 +863,18 @@ function readSnoozes() {
   try { snoozes = new Map(JSON.parse(localStorage.getItem(snoozeKey()))); } catch { snoozes = new Map(); }
 }
 function saveSnoozes() {
-  localStorage.setItem(snoozeKey(), JSON.stringify([...snoozes]));
+  localStorage.setItem(snoozeKey(), JSON.stringify([...snoozes].filter(([, saved]) => !saved.shared)));
 }
 function refreshSnoozes() {
   clearTimeout(wakeTimer);
   let next = Infinity, changed = false;
+  // Agent-requested snoozes follow the workspace. Manual snoozes stay on this device.
+  for (const t of sessions) {
+    if (t.snoozed_until > Date.now() && t.run_status !== "running" && !t.archived && !t.parent_id && !t.is_lead && !busy.has(t.id) && !needs(t.id)) {
+      if (snoozes.has(t.id) && !snoozes.get(t.id).shared) changed = true;
+      snoozes.set(t.id, { until: t.snoozed_until, activity: t.active_at, shared: true });
+    }
+  }
   for (const [id, saved] of snoozes) {
     const t = meta(id);
     if (t && snoozeActive(saved, t, Date.now(), busy.has(id) || needs(id))) {
@@ -881,8 +893,24 @@ function refreshSnoozes() {
 addEventListener("storage", (e) => {
   if (me && e.key === snoozeKey()) { readSnoozes(); drawSide(); if (view.kind === "chat") draw(view.id); }
 });
-const canSnooze = (t) => t && !t.archived && !t.parent_id && !t.is_lead && !busy.has(t.id) && !needs(t.id);
+const organize = (id, action) => api(`/api/sessions/${id}/organize`, { method: "POST", body: { action } });
+function settleAction(t) {
+  if (!canWrite() || !t || t.archived || (!t.settled && !canSettle(t, busy.has(t.id) || needs(t.id)))) return false;
+  return menuAction(t.settled ? picker.SIGNS.restore : picker.SIGNS.tick, t.settled ? "Reopen thread" : "Settle thread", async () => {
+    await organize(t.id, t.settled ? "reopen" : "settle");
+    if (!t.settled) historyOpen = "settled";
+    await loadSessions();
+    toast(t.settled ? "Thread reopened." : "Thread settled.");
+  });
+}
+const canSnooze = (t) => t && (!t.settled || canWrite()) && (!snoozes.get(t.id)?.shared || canWrite()) && t.run_status !== "running" && !t.archived && !t.parent_id && !t.is_lead && !busy.has(t.id) && !needs(t.id);
 async function snooze(id, reset = 0) {
+  if (snoozes.get(id)?.shared) {
+    if (!canWrite()) return;
+    await organize(id, "reopen");
+    await loadSessions();
+    return;
+  }
   if (snoozes.has(id)) snoozes.delete(id);
   else {
     const t = meta(id);
@@ -890,11 +918,17 @@ async function snooze(id, reset = 0) {
     const choices = reset > Date.now() ? [["reset", "Until reset · " + when(reset)], ...durations] : durations;
     const length = pickOne("Duration", choices, choices[0][0] === "reset" ? "reset" : snoozeDefault(), () => {});
     const yes = await dialog((form) => form.append(el("h3", { textContent: "Snooze thread" }),
-      el("p", { textContent: "Move this thread to Snoozed on this device until the timer ends or new activity arrives. No messages will be sent." }),
+      el("p", { textContent: (t.settled ? "Reopen this thread for the workspace and snooze it on this device" : "Snooze this thread on this device") + " until the timer ends or new activity arrives. No messages will be sent." }),
       field("Duration", length), row(cancel(), el("button", { className: "primary", value: "ok", textContent: "Snooze" }))));
     if (!yes) return;
     const until = length.value === "reset" ? reset : Date.now() + Number(length.value) * 60000;
     if (!canSnooze(meta(id)) || meta(id).active_at !== t.active_at || !(until > Date.now())) return toast("The thread or reset time changed. Try again.");
+    if (t.settled) {
+      await organize(id, "reopen");
+      await loadSessions();
+      if (!canSnooze(meta(id)) || meta(id).active_at !== t.active_at) return;
+    }
+    historyOpen = "snoozed";
     snoozes.set(id, { until, activity: t.active_at });
     toast("Snoozed until " + when(until));
   }
@@ -974,7 +1008,7 @@ function parts(id) {
   if (s.status) out.push({ key: "status", cls: "working", html: `${face(id, "working")}<span>${esc(s.status)}</span>` });
   else if (live && !s.tools.size && !s.partial?.some(Boolean)) out.push({ key: "working", cls: "working", html: `${face(id, "working")}<span>Working…</span>` });
   for (const p of s.permissions.values()) out.push(permissionPart(id, p));
-  if (snoozes.has(id)) out.push({ key: "snoozed", cls: "note", html: `Snoozed until ${esc(when(snoozes.get(id).until))}<button data-snooze>Unsnooze</button>` });
+  if (snoozes.has(id)) out.push({ key: "snoozed", cls: "note", html: `Snoozed until ${esc(when(snoozes.get(id).until))}${canSnooze(meta(id)) ? "<button data-snooze>Unsnooze</button>" : ""}` });
   if (s.canRedo && !live) out.push({ key: "redo", cls: "note", html: `<span>You undid your message and what followed.</span>${canWrite() ? "<button data-redo>Put it back</button>" : ""}` });
   const helping = live ? [] : crewOf(id).filter((h) => busy.has(h.id));
   if (helping.length) out.push({ key: "helping", cls: "working", html: `${face(id, "awake")}<span>Waiting for ${esc(helping.map((h) => titleOf(h)).join(", "))}</span>` });
@@ -1375,16 +1409,17 @@ function projectRows(cwd, list, row) {
   const head = el("div", { className: "group" }, toggle, more);
   return collapsed ? [head] : [head, ...someOf(cwd, list, SHOWN, row)];
 }
-const finished = (s) => s.settled && !busy.has(s.id) && !needs(s.id) && !store.get(s.id)?.draft?.trim() &&
+const finished = (s) => isSettled(s, busy.has(s.id) || needs(s.id));
+const safeToArchive = (s) => finished(s) && !snoozes.has(s.id) && !store.get(s.id)?.draft?.trim() &&
   !(view.kind === "chat" && view.id === s.id && input.value.trim());
 function archiveSettledButton(list) {
   const archive = el("button", { className: "dock-btn", title: "Archive all settled threads", ariaLabel: "Archive all settled threads", innerHTML: picker.SIGNS.archive });
   archive.onclick = guard(async () => {
     const yes = await dialog((form) => form.append(el("h3", { textContent: `Archive ${list.length} settled thread${list.length === 1 ? "" : "s"}?` }),
-      el("p", { textContent: "Completed threads move to Archive. You can restore them there. Active and pinned threads stay in place." }),
+      el("p", { textContent: "Only explicitly settled threads move to Archive. Threads with drafts, pending work or open pull requests stay in place." }),
       row(cancel(), el("button", { className: "primary", value: "ok", textContent: "Archive all" }))));
     if (!yes) return;
-    const ids = list.filter(finished).map((t) => t.id);
+    const ids = list.map((t) => meta(t.id)).filter((t) => t && safeToArchive(t)).map((t) => t.id);
     const moved = await api("/api/archive-settled", { method: "POST", body: { ids } });
     await loadSessions();
     if (view.kind === "chat" && moved.includes(view.id)) startThread();
@@ -1497,7 +1532,8 @@ function threadActions(id) {
     const own = !inPi(id);
     const here = view.kind === "home" || (view.kind === "chat" && view.id !== id && !readOnly(view.id));
     return [
-      ...(canSnooze(s) ? [snoozeAction(s)] : []),
+      settleAction(s),
+      snoozeAction(s),
       menuAction(picker.SIGNS.pin, s.pinned ? "Unpin" : "Pin", post("pin", { on: !s.pinned })),
       ...(here ? [menuAction(picker.SIGNS.hash, view.kind === "home" ? "Mention in the new thread" : "Mention in this thread", () => mentionThread(id))] : []),
       menuAction(picker.SIGNS.plus, "New thread about this", async () => { newFolder = s.cwd; location.hash = "#/"; setTimeout(() => { drawHome(); mentionThread(id); }); }),
@@ -1587,7 +1623,7 @@ const newCaptain = guard(async (from = "") => {
     row(cancel(), go)); });
   if (!yes) return;
   let id = from;
-  if (!id) id = (await api("/api/sessions", { method: "POST", body: { title: name.value.trim(), cwd: folder.read(), mode: newMode, harness: pick.read().harness } })).id;
+  if (!id) id = (await api("/api/sessions", { method: "POST", body: { title: name.value.trim(), cwd: folder.read(), harness: pick.read().harness } })).id;
   else if (name.value.trim() !== titleOf(meta(id))) await api(`/api/sessions/${id}/title`, { method: "POST", body: { title: name.value } });
   await api(`/api/sessions/${id}/lead`, { method: "POST", body: { on: true, about: about.value } });
   const used = start.name ? start : null;
@@ -1666,7 +1702,7 @@ async function askLimits(id, title, say, go, ask = {}) {
   const count = el("input", { value: most ? tokens(most) : "", placeholder: "No limit, or such as 2M", ariaLabel: "Tokens" });
   const crew = el("input", { type: "number", min: 1, max: 16, step: 1, required: true, value: ask.ask_crew || now.crew, ariaLabel: "Threads at once" });
   const yes = await dialog((form) => form.append(el("h3", { textContent: title }), ...say.map((textContent) => el("p", { textContent })),
-    field("Dollars at API prices", money, "Codex and Antigravity don't say what they cost. Limit tokens for those."), field("Tokens", count), field("Threads that work at once", crew),
+    field("Dollars at API prices", money, "Only agent-reported costs count. Use a token limit for estimated usage."), field("Tokens", count), field("Threads that work at once", crew),
     el("p", { className: "g-note", textContent: "Counts from now on, for the Captain and its crew. At the limit nothing new starts; turns that already run finish." }),
     row(cancel(), el("button", { value: "ok", className: "primary", textContent: go }))));
   if (!yes) return null;
@@ -1837,7 +1873,7 @@ function drawHome() {
 const bloodFlows = () => localStorage.getItem("ichor_blood") !== "off";
 /** What goes on, under the message box on Home: what needs a person first, then what works, then where to go on. */
 function drawNow() {
-  const open = sessions.filter((s) => !s.archived && !snoozes.has(s.id));
+  const open = sessions.filter((s) => !s.archived && !snoozes.has(s.id) && !finished(s));
   const said = (s) => {
     if (needs(s.id)) return needs(s.id);
     if (busy.has(s.id)) return session(s.id).doing || "Thinking";
@@ -2016,6 +2052,7 @@ $("tools-menu").onclick = () => {
     ...plugins.filter((p) => p.enabled && p.panel).map((p) =>
       menuAction(panelPlugin() === p.id ? picker.SIGNS.tick : picker.SIGNS.all, p.title + (s.news.has(p.id) ? " · New" : ""), () => panelPlugin() === p.id ? showPanel(null) : openPanel(p))),
     menuAction(panel === "artifacts" ? picker.SIGNS.tick : picker.SIGNS.layers, s.artifacts.length ? `Artifacts (${s.artifacts.length})` : "Artifacts", () => showPanel(panel === "artifacts" ? null : "artifacts")),
+    settleAction(meta(id)),
     snoozeAction(meta(id)),
     !readOnly(id) && menuAction(picker.SIGNS.plan, "Project settings…", () => openProjectSettings(id)),
     meta(id)?.is_lead && canWrite() && menuAction(picker.SIGNS.crown, "Captain settings…", () => editCaptain(id)),
@@ -2252,7 +2289,7 @@ function chip(id, { sign = "", text, more = "", title = "", loud = false, wide =
 const MODE = {
   ask: ["Ask first", "The agent looks around freely, and asks before it changes or runs anything."],
   edit: ["Allow edits", "Allow project edits and routine commands. Other actions may need approval."],
-  full: ["Full access", "The agent never asks. Only where you can afford to lose things."],
+  full: ["Full access", "Agents can edit files and run commands without Ichor asking for approval. Use only in trusted projects."],
 };
 function drawBar() {
   const s = view.kind === "chat" ? session(view.id) : null;
@@ -2261,16 +2298,9 @@ function drawBar() {
   const m = s && meta(view.id);
   const activeHarness = s ? (m?.harness || "pi") : newHarness;
   const hInfo = harnessInfo(activeHarness);
-  const settled = !canWrite() || Boolean(s && (!m || readOnly(view.id) || inPi(view.id)));
-  const mode = s ? m?.mode ?? "edit" : newMode;
-  $("mode").hidden = settled;
-  $("mode").ariaLabel = "Permissions · " + MODE[mode][0];
-  chip("mode", { sign: picker.SIGNS[mode], text: MODE[mode][0], title: MODE[mode][1], loud: mode === "full" }, () => [
-    picker.heading(`What ${hInfo.name} may do`),
-    ...Object.entries(MODE).map(([value, [title, text]]) => picker.choice({ value, sign: picker.SIGNS[value], title, text, on: value === mode, pick: () => setMode(value) })),
-  ]);
+  const hidePlan = !canWrite() || Boolean(s && (!m || readOnly(view.id) || inPi(view.id)));
   const planOn = s ? Boolean(s.plan?.mode) : newPlan;
-  $("plan-toggle").hidden = settled;
+  $("plan-toggle").hidden = hidePlan;
   if (!$("plan-toggle").hidden) {
     const pHtml = `${picker.SIGNS.plan}<span>Plan</span>`;
     if ($("plan-toggle").dataset.html !== pHtml) $("plan-toggle").innerHTML = $("plan-toggle").dataset.html = pHtml;
@@ -2348,6 +2378,11 @@ async function freshLimits(minutes) {
   limitsAsked = Date.now();
   await api("/api/limits/refresh", { method: "POST" });
 }
+let modelRates = [];
+async function loadPrices() {
+  try { modelRates = await api("/api/prices"); } catch { return; }
+  picker.refresh();
+}
 async function loadUsage(id) {
   const usage = await api(`/api/sessions/${id}/usage`);
   session(id).usage = usage;
@@ -2377,9 +2412,9 @@ function drawUsage(s, harness, model) {
   const b = $("usage");
   b.hidden = !s || !u?.total && full === null && rest === null;
   if (b.hidden) return;
-  const html = `${full === null ? "" : picker.drop(full / 100)}${u?.total ? `<span>${tokens(u.total)}</span>` : ""}${u?.cost_micros > 0 ? `<span class="paid${overBudget ? " low" : ""}">${money(u.cost_micros)}</span>` : ""}${rest === null ? "" : `${picker.vial(rest / 100)}<span class="${rest <= 10 ? "low" : ""}">${rest}%<i> left</i></span>`}`;
+  const html = `${full === null ? "" : picker.drop(full / 100)}${u?.total ? `<span>${tokens(u.total)}</span>` : ""}${u?.cost_micros > 0 ? `<span class="paid${overBudget ? " low" : ""}">${money(u.cost_micros)}</span>` : ""}${u?.estimated_micros >= 0 ? `<span class="paid">≈${money(u.estimated_micros)}</span>` : ""}${rest === null ? "" : `${picker.vial(rest / 100)}<span class="${rest <= 10 ? "low" : ""}">${rest}%<i> left</i></span>`}`;
   if (b.dataset.html !== html) b.innerHTML = b.dataset.html = html;
-  b.title = [u?.total && `${tokens(u.total)} tokens`, full !== null && `${Math.round(full)}% of its memory full`, u?.cost_micros > 0 && `${money(u.cost_micros)} at API prices`, rest !== null && `${rest}% of the ${harnessInfo(harness).name} plan left`].filter(Boolean).join(", ");
+  b.title = [u?.total && `${tokens(u.total)} tokens`, full !== null && `${Math.round(full)}% of its memory full`, u?.cost_micros > 0 && `${money(u.cost_micros)} reported`, u?.estimated_micros >= 0 && `${money(u.estimated_micros)} estimated API cost`, rest !== null && `${rest}% of the ${harnessInfo(harness).name} plan left`].filter(Boolean).join(", ");
   b.setAttribute("aria-label", `Usage: ${b.title}`);
   b.onclick = () => openUsage(b);
 }
@@ -2419,12 +2454,13 @@ function usageMenu(only = "") {
     kids = [];
     if (u?.total || u?.size) kids.push(part(`thread ${view.id}`, [u, harness, budget], (bar) => {
       const box = el("section", { className: "u-thread" }, picker.heading("This thread"),
-        el("div", { className: "u-big" }, el("b", { textContent: tokens(u.total) }), el("span", { textContent: "tokens" }), ...(u.cost_micros >= 0 ? [el("b", { textContent: money(u.cost_micros) }), el("span", { textContent: "at API prices" })] : [])),
+        el("div", { className: "u-big" }, el("b", { textContent: tokens(u.total) }), el("span", { textContent: "tokens" }), ...(u.cost_micros >= 0 ? [el("b", { textContent: money(u.cost_micros) }), el("span", { textContent: "reported by agents" })] : [])),
         el("div", { className: "u-facts" }, fact("Read", tokens(u.input)), fact("From cache", tokens(u.cached)), fact("Written", tokens(u.output))));
-      if (u.cost_partial) box.append(el("p", { textContent: "Some of it ran in an agent that doesn't say what it costs." }));
-      else if (u.total && u.cost_micros < 0) box.append(el("p", { textContent: `${harnessInfo(harness).name} doesn't say what this costs.` }));
+      if (u.estimated_micros >= 0) box.append(fact("Estimated API cost", money(u.estimated_micros)),
+        el("p", { textContent: "Based on models.dev rates for usage without a reported cost. Excluded from spending limits." }));
+      if (u.unpriced_tokens > 0) box.append(el("p", { textContent: `Price unavailable for ${tokens(u.unpriced_tokens)} tokens.` }));
       if (u.size > 0 && u.used >= 0) { const full = Math.min(1, u.used / u.size); box.append(bar("Memory", full, `${Math.round(full * 100)}% of ${tokens(u.size)}`, full > 0.9)); }
-      if (budget > 0) { const spent = Math.min(1, Math.max(0, u.cost_micros) / (budget * 1e6)); box.append(bar("Spending limit", spent, `${money(Math.max(0, u.cost_micros))} of $${budget.toFixed(2)}`, spent >= 0.8)); }
+      if (budget > 0 && u.cost_micros >= 0) { const spent = Math.min(1, Math.max(0, u.cost_micros) / (budget * 1e6)); box.append(bar("Spending limit", spent, `${money(Math.max(0, u.cost_micros))} of $${budget.toFixed(2)}`, spent >= 0.8)); }
       return box;
     }));
     // The plan in use comes first.
@@ -2708,7 +2744,8 @@ function modelMenu(inChat) {
     const e = current();
     const last = e && usualLevels()[modelKey(e)];
     const level = !e ? "" : e.key === now.key ? now.level : e.levels.includes(last) ? last : "";
-    const is = JSON.stringify([e, favorites.has(e?.key)]);
+    const rate = e && modelRate(modelRates, e);
+    const is = JSON.stringify([e, rate, favorites.has(e?.key)]);
     if (is === detailed) return slider?.set(level); // only the effort moved, so let it slide
     detailed = is;
     slider = null;
@@ -2734,6 +2771,7 @@ function modelMenu(inChat) {
     const fav = favorites.has(e.key);
     detail.replaceChildren(
       head,
+      ...(!e.isDefault ? [el("div", { className: "mp-price", textContent: priceLabel(rate), title: "API prices from models.dev in USD per million tokens" })] : []),
       ...(note ? [el("p", { className: e.error ? "warn" : "", textContent: note })] : []),
       el("div", { className: "mp-facts" }, ...facts),
       ...(joins ? [el("p", { className: "mp-joins", textContent: `Picking it continues this thread in ${e.harnessName}, with what was said so far.` })] : []),
@@ -2761,13 +2799,6 @@ function modelMenu(inChat) {
 }
 let newPlan = false;
 let newHarness = localStorage.getItem("ichor_harness") ?? "codex";
-let newMode = localStorage.getItem("ichor_mode") ?? "edit";
-if (!Object.hasOwn(MODE, newMode)) newMode = "edit";
-const setMode = guard(async (mode) => {
-  picker.close();
-  if (view.kind === "home") { newMode = mode; localStorage.setItem("ichor_mode", mode); return drawBar(); }
-  try { await api(`/api/sessions/${view.id}/mode`, { method: "POST", body: { mode } }); } finally { await loadSessions(); drawBar(); }
-});
 /** The effort last used with each model, so switching back and forth keeps it. */
 const usualLevels = () => { try { return JSON.parse(localStorage.getItem("ichor_levels")) ?? {}; } catch { return {}; } };
 const setModel = guard(async (m) => {
@@ -3045,7 +3076,7 @@ $("composer").onsubmit = guard(async (e) => {
     if (from.kind === "home") {
       const cwd = newFolder || "";
       const chosenHarness = newHarness || "codex";
-      const made = await api("/api/sessions", { method: "POST", body: { cwd, mode: newMode, harness: chosenHarness } });
+      const made = await api("/api/sessions", { method: "POST", body: { cwd, harness: chosenHarness } });
       id = made.id;
       if (newPlan) {
         newPlan = false;
@@ -3823,7 +3854,6 @@ async function drawGeneral(box) {
     el("h2", { className: "settings-title", textContent: "General" }),
     ...(canWrite() ? [
       setting("Agent for new threads", "You can still pick another one for each thread.", agentPreference()),
-      setting("What agents may do", "For new threads, until you change it there.", pickOne("What agents may do", Object.entries(MODE).map(([id, [name]]) => [id, name]), newMode, (mode) => { newMode = mode; localStorage.setItem("ichor_mode", mode); })),
     ] : []),
     setting("Order of threads", "How the sidebar lists them.", pickOne("Order of threads", [["recent", "Newest first"], ["project", "By project"]], sideBy, (by) => { sideBy = by; localStorage.setItem("ichor_side_by", by); drawSide(); })),
     setting("Default snooze", "Hide a thread on this device. A known quota reset takes priority.", pickOne("Default snooze", durations, snoozeDefault(), (v) => localStorage.setItem("ichor_duration", v))),
@@ -3864,7 +3894,23 @@ let redrawAgents = () => {};
 async function drawAgents(box) {
   const owner = me.role === "owner";
   const list = el("div", { className: "ag-list" }), side = el("div", { className: "ag-side" });
-  box.replaceChildren(el("div", { className: "ag-panes" }, list, side), el("p", { className: "dlg-hint", textContent: "Each agent uses its own sign-in. When one says it isn't signed in, start it once in a terminal." }));
+  const controls = [];
+  if (canDecide()) {
+    const preference = await api("/api/default-mode");
+    const label = "Permissions for new threads";
+    const select = pickOne(label, Object.entries(MODE).map(([id, [name]]) => [id, name]), preference.mode, async (mode) => {
+      select.disabled = true;
+      try {
+        await api("/api/default-mode", { method: "POST", body: { mode } });
+        preference.mode = mode;
+        row.querySelector("small").textContent = MODE[mode][1];
+      } catch (err) { select.value = preference.mode; throw err; }
+      finally { select.disabled = false; }
+    });
+    const row = setting(label, MODE[preference.mode][1], select);
+    controls.push(row);
+  }
+  box.replaceChildren(...controls, el("div", { className: "ag-panes" }, list, side), el("p", { className: "dlg-hint", textContent: "Each agent uses its own sign-in. When one says it isn't signed in, start it once in a terminal." }));
   let configs = owner ? await api("/api/providers") : [];
   const save = async (body) => { const id = await api("/api/providers", { method: "POST", body }); configs = await api("/api/providers"); await loadCatalog(); draw(); return id; };
   const says = (h) => (!h.installed ? "Not installed" : !h.enabled ? "Switched off" : h.scanning ? "Asking for its models…" : h.error ? "Needs a look" : h.models.length ? `Ready · ${h.models.length} ${h.models.length === 1 ? "model" : "models"}` : "Ready");
@@ -4602,7 +4648,15 @@ async function start() {
     if ([401, 404].includes(err.status)) await waitAtGate();
     return;
   }
+  // Keep an explicitly restricted choice from the old device-only picker.
+  const legacyMode = localStorage.getItem("ichor_mode");
+  if (canDecide() && ["ask", "edit"].includes(legacyMode)) {
+    const current = await api("/api/default-mode");
+    if (!current.saved) await api("/api/default-mode", { method: "POST", body: { mode: legacyMode } });
+    localStorage.removeItem("ichor_mode");
+  }
   readSnoozes();
+  void loadPrices();
   let catalogRes = null;
   [sessions, apps, plugins, pluginCommands, catalogRes] = await Promise.all([api("/api/sessions"), api("/api/plugins"), api("/api/plugins/all"), api("/api/plugin-commands"), api("/api/catalog").catch(() => null)]);
   harnesses = Array.isArray(catalogRes?.harnesses) ? catalogRes.harnesses : await api("/api/harnesses").catch(() => []);

@@ -104,6 +104,7 @@ test "search, folders, changes, usage, and settings actions talk to the server" 
         http.ClientStubCtrl.on_get("/api/limits", 200, r#"[{"id":"claude","name":"Claude Code","limits":[{"name":"5h","used":22}]}]"#)
         http.ClientStubCtrl.on_get("/api/history", 200, r#"{"rows":[{"agent":"claude","calls":3,"input":1000,"output":500,"cost_input":2000,"cost_output":4000}],"read_at":"now"}"#)
         http.ClientStubCtrl.on_get("/api/harnesses", 200, r#"[{"id":"claude","name":"Claude Code","protocol":"claude","available":true,"installed":true,"enabled":true}]"#)
+        http.ClientStubCtrl.on_get("/api/default-mode", 200, r#"{"mode":"full","saved":false}"#)
         http.ClientStubCtrl.on_get("/api/access", 200, r#"{"devices":[{"id":"d1","name":"Ichor native","online":1,"here":1}]}"#)
 
         let s = sample()
@@ -125,7 +126,10 @@ test "search, folders, changes, usage, and settings actions talk to the server" 
         assert s.page == .Usage && s.limits.len() == 1 && s.history.rows.len() == 1
 
         act(mut s, .Nav { page: .Settings })?
-        assert s.page == .Settings && s.harnesses.len() == 1 && s.access.devices.len() == 1
+        assert s.page == .Settings && s.default_mode == "full" && s.harnesses.len() == 1 && s.access.devices.len() == 1
+        http.ClientStubCtrl.on_post("/api/default-mode", 200, r#"{"mode":"ask","saved":true}"#)
+        act(mut s, .SetDefaultMode { mode: "ask" })?
+        assert s.default_mode == "ask" && s.view.mode == "edit"
     }
 }
 

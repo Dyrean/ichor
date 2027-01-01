@@ -17,6 +17,7 @@ priv layer FakePiRpc(busy: Vec<str>): PiRpc {
     fn read_pull(_read: PullRead) { () }
     fn read_history() { () }
     fn read_github(_workspace_id: str, _qid: str, _cwd: str, _args: Vec<str>) fails { RoamError } { () }
+    fn read_prices() { () }
     fn read_release() { () }
     fn update_ichor(_actor: Participant) fails { RoamError } { () }
     fn model_scans() -> Vec<ModelScan> { [ModelScan { harness: "claude", error: "not signed in" }] }
@@ -846,25 +847,28 @@ test "only owners import selected copies once, with fresh agent context" {
     }
 }
 
-test "only completed independent threads without pending work settle" {
+test "completion never settles a thread, and bulk archive requires explicit settlement" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         init_schema()?
         let owner = bootstrap_default("owner-tok")?
         let s = get_session(owner, "sess_welcome")?
-        assert !is_settled(s)
+        assert !can_archive_settled(s)
         s.run_status = "completed"
-        assert is_settled(s)
+        assert !can_archive_settled(s)
+        let _ = organize_thread(owner, s.id, OrganizeBody { action: "settle" })?
+        s = get_session(owner, s.id)?
+        assert s.settled == 1 && can_archive_settled(s)
         s.pinned = 1
-        assert !is_settled(s)
+        assert !can_archive_settled(s)
         s.pinned = 0
         s.pending_work = 1
-        assert !is_settled(s)
+        assert !can_archive_settled(s)
         s.pending_work = 0
         s.pull_url = "https://example.com/pull/1"
-        assert !is_settled(s)
+        assert !can_archive_settled(s)
         s.pull_status = "merged"
-        assert is_settled(s)
+        assert can_archive_settled(s)
         s.parent_id = "captain"
-        assert !is_settled(s)
+        assert !can_archive_settled(s)
     }
 }

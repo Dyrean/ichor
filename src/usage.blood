@@ -9,6 +9,8 @@ pub struct UsageEvent {
     pub r#type: str = "usage"
     /// The counts are of one more call, and not the total so far.
     pub adds: bool = false
+    pub model: str = ""
+    pub written: i64 = 0
     pub total: i64 = 0
     pub input: i64 = 0
     pub output: i64 = 0
@@ -30,6 +32,8 @@ pub struct ThreadUsage {
     pub cost_micros: i64 = -1
     /// Some of the tokens were used by an agent that doesn't say what they cost.
     pub cost_partial: bool = false
+    pub estimated_micros: i64 = -1
+    pub unpriced_tokens: i64 = 0
     pub used: i64 = -1
     pub size: i64 = 0
 }
@@ -79,9 +83,11 @@ pub fn count_field(cur: std.json.Cursor, key: str) -> i64 {
 }
 
 /// Token counts in ACP's words.
-pub fn acp_counts(cur: std.json.Cursor, adds: bool) -> UsageEvent {
+pub fn acp_counts(cur: std.json.Cursor, adds: bool, model: str = "") -> UsageEvent {
     UsageEvent {
         adds
+        model: model.clone()
+        written: count_field(cur, "cachedWriteTokens")
         total: count_field(cur, "totalTokens")
         input: count_field(cur, "inputTokens")
         output: count_field(cur, "outputTokens")
@@ -96,6 +102,17 @@ pub fn to_micros(dollars: f64) -> i64 {
 
 /// Adds a report to what is stored. `source` is one agent's own session: each counts by itself.
 pub fn record_usage(session_id: str, source: str, ev: UsageEvent) needs { sql.Db } fails { RoamError } {
+    sql.tx { t =>
+        provide { sql.InTx(t.id()) } {
+            save_usage(session_id, source, ev)?
+        }
+    } catch { err => fail map_sql_err(err) }
+}
+
+priv fn save_usage(session_id: str, source: str, ev: UsageEvent) needs { sql.Db } fails { sql.Error } {
+    if ev.cost_micros < 0 && !ev.model.is_empty() && ev.total > 0 {
+        record_sample(session_id, source, ev)?
+    }
     let _ = sql.exec(
         """
         INSERT INTO session_usage(session_id, source, total, input, output, cached, cost_micros, used, size, seq)
@@ -111,7 +128,7 @@ pub fn record_usage(session_id: str, source: str, ev: UsageEvent) needs { sql.Db
             seq = excluded.seq
         """,
         [sql.text(session_id), sql.text(source), sql.int(ev.total), sql.int(ev.input), sql.int(ev.output), sql.int(ev.cached), sql.int(ev.cost_micros), sql.int(ev.used), sql.int(ev.size), sql.int(if ev.adds { 1 } else { 0 })],
-    ) catch { err => fail map_sql_err(err) }
+    )?
 }
 
 /// Adds up what agents used. How full the memory is comes from `harness`, who works now.
@@ -126,6 +143,7 @@ priv fn add_up(rows: Vec<UsageRow>, harness: str = "") -> ThreadUsage {
         if r.cost_micros >= 0 {
             out.cost_micros = r.cost_micros + (if out.cost_micros > 0 { out.cost_micros } else { 0 })
         } else if r.total > 0 {
+            out.unpriced_tokens += r.total
             unpriced = true
         }
         if !harness.is_empty() && r.source.starts_with("$harness:") {
