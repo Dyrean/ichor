@@ -152,6 +152,115 @@ priv fn open_url(url: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std
     say("Open in your browser: $url")
 }
 
+/// Read flags and quoted paths from the host environment without evaluating shell syntax.
+priv fn editor_words(value: str) -> Vec<str> fails { RoamError } {
+    let args: Vec<str> = []
+    let word = ""
+    let quote = 0u32
+    let escape = false
+    for c in value.chars() {
+        if escape {
+            word.push_char(c)
+            escape = false
+        } else if c == 92u32 && quote != 39u32 {
+            escape = true
+        } else if quote != 0u32 {
+            if c == quote { quote = 0u32 } else { word.push_char(c) }
+        } else if c == 34u32 || c == 39u32 {
+            quote = if c == 34u32 { 34u32 } else { 39u32 }
+        } else if c == 32u32 || c == 9u32 {
+            if !word.is_empty() { args.push(word.clone()); word = "" }
+        } else {
+            word.push_char(c)
+        }
+    }
+    if !word.is_empty() { args.push(word.clone()) }
+    if escape || quote != 0u32 || args.is_empty() {
+        fail .BadRequest { message: "Check the quotes in your editor command." }
+    }
+    args
+}
+
+priv fn editor_preference() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("ICHOR_EDITOR") ?? std.sys.Env.var_non_empty("VISUAL") ?? std.sys.Env.var_non_empty("EDITOR") ?? ""
+}
+
+/// Look up the text editor instead of opening the folder in a file manager.
+priv fn desktop_editor() -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { RoamError } {
+    if find_in_path("xdg-mime") is .Some(mime) {
+        let query = std.sys.command(mime)
+        query.args = ["query", "default", "text/plain"]
+        query.timeout_ns = 2000000000
+        if (try std.sys.Process.run_status(query)) is .Ok(out) {
+            let id = out.stdout.trim()
+            if id.ends_with(".desktop") && !id.contains("/") && find_in_path("gio") is .Some(gio) {
+                let home = std.sys.Env.var_non_empty("HOME") ?? ""
+                let user = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? std.path.join(home, ".local/share")
+                let dirs = std.sys.Env.var_non_empty("XDG_DATA_DIRS") ?? "/usr/local/share:/usr/share"
+                for dir in "$user:$dirs".split(":") {
+                    let file = std.path.join(dir, "applications/$id")
+                    if std.sys.Fs.exists(file) catch { std.sys.IoError { .. } => false } {
+                        return [gio.clone(), "launch", file]
+                    }
+                }
+            }
+        }
+    } else if find_in_path("/usr/bin/osascript") is .Some(script) {
+        let query = std.sys.command(script)
+        query.args = ["-l", "JavaScript", "-e", r#"ObjC.import('AppKit'); $.NSWorkspace.sharedWorkspace.URLForApplicationToOpenURL($.NSURL.fileURLWithPath('/tmp/document.txt')).path.js"#]
+        query.timeout_ns = 2000000000
+        if (try std.sys.Process.run_status(query)) is .Ok(out) {
+            if out.stdout.trim().starts_with("/") { return ["/usr/bin/open", "-a", out.stdout.trim().clone()] }
+        }
+    }
+    fail .BadRequest { message: "No default text editor found. Set ICHOR_EDITOR on the computer running Ichor and restart Ichor." }
+}
+
+priv fn editor_args(root: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { RoamError } {
+    let value = editor_preference()
+    let args = if value.is_empty() { desktop_editor()? } else { editor_words(value)? }
+    let bin = find_in_path(args[0]) ?? fail .BadRequest { message: "Editor not found. Check ICHOR_EDITOR, VISUAL or EDITOR." }
+    args[0] = bin.clone()
+    let parts = bin.split("/")
+    let name = parts[parts.len() - 1]
+    let terminal: Vec<str> = ["grok", "vi", "vim", "nvim", "nano", "hx", "helix", "micro", "kak"]
+    if name != "grok" { args.push(root.clone()) }
+    if !terminal.contains(name) { return args }
+    // Grok Build starts in the project directory with no initial prompt.
+    for exe in ["xdg-terminal-exec", "x-terminal-emulator", "konsole", "gnome-terminal", "kitty", "alacritty", "xterm"] {
+        if find_in_path(exe) is .Some(path) {
+            let wrapped: Vec<str> = [path, if exe == "gnome-terminal" || exe == "xdg-terminal-exec" { "--" } else { "-e" },
+                "sh", "-c", r#"cd "$1" || exit 1; shift; exec "$@""#, "sh", root.clone()]
+            for arg in args { wrapped.push(arg.clone()) }
+            return wrapped
+        }
+    }
+    fail .BadRequest { message: "No terminal found for $name. Set ICHOR_EDITOR to an editor launcher on the Ichor host." }
+}
+
+pub fn open_editor(actor: Participant, session_id: str) needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Process } fails { RoamError } {
+    if !participant_role(actor).can_admin() { fail .Forbidden { message: "Only the owner can open an editor on the Ichor host." } }
+    let root = session_root(get_session(actor, session_id)?)?
+    if launch(editor_args(root)?, "/dev/null") == 0 {
+        fail .Conflict { message: "Could not start the editor on the Ichor host." }
+    }
+}
+
+test "editor preferences preserve flags and quoted paths without shell evaluation" {
+    provide { std.sys.Env.Test } {
+        assert editor_preference().is_empty()
+        std.sys.Env.Test.set("EDITOR", "code")
+        assert editor_preference() == "code"
+        std.sys.Env.Test.set("VISUAL", "zeditor --wait")
+        assert editor_words(editor_preference())? == ["zeditor", "--wait"]
+        std.sys.Env.Test.set("ICHOR_EDITOR", "'/opt/My Editor/bin' --profile \"My work\"")
+        assert editor_words(editor_preference())? == ["/opt/My Editor/bin", "--profile", "My work"]
+        assert editor_words("zed ; echo")? == ["zed", ";", "echo"]
+        assert (try editor_words("zed '")) is .Err(_)
+    }
+}
+
+
 /// A folder as part of an address.
 priv fn url_encode(text: str) -> str {
     let out = ""

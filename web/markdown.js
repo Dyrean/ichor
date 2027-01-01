@@ -6,6 +6,8 @@ function inline(src) {
   const held = [];
   const hold = (html) => `\u0000${held.push(html) - 1}\u0000`;
   let s = src.replace(/\u0000/g, "").replace(/(`+)([\s\S]*?[^`])\1(?!`)/g, (_, _t, code) => hold(`<code>${esc(code.trim())}</code>`));
+  s = s.replace(/!\[([^\]]*)\]\((?![a-z]+:|\/\/)([^)\n]+\.(?:png|jpe?g|gif|webp))\)/gi, (_, alt, path) =>
+    hold(`<img data-project-image="${esc(path)}" alt="${esc(alt || path)}">`));
   s = s.replace(/!?\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g, (_, text, url) =>
     hold(`<a href="${esc(url)}" target="_blank" rel="noreferrer">`) + text + hold("</a>"));
   s = s.replace(/https?:\/\/[^\s<>\u0000]*[^\s<>\u0000.,;:!?)\]'"]/g, (url) =>

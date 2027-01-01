@@ -845,3 +845,26 @@ test "only owners import selected copies once, with fresh agent context" {
         assert list_sessions(owner)?.len() == 4
     }
 }
+
+test "only completed independent threads without pending work settle" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_schema()?
+        let owner = bootstrap_default("owner-tok")?
+        let s = get_session(owner, "sess_welcome")?
+        assert !is_settled(s)
+        s.run_status = "completed"
+        assert is_settled(s)
+        s.pinned = 1
+        assert !is_settled(s)
+        s.pinned = 0
+        s.pending_work = 1
+        assert !is_settled(s)
+        s.pending_work = 0
+        s.pull_url = "https://example.com/pull/1"
+        assert !is_settled(s)
+        s.pull_status = "merged"
+        assert is_settled(s)
+        s.parent_id = "captain"
+        assert !is_settled(s)
+    }
+}

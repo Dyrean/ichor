@@ -151,6 +151,9 @@ pub struct Session {
     pub goal: str = ""
     pub goal_share: f64 = -1.0
     pub proposed: i64 = 0
+    pub tokens_used: i64 = 0
+    pub pending_work: i64 = 0
+    pub settled: i64 = 0
     /// Which harness runs this session: `pi`, `antigravity`, `opencode`, `claude`, or `codex`.
     pub harness: str = "pi"
 }

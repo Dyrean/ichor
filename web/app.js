@@ -1,3 +1,4 @@
+import { quotaNotice, snoozeActive } from "/snooze.js";
 import { face } from "/faces.js";
 import { esc, markdown, useHighlighter } from "/markdown.js";
 import { githubPage } from "/github.js";
@@ -264,6 +265,10 @@ function sync(id) {
             s.partial = null;
           }
         }
+        const msg = item.msg;
+        const error = row.author_kind === "error" || msg?.stopReason === "error";
+        const text = msg?.role === "assistant" ? msg.errorMessage || textOf(msg) : ["agent", "error"].includes(row.author_kind) ? row.body : "";
+        item.quota = quotaNotice(text, row.created_at, error);
         s.items.push(item);
       }
     } while (s.again);
@@ -745,9 +750,11 @@ function fold(list, live) {
     if (end === i) { out.push(list[i++]); continue; }
     const steps = list.slice(i, end);
     groups++;
-    if (steps.length === 1) out.push(steps[0]);
-    else {
-      // While Pi works, the newest step is the interesting one.
+    if (steps.length === 1) {
+      const step = steps[0];
+      out.push(live || !step.did || step.did.failed ? step : { ...step, cls: step.cls + " brief" });
+    } else {
+      // While the agent works, the newest step is the interesting one.
       const now = live && !list.slice(end).some((p) => p.cls !== "working");
       const last = steps.at(-1);
       const did = steps.map((p) => p.did).filter(Boolean);
@@ -842,6 +849,73 @@ function commandOutput(text) {
 
 // One DOM node per message part, updated only when its content changes, so an expanded step, a text
 // selection or the scroll position survives streaming.
+const durations = [["15", "15 minutes"], ["60", "1 hour"], ["240", "4 hours"], ["1440", "1 day"]];
+const snoozeDefault = () => localStorage.getItem("ichor_duration") || "60";
+const when = (time) => new Date(time).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+const snoozeKey = () => "ichor_snoozes_" + me.workspace_id + "_" + me.name;
+let snoozes = new Map(), wakeTimer;
+function readSnoozes() {
+  try { snoozes = new Map(JSON.parse(localStorage.getItem(snoozeKey()))); } catch { snoozes = new Map(); }
+}
+function saveSnoozes() {
+  localStorage.setItem(snoozeKey(), JSON.stringify([...snoozes]));
+}
+function refreshSnoozes() {
+  clearTimeout(wakeTimer);
+  let next = Infinity, changed = false;
+  for (const [id, saved] of snoozes) {
+    const t = meta(id);
+    if (t && snoozeActive(saved, t, Date.now(), busy.has(id) || needs(id))) {
+      next = Math.min(next, saved.until);
+      continue;
+    }
+    snoozes.delete(id);
+    changed = true;
+    if (t && !t.archived && saved.until <= Date.now() && localStorage.getItem("ichor_wake_notify") === "on") {
+      tell(id, "Snooze ended", titleOf(t));
+    }
+  }
+  if (changed) saveSnoozes();
+  if (Number.isFinite(next)) wakeTimer = setTimeout(() => { drawSide(); if (view.kind === "chat") draw(view.id); }, Math.min(2147483647, next - Date.now() + 10));
+}
+addEventListener("storage", (e) => {
+  if (me && e.key === snoozeKey()) { readSnoozes(); drawSide(); if (view.kind === "chat") draw(view.id); }
+});
+const canSnooze = (t) => t && !t.archived && !t.parent_id && !t.is_lead && !busy.has(t.id) && !needs(t.id);
+async function snooze(id, reset = 0) {
+  if (snoozes.has(id)) snoozes.delete(id);
+  else {
+    const t = meta(id);
+    if (!canSnooze(t)) return;
+    const choices = reset > Date.now() ? [["reset", "Until reset · " + when(reset)], ...durations] : durations;
+    const length = pickOne("Duration", choices, choices[0][0] === "reset" ? "reset" : snoozeDefault(), () => {});
+    const yes = await dialog((form) => form.append(el("h3", { textContent: "Snooze thread" }),
+      el("p", { textContent: "Move this thread to Snoozed on this device until the timer ends or new activity arrives. No messages will be sent." }),
+      field("Duration", length), row(cancel(), el("button", { className: "primary", value: "ok", textContent: "Snooze" }))));
+    if (!yes) return;
+    const until = length.value === "reset" ? reset : Date.now() + Number(length.value) * 60000;
+    if (!canSnooze(meta(id)) || meta(id).active_at !== t.active_at || !(until > Date.now())) return toast("The thread or reset time changed. Try again.");
+    snoozes.set(id, { until, activity: t.active_at });
+    toast("Snoozed until " + when(until));
+  }
+  saveSnoozes();
+  drawSide();
+  if (view.id === id) draw(id);
+}
+function snoozeAction(t) {
+  return canSnooze(t) && menuAction(picker.SIGNS.clock, snoozes.has(t.id) ? "Unsnooze" : "Snooze thread…", () => snooze(t.id));
+}
+function quotaCard(id, notice, latest) {
+  const { reset, text } = notice;
+  const expired = reset && reset <= Date.now();
+  const detail = reset ? (expired ? "Reset time passed · " : "Expected reset · ") + when(reset) : "The provider didn’t give a reset time.";
+  const actions = latest && !readOnly(id) && !inPi(id);
+  return `<div>${picker.SIGNS.clock}<strong>Usage limit reached</strong></div>
+    <p>${esc(detail)}</p>
+    ${actions ? `<div><button data-change-model>Choose another model</button>${canSnooze(meta(id)) && !snoozes.has(id) ? `<button data-snooze="${reset}">Snooze…</button>` : ""}</div>` : ""}
+    <details><summary>Provider message</summary>${esc(text)}</details>`;
+}
+
 function parts(id) {
   const s = session(id);
   const out = [];
@@ -861,8 +935,13 @@ function parts(id) {
   });
   // Pi can only take back what it did itself since it last took over.
   const switched = s.items.findLast((i) => i.row.author_kind === "switch")?.row.id ?? 0;
-  for (const [n, { row, msg }] of s.items.entries()) {
+  for (const [n, { row, msg, quota }] of s.items.entries()) {
     const key = `m${row.id}`;
+    if (quota) {
+      if (msg?.errorMessage) blocks(msg.content ?? [], key, false);
+      out.push({ key: key + ".quota", cls: "quota-card", html: quotaCard(id, quota, !live && n === s.items.length - 1) });
+      continue;
+    }
     if (msg?.role === "user") {
       // Sent to Pi by a command or extension, not typed by anyone.
       const text = typeof msg.content === "string" ? msg.content : textOf(msg);
@@ -895,6 +974,7 @@ function parts(id) {
   if (s.status) out.push({ key: "status", cls: "working", html: `${face(id, "working")}<span>${esc(s.status)}</span>` });
   else if (live && !s.tools.size && !s.partial?.some(Boolean)) out.push({ key: "working", cls: "working", html: `${face(id, "working")}<span>Working…</span>` });
   for (const p of s.permissions.values()) out.push(permissionPart(id, p));
+  if (snoozes.has(id)) out.push({ key: "snoozed", cls: "note", html: `Snoozed until ${esc(when(snoozes.get(id).until))}<button data-snooze>Unsnooze</button>` });
   if (s.canRedo && !live) out.push({ key: "redo", cls: "note", html: `<span>You undid your message and what followed.</span>${canWrite() ? "<button data-redo>Put it back</button>" : ""}` });
   const helping = live ? [] : crewOf(id).filter((h) => busy.has(h.id));
   if (helping.length) out.push({ key: "helping", cls: "working", html: `${face(id, "awake")}<span>Waiting for ${esc(helping.map((h) => titleOf(h)).join(", "))}</span>` });
@@ -925,9 +1005,9 @@ function paint() {
   if (view.kind !== "chat") return;
   const id = view.id;
   const log = $("log");
-  if (shown !== id) { log.replaceChildren(); nodes.clear(); shown = id; stick = true; }
+  if (shown !== id) { releaseImages(imageUrls); log.replaceChildren(); nodes.clear(); shown = id; stick = true; }
   place(log, parts(id), nodes);
-  for (const img of log.querySelectorAll("img[data-image]:not([src])")) showImage(img, id);
+  for (const img of log.querySelectorAll("img[data-image]:not([src]),img[data-project-image]:not([src])")) showImage(img, id);
   if (stick) $("scroll").scrollTop = $("scroll").scrollHeight;
   drawBar();
 }
@@ -979,6 +1059,15 @@ async function copyCode(e) {
 }
 $("github-page").onclick = guard(copyCode);
 $("log").onclick = guard(async (e) => {
+  if (e.target.closest("[data-change-model]")) {
+    const id = view.id;
+    if ($("model").hidden) await loadPi(id);
+    if (view.id !== id) return;
+    if ($("model").hidden) return toast("The model picker is unavailable. Check Settings → Agents.");
+    return $("model").click();
+  }
+  const later = e.target.closest("[data-snooze]");
+  if (later) return snooze(view.id, Number(later.dataset.snooze));
   await copyCode(e);
   const run = e.target.closest("[data-run]");
   if (run) { run.disabled = true; stick = true; await api(`/api/sessions/${view.id}/messages`, { method: "POST", body: { body: run.dataset.run } }); await sync(view.id); }
@@ -1068,11 +1157,6 @@ function widgetCard(w, callId) {
 
 // ---- Chrome ---------------------------------------------------------------------------------
 
-function link(href, label, current) {
-  const a = el("a", { className: "link", href }, el("span", { textContent: label, title: label }));
-  if (current) a.setAttribute("aria-current", "page");
-  return a;
-}
 /** What agents are doing, in the rows they have in the sidebar. */
 function drawWorking() {
   for (const id of busy) {
@@ -1082,7 +1166,6 @@ function drawWorking() {
   if (view.kind === "home") drawNow();
 }
 setInterval(() => { if (busy.size) drawWorking(); }, 30000);
-let archiveOpen = false;
 function shortAgo(iso) {
   const m = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 60000));
   if (m < 1) return "now";
@@ -1143,6 +1226,7 @@ function subLine(s, tagged = false) {
   const need = needs(s.id);
   if (need) return el("span", { className: "s-sub need", textContent: `Needs you: ${need}` });
   if (busy.has(s.id)) return el("span", { className: "s-sub busy", textContent: session(s.id).doing || "Thinking" });
+  if (snoozes.has(s.id)) return el("span", { className: "s-sub waits", textContent: "Until " + when(snoozes.get(s.id).until) });
   // It ended its turn, but something will wake it.
   const waits = crewOf(s.id).filter((c) => busy.has(c.id)).length, wakes = s.timer_at && until(s.timer_at);
   if (waits || wakes) return el("span", { className: "s-sub waits", textContent: waits ? `Waiting for ${waits} ${waits === 1 ? "thread" : "threads"}` : `Wakes in ${wakes}` });
@@ -1150,10 +1234,12 @@ function subLine(s, tagged = false) {
   if (s.is_lead && s.about) return el("span", { className: "s-sub about", textContent: s.about, title: s.about });
   const agent = harnessInfo(s.harness), lead = meta(s.parent_id);
   // The project is only worth a word where nothing above the row says it. Then the agent is just its mark.
-  const where = sideBy !== "project" && !(lead && projectOf(lead) === projectOf(s));
+  const where = (sideBy !== "project" || s.archived || finished(s)) && !(lead && projectOf(lead) === projectOf(s));
   const who = el("span", { className: "s-who", title: `Runs in ${agent.name}`, innerHTML: harnessIcon(agent.id) });
-  if (where) { who.setAttribute("role", "img"); who.setAttribute("aria-label", who.title); } else who.append(agent.name);
+  const compact = !where && !s.is_lead && !s.parent_id && !ownCopy(s.id) && !s.pull_url && mood(s.id) !== "failed";
+  if (where || compact) { who.setAttribute("role", "img"); who.setAttribute("aria-label", who.title); } else who.append(agent.name);
   const news = [...(mood(s.id) === "failed" ? [el("span", { className: "s-bad", textContent: "didn't finish" })] : []), ...(s.pull_url ? [html(pullTag(s))] : [])];
+  if (compact) return el("span", { className: "s-sub compact" }, who);
   return el("span", { className: "s-sub" }, ...(where
     ? [...(tagged ? [] : [tagOf(s)]), el("span", { className: "s-where", textContent: `${folderName(projectOf(s))}${ownCopy(s.id) ? " (copy)" : ""}`, title: s.cwd }), ...news, who]
     : [who, el("span", { className: "s-where", textContent: ownCopy(s.id) ? "own copy" : "" }), ...news]));
@@ -1234,7 +1320,7 @@ function sessionRow(s, { archived = false, withIcon = false } = {}) {
   a.append(...(withIcon ? [tagOf(s)] : []), el("span", { className: "s-title", textContent: titleOf(s) }), ...(grid ? [grid] : []), s.pinned ? el("span", { className: "s-pin", title: "Pinned", innerHTML: picker.SIGNS.pin }) : "", timeOf(s), ...(put ? [put] : []), subLine(s, withIcon));
   return a;
 }
-let sideBy = localStorage.getItem("ichor_side_by") ?? "recent";
+let sideBy = localStorage.getItem("ichor_side_by") ?? "project";
 const SHOWN_RECENT = 30;
 const startThread = () => { location.hash = "#/"; drawBar(); input.focus(); };
 const threadIn = guard(async () => {
@@ -1246,7 +1332,7 @@ const threadIn = guard(async () => {
   startThread();
 });
 function sideHead(title, add, menu) {
-  const button = (label, sign, onclick) => { const b = el("button", { type: "button", className: "dock-btn", title: label, innerHTML: sign, onclick }); b.setAttribute("aria-label", label); return b; };
+  const button = (label, sign, onclick) => { const b = el("button", { type: "button", className: "dock-btn", title: label === "New thread" ? keyHint("new", label) : label, innerHTML: sign, onclick }); b.setAttribute("aria-label", label); return b; };
   const more = menu && button("More", picker.SIGNS.dots, () => picker.open(more, menu));
   return el("div", { className: "side-sec" }, el("h2", { textContent: title }), ...(add && canWrite() ? [button(add[0], picker.SIGNS.plus, add[1])] : []), ...(more ? [more] : []));
 }
@@ -1262,24 +1348,103 @@ function someOf(key, list, most, make) {
   return [...list.filter((s, n) => open || n < most || inSight(s)).flatMap(make),
     ...(list.length > most ? [el("button", { className: "more", textContent: open ? "Show fewer" : `Show all ${list.length}`, onclick: () => { open ? expanded.delete(key) : expanded.add(key); drawSide(); } })] : [])];
 }
+const collapsedProjects = new Set();
+let historyOpen = "";
+function projectRows(cwd, list, row) {
+  const collapsed = collapsedProjects.has(cwd);
+  const toggle = el("button", { className: "project-toggle", title: cwd, ariaExpanded: String(!collapsed),
+    onclick: () => { if (collapsed) collapsedProjects.delete(cwd); else collapsedProjects.add(cwd); drawSide(); } },
+    el("i", { innerHTML: picker.SIGNS.next }), projectTag(cwd, list[0].id), el("b", { textContent: folderName(cwd) }), el("small", { textContent: list.length }));
+  const more = el("button", { className: "dock-btn", title: "Project actions", ariaLabel: `Actions for ${folderName(cwd)}`, innerHTML: picker.SIGNS.dots });
+  more.onclick = () => picker.open(more, () => {
+    const project = list.find((t) => t.cwd === cwd && !t.folder_gone);
+    const total = list.reduce((sum, t) => sum + (t.tokens_used || 0), 0);
+    return [
+      picker.heading(total ? `${tokens(total)} tokens in these threads` : "Project"),
+      canWrite() && menuAction(picker.SIGNS.plus, "New thread here", () => {
+        newFolder = cwd; localStorage.setItem("ichor_folder", cwd); drawHome(); startThread();
+      }),
+      me.role === "owner" && project && menuAction(picker.SIGNS.folder, "Open in editor", guard(async () => {
+        await api(`/api/sessions/${project.id}/editor`, { method: "POST" });
+        toast("Opening the project on the computer running Ichor.");
+      })),
+      menuAction(picker.SIGNS.link, "Copy folder path", () => copyText(cwd, "Copied the folder path.")),
+      canWrite() && menuAction(picker.SIGNS.plan, "Usage & limits", () => { location.hash = "#/usage"; }),
+    ];
+  }, { kind: "actions" });
+  const head = el("div", { className: "group" }, toggle, more);
+  return collapsed ? [head] : [head, ...someOf(cwd, list, SHOWN, row)];
+}
+const finished = (s) => s.settled && !busy.has(s.id) && !needs(s.id) && !store.get(s.id)?.draft?.trim() &&
+  !(view.kind === "chat" && view.id === s.id && input.value.trim());
+function archiveSettledButton(list) {
+  const archive = el("button", { className: "dock-btn", title: "Archive all settled threads", ariaLabel: "Archive all settled threads", innerHTML: picker.SIGNS.archive });
+  archive.onclick = guard(async () => {
+    const yes = await dialog((form) => form.append(el("h3", { textContent: `Archive ${list.length} settled thread${list.length === 1 ? "" : "s"}?` }),
+      el("p", { textContent: "Completed threads move to Archive. You can restore them there. Active and pinned threads stay in place." }),
+      row(cancel(), el("button", { className: "primary", value: "ok", textContent: "Archive all" }))));
+    if (!yes) return;
+    const ids = list.filter(finished).map((t) => t.id);
+    const moved = await api("/api/archive-settled", { method: "POST", body: { ids } });
+    await loadSessions();
+    if (view.kind === "chat" && moved.includes(view.id)) startThread();
+    toast(`Archived ${moved.length} thread${moved.length === 1 ? "" : "s"}.`);
+  });
+  return archive;
+}
+// Keep both controls reachable regardless of how far the project list has scrolled.
+function drawHistory(done, archived, sleeping) {
+  const box = $("thread-history");
+  const previous = box.querySelector(".history-list:not([hidden])");
+  const scroll = previous?.scrollTop || 0;
+  const sections = [];
+  const section = (id, label, icon, list) => {
+    if (!list.length) {
+      if (historyOpen === id) historyOpen = "";
+      return;
+    }
+    const open = historyOpen === id;
+    const toggle = el("button", { type: "button", id: id + "-toggle", className: "arch-toggle", ariaExpanded: String(open),
+      onclick: () => {
+        historyOpen = open ? "" : id;
+        drawHistory(done, archived, sleeping);
+        $(id + "-toggle").focus({ preventScroll: true });
+      } }, html(icon), el("span", { textContent: label }), el("em", { textContent: list.length }), html(picker.SIGNS.next));
+    toggle.setAttribute("aria-controls", id + "-list");
+    const head = el("div", { className: "history-head " + id + "-head" }, toggle);
+    if (id === "settled" && canWrite()) head.append(archiveSettledButton(list));
+    const rows = el("div", { id: id + "-list", className: "history-list", hidden: !open });
+    if (open) rows.append(...list.map((s) => sessionRow(s, { archived: id === "archive" })));
+    sections.push(head, rows);
+  };
+  section("snoozed", "Snoozed", picker.SIGNS.clock, sleeping);
+  section("settled", "Settled", picker.SIGNS.tick, done);
+  section("archive", "Archive", picker.SIGNS.archive, archived);
+  box.hidden = !sections.length;
+  box.replaceChildren(...sections);
+  const current = box.querySelector(".history-list:not([hidden])");
+  if (current && current.id === previous?.id) current.scrollTop = scroll;
+}
 function drawSide() {
   $("me").textContent = me.name;
-  $("apps").replaceChildren(...(apps.length ? [el("div", { className: "side-sec" }, el("h2", { textContent: "Apps" }))] : []),
-    ...apps.map((p) => link(`#/app/${encodeURIComponent(p.id)}`, p.title, view.kind === "app" && view.id === p.id)));
-  for (const a of $("apps").querySelectorAll("a")) a.classList.toggle("news", appNews.has(decodeURIComponent(a.hash.slice(6))));
-  const own = sessions.filter((s) => !s.archived);
+  $("go-plugins").classList.toggle("news", appNews.size > 0);
+  refreshSnoozes();
+  const sleeping = sessions.filter((t) => snoozes.has(t.id)).sort((a, b) => snoozes.get(a.id).until - snoozes.get(b.id).until);
+  const own = sessions.filter((s) => !s.archived && !snoozes.has(s.id));
   const archived = sessions.filter((s) => s.archived);
   const leads = (s) => s.is_lead === 1;
   const first = (list) => [...list].sort((a, b) => (b.pinned ?? 0) - (a.pinned ?? 0));
   const teams = first(own.filter(leads));
   // One that works for another is shown with it, as long as that one is in the list.
   const listed = new Set(own.map((s) => s.id));
-  const threads = first(own.filter((s) => !leads(s) && !(s.parent_id && listed.has(s.parent_id))));
+  const standalone = first(own.filter((s) => !leads(s) && !(s.parent_id && listed.has(s.parent_id))));
+  const done = standalone.filter(finished);
+  const threads = standalone.filter((t) => !finished(t));
   const under = (s) => crewOf(s.id).filter((c) => !c.archived);
   const nested = (c) => { const b = sessionRow(c); b.classList.add("helper"); return b; };
   $("go-automations").hidden = !canWrite();
   $("go-automations").toggleAttribute("aria-current", view.kind === "automations");
-  $("go-plugins").toggleAttribute("aria-current", view.kind === "plugins");
+  $("go-plugins").toggleAttribute("aria-current", view.kind === "plugins" || view.kind === "app");
   $("go-github").hidden = !canDecide();
   $("go-github").toggleAttribute("aria-current", view.kind === "github");
   $("go-usage").hidden = !canWrite();
@@ -1293,23 +1458,17 @@ function drawSide() {
       sessionRow(s, { withIcon: true }),
       ...someOf(`crew ${s.id}`, under(s), SHOWN, (c) => [nested(c)]),
     ]))] : []),
-    sideHead("Threads", ["New thread", startThread], threadMenu),
+    sideHead("Threads", threads.length ? ["New thread", startThread] : null, threadMenu),
     ...(sideBy === "project"
-      ? [...Map.groupBy(threads, (s) => s.cwd)].flatMap(([cwd, list]) => { const head = el("div", { className: "group", title: cwd }, projectTag(cwd, list[0].id)); head.append(folderName(cwd)); return [head, ...someOf(cwd, list, SHOWN, row)]; })
+      ? [...Map.groupBy(threads, projectOf)].flatMap(([cwd, list]) => projectRows(cwd, list, row))
       : someOf("threads", threads, SHOWN_RECENT, row)),
-    ...(threads.length ? [] : [el("p", { className: "s-none", textContent: "No threads yet." })]),
+    ...(threads.length ? [] : [canWrite()
+      ? el("button", { type: "button", className: "side-new", title: keyHint("new", "New thread"), onclick: startThread },
+          html(picker.SIGNS.plus), "New thread")
+      : el("p", { className: "s-none", textContent: "No active threads." })]),
   );
+  drawHistory(done, archived, sleeping);
   $("sessions").parentElement.scrollTop = scroll;
-  $("archive-wrap").hidden = !archived.length;
-  if (archived.length) {
-    const toggle = el("button", {
-      type: "button",
-      className: `arch-toggle${archiveOpen ? " open" : ""}`,
-      onclick: () => { archiveOpen = !archiveOpen; drawSide(); },
-    });
-    toggle.innerHTML = `<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="3" rx="1"/><path d="M3 6v6.5A1.5 1.5 0 004.5 14h7a1.5 1.5 0 001.5-1.5V6M6.5 9.5h3"/></svg><span>Archive</span><em>${archived.length}</em><i>›</i>`;
-    $("archive-wrap").replaceChildren(toggle, ...(archiveOpen ? archived.map((s) => sessionRow(s, { archived: true })) : []));
-  }
   drawNeeds();
   drawHome();
 }
@@ -1323,35 +1482,36 @@ const renameThread = guard(async (id) => {
   await loadSessions();
 });
 const copyText = guard(async (text, said) => { await navigator.clipboard.writeText(text); toast(said); });
+const menuAction = (sign, title, run, more = {}) => picker.action({ sign, title, pick: () => { picker.close(); guard(run)(); }, ...more });
 /** The menu of a thread, which opens where it was right-clicked. */
 function threadActions(id) {
   let page = "main";
-  const act = (sign, title, run, more = {}) => picker.action({ sign, title, pick: () => { picker.close(); guard(run)(); }, ...more });
   const post = (what, body) => async () => { await api(`/api/sessions/${id}/${what}`, { method: "POST", body }); await loadSessions(); };
   return () => {
     const s = meta(id);
     if (!s) return [];
-    const open = [act(picker.SIGNS.link, "Copy link", () => copyText(`${location.origin}/#/s/${id}`, "Copied the link.")), act(picker.SIGNS.hash, "Copy ID", () => copyText(id, "Copied the ID."))];
+    const open = [menuAction(picker.SIGNS.link, "Copy link", () => copyText(`${location.origin}/#/s/${id}`, "Copied the link.")), menuAction(picker.SIGNS.hash, "Copy ID", () => copyText(id, "Copied the ID."))];
     if (!canWrite()) return open;
     const captains = sessions.filter((c) => c.is_lead && !c.archived && c.id !== id);
-    if (page === "crew") return [picker.heading("Join the crew of"), ...captains.map((c) => act(picker.SIGNS.crown, titleOf(c), post("crew", { captain: c.id })))];
+    if (page === "crew") return [picker.heading("Join the crew of"), ...captains.map((c) => menuAction(picker.SIGNS.crown, titleOf(c), post("crew", { captain: c.id })))];
     const own = !inPi(id);
     const here = view.kind === "home" || (view.kind === "chat" && view.id !== id && !readOnly(view.id));
     return [
-      act(picker.SIGNS.pin, s.pinned ? "Unpin" : "Pin", post("pin", { on: !s.pinned })),
-      ...(here ? [act(picker.SIGNS.hash, view.kind === "home" ? "Mention in the new thread" : "Mention in this thread", () => mentionThread(id))] : []),
-      act(picker.SIGNS.plus, "New thread about this", async () => { newFolder = s.cwd; location.hash = "#/"; setTimeout(() => { drawHome(); mentionThread(id); }); }),
+      ...(canSnooze(s) ? [snoozeAction(s)] : []),
+      menuAction(picker.SIGNS.pin, s.pinned ? "Unpin" : "Pin", post("pin", { on: !s.pinned })),
+      ...(here ? [menuAction(picker.SIGNS.hash, view.kind === "home" ? "Mention in the new thread" : "Mention in this thread", () => mentionThread(id))] : []),
+      menuAction(picker.SIGNS.plus, "New thread about this", async () => { newFolder = s.cwd; location.hash = "#/"; setTimeout(() => { drawHome(); mentionThread(id); }); }),
       ...(own ? [picker.rule(),
-        act(picker.SIGNS.pull, s.pull_url ? "Watch another pull request…" : "Watch a pull request…", () => watchPull(id)),
-        act(picker.SIGNS.rename, "Rename…", () => renameThread(id)),
-        act(picker.SIGNS.fork, "Fork", async () => { const made = await api(`/api/sessions/${id}/fork`, { method: "POST", body: { message_id: 0 } }); await loadSessions(); location.hash = `#/s/${made.id}`; }),
+        menuAction(picker.SIGNS.pull, s.pull_url ? "Watch another pull request…" : "Watch a pull request…", () => watchPull(id)),
+        menuAction(picker.SIGNS.rename, "Rename…", () => renameThread(id)),
+        menuAction(picker.SIGNS.fork, "Fork", async () => { const made = await api(`/api/sessions/${id}/fork`, { method: "POST", body: { message_id: 0 } }); await loadSessions(); location.hash = `#/s/${made.id}`; }),
       ] : []),
-      ...(own && s.is_lead ? [act(picker.SIGNS.crown, "Captain's rules and notes…", () => editCaptain(id)), ...(me.role === "owner" ? [act(picker.SIGNS.crown, "Share this Captain…", () => shareCaptain(id))] : []), act(picker.SIGNS.crown, "Turn back into a thread", post("lead", { on: false }))]
-        : own && s.parent_id ? [act(picker.SIGNS.crown, meta(s.parent_id)?.is_lead ? "Remove from the crew" : "Separate from its thread", post("crew", { captain: "" }))]
-        : own ? [act(picker.SIGNS.crown, "Make it a Captain…", () => newCaptain(id)), ...(captains.length ? [picker.action({ sign: picker.SIGNS.crown, title: "Add to a crew", more: true, pick: () => { page = "crew"; picker.refresh(); } })] : [])] : []),
+      ...(own && s.is_lead ? [menuAction(picker.SIGNS.crown, "Captain's rules and notes…", () => editCaptain(id)), ...(me.role === "owner" ? [menuAction(picker.SIGNS.crown, "Share this Captain…", () => shareCaptain(id))] : []), menuAction(picker.SIGNS.crown, "Turn back into a thread", post("lead", { on: false }))]
+        : own && s.parent_id ? [menuAction(picker.SIGNS.crown, meta(s.parent_id)?.is_lead ? "Remove from the crew" : "Separate from its thread", post("crew", { captain: "" }))]
+        : own ? [menuAction(picker.SIGNS.crown, "Make it a Captain…", () => newCaptain(id)), ...(captains.length ? [picker.action({ sign: picker.SIGNS.crown, title: "Add to a crew", more: true, pick: () => { page = "crew"; picker.refresh(); } })] : [])] : []),
       picker.rule(), ...open, picker.rule(),
-      act(s.archived ? picker.SIGNS.restore : picker.SIGNS.archive, s.archived ? "Restore" : "Archive", post("archive", { on: !s.archived })),
-      ...(inPi(id) ? [] : [act(picker.SIGNS.trash, "Delete…", () => deleteThread(id), { danger: true })]),
+      menuAction(s.archived ? picker.SIGNS.restore : picker.SIGNS.archive, s.archived ? "Restore" : "Archive", post("archive", { on: !s.archived })),
+      ...(inPi(id) ? [] : [menuAction(picker.SIGNS.trash, "Delete…", () => deleteThread(id), { danger: true })]),
     ];
   };
 }
@@ -1394,7 +1554,10 @@ const newCaptain = guard(async (from = "") => {
   const name = el("input", { placeholder: "Mobile", value: from ? titleOf(meta(from)) : "", ariaLabel: "Name", required: true });
   const about = el("textarea", { rows: 3, placeholder: "The iOS app: split the work, keep track of it, and tell me what needs a decision.", ariaLabel: "What it is for" });
   const rules = el("div");
-  const starts = [{ title: "Draft my rules", description: "Say what you need. It looks at the project and writes its own rules", write: true }, { title: "Blank", description: "Write your own rules now or later" }, ...kits];
+  const starts = [{ title: "Custom", description: "Start with your own brief" }, ...kits];
+  const draftRules = el("input", { type: "checkbox", checked: !from });
+  const draftLabel = el("label", { className: "tick" }, draftRules, "Have the agent draft rules from this brief");
+  draftRules.onchange = () => choose(start);
   let start = starts[0], filled = ["", ""];
   const go = el("button", { value: "ok", className: "primary" });
   const choose = (k) => {
@@ -1403,9 +1566,10 @@ const newCaptain = guard(async (from = "") => {
     const next = k.name ? [k.title, k.about] : ["", ""];
     [name, about].forEach((box, n) => { if (!box.value || box.value === filled[n]) box.value = next[n]; });
     filled = next;
-    about.required = Boolean(k.write);
-    go.textContent = k.write ? "Create and set up" : from ? "Make it a Captain" : "Create";
-    rules.replaceChildren(...(k.name ? kitRules(k, false) : k.write ? [el("p", { className: "g-note", textContent: "It starts right away with a first turn, only to write its rules. You can read and change them after." })] : []));
+    const write = !k.name && draftRules.checked;
+    about.required = write;
+    go.textContent = write ? "Create and set up" : from ? "Make it a Captain" : "Create";
+    rules.replaceChildren(...(k.name ? kitRules(k, false) : [draftLabel, el("p", { className: "g-note", textContent: write ? "Runs one turn now. You can edit the rules afterwards." : "No agent runs until you send a message." })]));
   };
   const cards = el("div", { className: "kits", role: "radiogroup", ariaLabel: "Start from" }, ...starts.map((k, n) => {
     const radio = el("input", { type: "radio", name: "start", checked: !n, onchange: () => choose(k) });
@@ -1434,7 +1598,7 @@ const newCaptain = guard(async (from = "") => {
   const chosen = pick?.read();
   if (chosen?.model) { const [provider, ...rest] = chosen.model.split("/"); const known = harnesses.find((h) => h.id === chosen.harness)?.models?.find((m) => modelKey(m) === chosen.model); session(id).want = { harness: chosen.harness, provider, id: rest.join("/"), name: chosen.model_name, levels: known?.levels ?? [], level: chosen.effort }; }
   location.hash = `#/s/${id}`;
-  if (start.write) await api(`/api/sessions/${id}/messages`, { method: "POST", body: { body: SET_UP, model: chosen?.model ?? "", thinking: chosen?.effort ?? "" } });
+  if (!used && draftRules.checked) await api(`/api/sessions/${id}/messages`, { method: "POST", body: { body: SET_UP, model: chosen?.model ?? "", thinking: chosen?.effort ?? "" } });
   if (used?.budget_micros || used?.crew) {
     await loadGoals(id);
     const limits = await askLimits(id, `Limits for ${name.value.trim()}`, [`${used.title} proposes these. Change them as you like.`], "Set limits", { ask_micros: used.budget_micros, ask_crew: used.crew });
@@ -1466,7 +1630,7 @@ const shareCaptain = guard(async (id) => {
     row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Save as a plugin" }))); });
   if (!yes) return;
   const folder = await api("/api/captains", { method: "POST", body: { id: slug.value, title: title.value, about: about.value, rules: rules.value, crew_rules: crew.value, budget: Number(budget.value), crew: Number(most.value) } });
-  await dialog((form) => form.append(el("h3", { textContent: "Saved as a plugin" }), el("p", { textContent: "Put this folder in a git repository, and others can add its address in Settings → Plugins." }), el("pre", { className: "plugin-preview", textContent: folder }),
+  await dialog((form) => form.append(el("h3", { textContent: "Saved as a plugin" }), el("p", { textContent: "Put this folder in a git repository, and others can add its address in Plugins → Add from Git." }), el("pre", { className: "plugin-preview", textContent: folder }),
     row(el("button", { value: "ok", className: "primary", textContent: "Done" }))));
 });
 const NOTES = { "AGENTS.md": ["Its rules", "What it must keep to, such as what needs your word first."], "CREW.md": ["Rules for its crew", "Every thread it starts reads these."], "NOTES.md": ["Its plan", "It keeps this itself."] };
@@ -1673,7 +1837,7 @@ function drawHome() {
 const bloodFlows = () => localStorage.getItem("ichor_blood") !== "off";
 /** What goes on, under the message box on Home: what needs a person first, then what works, then where to go on. */
 function drawNow() {
-  const open = sessions.filter((s) => !s.archived);
+  const open = sessions.filter((s) => !s.archived && !snoozes.has(s.id));
   const said = (s) => {
     if (needs(s.id)) return needs(s.id);
     if (busy.has(s.id)) return session(s.id).doing || "Thinking";
@@ -1836,29 +2000,28 @@ function drawHeader() {
 
   $("files-toggle").hidden = !s || readOnly(view.id);
   const changed = s ? session(view.id).changes : null;
-  const panels = s ? plugins.filter((p) => p.enabled && p.panel) : [];
-  $("panel-toggles").replaceChildren(...panels.map((p) => {
-    const b = el("button", { className: `quiet${session(view.id).news.has(p.id) ? " news" : ""}`, textContent: p.title, title: p.description, onclick: guard(() => (panelPlugin() === p.id ? showPanel(null) : openPanel(p))) });
-    b.setAttribute("aria-expanded", panelPlugin() === p.id);
-    return b;
-  }));
+  $("thread-tools").hidden = !s;
   $("changes-toggle").hidden = $("files-toggle").hidden || !changed?.repo;
-  $("changes-toggle").textContent = changed?.files.length ? `Changes ${changed.files.length}` : "Changes";
-  const arts = s ? session(view.id).artifacts : [];
-  $("artifacts-toggle").hidden = !s || !arts.length;
-  $("artifacts-toggle").textContent = arts.length ? `Artifacts ${arts.length}` : "Artifacts";
-  $("dock-artifacts").hidden = $("dock-panel").hidden = !s;
-  $("dock-artifacts").classList.toggle("has-dot", arts.length > 0);
-  $("dock-files").hidden = !s || readOnly(view.id);
-  const proj = s ? session(view.id).project : null;
+  const count = changed?.files.length ?? 0;
+  $("change-count").hidden = !count;
+  $("change-count").textContent = count;
+  $("changes-toggle").ariaLabel = count ? `Changes (${count})` : "Changes";
+  $("tools-menu").classList.toggle("news", Boolean(s && plugins.some((p) => p.enabled && p.panel && session(s.id).news.has(p.id))));
   drawPull(s || null);
-  $("captain-btn").hidden = !s || !s.is_lead || !canWrite();
-  $("captain-btn").onclick = () => editCaptain(view.id);
-  $("project-btn").hidden = !s || readOnly(view.id);
-  $("project-btn").textContent = proj?.checks?.length ? `Project (${proj.checks.length})` : "Project";
-  $("project-btn").onclick = () => openProjectSettings(view.id);
-  $("delete").hidden = !s || !canWrite() || inPi(view.id);
 }
+
+$("tools-menu").onclick = () => {
+  const id = view.id, s = session(id);
+  picker.open($("tools-menu"), () => [
+    ...plugins.filter((p) => p.enabled && p.panel).map((p) =>
+      menuAction(panelPlugin() === p.id ? picker.SIGNS.tick : picker.SIGNS.all, p.title + (s.news.has(p.id) ? " · New" : ""), () => panelPlugin() === p.id ? showPanel(null) : openPanel(p))),
+    menuAction(panel === "artifacts" ? picker.SIGNS.tick : picker.SIGNS.layers, s.artifacts.length ? `Artifacts (${s.artifacts.length})` : "Artifacts", () => showPanel(panel === "artifacts" ? null : "artifacts")),
+    snoozeAction(meta(id)),
+    !readOnly(id) && menuAction(picker.SIGNS.plan, "Project settings…", () => openProjectSettings(id)),
+    meta(id)?.is_lead && canWrite() && menuAction(picker.SIGNS.crown, "Captain settings…", () => editCaptain(id)),
+    ...(canWrite() && !inPi(id) ? [picker.rule(), menuAction(picker.SIGNS.trash, "Delete thread…", () => deleteThread(id), { danger: true })] : []),
+  ], { kind: "actions" });
+};
 
 /** Renders the interactive Plan card above the composer when a plan is proposed or active. */
 function drawPlan(id) {
@@ -2088,7 +2251,7 @@ function chip(id, { sign = "", text, more = "", title = "", loud = false, wide =
 }
 const MODE = {
   ask: ["Ask first", "The agent looks around freely, and asks before it changes or runs anything."],
-  edit: ["Edit freely", "The agent edits this project and runs everyday commands. It asks before anything risky."],
+  edit: ["Allow edits", "Allow project edits and routine commands. Other actions may need approval."],
   full: ["Full access", "The agent never asks. Only where you can afford to lose things."],
 };
 function drawBar() {
@@ -2101,6 +2264,7 @@ function drawBar() {
   const settled = !canWrite() || Boolean(s && (!m || readOnly(view.id) || inPi(view.id)));
   const mode = s ? m?.mode ?? "edit" : newMode;
   $("mode").hidden = settled;
+  $("mode").ariaLabel = "Permissions · " + MODE[mode][0];
   chip("mode", { sign: picker.SIGNS[mode], text: MODE[mode][0], title: MODE[mode][1], loud: mode === "full" }, () => [
     picker.heading(`What ${hInfo.name} may do`),
     ...Object.entries(MODE).map(([value, [title, text]]) => picker.choice({ value, sign: picker.SIGNS[value], title, text, on: value === mode, pick: () => setMode(value) })),
@@ -2683,8 +2847,10 @@ const suggest = guard(async () => {
     const seen = new Set(sc.map((s) => s.name.toLowerCase()));
     for (const c of pluginCommands) if (!seen.has(c.name)) { seen.add(c.name); sc.push(c); }
     const all = [...sc, ...(session(id).pi?.commands ?? []).filter((c) => !seen.has(c.name.toLowerCase()))];
-    items = all.filter((c) => c.name.toLowerCase().includes(q)).slice(0, 30)
-      .map((c) => ({ label: `/${c.name}`, hint: c.description ?? "", from: 0, text: `/${c.name} ` }));
+    const skill = (c) => c.source === "skill" || c.name.startsWith("skill:");
+    items = all.filter((c) => c.name.toLowerCase().includes(q))
+      .sort((a, b) => Number(skill(b)) - Number(skill(a))).slice(0, 30)
+      .map((c) => ({ label: `/${c.name}`, hint: [skill(c) && "Skill", c.description].filter(Boolean).join(" · "), from: 0, text: `/${c.name} ` }));
   } else if (at) {
     const q = at[1].toLowerCase();
     const files = await filesOf(id);
@@ -2790,13 +2956,57 @@ async function upload(id, { blob, name }) {
   if (!res.ok) throw new Error(answer.message?.replace(/^[a-z ]+: /, "") ?? "The file could not be sent.");
   return answer;
 }
-const imageUrls = new Map();
+function viewPicture(img) {
+  const images = [...(img.closest("#log") || img.parentElement).querySelectorAll("img[data-image],img[data-project-image]")].filter((x) => x.src.startsWith("blob:"));
+  let index = images.indexOf(img);
+  if (index < 0) return;
+  const viewer = el("dialog", { className: "picture-viewer", ariaLabel: "Image viewer" });
+  const picture = el("img", { alt: "Attachment" });
+  const count = el("span", { ariaLive: "polite" });
+  const frame = el("div", {}, picture);
+  function move(by) {
+    index = (index + by + images.length) % images.length;
+    picture.src = images[index].src;
+    picture.alt = images[index].alt;
+    count.textContent = `${index + 1} / ${images.length}`;
+    frame.classList.remove("zoom");
+  }
+  picture.onclick = () => frame.classList.toggle("zoom");
+  viewer.onkeydown = (e) => { if (e.key === "ArrowLeft") move(-1); if (e.key === "ArrowRight") move(1); };
+  viewer.onclose = () => viewer.remove();
+  viewer.onclick = (e) => { if (e.target === viewer || e.target === frame) viewer.close(); };
+  viewer.append(frame, el("footer", {},
+    el("button", { textContent: "Previous", hidden: images.length < 2, onclick: () => move(-1) }), count,
+    el("button", { textContent: "Next", hidden: images.length < 2, onclick: () => move(1) }),
+    el("button", { textContent: "Close", onclick: () => viewer.close() })));
+  document.body.append(viewer);
+  move(0);
+  viewer.showModal();
+}
+const imageUrls = new Map(), fileImageUrls = new Map();
+function releaseImages(cache) {
+  for (const pending of cache.values()) pending.then((url) => URL.revokeObjectURL(url), () => {});
+  cache.clear();
+}
 /** Pictures need the sign-in token, so an <img> can't load them by itself. */
-async function showImage(img, id) {
+async function showImage(img, id, cache = imageUrls) {
   const name = img.dataset.image;
+  img.tabIndex = 0;
+  img.setAttribute("role", "button");
+  img.onclick = () => viewPicture(img);
+  img.onkeydown = (e) => { if (["Enter", " "].includes(e.key)) { e.preventDefault(); img.click(); } };
   img.src = "data:,";
-  if (!imageUrls.has(name)) imageUrls.set(name, fetch(`/api/sessions/${id}/images/${name}`, { headers: { Authorization: `Bearer ${token}` } }).then((r) => (r.ok ? r.blob() : Promise.reject(new Error("gone")))).then((b) => URL.createObjectURL(b)));
-  try { img.src = await imageUrls.get(name); } catch { imageUrls.delete(name); img.replaceWith("[image no longer here]"); }
+  const path = img.dataset.projectImage;
+  const root = meta(id)?.cwd || "";
+  const rel = path?.startsWith(root + "/") ? path.slice(root.length + 1) : path;
+  const url = name ? `/api/sessions/${id}/images/${name}` : `/api/sessions/${id}/file?image=1&path=${encodeURIComponent(rel)}`;
+  if (!cache.has(url)) cache.set(url, fetch(url, { headers: { Authorization: `Bearer ${token}` } })
+    .then((r) => r.ok ? r.blob() : Promise.reject(new Error("gone"))).then((b) => URL.createObjectURL(b)));
+  const pending = cache.get(url);
+  try { img.src = await pending; } catch {
+    if (cache.get(url) === pending) cache.delete(url);
+    img.replaceWith(path || "[image no longer here]");
+  }
 }
 
 // ---- Messages that wait their turn ----
@@ -2881,6 +3091,7 @@ $("stop").onclick = stop;
 let panel = null; // "changes", "files", "threads", "artifacts", "plugin:<id>" or null
 const panelPlugin = () => (panel?.startsWith("plugin:") ? panel.slice(7) : undefined);
 function showPanel(which) {
+  if (panel === "files" && which !== "files") closeFile();
   panel = which;
   $("files").hidden = !which;
   $("changes").hidden = which !== "changes";
@@ -2889,10 +3100,8 @@ function showPanel(which) {
   $("plugin-panel").hidden = !panelPlugin();
   if (!panelPlugin() && which !== "artifacts") { $("plugin-frame").replaceChildren(); document.body.classList.remove("wide"); }
   if (which === "artifacts" && view.kind === "chat") drawArtifacts(view.id);
-  for (const b of $("panel-toggles").children) b.setAttribute("aria-expanded", false);
   $("changes-toggle").setAttribute("aria-expanded", which === "changes");
   $("files-toggle").setAttribute("aria-expanded", which === "files");
-  $("artifacts-toggle").setAttribute("aria-expanded", which === "artifacts");
 }
 
 function drawArtifacts(id) {
@@ -2963,23 +3172,20 @@ function drawArtifacts(id) {
   });
 }
 
-$("artifacts-toggle").onclick = () => showPanel(panel === "artifacts" ? null : "artifacts");
 $("artifacts-close").onclick = () => showPanel(null);
 $("artifact-wide").onclick = () => { const wide = document.body.classList.toggle("wide"); $("artifact-wide").textContent = wide ? "Beside chat" : "Wide"; };
 
-$("dock-artifacts").onclick = () => showPanel(panel === "artifacts" ? null : "artifacts");
-$("dock-files").onclick = () => showPanel(panel === "changes" || panel === "files" ? null : ($("changes-toggle").hidden ? "files" : "changes"));
-$("dock-panel").onclick = () => {
+function togglePanel() {
   if (panel) return showPanel(null);
   if (view.kind !== "chat") return;
   if (session(view.id).artifacts?.length) return showPanel("artifacts");
-  if (!$("changes-toggle").hidden) return showPanel("changes");
-  if (!$("files-toggle").hidden) return showPanel("files");
-};
+  if (!$("changes-toggle").hidden) return $("changes-toggle").click();
+  if (!$("files-toggle").hidden) $("files-toggle").click();
+}
 async function loadChanges(id) {
   const s = session(id);
   if (readOnly(id)) return;
-  s.changes = await pi(id, "git_changes");
+  s.changes = await api(`/api/sessions/${id}/changes`);
   if (view.kind !== "chat" || view.id !== id) return;
   drawHeader();
   if (panel === "changes") s.changes.repo ? drawChanges() : showPanel(null);
@@ -3007,17 +3213,23 @@ function drawChanges() {
   const id = view.id;
   const s = session(id);
   const { branch, files } = s.changes;
-  $("branch").textContent = branch || "No branch";
+  $("branch").textContent = branch || "Detached HEAD";
+  $("branch").title = $("branch").textContent;
+  const staged = files.filter((f) => f.staged);
+  if (!staged.length) s.stagedOnly = false;
+  $("commit-scope").value = s.stagedOnly ? "staged" : "selected";
+  $("commit-scope").options[1].disabled = !staged.length;
+  $("commit-scope").options[1].textContent = `Staged only (${staged.length})`;
   const touched = touchedBy(id);
   const picked = (f) => isPicked(s, touched, f);
   const rowOf = (f) => {
-    const box = el("input", { type: "checkbox", checked: picked(f), disabled: f.status === "conflict", onchange: (e) => { s.picked.set(f.path, e.target.checked); drawCommit(); } });
+    const box = el("input", { type: "checkbox", checked: picked(f), disabled: s.stagedOnly || f.status === "conflict", onchange: (e) => { s.picked.set(f.path, e.target.checked); drawCommit(); } });
     box.setAttribute("aria-label", `Commit ${f.path}`);
     const name = el("span", { title: f.path });
     name.append(el("bdi", { textContent: f.path }));
     const found = notesOf(id).filter((n) => n.by && n.path === f.path).length;
-    const stat = el("span", { className: "stat", innerHTML: `${found ? `<em>${found} ${found === 1 ? "finding" : "findings"}</em> ` : ""}${statOf(f)}` });
-    const node = el("div", { className: "change" }, el("div", {}, box, el("button", { type: "button", className: "open", onclick: guard(() => toggleDiff(node, f)) }, name, stat)));
+    const stat = el("span", { className: "stat", innerHTML: `${found ? `<em>${found} ${found === 1 ? "finding" : "findings"}</em> ` : ""}${s.stagedOnly ? "" : statOf(f)}` });
+    const node = el("div", { className: "change" }, el("div", {}, box, el("button", { type: "button", className: "open", onclick: guard(() => toggleDiff(node, f)) }, name, ...(f.staged && !s.stagedOnly ? [el("small", { textContent: "Staged" })] : []), stat)));
     node.dataset.path = f.path;
     return node;
   };
@@ -3026,10 +3238,11 @@ function drawChanges() {
   const rest = files.filter((f) => !touched.has(f.path));
   const part = (title, list) => {
     if (!list.length) return [];
+    if (s.stagedOnly) return [el("h3", {}, title), ...list.map(rowOf)];
     const all = list.every(picked);
     return [el("h3", {}, title, el("button", { type: "button", className: "quiet", textContent: all ? "Select none" : "Select all", onclick: () => { for (const f of list) if (f.status !== "conflict") s.picked.set(f.path, !all); drawChanges(); } })), ...list.map(rowOf)];
   };
-  $("change-list").replaceChildren(...part(`Edited by ${agentName(id)} here`, mine), ...part(mine.length ? "Other changes in this folder" : "Changes in this folder", rest),
+  $("change-list").replaceChildren(...(s.stagedOnly ? part("Staged changes", staged) : [...part(`Edited by ${agentName(id)} here`, mine), ...part(mine.length ? "Other changes in this folder" : "Changes in this folder", rest)]),
     ...(files.length ? [] : [el("p", { className: "empty", textContent: "Everything is committed." })]));
   for (const node of $("change-list").querySelectorAll(".change")) if (open.includes(node.dataset.path)) guard(() => toggleDiff(node, files.find((f) => f.path === node.dataset.path)))();
   const copy = meta(id)?.parent_id && ownCopy(id);
@@ -3042,41 +3255,93 @@ function drawChanges() {
   $("review").hidden = !files.length || !isPiChanges;
   $("review").disabled = s.reviewing;
   $("review").textContent = s.reviewing ? "Reviewing…" : "Review";
-  $("commit-gen").hidden = !isPiChanges;
+  $("branch-new").hidden = Boolean(copy) || !canDecide();
+  const writers = commitWriters();
+  $("commit-writer").replaceChildren(...writers.map((h) => el("option", { value: h.id, textContent: h.name })));
+  const preferred = s.writer || meta(id)?.harness;
+  if (writers.some((h) => h.id === preferred)) $("commit-writer").value = preferred;
+  $("commit-writer").hidden = $("commit-gen").hidden = !writers.length;
   $("verdict").hidden = !s.reviewing && !(s.verdict && files.length);
   $("verdict").innerHTML = s.reviewing ? `${face(`${id}reviewer`, "working")}<span>The reviewer is reading your changes.</span>` : s.verdict ? `${face(`${id}reviewer`, s.verdict.findings.length ? "asking" : "awake")}<span>${esc(s.verdict.summary)}</span>` : "";
   drawNotes();
-  if (!$("commit-message").value) $("commit-message").value = titleOf(meta(id));
+  $("commit-message").value = s.commitDraft || "";
   drawCommit(touched);
 }
 function isPicked(s, touched, f) {
-  return s.picked.get(f.path) ?? touched.has(f.path);
+  return s.stagedOnly ? f.staged : s.picked.get(f.path) ?? touched.has(f.path);
 }
 function chosen(touched = touchedBy(view.id)) {
   const s = session(view.id);
   return s.changes.files.filter((f) => f.status !== "conflict" && isPicked(s, touched, f)).map((f) => f.path);
 }
+const commitWriters = () => harnesses.filter((h) => h.available && ["codex", "claude", "pi"].includes(h.id));
 function drawCommit(touched) {
-  $("bring-go").textContent = busy.has(view.id) ? "Still working" : `Bring into ${folderName(meta(meta(view.id)?.parent_id)?.cwd)}`;
-  $("bring-go").disabled = busy.has(view.id);
+  const id = view.id, s = session(id);
+  $("bring-go").textContent = busy.has(id) ? "Still working" : `Bring into ${folderName(meta(meta(id)?.parent_id)?.cwd)}`;
+  $("bring-go").disabled = busy.has(id);
   const n = chosen(touched).length;
-  $("commit-go").textContent = busy.has(view.id) ? `${agentName(view.id)} is still working` : n ? `Commit ${n} ${n === 1 ? "file" : "files"}` : "Choose files to commit";
-  $("commit-go").disabled = !n || busy.has(view.id);
-  $("commit-gen").disabled = !n || busy.has(view.id);
+  if (s.generatedFor && s.generatedFor !== JSON.stringify([Boolean(s.stagedOnly), chosen(touched)])) {
+    s.commitDraft = $("commit-message").value = "";
+    s.generatedFor = null;
+  }
+  const locked = busy.has(id) || s.committing || s.drafting;
+  $("branch-new").disabled = Boolean(locked);
+  $("commit-go").textContent = s.committing ? "Committing…" : busy.has(id) ? "Agent working" : n ? `Commit ${n} ${n === 1 ? "file" : "files"}` : "Choose files";
+  $("commit-go").disabled = !n || Boolean(locked) || !$("commit-message").value.trim();
+  $("commit-gen").disabled = !n || Boolean(locked);
+  $("commit-gen").textContent = s.drafting ? "Drafting…" : "Draft message";
+  $("commit-scope").disabled = Boolean(locked);
+  $("commit-writer").disabled = Boolean(locked);
 }
-$("commit-gen").onclick = guard(async () => {
+$("commit-message").oninput = () => {
+  const s = session(view.id);
+  s.commitDraft = $("commit-message").value;
+  s.generatedFor = null;
+  drawCommit();
+};
+$("commit-scope").onchange = () => {
+  const s = session(view.id);
+  s.stagedOnly = $("commit-scope").value === "staged";
+  drawChanges();
+};
+$("commit-writer").onchange = () => { session(view.id).writer = $("commit-writer").value; };
+$("branch-new").onclick = guard(async () => {
   const id = view.id;
-  const paths = chosen();
-  if (!paths.length) return toast("Select at least one file first.");
-  $("commit-gen").disabled = true;
-  const prev = $("commit-gen").textContent;
-  $("commit-gen").textContent = "Generating…";
+  const url = `/api/sessions/${id}/branches`;
+  const branches = await api(url);
+  if (view.id !== id) return;
+  const name = el("input", { required: true, placeholder: "feat/sidebar", ariaLabel: "Branch name", spellcheck: false });
+  const base = el("select", {}, el("option", { value: "HEAD", textContent: `Current HEAD · ${session(id).changes.branch || "detached"}` }),
+    ...branches.filter(Boolean).map((b) => el("option", { value: b, textContent: b })));
+  const yes = await dialog((form) => form.append(el("h3", { textContent: "Create branch" }),
+    field("Branch name", name), field("Start from", base),
+    el("p", { textContent: "Switches this working folder for every thread using it. Git will stop if switching would overwrite local changes." }),
+    row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Create and switch" }))));
+  if (!yes || !name.value.trim()) return;
+  await api(url, { method: "POST", body: { name: name.value.trim(), base: base.value } });
+  toast(`Switched to ${name.value.trim()}.`);
+  await loadChanges(id);
+});
+$("commit-gen").onclick = guard(async () => {
+  const id = view.id, s = session(id), paths = chosen();
+  const writer = $("commit-writer").value;
+  if (!paths.length || !writer || s.drafting) return;
+  const before = $("commit-message").value;
+  const staged = Boolean(s.stagedOnly);
+  s.drafting = true;
+  drawCommit();
   try {
-    const { message } = await pi(id, "git_commit_message", { paths }, 60000);
-    if (view.id === id && message) $("commit-message").value = message;
+    const { message } = await pi(id, "git_commit_message", { paths, staged, writer }, 610000);
+    if (view.id !== id || panel !== "changes") return;
+    if (before !== $("commit-message").value || staged !== Boolean(s.stagedOnly) || JSON.stringify(paths) !== JSON.stringify(chosen())) {
+      toast("The selection or message changed. Draft again to use the current selection.");
+      return;
+    }
+    s.commitDraft = $("commit-message").value = message;
+    s.generatedFor = JSON.stringify([staged, paths]);
   } finally {
-    $("commit-gen").textContent = prev;
-    if (view.id === id) drawCommit();
+    s.drafting = false;
+    if (view.id === id && panel === "changes") drawCommit();
   }
 });
 // ---- Notes on lines, sent to Pi together ----
@@ -3167,7 +3432,7 @@ $("notes-go").onclick = guard(async () => {
 async function toggleDiff(node, f) {
   if (node.dataset.open) { delete node.dataset.open; while (node.children.length > 1) node.lastChild.remove(); return; }
   node.dataset.open = "1";
-  const { diff, cut } = await pi(view.id, "git_diff", { path: f.path });
+  const { diff, cut } = await api(`/api/sessions/${view.id}/diff?path=${encodeURIComponent(f.path)}&staged=${session(view.id).stagedOnly ? 1 : 0}`);
   if (!node.dataset.open || node.children.length > 1) return;
   node.append(el("pre", { className: "diff", innerHTML: diffHtml(diff, f.path) + (cut ? `<div class="h">The rest is too long to show.</div>` : "") }),
     el("button", { type: "button", className: "ask", textContent: "Ask about this file", onclick: () => mention(f.path) }));
@@ -3200,15 +3465,21 @@ $("bring-go").onclick = guard(async () => {
 $("commit").onsubmit = guard(async (e) => {
   e.preventDefault();
   const id = view.id;
-  $("commit-go").disabled = true;
-  $("commit-go").textContent = "Committing…";
+  const s = session(id), paths = chosen(), message = $("commit-message").value.trim();
+  if (!paths.length || !message || s.committing || s.drafting || busy.has(id)) return;
+  s.committing = true;
+  drawCommit();
   try {
-    const { commit } = await pi(id, "git_commit", { message: $("commit-message").value, paths: chosen() }, 130000);
-    session(id).picked.clear();
-    $("commit-message").value = "";
+    const { commit } = await api(`/api/sessions/${id}/commit`, { method: "POST", body: { message, paths, staged: Boolean(s.stagedOnly) } });
+    s.picked.clear();
+    s.commitDraft = "";
+    s.generatedFor = null;
     toast(`Committed as ${commit}.`);
     await loadChanges(id);
-  } finally { if (view.id === id && panel === "changes") drawCommit(); }
+  } finally {
+    s.committing = false;
+    if (view.id === id && panel === "changes") drawCommit();
+  }
 });
 
 // ---- Files ----------------------------------------------------------------------------------
@@ -3229,20 +3500,34 @@ function drawFiles(files) {
 }
 async function loadFiles() { drawFiles(await filesOf(view.id)); }
 async function openFile(path) {
-  const text = await api(`/api/sessions/${view.id}/file?path=${encodeURIComponent(path)}`, { text: true });
+  const image = /\.(png|jpe?g|webp|gif)$/i.test(path);
+  const id = view.id;
+  const text = image ? "" : await api(`/api/sessions/${id}/file?path=${encodeURIComponent(path)}`, { text: true });
+  if (view.id !== id || panel !== "files") return;
+  releaseImages(fileImageUrls);
   const isMarkdown = /\.(md|markdown)$/i.test(path);
-  $("file-text").hidden = isMarkdown;
-  $("file-md").hidden = !isMarkdown;
+  $("file-text").hidden = image || isMarkdown;
+  $("file-md").hidden = !image && !isMarkdown;
   const lines = isMarkdown ? [] : codeLines(text.replace(/\n$/, ""), { path });
   $("file-text").className = lines.length < 5000 ? "lines" : "";
   if (lines.length < 5000) $("file-text").innerHTML = lines.map((l) => `<span>${l}\n</span>`).join("");
   else $("file-text").textContent = text;
   $("file-md").innerHTML = isMarkdown ? markdown(text.replace(/^---\n[\s\S]*?\n---\n/, "")) : "";
+  if (image) {
+    const img = el("img", { alt: path });
+    img.dataset.projectImage = path;
+    $("file-md").replaceChildren(img);
+  }
+  for (const img of $("file-md").querySelectorAll("img[data-project-image]")) {
+    if (isMarkdown && !img.dataset.projectImage.startsWith("/")) img.dataset.projectImage = path.slice(0, path.lastIndexOf("/") + 1) + img.dataset.projectImage;
+    showImage(img, id, fileImageUrls);
+  }
   $("file-name").textContent = path;
   $("file-view").hidden = false;
   $("file-list").hidden = document.querySelector("#file-panel > .files-head").hidden = true;
 }
 function closeFile() {
+  releaseImages(fileImageUrls);
   $("file-view").hidden = true;
   $("file-list").hidden = document.querySelector("#file-panel > .files-head").hidden = false;
 }
@@ -3269,7 +3554,7 @@ const lookUp = guard(async () => {
   const low = q.toLowerCase();
   const place = (s) => folderName(s.cwd);
   const named = sessions.filter((s) => !q || `${titleOf(s)} ${folderName(s.cwd)}`.toLowerCase().includes(low)).slice(0, q ? 12 : 8).map((s) => ({ id: s.id, href: `#/s/${s.id}`, title: titleOf(s), where: place(s) }));
-  const places = [{ href: "#/", title: "New session", where: "" }, ...(canDecide() ? [{ href: "#/github", title: "Issues & PRs", where: "" }] : []), ...apps.map((a) => ({ href: `#/app/${encodeURIComponent(a.id)}`, title: a.title, where: "App" }))].filter((p) => q && p.title.toLowerCase().includes(low));
+  const places = [{ href: "#/", title: "New session", where: "" }, ...(canDecide() ? [{ href: "#/github", title: "Issues & PRs", where: "" }] : []), ...apps.map((a) => ({ href: `#/app/${encodeURIComponent(a.id)}`, title: a.title, where: "Plugin" }))].filter((p) => q && p.title.toLowerCase().includes(low));
   hits = [...named, ...places];
   hitAt = 0;
   drawHits(q, q.length > 1);
@@ -3294,23 +3579,115 @@ $("hits").onclick = () => $("palette").close();
 $("palette").onclick = (e) => { if (e.target === $("palette")) $("palette").close(); };
 function openSearch() { if ($("palette").open || $("dialog").open) return; $("query").value = ""; $("palette").showModal(); lookUp(); }
 $("find").onclick = openSearch;
+// The same bindings drive the settings page, tooltips and keyboard dispatch.
+const bindings = [
+  { id: "new", label: "New thread", keys: ["Alt+N", "Mod+Shift+N"], run: startThread, allowed: canWrite },
+  { id: "search", label: "Search", keys: ["Mod+K"], run: openSearch },
+  { id: "sidebar", label: "Toggle sidebar", keys: ["Mod+B"], run: () => narrow.matches ? document.body.classList.toggle("nav") : hideSide(!document.body.classList.contains("side-off")) },
+  { id: "settings", label: "Open settings", keys: ["Mod+,"], run: () => { location.hash = "#/settings"; } },
+  { id: "captain", label: "New Captain", keys: [], run: () => newCaptain(), allowed: canWrite },
+  { id: "panel", label: "Toggle side panel", keys: ["Mod+\\"], run: togglePanel, chat: true },
+  { id: "files", label: "Files", keys: [], run: () => $("files-toggle").click(), chat: true, button: "files-toggle" },
+  { id: "changes", label: "Changes", keys: ["Mod+Shift+G"], run: () => $("changes-toggle").click(), chat: true, button: "changes-toggle" },
+  { id: "artifacts", label: "Artifacts", keys: ["Mod+Shift+A"], run: () => showPanel(panel === "artifacts" ? null : "artifacts"), chat: true },
+  { id: "focus", label: "Focus message box", keys: [], run: () => input.focus(), chat: true, allowed: canWrite },
+];
+const keyStore = "ichor_keybindings";
+let overrides = {};
+try { overrides = JSON.parse(localStorage.getItem(keyStore)) || {}; } catch {}
+const keysFor = (b) => Array.isArray(overrides[b.id]) ? overrides[b.id] : b.keys;
+const keyLabel = (key) => key.replace("Mod+", /Mac|iPhone|iPad/.test(navigator.platform) ? "Cmd+" : "Ctrl+");
+function keyHint(id, label) {
+  const keys = keysFor(bindings.find((b) => b.id === id));
+  return keys.length ? label + " (" + keyLabel(keys[0]) + ")" : label;
+}
+function updateHints() {
+  $("find").title = keyHint("search", "Search");
+  $("settings").title = keyHint("settings", "Settings");
+  $("side-hide").title = keyHint("sidebar", "Hide sidebar");
+  for (const b of bindings) if (b.button) $(b.button).title = keyHint(b.id, b.label);
+}
+updateHints();
+function chord(e) {
+  if (e.isComposing || e.getModifierState("AltGraph") || !(e.ctrlKey || e.metaKey || e.altKey)) return "";
+  const key = /^Key[A-Z]$/.test(e.code) && e.altKey ? e.code.slice(3) : e.key.toUpperCase();
+  if (key.length !== 1 || key === " " || key === "+") return "";
+  return (e.ctrlKey || e.metaKey ? "Mod+" : "") + (e.altKey ? "Alt+" : "") + (e.shiftKey ? "Shift+" : "") + key;
+}
 addEventListener("keydown", (e) => {
-  const mod = e.ctrlKey || e.metaKey;
-  if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") { e.preventDefault(); openSearch(); return; }
-  if ($("palette").open || $("dialog").open) return;
-  if (mod && !e.shiftKey && !e.altKey && e.key === "\\") { e.preventDefault(); $("dock-panel").click(); return; }
-  if ((e.altKey && !mod && e.key.toLowerCase() === "n") || (mod && e.shiftKey && e.key.toLowerCase() === "n")) { e.preventDefault(); location.hash = "#/"; input.focus(); return; }
-  if (mod && e.shiftKey && e.key.toLowerCase() === "a" && view.kind === "chat") { e.preventDefault(); showPanel(panel === "artifacts" ? null : "artifacts"); return; }
-  if (mod && e.shiftKey && e.key.toLowerCase() === "g" && view.kind === "chat" && !$("changes-toggle").hidden) { e.preventDefault(); showPanel(panel === "changes" ? null : "changes"); }
+  if (e.defaultPrevented || !me || document.querySelector("dialog[open]")) return;
+  const key = chord(e);
+  if (!key) return;
+  const action = bindings.find((b) => keysFor(b).includes(key));
+  if (!action || (action.allowed && !action.allowed()) || (action.chat && view.kind !== "chat") || (action.button && $(action.button).hidden)) return;
+  e.preventDefault();
+  if (!e.repeat) { picker.close(); action.run(); }
 });
+
+function drawShortcuts(box) {
+  const save = (id, keys) => {
+    if (keys == null) delete overrides[id];
+    else overrides[id] = keys;
+    localStorage.setItem(keyStore, JSON.stringify(overrides));
+    updateHints();
+    drawSide();
+    drawShortcuts(box);
+    box.querySelector('[data-binding="' + id + '"]')?.focus();
+  };
+  const item = (b) => {
+    const keys = keysFor(b);
+    const status = el("p", { className: "key-status", role: "status" });
+    const record = el("button", { type: "button", className: "key-record", ariaLabel: "Change shortcut for " + b.label });
+    record.dataset.binding = b.id;
+    const restore = () => {
+      record.classList.remove("listening");
+      record.replaceChildren(...(keys.length ? keys.map((key) => el("kbd", { textContent: keyLabel(key) })) : ["Assign"]));
+      status.textContent = "";
+    };
+    restore();
+    record.onblur = restore;
+    record.onclick = () => {
+      record.focus();
+      record.classList.add("listening");
+      record.textContent = "Press keys…";
+      status.textContent = "Use Ctrl, Cmd or Alt with a letter, number or punctuation. Backspace clears the shortcut. Esc cancels.";
+    };
+    record.onkeydown = (e) => {
+      if (!record.classList.contains("listening") || e.key === "Tab") return;
+      e.stopPropagation();
+      e.preventDefault();
+      if (e.repeat || e.isComposing) return;
+      if (e.key === "Escape") return restore();
+      if (e.key === "Backspace" || e.key === "Delete") return save(b.id, []);
+      const key = chord(e);
+      if (!key) return;
+      const conflict = bindings.find((other) => other !== b && keysFor(other).includes(key));
+      if (conflict) { status.textContent = keyLabel(key) + " already runs " + conflict.label + ". Try another shortcut."; return; }
+      save(b.id, [key]);
+    };
+    const reset = el("button", { className: "quiet", textContent: "Reset", ariaLabel: "Reset " + b.label, disabled: !overrides[b.id], onclick: () => {
+      const conflict = bindings.find((other) => other !== b && keysFor(other).some((k) => b.keys.includes(k)));
+      if (conflict) { status.textContent = "Change the shortcut for " + conflict.label + " first."; return; }
+      save(b.id);
+    } });
+    reset.onblur = restore;
+    return el("div", {}, el("div", { className: "key-row" }, el("span", { textContent: b.label }), record, reset), status);
+  };
+  const group = (label, chat) => el("section", { className: "key-group" }, el("h3", { textContent: label }),
+    ...bindings.filter((b) => Boolean(b.chat) === chat && (!b.allowed || b.allowed())).map(item));
+  box.replaceChildren(el("div", { className: "settings-title" }, el("h2", { textContent: "Keyboard shortcuts" }),
+    el("button", { textContent: "Reset all", disabled: !Object.keys(overrides).length, onclick: () => { overrides = {}; save("new"); } })),
+    el("p", { className: "dlg-hint", textContent: "Select a shortcut to change it on this device. Your browser or operating system may reserve some combinations." }),
+    group("Navigation", false), group("In a thread", true));
+}
 
 /** The parts of the Settings page: `[address, name, for whom, draw]`, where `draw(box)` fills it. */
 const SETTINGS = [
   ["general", "General", () => true, drawGeneral],
   ["look", "Appearance", () => true, drawLook],
+  ["shortcuts", "Shortcuts", () => true, drawShortcuts],
   ["agents", "Agents", canWrite, drawAgents],
   ["import", "Import", () => me.role === "owner", drawImports],
-  ["plugins", "Plugins", () => me.role === "owner", drawPlugins],
   ["devices", "Devices", () => me.role === "owner", drawAccess],
 ];
 const setting = (name, text, control) => el("label", { className: "set-row" }, el("span", {}, el("b", { textContent: name }), el("small", { textContent: text })), control);
@@ -3321,6 +3698,7 @@ function onOff(label, on, change, disabled = false) {
   return el("span", { className: "a-switch" }, box, el("i"));
 }
 function drawSettings() {
+  $("settings-page").scrollTop = 0;
   const parts = SETTINGS.filter(([, , allowed]) => allowed());
   const part = parts.find(([id]) => id === view.id) ?? parts[0];
   const box = el("div", { className: "set-box" });
@@ -3442,11 +3820,14 @@ async function drawImports(box, welcome = false) {
 async function drawGeneral(box) {
   const { version, latest, on } = await api("/api/update");
   box.replaceChildren(
+    el("h2", { className: "settings-title", textContent: "General" }),
     ...(canWrite() ? [
       setting("Agent for new threads", "You can still pick another one for each thread.", agentPreference()),
       setting("What agents may do", "For new threads, until you change it there.", pickOne("What agents may do", Object.entries(MODE).map(([id, [name]]) => [id, name]), newMode, (mode) => { newMode = mode; localStorage.setItem("ichor_mode", mode); })),
     ] : []),
     setting("Order of threads", "How the sidebar lists them.", pickOne("Order of threads", [["recent", "Newest first"], ["project", "By project"]], sideBy, (by) => { sideBy = by; localStorage.setItem("ichor_side_by", by); drawSide(); })),
+    setting("Default snooze", "Hide a thread on this device. A known quota reset takes priority.", pickOne("Default snooze", durations, snoozeDefault(), (v) => localStorage.setItem("ichor_duration", v))),
+    setting("Notify when snooze ends", "Requires notifications and an open Ichor window.", onOff("Notify when snooze ends", localStorage.getItem("ichor_wake_notify") === "on", (on) => localStorage.setItem("ichor_wake_notify", on ? "on" : "off"))),
     setting("Notifications", canNotify() ? "When an agent is done or needs you." : "Your browser only allows these on localhost or over HTTPS.", onOff("Notifications", wantsNotes(), async (on) => {
       if (on && (await Notification.requestPermission()) !== "granted") throw new Error("Your browser blocks notifications from Ichor. Allow them in its settings for this site.");
       localStorage.setItem("ichor_notify", on ? "on" : "off");
@@ -3471,7 +3852,9 @@ async function drawLook(box) {
   }));
   draw();
   box.replaceChildren(
-    setting("Living blood on Home", "It flows faster while agents work.", onOff("Living blood on Home", bloodFlows(), (on) => localStorage.setItem("ichor_blood", on ? "" : "off"))),
+    el("h2", { className: "settings-title", textContent: "Appearance" }),
+    el("div", { className: "home-preview", ariaHidden: "true" }, picker.pool(() => bloodFlows() ? busy.size : -1), el("span", { textContent: "Home preview" })),
+    setting("Animated home background", matchMedia("(prefers-reduced-motion: reduce)").matches ? "Reduced motion is on, so the background stays still." : "The waves move faster while agents work.", onOff("Animated home background", bloodFlows(), (on) => localStorage.setItem("ichor_blood", on ? "" : "off"))),
     el("div", { className: "dlg-sec-head" }, el("span", { textContent: "Theme" }), ...(canWrite() ? [el("button", { type: "button", className: "quiet", textContent: "Import from VS Code", onclick: () => importTheme().then(() => view.kind === "settings" && drawSettings()) })] : [])),
     grid);
 }
@@ -3576,7 +3959,7 @@ function swatch(t, onclick) {
   const strip = el("span");
   if (!t || isColor(c.bg)) strip.style.background = c.bg;
   for (const k of ["accent", "text", "panel"]) { const dot = el("i"); if (!t || isColor(c[k])) dot.style.background = c[k]; strip.append(dot); }
-  b.append(strip, el("b", { textContent: t ? String(t.theme.name ?? t.id) : "Ichor" }));
+  b.append(strip, el("b", { textContent: t ? String(t.theme.name ?? t.id) : "System" }));
   b.setAttribute("aria-pressed", (t?.id ?? null) === (themeNow()?.id ?? null));
   return b;
 }
@@ -3724,7 +4107,6 @@ async function askUser(id, req) {
   await api(`/api/sessions/${id}/command`, { method: "POST", body });
 }
 
-$("delete").onclick = () => deleteThread(view.id);
 const deleteThread = guard(async (id) => {
   const captain = meta(id).parent_id;
   const yes = await dialog((form) => form.append(el("h3", { textContent: `Delete “${titleOf(meta(id))}”?` }), el("p", { textContent: meta(id).is_lead ? "Its rules and notes go with it. Its crew stays, as threads of their own." : ownCopy(id) ? "Its copy of the project is deleted too, including work that was not brought in. Files in your project stay as they are." : "Its messages and boards are removed for everyone. Files the agent changed stay as they are." }), row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Delete" }))));
@@ -3885,18 +4267,20 @@ function pluginIcon(p) {
 /** Opens a plugin's panel in the thread used last. */
 function openInThread(p) {
   const last = sessions.find((s) => !s.archived && !readOnly(s.id));
-  if (!last) { toast(`Start a thread first. ${p.title} is at its top then.`); location.hash = "#/"; return; }
+  if (!last) { toast(`Start a thread first. Then select Tools → ${p.title}.`); location.hash = "#/"; return; }
   panelWanted = p.id;
   location.hash = `#/s/${last.id}`;
 }
 function drawExplore() {
   const owner = me.role === "owner";
   const card = (p) => {
-    const has = [p.app && "App", p.panel && "Beside each thread", p.mcp.length && "Tools for agents", (p.guide || p.panel) && "Agents can use it"].filter(Boolean);
-    const open = !p.enabled ? (owner ? el("button", { type: "button", textContent: "Turn on", onclick: guard(async () => { await api(`/api/plugins/${p.id}/enabled`, { method: "POST", body: { on: true } }); await loadApps(); drawExplore(); }) }) : null)
+    const has = [p.app && "App", p.panel && "Thread panel", p.mcp.length ? "Agent tools" : p.guide && "Agent access"].filter(Boolean);
+    const open = !p.enabled ? (owner ? el("button", { type: "button", textContent: "Turn on", onclick: guard(() => setPluginEnabled(p, true)) }) : null)
       : p.app ? el("a", { className: "btn", href: `#/app/${encodeURIComponent(p.id)}`, textContent: "Open" }) : p.panel ? el("button", { type: "button", textContent: "Open in a thread", onclick: () => openInThread(p) }) : null;
     return el("article", { className: `x-card${p.enabled ? "" : " off"}` },
-      el("div", { className: "x-head" }, pluginIcon(p), el("div", {}, el("b", { textContent: p.title }), el("small", { textContent: has.join(" · ") })), ...(open ? [open] : [])),
+      el("div", { className: "x-head" }, pluginIcon(p), el("div", {}, el("b", { textContent: p.title + (appNews.has(p.id) ? " · New" : "") }), el("small", { textContent: has.join(" · ") })), ...(open ? [open] : []),
+        ...(owner && (p.enabled || p.settings.length || p.source || p.removable) ? [pluginMenu(p)] : [])),
+      ...(owner && (p.source || p.code) ? [el("small", { className: "x-source", textContent: [p.code && "Contains code", p.source].filter(Boolean).join(" · ") })] : []),
       ...(p.description ? [el("p", { textContent: p.description })] : []),
       ...(p.enabled && canWrite() && p.examples.length ? [el("div", { className: "x-try" }, ...p.examples.map((text) => el("button", { type: "button", className: "quiet", title: "Write this in a new thread", textContent: `“${text}”`, onclick: () => draftHome(text) })))] : []));
   };
@@ -3905,11 +4289,11 @@ function drawExplore() {
   make.onsubmit = (e) => { e.preventDefault(); draftHome(`Make me a plugin for Ichor: ${idea.value.trim()}\n\nRead Ichor's plugin docs first. Give it a guide.md, so that you and other agents can use it with me, and tell me how to try it.`); };
   const on = plugins.filter((p) => p.enabled), off = plugins.filter((p) => !p.enabled);
   $("plugins-page").firstElementChild.replaceChildren(
-    el("div", { className: "x-top" }, el("h2", { textContent: "Plugins" }), ...(owner ? [el("button", { type: "button", textContent: "Add from git", onclick: () => addPlugin() }), el("a", { className: "btn", href: "#/settings/plugins", textContent: "Manage" })] : [])),
-    el("p", { className: "x-about", textContent: "Things you and your agents use together. Open one yourself, or pick a line to try it with an agent." }),
+    el("div", { className: "x-top" }, el("h2", { textContent: "Plugins" }), ...(owner ? [el("button", { type: "button", textContent: "Add from Git", onclick: () => addPlugin() })] : [])),
+    el("p", { className: "x-about", textContent: "Open a plugin or choose an example to start a thread." }),
     el("div", { className: "x-grid" }, ...on.map(card)),
     ...(off.length ? [el("h3", { textContent: "Turned off" }), el("div", { className: "x-grid" }, ...off.map(card))] : []),
-    ...(canWrite() ? [el("h3", { textContent: "Make your own" }), el("p", { className: "x-about", textContent: "Say what you want, and an agent builds it. A page an agent made in a chat can be kept too: open it under Artifacts and choose Keep as app." }), make] : []));
+    ...(canWrite() ? [el("h3", { textContent: "Make your own" }), el("p", { className: "x-about", textContent: "Describe a plugin for your agent to build, or save an existing page from Tools → Artifacts → Keep as app." }), make] : []));
 }
 
 // ---- Plugins: turning them on, adding and removing them ----
@@ -3919,30 +4303,37 @@ const CAN = { "read-files": "Reads files in the session's folder" };
 function contents(p) {
   const some = (l, one, many) => (l?.length ? [`${l.length} ${l.length === 1 ? one : many}: ${l.join(", ")}`] : []);
   return [
-    ...(p.app ? ["An app in the sidebar"] : []), ...(p.panel ? ["A panel beside each session"] : []), ...(p.guide ? ["Instructions for agents"] : []),
+    ...(p.app ? ["An app on the Plugins page"] : []), ...(p.panel ? ["A panel beside each session"] : []), ...(p.guide ? ["Instructions for agents"] : []),
     ...some(p.roles, "role for threads", "roles for threads"), ...some(p.themes, "theme", "themes"),
     ...some(p.commands?.map((c) => `/${c}`), "command", "commands"), ...some(p.captains?.map((k) => k.title), "Captain", "Captains"), ...some(p.settings, "setting", "settings"), ...p.needs.map((n) => CAN[n] ?? n),
   ];
 }
-async function drawPlugins(box) {
-  plugins = await api("/api/plugins/all");
-  const remove = (p) => {
-    const b = el("button", { type: "button", className: "quiet", textContent: "Remove" });
-    b.onclick = guard(async () => {
-      if (b.textContent === "Remove") { b.textContent = "Sure?"; return; }
-      await api(`/api/plugins/${p.id}`, { method: "DELETE" });
-      await drawPlugins(box);
-    });
-    return b;
-  };
-  box.replaceChildren(el("ul", { className: "access plugins" }, ...plugins.map((p) => {
-    const on = el("input", { type: "checkbox", checked: p.enabled, ariaLabel: `Use ${p.title}` });
-    on.onchange = guard(async () => { await api(`/api/plugins/${p.id}/enabled`, { method: "POST", body: { on: on.checked } }); });
-    return el("li", {}, on, el("div", {}, el("b", { textContent: p.title }), el("small", { textContent: [p.description.replace(/\.$/, ""), p.mcp.length > 0 && "tools for agents", p.code && "contains code", p.source && `from ${p.source}`].filter(Boolean).join(" · ") })),
-      ...(p.settings.length ? [el("button", { type: "button", className: "quiet", textContent: "Configure", onclick: () => { $("dialog").close(""); configurePlugin(p); } })] : []),
-      ...(p.source ? [el("button", { type: "button", className: "quiet", textContent: "Update", onclick: () => { $("dialog").close(""); addPlugin(p.source); } })] : []),
-      ...(p.removable || p.source ? [remove(p)] : []));
-  })), el("button", { type: "button", textContent: "Add a plugin", onclick: () => { $("dialog").close(""); addPlugin(); } }));
+async function refreshPlugins() {
+  await loadApps();
+  if (view.kind === "plugins") drawExplore();
+}
+async function setPluginEnabled(p, on) {
+  await api(`/api/plugins/${encodeURIComponent(p.id)}/enabled`, { method: "POST", body: { on } });
+  await refreshPlugins();
+}
+async function removePlugin(p) {
+  const yes = await dialog((form) => form.append(el("h3", { textContent: `Remove ${p.title}?` }),
+    el("p", { textContent: "This removes the plugin for everyone in this workspace." }),
+    row(cancel(), el("button", { value: "ok", className: "primary", textContent: "Remove" }))));
+  if (!yes) return;
+  await api(`/api/plugins/${encodeURIComponent(p.id)}`, { method: "DELETE" });
+  await refreshPlugins();
+}
+function pluginMenu(p) {
+  const button = el("button", { type: "button", className: "dock-btn", ariaLabel: `Manage ${p.title}`, title: `Manage ${p.title}`, innerHTML: picker.SIGNS.dots });
+  button.setAttribute("aria-haspopup", "menu");
+  button.onclick = () => picker.open(button, () => [
+    p.enabled && menuAction(picker.SIGNS.power, "Turn off", () => setPluginEnabled(p, false)),
+    p.settings.length && menuAction(picker.SIGNS.edit, "Configure…", () => configurePlugin(p)),
+    p.source && menuAction(picker.SIGNS.refresh, "Update…", () => addPlugin(p.source)),
+    (p.removable || p.source) && menuAction(picker.SIGNS.trash, "Remove…", () => removePlugin(p), { danger: true }),
+  ], { kind: "actions" });
+  return button;
 }
 /** A form for what a plugin lets its owner set. Secrets never come back from the server, only whether there is one. */
 const configurePlugin = guard(async (p) => {
@@ -4022,6 +4413,7 @@ const addPlugin = guard(async (source) => {
   });
   if (!answer) return;
   await api(`/api/plugin-downloads/${token}/install`, { method: "POST", body: { allow_code: found.code && answer.form.elements.code.checked } });
+  await refreshPlugins();
   toast(`${found.title} is ${old ? "updated" : "installed"}.`);
 });
 
@@ -4029,6 +4421,7 @@ const addPlugin = guard(async (source) => {
 
 const route = guard(async () => {
   if (view.kind === "chat") session(view.id).draft = input.value;
+  if (location.hash === "#/settings/plugins") history.replaceState(null, "", "#/plugins");
   const rawHash = location.hash.slice(1);
   const [pathPart, queryPart] = rawHash.split("?");
   const [, kind, id] = pathPart.split("/");
@@ -4041,6 +4434,12 @@ const route = guard(async () => {
     history.replaceState(null, "", "#/");
   }
   view = kind === "welcome" && me.role === "owner" ? { kind } : kind === "s" && id ? { kind: "chat", id } : kind === "app" && id ? { kind: "app", id: decodeURIComponent(id) } : ["automations", "usage", "plugins"].includes(kind) ? { kind } : kind === "github" ? { kind, path: pathPart.split("/").slice(2) } : kind === "settings" ? { kind, id } : { kind: "home" };
+  if (view.kind === "chat" && meta(id)) {
+    if (snoozes.has(id)) historyOpen = "snoozed";
+    else if (meta(id).archived) historyOpen = "archive";
+    else if (finished(meta(id))) historyOpen = "settled";
+    else collapsedProjects.delete(projectOf(meta(id)));
+  }
   document.body.classList.remove("nav");
   showPanel(null);
   closeMenu();
@@ -4093,7 +4492,7 @@ const route = guard(async () => {
       drawSide(); drawHeader();
       for (const q of questions) askUser(here, q).catch((err) => toast(err.message));
     }
-    if (session(here).pi) loadChanges(here).catch((err) => toast(err.message));
+    if (!readOnly(here)) loadChanges(here).catch((err) => toast(err.message));
     if (!session(here).pi && !$("offline").dataset.first) await loadPi(here);
   } else {
     drawBar();
@@ -4203,6 +4602,7 @@ async function start() {
     if ([401, 404].includes(err.status)) await waitAtGate();
     return;
   }
+  readSnoozes();
   let catalogRes = null;
   [sessions, apps, plugins, pluginCommands, catalogRes] = await Promise.all([api("/api/sessions"), api("/api/plugins"), api("/api/plugins/all"), api("/api/plugin-commands"), api("/api/catalog").catch(() => null)]);
   harnesses = Array.isArray(catalogRes?.harnesses) ? catalogRes.harnesses : await api("/api/harnesses").catch(() => []);

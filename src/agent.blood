@@ -267,7 +267,7 @@ priv enum Scan {
     Files(FilesJob)
     /// The checks of a project, for whoever asked or, without `qid`, for a turn that ended.
     Checks(Asker)
-    /// A question for Pi outside of the thread, by the command that asked it: see `ask_pi.blood`.
+    /// A question for an agent outside of the thread, by the command that asked it: see `ask_pi.blood`.
     Quiz(Asker, str)
 }
 
@@ -1283,10 +1283,17 @@ priv fn own_command(mut pool: PiPool, config: PiConfig, i: u64, cmd_type: str, t
             let review = cmd_type == "review"
             let settings = project_settings(cwd)
             let now = match pool.procs[i].acp { .Some(acp) => if acp.harness == "pi" { acp.current_model_id.clone() } else { "" }, .None => "" }
+            let writer = if review { "pi" } else { json_str(cur, "writer") }
+            if writer != "codex" && writer != "claude" && writer != "pi" {
+                fail .BadRequest { message: "Choose a commit message agent." }
+            }
+            check_enabled(writer)?
             let quiz = PiQuiz {
+                staged: json_bool(cur, "staged", false)
+                writer: writer.clone()
                 what: cmd_type.clone()
                 cwd: cwd.clone()
-                pi: resolve_launch("pi")?.bin
+                bin: resolve_launch(writer)?.bin
                 model: if review && !settings.reviewModel.is_empty() { settings.reviewModel.clone() } else { now }
                 role: if review { role_named(cwd, "reviewer")?.prompt } else { "" }
                 paths: (try std.json.decode<Vec<str>>(match field(cur, "paths") { .Some(p) => raw_str(p), .None => "[]" })).ok() ?? []

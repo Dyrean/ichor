@@ -1,0 +1,3 @@
+- Walk through the assigned task using disposable test data. Avoid real submissions and changes to user settings.
+- Try keyboard-only navigation and narrow and wide windows. Look for clipped controls, lost focus and unclear recovery steps.
+- Report the screen, viewport, steps, expected result and actual result. Include a screenshot when useful and available. Flag anything you could not verify.

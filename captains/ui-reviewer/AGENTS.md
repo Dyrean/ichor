@@ -1,0 +1,4 @@
+- Identify the task the user wants to complete and the screens involved. Divide the review by workflow so the crew covers distinct paths.
+- Check layout, wording, keyboard navigation and feedback during loading, errors and empty states.
+- Reproduce findings where possible. Distinguish observed problems from concerns based on reading code, and say which devices or viewports were tested.
+- Rank findings by impact on the task. Include the smallest useful fix and how to verify it. Leave the project unchanged unless the user asks for edits.

@@ -95,6 +95,10 @@ priv const ROUTE_PROVIDER_REMOVE: u32 = 106
 priv const ROUTE_ICON: u32 = 107
 priv const ROUTE_CHANGES: u32 = 108
 priv const ROUTE_DIFF: u32 = 109
+priv const ROUTE_SETTLED: u32 = 130
+priv const ROUTE_BRANCHES: u32 = 128
+priv const ROUTE_EDITOR: u32 = 131
+priv const ROUTE_BRANCH_CREATE: u32 = 129
 priv const ROUTE_COMMIT: u32 = 110
 priv const ROUTE_PLUGIN_FETCHED_FILE: u32 = 111
 priv const ROUTE_PLUGIN_COMMANDS: u32 = 112
@@ -108,7 +112,19 @@ priv const ROUTE_UPDATE_RUN: u32 = 122
 priv const ROUTE_GITHUB: u32 = 125
 
 @derive(std.Json)
+priv struct ArchiveBatch {
+    ids: Vec<str>
+}
+
+@derive(std.Json)
+priv struct BranchBody {
+    name: str
+    base: str = "HEAD"
+}
+
+@derive(std.Json, Eq, Show)
 priv struct CommitBody {
+    staged: bool = false
     message: str
     paths: Vec<str> = []
 }
@@ -412,6 +428,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         let sessions = list_sessions(actor)?
         let home = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "." }
         for s in mut sessions {
+            if is_settled(s) { s.settled = 1 }
             if s.cwd.is_empty() {
                 s.cwd = home.clone()
             } else if !(std.sys.Fs.exists(s.cwd) catch { std.sys.IoError { .. } => false }) {
@@ -473,6 +490,20 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         let _ = get_session(actor, session_id)?
         PiRpc.abort(session_id)?
         return .Reply(http.Response.json(202, "ok"))
+    }
+    if rid == ROUTE_SETTLED {
+        require_write(actor)?
+        let body = decode_json_body<ArchiveBatch>(req)?
+        let busy = PiRpc.busy_sessions()
+        let archived: Vec<str> = []
+        for s in list_sessions(actor)? {
+            if body.ids.contains(s.id) && !busy.contains(s.id) && is_settled(s) {
+                set_archived(actor, s.id, true)?
+                archived.push(s.id.clone())
+            }
+        }
+        publish_sync(actor.workspace_id, "session.updated")
+        return .Reply(http.Response.json(200, archived))
     }
     if rid == ROUTE_ARCHIVE {
         require_write(actor)?
@@ -721,7 +752,22 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
         let root = session_root(get_session(actor, session_id)?)?
         let path = query_param(req, "path") ?? fail .BadRequest { message: "missing path" }
-        return .Reply(http.Response.json(200, git_diff(root, path)?))
+        return .Reply(http.Response.json(200, git_diff(root, path, query_param(req, "staged") == .Some("1"))?))
+    }
+    if rid == ROUTE_EDITOR {
+        open_editor(actor, req.param(0) ?? fail .BadRequest { message: "missing session id" })?
+        return .Reply(http.Response.no_content())
+    }
+    if rid == ROUTE_BRANCHES || rid == ROUTE_BRANCH_CREATE {
+        require_write(actor)?
+        let id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
+        let root = session_root(get_session(actor, id)?)?
+        if rid == ROUTE_BRANCHES { return .Reply(http.Response.json(200, local_branches(root)?)) }
+        require_decide(actor, "create a branch")?
+        if PiRpc.busy_sessions().contains(id) { fail .Conflict { message: "Wait for the agent to finish." } }
+        let body = decode_json_body<BranchBody>(req)?
+        new_branch(root, body.name, body.base)?
+        return .Reply(http.Response.no_content())
     }
     if rid == ROUTE_COMMIT {
         require_write(actor)?
@@ -729,7 +775,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
         let root = session_root(get_session(actor, session_id)?)?
         let body = decode_json_body<CommitBody>(req)?
-        return .Reply(http.Response.json(200, git_commit(root, body.message, body.paths)?))
+        return .Reply(http.Response.json(200, git_commit(root, body.message, body.paths, body.staged)?))
     }
     if rid == ROUTE_FILES_LIST {
         require_write(actor)?
@@ -742,6 +788,13 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
         let path = query_param(req, "path") ?? fail .BadRequest { message: "missing path" }
         let root = session_root(get_session(actor, session_id)?)?
+        if query_param(req, "image") == .Some("1") {
+            let full = std.sys.Fs.resolve(std.path.join(root, path)) catch { std.sys.IoError { .. } => fail .NotFound { message: "Image not found" } }
+            if !full.starts_with("$root/") { fail .Forbidden { message: "Image outside this project" } }
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(full, MAX_IMAGE_BYTES) catch { std.sys.IoError { .. } => fail .BadRequest { message: "Cannot read image (8 MB limit)." } }
+            let ending = image_ending(bytes.view_of()) ?? fail .BadRequest { message: "Unsupported image" }
+            return .Reply(http.Response.bytes(200, bytes.into_vec()).with_content_type(image_type("image.$ending")).with_header("X-Content-Type-Options", "nosniff"))
+        }
         return .Reply(http.Response.text(200, read_project_file(root, path)?))
     }
     if rid == ROUTE_OBJECTS_LIST {
@@ -897,6 +950,7 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Post, "/api/automations/{id}/hook", ROUTE_AUTOMATION_HOOK)?
         b.add(.Post, "/api/hooks/{secret}", ROUTE_HOOK)?
         b.add(.Post, "/api/limits/refresh", ROUTE_LIMITS_REFRESH)?
+        b.add(.Post, "/api/archive-settled", ROUTE_SETTLED)?
         b.add(.Post, "/api/sessions/{id}/archive", ROUTE_ARCHIVE)?
         b.add(.Post, "/api/sessions/{id}/fork", ROUTE_FORK)?
         b.add(.Post, "/api/sessions/{id}/images", ROUTE_IMAGE_SAVE)?
@@ -965,6 +1019,9 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Post, "/api/runs/{id}/retry", ROUTE_RUNS_RETRY)?
         b.add(.Get, "/api/sessions/{id}/changes", ROUTE_CHANGES)?
         b.add(.Get, "/api/sessions/{id}/diff", ROUTE_DIFF)?
+        b.add(.Post, "/api/sessions/{id}/editor", ROUTE_EDITOR)?
+        b.add(.Get, "/api/sessions/{id}/branches", ROUTE_BRANCHES)?
+        b.add(.Post, "/api/sessions/{id}/branches", ROUTE_BRANCH_CREATE)?
         b.add(.Post, "/api/sessions/{id}/commit", ROUTE_COMMIT)?
         b.add(.Get, "/api/sessions/{id}/files", ROUTE_FILES_LIST)?
         b.add(.Get, "/api/sessions/{id}/file", ROUTE_FILE_READ)?
