@@ -7,6 +7,64 @@ const aliases = new Map(Object.entries({
 }));
 export const activityName = (name) => aliases.get(name) ?? name;
 
+const INLINE_LANG = {
+  python: "python", python3: "python", py: "python",
+  node: "js", bun: "js", deno: "ts",
+  ruby: "ruby", php: "php", bash: "bash", sh: "bash", zsh: "bash",
+};
+
+// Detects multiline inline scripts (`python3 -c "..."`, heredocs) so they highlight in their real language.
+export function parseInlineScript(command) {
+  const text = String(command ?? "").trim();
+  if (!text.includes("\n")) return null;
+  const quoted = /^((?:[^\n]*?\b)(python3?|node|bun|deno|ruby|php|bash|sh|zsh)\s+(?:-[a-zA-Z]*[cepr]|--eval)\s+)(['"])([\s\S]+)\3\s*$/.exec(text);
+  if (quoted) {
+    const lang = INLINE_LANG[quoted[2]];
+    if (lang) return { lang, header: quoted[1].trim(), code: quoted[4].replace(/^\n|\n$/g, "") };
+  }
+  const heredoc = /^([^\n]*?\b(python3?|node|bun|deno|ruby|php|bash|sh|zsh)\b[^\n]*?<<-?\s*(['"]?)([A-Za-z0-9_]+)\3[^\n]*)\n([\s\S]*?)\n\4\s*$/.exec(text);
+  if (heredoc) {
+    const lang = INLINE_LANG[heredoc[2]];
+    if (lang) return { lang, header: heredoc[1].trim(), code: heredoc[5] };
+  }
+  return null;
+}
+
+export function extractToolPath(tool, args, detail) {
+  const raw = args?.path ?? args?.file_path ?? (["read", "write", "edit"].includes(tool) ? detail : "");
+  return String(raw ?? "").replace(/^File\s+/i, "").trim();
+}
+
+export function summarizeToolArg(tool, detail) {
+  const raw = String(detail ?? "").trim();
+  if (!raw) return "";
+  if (["read", "write", "edit"].includes(tool)) {
+    return raw.replace(/^File\s+/i, "").replace(/^(?:\.\.\/){2,}/, "…/");
+  }
+  if (tool === "grep") {
+    return raw.split("\n").find((l) => l.trim())?.replace(/\\"/g, '"') ?? "";
+  }
+  if (tool === "bash") {
+    const inline = parseInlineScript(raw);
+    if (inline) {
+      const first = inline.code.split("\n").find((l) => l.trim())?.trim() ?? "";
+      return first ? `${inline.header} ${first}` : inline.header;
+    }
+    const lines = raw.split("\n").map((l) => l.trim()).filter(Boolean);
+    if (lines.length > 1 && /["'`]$|<<-?\s*['"]?[A-Za-z0-9_]+['"]?\s*$/.test(lines[0])) {
+      return `${lines[0]} ${lines[1]}`;
+    }
+    return lines[0] ?? "";
+  }
+  return raw.split("\n").find((l) => l.trim()) ?? "";
+}
+
+export function sameOutput(detail, out) {
+  const a = String(detail ?? "").trim();
+  const b = String(out ?? "").trim();
+  return Boolean(a && b && a === b);
+}
+
 function describe(calls) {
   const files = new Set();
   let reads = 0, changes = 0, commands = 0, searches = 0, other = 0;

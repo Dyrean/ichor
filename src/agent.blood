@@ -1286,13 +1286,14 @@ priv fn own_command(mut pool: PiPool, config: PiConfig, i: u64, cmd_type: str, t
                 fail .BadRequest { message: "Choose a commit message agent." }
             }
             check_enabled(writer)?
+            let requested_model = if review { "" } else { json_str(cur, "model") }
             let quiz = PiQuiz {
                 staged: json_bool(cur, "staged", false)
                 writer: writer.clone()
                 what: cmd_type.clone()
                 cwd: cwd.clone()
                 bin: resolve_launch(writer)?.bin
-                model: if review && !settings.reviewModel.is_empty() { settings.reviewModel.clone() } else { now }
+                model: if review && !settings.reviewModel.is_empty() { settings.reviewModel.clone() } else if !requested_model.is_empty() { requested_model } else if writer == "pi" { now } else { "" }
                 role: if review { role_named(cwd, "reviewer")?.prompt } else { "" }
                 paths: (try std.json.decode<Vec<str>>(match field(cur, "paths") { .Some(p) => raw_str(p), .None => "[]" })).ok() ?? []
                 file: std.path.join(config.durable_dir, "$id.$cmd_type.txt")

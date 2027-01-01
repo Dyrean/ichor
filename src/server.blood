@@ -25,6 +25,8 @@ priv const ROUTE_RPC_COMMAND: u32 = 20
 priv const ROUTE_FILES_LIST: u32 = 21
 priv const ROUTE_FILE_READ: u32 = 22
 priv const ROUTE_PROMOTE: u32 = 138
+priv const ROUTE_SUGGESTION: u32 = 139
+priv const ROUTE_AUTOMATION_PRESETS: u32 = 140
 priv const ROUTE_INSTRUCTIONS: u32 = 136
 priv const ROUTE_INSTRUCTIONS_SAVE: u32 = 137
 priv const ROUTE_AGENT_DEFAULT: u32 = 134
@@ -684,6 +686,12 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     if rid == ROUTE_AUTOMATIONS {
         return .Reply(http.Response.json(200, list_automations(actor)?))
     }
+    if rid == ROUTE_AUTOMATION_PRESETS {
+        return .Reply(http.Response.json(200, automation_presets()))
+    }
+    if rid == ROUTE_SUGGESTION {
+        return .Reply(http.Response.json(200, session_suggestion(actor, req.param(0) ?? "")?))
+    }
     if rid == ROUTE_AUTOMATION_SAVE {
         let id = save_automation(actor, decode_json_body<AutomationBody>(req)?)?
         publish_sync(actor.workspace_id, "automations.changed")
@@ -994,6 +1002,8 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Get, "/api/sessions/{id}/copy", ROUTE_COPY_WORK)?
         b.add(.Post, "/api/sessions/{id}/copy", ROUTE_COPY_BRING)?
         b.add(.Get, "/api/automations", ROUTE_AUTOMATIONS)?
+        b.add(.Get, "/api/automations/presets", ROUTE_AUTOMATION_PRESETS)?
+        b.add(.Get, "/api/sessions/{id}/suggestion", ROUTE_SUGGESTION)?
         b.add(.Post, "/api/automations", ROUTE_AUTOMATION_SAVE)?
         b.add(.Delete, "/api/automations/{id}", ROUTE_AUTOMATION_DELETE)?
         b.add(.Post, "/api/automations/{id}/run", ROUTE_AUTOMATION_RUN)?

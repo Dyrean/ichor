@@ -1,6 +1,6 @@
 import { modelLabel, catalogKey, catalogModels, acceptsModelId, validModelId, resolveModel } from "/models.js";
 import { conversationTimeline } from "/timeline.js";
-import { activityName, fold } from "/activity.js";
+import { activityName, extractToolPath, fold, parseInlineScript, sameOutput, summarizeToolArg } from "/activity.js";
 import { modelRate, priceLabel } from "/pricing.js";
 import { quotaNotice, snoozeActive, canSettle, isSettled, sidebarGroups, homeGroups } from "/snooze.js";
 import { face } from "/faces.js";
@@ -143,10 +143,54 @@ useHighlighter((code, lang) => codeHtml(code, { lang }));
 /** Diff lines as HTML. `mark` is how many characters come before the code on each line. */
 function diffLines(lines, path, mark = 1) {
   const code = codeLines(lines.map((l) => (l[0] === "@" ? "" : l.slice(mark))).join("\n"), { path });
-  return lines.map((l, n) => (l[0] === "@" ? `<div class="h">${esc(l)}</div>` : `<div class="hl ${l[0] === "+" ? "a" : l[0] === "-" ? "d" : ""}">${esc(l.slice(0, mark))}${code[n] || " "}</div>`)).join("");
+  let oldLine = 0, newLine = 0;
+  return lines.map((l, n) => {
+    if (l[0] === "@") {
+      const m = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)/.exec(l);
+      if (m) { oldLine = Number(m[1]); newLine = Number(m[2]); }
+      const ctx = m?.[3]?.trim() ?? "";
+      return `<div class="h"><span class="h-range">${esc(m ? `-${m[1]} +${m[2]}` : l)}</span>${ctx ? `<span class="h-ctx">${esc(ctx)}</span>` : ""}</div>`;
+    }
+    const kind = l[0];
+    const num = mark === 1 && (oldLine || newLine)
+      ? `<span class="ln">${kind === "+" ? "" : oldLine++}</span><span class="ln">${kind === "-" ? "" : newLine++}</span>`
+      : "";
+    const sigil = mark === 1 ? `<span class="sg">${esc(kind || " ")}</span>` : esc(l.slice(0, mark));
+    return `<div class="hl ${kind === "+" ? "a" : kind === "-" ? "d" : ""}">${num}${sigil}<span class="dc">${code[n] || " "}</span></div>`;
+  }).join("");
 }
 
-// ---- State ----------------------------------------------------------------------------------
+function diffSplitLines(lines, path) {
+  const code = codeLines(lines.map((l) => (l[0] === "@" ? "" : l.slice(1))).join("\n"), { path });
+  let oldLine = 0, newLine = 0;
+  const rows = [];
+  const cell = (num, kind, html) => `<span class="sc ${kind}"><span class="ln">${num ?? ""}</span><span class="sg">${kind === "a" ? "+" : kind === "d" ? "-" : " "}</span><span class="sc-code">${html ?? " "}</span></span>`;
+  for (let i = 0; i < lines.length;) {
+    const l = lines[i];
+    if (l[0] === "@") {
+      const m = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)/.exec(l);
+      if (m) { oldLine = Number(m[1]); newLine = Number(m[2]); }
+      const ctx = m?.[3]?.trim() ?? "";
+      rows.push(`<div class="h"><span class="h-range">${esc(m ? `-${m[1]} +${m[2]}` : l)}</span>${ctx ? `<span class="h-ctx">${esc(ctx)}</span>` : ""}</div>`);
+      i++;
+      continue;
+    }
+    if (l[0] === "-" || l[0] === "+") {
+      const dels = [], adds = [];
+      while (i < lines.length && lines[i][0] === "-") { dels.push([oldLine++, code[i] || " "]); i++; }
+      while (i < lines.length && lines[i][0] === "+") { adds.push([newLine++, code[i] || " "]); i++; }
+      const len = Math.max(dels.length, adds.length);
+      for (let k = 0; k < len; k++) {
+        const d = dels[k], a = adds[k];
+        rows.push(`<div class="sr">${d ? cell(d[0], "d", d[1]) : cell("", "e", "")}${a ? cell(a[0], "a", a[1]) : cell("", "e", "")}</div>`);
+      }
+      continue;
+    }
+    rows.push(`<div class="sr">${cell(oldLine++, "", code[i] || " ")}${cell(newLine++, "", code[i] || " ")}</div>`);
+    i++;
+  }
+  return rows.join("");
+}
 
 let me = null;
 let sessions = [];
@@ -278,7 +322,7 @@ function sync(id) {
       }
     } while (s.again);
     if (view.id === id) drawQueue();
-  })().finally(() => { s.syncing = null; draw(id); });
+  })().finally(() => { s.syncing = null; draw(id); if (view.kind === "chat" && view.id === id && !busy.has(id)) loadSuggestion(id); });
   return s.syncing;
 }
 
@@ -571,8 +615,9 @@ async function onPi(id, ev) {
       return;
     case "tool_execution_start": {
       s.tools.set(ev.toolCallId, { name: ev.toolName, detail: ev.detail, output: "" });
-      const verb = TOOLS[activityName(toolName(ev.toolName))]?.[0];
-      s.doing = `${NOW[verb] ?? verb ?? `Using ${/^mcp__(.+?)__/.exec(ev.toolName)?.[1] ?? ev.toolName}`} ${ev.detail ?? ""}`.trim();
+      const tool = activityName(toolName(ev.toolName));
+      const verb = TOOLS[tool]?.[0];
+      s.doing = `${NOW[verb] ?? verb ?? `Using ${/^mcp__(.+?)__/.exec(ev.toolName)?.[1] ?? ev.toolName}`} ${summarizeToolArg(tool, ev.detail)}`.trim();
       drawWorking();
       break;
     }
@@ -650,6 +695,7 @@ async function settled(id, exited) {
   drawWorking();
   s.partial = null; s.status = ""; s.files = null; s.question = null; s.doing = ""; s.permissions.clear();
   s.tools.clear();
+  s.suggestionAt = null;
   if (view.kind === "chat" && view.id === id) await Promise.all([sync(id), loadRun(id)]);
   await Promise.all([loadSessions(), loadApps()]);
   if (panel === "files" && view.id === id) await loadFiles();
@@ -659,6 +705,18 @@ async function settled(id, exited) {
     drawBar();
     await loadChanges(id);
   }
+  if (view.kind === "chat" && view.id === id) loadSuggestion(id);
+}
+
+async function loadSuggestion(id) {
+  if (!id || busy.has(id) || readOnly(id) || !canWrite()) return;
+  const s = session(id);
+  if (s.suggestionAt === s.lastId && s.suggestion !== undefined) return;
+  s.suggestionAt = s.lastId;
+  const res = await api(`/api/sessions/${id}/suggestion`).catch(() => null);
+  if (!res || s.suggestionAt !== s.lastId) return;
+  s.suggestion = res.text || "";
+  if (view.kind === "chat" && view.id === id) drawBar();
 }
 
 // ---- Transcript -----------------------------------------------------------------------------
@@ -709,7 +767,7 @@ function buildToolParts(call, s, live) {
   if (running) verb = NOW[verb] ?? verb;
   const title = args.title !== call.name ? args.title : "";
   const detail = (known ? known[1](args) : Object.values(args).find((v) => typeof v === "string")) ?? args.file_path ?? title;
-  const arg = String(detail ?? "").split("\n").find((l) => l.trim()) ?? "";
+  const arg = summarizeToolArg(tool, detail);
   const diff = result?.details?.diff;
   const out = result ? textOf(result) : activity?.output ?? "";
   let stat = "";
@@ -722,20 +780,34 @@ function buildToolParts(call, s, live) {
     stat = `<i>+${add}</i> <s>−${del}</s>`;
   } else if (result?.durationMs > 1500) stat = `${(result.durationMs / 1000).toFixed(1)}s`;
 
+  const filePath = extractToolPath(tool, args, detail);
+  const showOut = out && !(tool === "write" && result && !result.isError) && !(tool === "bash" && sameOutput(detail, out));
   let body = "";
   if (diff && !result.isError) {
     // Pi's own diffs put a line number, as wide as the longest one, after the mark.
     const width = Math.max(1, ...diff.split("\n").map((l) => /^[ +-]\s*\d+ /.exec(l)?.[0].length ?? 0));
-    body = `<pre class="diff">${diffLines(diff.split("\n"), args.path, width)}</pre>`;
+    body = `<pre class="diff">${diffLines(diff.split("\n"), filePath, width)}</pre>`;
   } else {
-    if (tool === "bash" && detail) body += `<pre>${codeHtml(String(detail), { lang: "bash" })}</pre>`;
-    else if (tool === "write" && args.content) body += `<pre>${codeHtml(args.content, { path: args.path })}</pre>`;
-    else if (!known && Object.keys(args).length) body += `<pre>${esc(JSON.stringify(args, null, 2))}</pre>`;
+    if (tool === "bash" && detail) {
+      const inline = parseInlineScript(detail);
+      body += inline
+        ? `<div class="step-head">${esc(inline.header)}</div><pre>${codeHtml(inline.code, { lang: inline.lang })}</pre>`
+        : `<pre>${codeHtml(String(detail), { lang: "bash" })}</pre>`;
+    } else if (tool === "write" && args.content) body += `<pre>${codeHtml(args.content, { path: filePath })}</pre>`;
+    else if (!known && Object.keys(args).length) body += `<pre>${codeHtml(JSON.stringify(args, null, 2), { lang: "json" })}</pre>`;
     else if (call.name === "codemode" && args.code) body += `<pre>${codeHtml(args.code, { lang: "js" })}</pre>`;
-    if (out && !(tool === "write" && result && !result.isError)) body += `<pre>${tool === "read" && !result?.isError ? codeHtml(out, { path: args.path ?? "" }) : esc(out)}</pre>`;
+    if (showOut) {
+      let outHtml = esc(out);
+      if (tool === "read" && !result?.isError) outHtml = codeHtml(out, { path: filePath });
+      else if (/^\s*[\{\[]/.test(out) && out.length < 30000) {
+        try { JSON.parse(out); outHtml = codeHtml(out, { lang: "json" }); } catch {}
+      }
+      if (body) body += `<div class="step-head">Output</div>`;
+      body += `<pre>${outHtml}</pre>`;
+    }
   }
   return {
-    did: { tool, path: args.path ?? args.file_path, add, del, failed },
+    did: { tool, path: filePath || undefined, add, del, failed },
     cls: `step${failed ? " bad" : ""}${running ? " run" : ""}`,
     summary: `<span class="verb">${esc(verb)}</span><span class="arg">${esc(arg)}</span><span class="stat">${stat}</span>`,
     body: body || (detail ? `<pre>${esc(detail)}</pre>` : `<p class="empty">${running ? "Running…" : "No output recorded"}</p>`),
@@ -1387,7 +1459,7 @@ function projectRows(cwd, list, row) {
   const collapsed = collapsedProjects.has(cwd);
   const toggle = el("button", { className: "project-toggle", title: cwd, ariaExpanded: String(!collapsed),
     onclick: () => { if (collapsed) collapsedProjects.delete(cwd); else collapsedProjects.add(cwd); drawSide(); } },
-    el("i", { innerHTML: picker.SIGNS.next }), projectTag(cwd, list[0].id), el("b", { textContent: folderName(cwd) }), el("small", { textContent: list.length }));
+    el("i", { className: "project-chev", innerHTML: picker.SIGNS.next }), projectTag(cwd, list[0].id), el("b", { textContent: folderName(cwd) }), el("small", { textContent: list.length }));
   const add = el("button", { className: "dock-btn", title: "New thread here", ariaLabel: `New thread in ${folderName(cwd)}`, innerHTML: picker.SIGNS.plus,
     onclick: () => { newFolder = cwd; localStorage.setItem("ichor_folder", cwd); drawHome(); startThread(); } });
   const more = el("button", { className: "dock-btn", title: "Project actions", ariaLabel: `Actions for ${folderName(cwd)}`, innerHTML: picker.SIGNS.dots });
@@ -1405,7 +1477,7 @@ function projectRows(cwd, list, row) {
     ];
   }, { kind: "actions" });
   const head = el("div", { className: "group" }, toggle, more, ...(canWrite() ? [add] : []));
-  return collapsed ? [head] : [head, ...someOf(cwd, list, SHOWN, row)];
+  return collapsed ? [head] : [head, el("div", { className: "project-items" }, ...someOf(cwd, list, SHOWN, row))];
 }
 const finished = (s) => isSettled(s, busy.has(s.id) || needs(s.id));
 const safeToArchive = (s) => finished(s) && !snoozes.has(s.id) && !store.get(s.id)?.draft?.trim() &&
@@ -1780,14 +1852,31 @@ function scheduleText(cron) {
   if (/^\d+$/.test(m) && h === "*" && d === "*" && mo === "*" && w === "*") return `Every hour at :${m.padStart(2, "0")}`;
   return cron;
 }
-let automations = [];
-const loadAutomations = guard(async () => { automations = canWrite() ? await api("/api/automations") : []; drawAutomations(); });
+let automations = [], automationPresets = [];
+const loadAutomations = guard(async () => {
+  if (!canWrite()) { automations = []; automationPresets = []; return drawAutomations(); }
+  const [list, presets] = await Promise.all([api("/api/automations"), automationPresets.length ? automationPresets : api("/api/automations/presets").catch(() => [])]);
+  automations = list;
+  automationPresets = presets;
+  drawAutomations();
+});
 function drawAutomations() {
   const page = $("automations").firstElementChild;
   const body = (a, more) => { const { id, name, prompt, cwd, harness, model, model_name, effort, mode, cron, max_per_day } = a; return { id, name, prompt, cwd, harness, model, model_name, effort, mode, cron, max_per_day, enabled: a.enabled === 1, single: a.single === 1, ...more }; };
+  const presetGrid = automationPresets.length ? [
+    el("div", { className: "a-sec" }, el("h3", { textContent: automations.length ? "Templates" : "Start from a preset" }),
+      el("small", { textContent: "Click any preset to customize its schedule, agent, or folder." })),
+    el("div", { className: "a-presets" }, ...automationPresets.map((p) => el("button", {
+      type: "button", className: "a-preset",
+      onclick: () => editAutomation(null, p),
+    },
+      el("div", { className: "a-preset-top" }, el("b", { textContent: p.name }), el("small", { textContent: scheduleText(p.cron) })),
+      el("p", { textContent: p.summary }),
+      el("span", { className: "a-preset-meta", textContent: `${MODE[p.mode]?.[0] ?? p.mode}${p.single ? " · Same thread" : " · Fresh thread"}` })))),
+  ] : [];
   page.replaceChildren(
-    el("div", { className: "a-head" }, el("span", { className: "grow" }), el("button", { type: "button", className: "primary", textContent: "New automation", onclick: () => editAutomation() })),
-    el("p", { className: "a-lead", textContent: "Prompts that start by themselves: on a schedule, when an address is called, or when you press play. They run while Ichor runs." }),
+    el("div", { className: "a-head" }, el("h2", { textContent: "Automations" }), el("button", { type: "button", className: "primary", textContent: "New automation", onclick: () => editAutomation() })),
+    el("p", { className: "a-lead", textContent: "Prompts that run on a schedule, via webhook, or on demand while Ichor is running." }),
     ...automations.map(({ automation: a, next_at, runs }) => {
       const on = el("input", { type: "checkbox", checked: a.enabled === 1, ariaLabel: `${a.name} is on` });
       on.onchange = guard(async () => { await api("/api/automations", { method: "POST", body: body(a, { enabled: on.checked }) }); await loadAutomations(); });
@@ -1802,30 +1891,35 @@ function drawAutomations() {
           ...(last ? [last.session_id ? el("a", { href: `#/s/${last.session_id}`, textContent: `ran ${shortAgo(last.at)}${shortAgo(last.at) === "now" ? "" : " ago"}` }) : el("small", { className: "bad", textContent: "didn't start", title: last.problem })] : [])),
         play);
     }),
-    ...(automations.length ? [] : [el("div", { className: "mp-empty a-empty", innerHTML: `${picker.drop(1)}<b>Nothing runs by itself yet</b><p>Such as “every weekday at 9, look for failing tests and fix them”. You can also ask any agent to set one up.</p>` })]));
+    ...presetGrid);
 }
-const editAutomation = guard(async (a) => {
-  const name = el("input", { value: a?.name ?? "", placeholder: "Nightly check", ariaLabel: "Name", required: true });
-  const prompt = el("textarea", { rows: 5, value: a?.prompt ?? "", placeholder: "Run the tests. If any fail, find the cause and fix it, and tell me what it was.", ariaLabel: "Prompt", required: true });
-  const [m = "0", h = "9", , , w = "*"] = (a?.cron ?? "").split(/\s+/).map((x) => x || undefined);
-  const plain = /^\d+$/.test(m) && /^\d+$/.test(h);
+const editAutomation = guard(async (a, preset = null) => {
+  const src = a ?? preset;
+  const name = el("input", { value: src?.name ?? "", placeholder: "Nightly check", ariaLabel: "Name", required: true });
+  const prompt = el("textarea", { rows: 4, value: src?.prompt ?? "", placeholder: "Run the tests. If any fail, find the cause and fix it, and tell me what it was.", ariaLabel: "Prompt", required: true });
   const kinds = { "": "Only by hand or webhook", day: "Every day", work: "Every weekday", week: "Every week", hour: "Every hour", own: "Own schedule" };
-  const said = !a?.cron ? (a ? "" : "day") : scheduleText(a.cron) === a.cron ? "own" : h === "*" ? "hour" : w === "1-5" ? "work" : w === "*" ? "day" : "week";
   const kind = el("select", { ariaLabel: "When" }, ...Object.entries(kinds).map(([value, textContent]) => el("option", { value, textContent })));
-  kind.value = said;
   const day = el("select", { ariaLabel: "Day" }, ...DAYS.map((textContent, value) => el("option", { value, textContent })));
-  day.value = /^[0-7]$/.test(w) ? w % 7 : 1;
-  const time = el("input", { type: "time", value: plain ? `${h.padStart(2, "0")}:${m.padStart(2, "0")}` : "09:00", ariaLabel: "Time" });
-  const own = el("input", { value: a?.cron ?? "0 9 * * 1-5", ariaLabel: "Schedule", spellcheck: false });
+  const time = el("input", { type: "time", value: "09:00", ariaLabel: "Time" });
+  const own = el("input", { value: "0 9 * * 1-5", ariaLabel: "Schedule", spellcheck: false });
   const show = () => { day.hidden = kind.value !== "week"; time.hidden = !["day", "work", "week"].includes(kind.value); own.hidden = kind.value !== "own"; };
+  const setSchedule = (cron, isExisting) => {
+    const [m = "0", h = "9", , , w = "*"] = (cron ?? "").split(/\s+/).map((x) => x || undefined);
+    const plain = /^\d+$/.test(m) && /^\d+$/.test(h);
+    kind.value = !cron ? (isExisting ? "" : "day") : scheduleText(cron) === cron ? "own" : h === "*" ? "hour" : w === "1-5" ? "work" : w === "*" ? "day" : "week";
+    day.value = /^[0-7]$/.test(w) ? w % 7 : 1;
+    time.value = plain ? `${h.padStart(2, "0")}:${m.padStart(2, "0")}` : "09:00";
+    own.value = cron || "0 9 * * 1-5";
+    show();
+  };
   kind.onchange = show;
-  show();
+  setSchedule(src?.cron, Boolean(a));
   const cronOf = () => { const [hh, mm] = time.value.split(":").map(Number); return { "": "", day: `${mm} ${hh} * * *`, work: `${mm} ${hh} * * 1-5`, week: `${mm} ${hh} * * ${day.value}`, hour: "0 * * * *", own: own.value }[kind.value]; };
   const pick = agentChoice(a ?? { harness: newHarness, model: "" });
   const folder = folderChoice(a?.cwd ?? newFolder ?? "");
   const mode = el("select", { ariaLabel: "What it may do" }, ...Object.entries(MODE).map(([value, [title]]) => el("option", { value, textContent: title })));
-  mode.value = a?.mode ?? "edit";
-  const single = el("input", { type: "checkbox", checked: a?.single === 1 });
+  mode.value = src?.mode ?? "edit";
+  const single = el("input", { type: "checkbox", checked: Boolean(a ? a.single === 1 : preset?.single) });
   const most = el("input", { type: "number", min: 0, value: a?.max_per_day ?? 0, ariaLabel: "Runs a day" });
   const hook = el("div", { className: "a-hook" });
   const drawHook = (secret) => {
@@ -1835,12 +1929,36 @@ const editAutomation = guard(async (a) => {
       ...(has ? [el("button", { type: "button", textContent: "Take it away", onclick: guard(async () => { await api(`/api/automations/${a.id}/hook`, { method: "POST", body: { on: false } }); a.hook = 0; drawHook(); }) })] : []));
   };
   if (a) drawHook();
-  const answer = await dialog((form) => { form.className = "captain"; form.append(
-    el("h3", { textContent: a ? "Automation" : "New automation" }), field("Name", name), field("Prompt", prompt),
-    field("When", el("div", { className: "a-pick" }, kind, day, time, own)), field("Agent", pick.node), field("Folder", folder.node),
-    field("What it may do", mode, "It may wait for you when it has to ask. You see that under “Needs you”."),
-    el("label", { className: "tick" }, single, "Go on in the same thread every time"),
-    field("Runs in 24 hours, at most", most, "0 for any number."),
+  let pickedPreset = preset?.id ?? "";
+  const presetBar = !a && automationPresets.length ? el("div", { className: "a-pills" }) : null;
+  const drawPills = () => {
+    if (!presetBar) return;
+    presetBar.replaceChildren(...automationPresets.map((p) => el("button", {
+      type: "button", className: `a-pill${pickedPreset === p.id ? " on" : ""}`, textContent: p.name,
+      onclick: () => {
+        pickedPreset = p.id;
+        name.value = p.name;
+        prompt.value = p.prompt;
+        setSchedule(p.cron, false);
+        mode.value = p.mode;
+        single.checked = Boolean(p.single);
+        drawPills();
+      },
+    })));
+  };
+  drawPills();
+  const answer = await dialog((form) => { form.className = "captain a-dlg"; form.append(
+    el("h3", { textContent: a ? "Automation" : "New automation" }),
+    ...(presetBar ? [presetBar] : []),
+    field("Name", name), field("Prompt", prompt),
+    field("When", el("div", { className: "a-pick" }, kind, day, time, own)),
+    field("Agent", pick.node),
+    el("div", { className: "a-cols" },
+      field("Folder", folder.node),
+      field("Permissions", mode)),
+    el("div", { className: "a-cols a-foot" },
+      el("label", { className: "tick" }, single, "Continue in the same thread"),
+      field("Max runs / 24h", most, "0 = unlimited")),
     ...(a ? [field("Webhook", hook, "A POST to this address starts it. The agent sees what was sent, as information.")] : []),
     row(...(a ? [el("button", { value: "delete", className: "left", textContent: "Delete" })] : []), cancel(), el("button", { value: "ok", className: "primary", textContent: "Save" }))); });
   if (answer?.value === "delete") await api(`/api/automations/${a.id}`, { method: "DELETE" });
@@ -2340,7 +2458,13 @@ function drawBar() {
   $("send").disabled = $("later").disabled = !$("input").value.trim() && !pictures.length;
   $("later").hidden = !working;
   $("attach").hidden = !canWrite() || Boolean(s && readOnly(view.id));
-  $("input").placeholder = !canWrite() ? "You can watch this session" : s && readOnly(view.id) ? "This session can only be read" : working ? `Steer ${hInfo.name} while it works` : s ? `Ask ${hInfo.name} anything. @ files, # threads, / commands` : `Ask ${hInfo.name} anything. # mentions a thread`;
+  const ghostText = s && !working && !readOnly(view.id) && canWrite() && !input.value && !pictures.length ? (s.suggestion || "") : "";
+  const ghost = $("ghost");
+  if (ghost) {
+    ghost.hidden = !ghostText;
+    if (ghostText) ghost.firstElementChild.textContent = ghostText;
+  }
+  $("input").placeholder = ghostText ? "" : !canWrite() ? "You can watch this session" : s && readOnly(view.id) ? "This session can only be read" : working ? `Steer ${hInfo.name} while it works` : s ? `Ask ${hInfo.name} anything. @ files, # threads, / commands` : `Ask ${hInfo.name} anything. # mentions a thread`;
   $("input").disabled = s ? readOnly(view.id) : !canWrite();
   const p = s ? s.pi : canWrite() ? { model: null, models: [], levels: [], level: "" } : null;
   $("folder-pick").hidden = Boolean(s) || !canWrite();
@@ -2975,6 +3099,7 @@ function choose(n) {
   closeMenu(); fit(); drawBar(); input.focus();
 }
 input.oninput = () => { fit(); drawBar(); suggest(); };
+input.parentElement.onclick = () => input.focus();
 input.onblur = closeMenu;
 input.onkeydown = (e) => {
   if (e.isComposing) return;
@@ -2984,8 +3109,19 @@ input.onkeydown = (e) => {
     if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); return choose(menu.at); }
     if (e.key === "Escape") return closeMenu();
   }
+  if (e.key === "Tab" && !menu.items.length && view.kind === "chat" && !input.value && !busy.has(view.id)) {
+    const s = session(view.id);
+    if (s.suggestion) {
+      e.preventDefault();
+      input.value = s.suggestion;
+      s.suggestion = "";
+      fit(); drawBar(); input.focus();
+      return;
+    }
+  }
   if (e.key === "Enter" && !e.shiftKey && !matchMedia("(hover:none)").matches) { e.preventDefault(); queueNext = e.altKey; $("composer").requestSubmit(); }
   else if (e.key === "Escape" && view.kind === "chat" && busy.has(view.id)) stop();
+  else if (e.key === "Escape" && view.kind === "chat" && !input.value && session(view.id).suggestion) { session(view.id).suggestion = ""; drawBar(); }
 };
 
 // ---- Images -----------------------------------------------------------------------------------
@@ -3173,6 +3309,7 @@ $("composer").onsubmit = guard(async (e) => {
       await loadSessions();
     }
     session(id).draft = "";
+    session(id).suggestion = "";
     session(id).run = null;
     fit();
     if (from.kind === "home" || (!copying && !meta(id)?.title)) await loadSessions();
@@ -3196,7 +3333,8 @@ function showPanel(which) {
   $("file-panel").hidden = which !== "files";
   $("artifacts-panel").hidden = which !== "artifacts";
   $("plugin-panel").hidden = !panelPlugin();
-  if (!panelPlugin() && which !== "artifacts") { $("plugin-frame").replaceChildren(); document.body.classList.remove("wide"); }
+  if (!panelPlugin()) $("plugin-frame").replaceChildren();
+  if (!which) { document.body.classList.remove("wide"); syncWideButtons(); }
   if (which === "artifacts" && view.kind === "chat") drawArtifacts(view.id);
   $("changes-toggle").setAttribute("aria-expanded", which === "changes");
   $("files-toggle").setAttribute("aria-expanded", which === "files");
@@ -3271,7 +3409,57 @@ function drawArtifacts(id) {
 }
 
 $("artifacts-close").onclick = () => showPanel(null);
-$("artifact-wide").onclick = () => { const wide = document.body.classList.toggle("wide"); $("artifact-wide").textContent = wide ? "Beside chat" : "Wide"; };
+function syncWideButtons() {
+  const wide = document.body.classList.contains("wide");
+  for (const b of document.querySelectorAll(".panel-wide")) {
+    b.setAttribute("aria-pressed", String(wide));
+    b.title = wide ? "Exit fullscreen" : "Fullscreen";
+    b.setAttribute("aria-label", b.title);
+    b.classList.toggle("on", wide);
+  }
+}
+for (const b of document.querySelectorAll(".panel-wide")) {
+  b.onclick = () => { document.body.classList.toggle("wide"); syncWideButtons(); };
+}
+let diffMode = localStorage.getItem("ichor_diff_mode") === "split" ? "split" : "unified";
+let diffWrap = localStorage.getItem("ichor_diff_wrap") === "1";
+function syncDiffToolbar() {
+  $("diff-unified").setAttribute("aria-pressed", String(diffMode === "unified"));
+  $("diff-split").setAttribute("aria-pressed", String(diffMode === "split"));
+  $("diff-wrap").setAttribute("aria-pressed", String(diffWrap));
+  $("diff-wrap").classList.toggle("on", diffWrap);
+  $("change-list").classList.toggle("diff-wrap", diffWrap);
+}
+function redrawOpenDiffs() {
+  const id = view.id;
+  if (!id || panel !== "changes") return;
+  for (const node of $("change-list").querySelectorAll(".change[data-open]")) {
+    const f = session(id).changes?.files?.find((x) => x.path === node.dataset.path);
+    if (f) { delete node.dataset.open; while (node.children.length > 1) node.lastChild.remove(); guard(() => toggleDiff(node, f))(); }
+  }
+}
+$("diff-unified").onclick = () => { if (diffMode === "unified") return; diffMode = "unified"; localStorage.setItem("ichor_diff_mode", diffMode); syncDiffToolbar(); redrawOpenDiffs(); };
+$("diff-split").onclick = () => { if (diffMode === "split") return; diffMode = "split"; localStorage.setItem("ichor_diff_mode", diffMode); syncDiffToolbar(); redrawOpenDiffs(); };
+$("diff-wrap").onclick = () => { diffWrap = !diffWrap; localStorage.setItem("ichor_diff_wrap", diffWrap ? "1" : "0"); syncDiffToolbar(); };
+function syncDiffAll() {
+  const nodes = [...$("change-list").querySelectorAll(".change")];
+  const allOpen = nodes.length > 0 && nodes.every((n) => n.dataset.open);
+  $("diff-all").title = allOpen ? "Collapse all files" : "Expand all files";
+  $("diff-all").setAttribute("aria-label", $("diff-all").title);
+}
+$("diff-all").onclick = guard(async () => {
+  const nodes = [...$("change-list").querySelectorAll(".change")];
+  const anyClosed = nodes.some((n) => !n.dataset.open);
+  const files = session(view.id).changes?.files ?? [];
+  for (const node of nodes) {
+    const f = files.find((x) => x.path === node.dataset.path);
+    if (!f) continue;
+    if (anyClosed && !node.dataset.open) await toggleDiff(node, f);
+    else if (!anyClosed && node.dataset.open) await toggleDiff(node, f);
+  }
+  syncDiffAll();
+});
+syncDiffToolbar();
 
 function togglePanel() {
   if (panel) return showPanel(null);
@@ -3301,11 +3489,11 @@ function touchedBy(id) {
   return paths;
 }
 const statOf = (f) => (f.status === "conflict" ? "conflict" : f.add === null ? f.status : `<i>+${f.add}</i> <s>−${f.del}</s>`);
-function diffHtml(text, path) {
+function diffHtml(text, path, mode = "unified") {
   const lines = text.replace(/\n$/, "").split("\n");
   const start = lines.findIndex((l) => l.startsWith("@@"));
   if (start < 0) return `<div class="h">${esc(lines.find((l) => /^Binary|^old mode|^deleted/.test(l)) ?? "No text changes")}</div>`;
-  return diffLines(lines.slice(start), path);
+  return mode === "split" ? diffSplitLines(lines.slice(start), path) : diffLines(lines.slice(start), path);
 }
 function drawChanges() {
   const id = view.id;
@@ -3353,11 +3541,28 @@ function drawChanges() {
   $("review").hidden = !files.length || !isPiChanges;
   $("review").disabled = s.reviewing;
   $("review").textContent = s.reviewing ? "Reviewing…" : "Review";
+  $("diff-bar").hidden = !files.length;
+  const totalAdd = files.reduce((n, f) => n + (f.add || 0), 0);
+  const totalDel = files.reduce((n, f) => n + (f.del || 0), 0);
+  $("diff-total").innerHTML = `${files.length} ${files.length === 1 ? "file" : "files"} · <i>+${totalAdd}</i> <s>−${totalDel}</s>`;
+  syncDiffToolbar();
+  syncDiffAll();
   $("branch-new").hidden = Boolean(copy) || !canDecide();
   const writers = commitWriters();
-  $("commit-writer").replaceChildren(...writers.map((h) => el("option", { value: h.id, textContent: h.name })));
-  const preferred = s.writer || meta(id)?.harness;
-  if (writers.some((h) => h.id === preferred)) $("commit-writer").value = preferred;
+  const savedWriter = s.writer || localStorage.getItem("ichor_commit_writer") || "";
+  $("commit-writer").replaceChildren(...writers.map((h) => {
+    const group = el("optgroup", { label: h.name });
+    group.append(el("option", { value: `${h.id}|`, textContent: `${h.name} · Default` }));
+    for (const m of modelsFor(h)) {
+      const mid = h.id === "pi" ? `${m.provider}/${m.id}` : m.id;
+      group.append(el("option", { value: `${h.id}|${mid}`, textContent: h.id === "pi" ? `${m.provider} · ${displayModel(m)}` : displayModel(m) }));
+    }
+    return group;
+  }));
+  const allValues = [...$("commit-writer").options].map((o) => o.value);
+  const preferred = savedWriter && allValues.includes(savedWriter) ? savedWriter
+    : allValues.find((v) => v === `${meta(id)?.harness}|`) ?? allValues[0] ?? "";
+  $("commit-writer").value = preferred;
   $("commit-writer").hidden = $("commit-gen").hidden = !writers.length;
   $("verdict").hidden = !s.reviewing && !(s.verdict && files.length);
   $("verdict").innerHTML = s.reviewing ? `${face(`${id}reviewer`, "working")}<span>The reviewer is reading your changes.</span>` : s.verdict ? `${face(`${id}reviewer`, s.verdict.findings.length ? "asking" : "awake")}<span>${esc(s.verdict.summary)}</span>` : "";
@@ -3384,7 +3589,7 @@ function drawCommit(touched) {
   }
   const locked = busy.has(id) || s.committing || s.drafting;
   $("branch-new").disabled = Boolean(locked);
-  $("commit-go").textContent = s.committing ? "Committing…" : busy.has(id) ? "Agent working" : n ? `Commit ${n} ${n === 1 ? "file" : "files"}` : "Choose files";
+  $("commit-go").textContent = s.committing ? "Committing…" : busy.has(id) ? "Agent working" : n ? `Commit ${n} ${n === 1 ? "file" : "files"}` : "Select files";
   $("commit-go").disabled = !n || Boolean(locked) || !$("commit-message").value.trim();
   $("commit-gen").disabled = !n || Boolean(locked);
   $("commit-gen").textContent = s.drafting ? "Drafting…" : "Draft message";
@@ -3402,7 +3607,10 @@ $("commit-scope").onchange = () => {
   s.stagedOnly = $("commit-scope").value === "staged";
   drawChanges();
 };
-$("commit-writer").onchange = () => { session(view.id).writer = $("commit-writer").value; };
+$("commit-writer").onchange = () => {
+  session(view.id).writer = $("commit-writer").value;
+  localStorage.setItem("ichor_commit_writer", $("commit-writer").value);
+};
 $("branch-new").onclick = guard(async () => {
   const id = view.id;
   const url = `/api/sessions/${id}/branches`;
@@ -3422,14 +3630,14 @@ $("branch-new").onclick = guard(async () => {
 });
 $("commit-gen").onclick = guard(async () => {
   const id = view.id, s = session(id), paths = chosen();
-  const writer = $("commit-writer").value;
+  const [writer = "", model = ""] = ($("commit-writer").value || "").split("|");
   if (!paths.length || !writer || s.drafting) return;
   const before = $("commit-message").value;
   const staged = Boolean(s.stagedOnly);
   s.drafting = true;
   drawCommit();
   try {
-    const { message } = await pi(id, "git_commit_message", { paths, staged, writer }, 610000);
+    const { message } = await pi(id, "git_commit_message", { paths, staged, writer, model }, 610000);
     if (view.id !== id || panel !== "changes") return;
     if (before !== $("commit-message").value || staged !== Boolean(s.stagedOnly) || JSON.stringify(paths) !== JSON.stringify(chosen())) {
       toast("The selection or message changed. Draft again to use the current selection.");
@@ -3528,13 +3736,17 @@ $("notes-go").onclick = guard(async () => {
 });
 
 async function toggleDiff(node, f) {
-  if (node.dataset.open) { delete node.dataset.open; while (node.children.length > 1) node.lastChild.remove(); return; }
+  if (node.dataset.open) { delete node.dataset.open; while (node.children.length > 1) node.lastChild.remove(); syncDiffAll(); return; }
   node.dataset.open = "1";
   const { diff, cut } = await api(`/api/sessions/${view.id}/diff?path=${encodeURIComponent(f.path)}&staged=${session(view.id).stagedOnly ? 1 : 0}`);
   if (!node.dataset.open || node.children.length > 1) return;
-  node.append(el("pre", { className: "diff", innerHTML: diffHtml(diff, f.path) + (cut ? `<div class="h">The rest is too long to show.</div>` : "") }),
-    el("button", { type: "button", className: "ask", textContent: "Ask about this file", onclick: () => mention(f.path) }));
-  takeNotes(node.querySelector("pre"), f.path, diff);
+  const split = diffMode === "split";
+  node.append(el("pre", { className: `diff${split ? " diff-split" : ""}`, innerHTML: diffHtml(diff, f.path, diffMode) + (cut ? `<div class="h">The rest is too long to show.</div>` : "") }),
+    el("div", { className: "change-foot" },
+      el("button", { type: "button", className: "quiet", textContent: "Ask about file", onclick: () => mention(f.path) }),
+      el("button", { type: "button", className: "quiet", textContent: "Copy path", onclick: () => copyText(f.path, "Copied file path.") })));
+  if (!split) takeNotes(node.querySelector("pre"), f.path, diff);
+  syncDiffAll();
 }
 function mention(path) {
   input.value = `${input.value}${input.value && !/\s$/.test(input.value) ? " " : ""}@${path} `;
@@ -3676,6 +3888,136 @@ $("query").onkeydown = (e) => {
 $("hits").onclick = () => $("palette").close();
 $("palette").onclick = (e) => { if (e.target === $("palette")) $("palette").close(); };
 function openSearch() { if ($("palette").open || $("dialog").open) return; $("query").value = ""; $("palette").showModal(); lookUp(); }
+const REPO_ISSUES_URL = "https://github.com/Dyrean/ichor/issues/new";
+let lastClientError = "";
+addEventListener("error", (e) => { if (e.message) lastClientError = e.message.slice(0, 220); });
+addEventListener("unhandledrejection", (e) => { const msg = e.reason?.message ?? String(e.reason ?? ""); if (msg) lastClientError = msg.slice(0, 220); });
+
+function collectDiagnostics() {
+  const s = view.kind === "chat" ? session(view.id) : null;
+  const activeHarness = s ? (meta(view.id)?.harness || "pi") : newHarness;
+  const model = s ? s.pi?.model?.id : homeSelection?.id;
+  const lines = [
+    `- **Ichor version:** ${pageVersion || "dev"}`,
+    `- **Screen:** ${view.kind}${panel ? ` (panel: ${panel})` : ""}`,
+    `- **Agent / Model:** ${activeHarness || "none"}${model ? ` / \`${model}\`` : ""}`,
+    `- **Viewport:** ${innerWidth}×${innerHeight}`,
+    `- **Client:** ${navigator.platform || "unknown"} · ${(navigator.userAgent.match(/(Chrome|Firefox|Safari|Electron|WebKit)\/[\d.]+/g) ?? []).slice(0, 2).join(" ") || "browser"}`,
+  ];
+  if (lastClientError) lines.push(`- **Last client error:** \`${lastClientError.replace(/`/g, "'")}\``);
+  return lines.join("\n");
+}
+
+async function captureWindowPng() {
+  if (!navigator.mediaDevices?.getDisplayMedia) throw new Error("Window capture isn't available here — paste a screenshot with Ctrl+V instead.");
+  const stream = await navigator.mediaDevices.getDisplayMedia({ video: { preferCurrentTab: true }, audio: false });
+  try {
+    const video = el("video", { srcObject: stream, muted: true });
+    await video.play();
+    await new Promise((r) => requestAnimationFrame(r));
+    const canvas = document.createElement("canvas");
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    canvas.getContext("2d").drawImage(video, 0, 0);
+    return await new Promise((resolve, reject) => canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Couldn't capture screenshot."))), "image/png"));
+  } finally {
+    for (const track of stream.getTracks()) track.stop();
+  }
+}
+
+const openFeedbackModal = guard(async () => {
+  let kind = "bug";
+  let shotBlob = null;
+  let shotUrl = "";
+  const title = el("input", { required: true, placeholder: "Short summary of the bug or idea", ariaLabel: "Title", maxLength: 140 });
+  const details = el("textarea", { rows: 5, required: true, placeholder: "What happened, what you expected, or what would make this better…", ariaLabel: "Details" });
+  const includeDiag = el("input", { type: "checkbox", checked: true });
+  const diagText = collectDiagnostics();
+  const pills = el("div", { className: "a-pills" });
+  const drawKinds = () => {
+    pills.replaceChildren(...[["bug", "Bug report"], ["enhancement", "Feedback / Feature"]].map(([id, label]) => el("button", {
+      type: "button", className: `a-pill${kind === id ? " on" : ""}`, textContent: label,
+      onclick: () => { kind = id; title.placeholder = id === "bug" ? "Short summary of the bug" : "Short summary of your idea or feedback"; drawKinds(); },
+    })));
+  };
+  drawKinds();
+
+  const shotBox = el("div", { className: "fb-shot" });
+  const setShot = (blob) => {
+    if (shotUrl) URL.revokeObjectURL(shotUrl);
+    shotBlob = blob;
+    shotUrl = blob ? URL.createObjectURL(blob) : "";
+    drawShot();
+  };
+  const copyShot = guard(async () => {
+    if (!shotBlob) return;
+    if (!navigator.clipboard?.write || typeof ClipboardItem === "undefined") throw new Error("Clipboard image copy isn't supported in this browser.");
+    await navigator.clipboard.write([new ClipboardItem({ [shotBlob.type || "image/png"]: shotBlob })]);
+    toast("Screenshot copied — paste it into the GitHub issue with Ctrl+V.");
+  });
+  const drawShot = () => {
+    if (!shotBlob) {
+      shotBox.replaceChildren(
+        el("button", { type: "button", className: "quiet", textContent: "Capture current window", onclick: guard(async () => { setShot(await captureWindowPng()); toast("Captured screenshot."); }) }),
+        el("small", { textContent: "Or paste any screenshot here with Ctrl+V." }),
+      );
+      return;
+    }
+    shotBox.replaceChildren(
+      el("img", { src: shotUrl, alt: "Captured screenshot" }),
+      el("div", { className: "fb-shot-acts" },
+        el("button", { type: "button", className: "quiet", textContent: "Copy screenshot", onclick: copyShot }),
+        el("button", { type: "button", className: "quiet", textContent: "Remove", onclick: () => setShot(null) }),
+        el("small", { textContent: "GitHub URLs can't attach images directly — copy it and paste into the issue." })));
+  };
+  drawShot();
+
+  const buildMarkdown = () => {
+    const sections = [details.value.trim()];
+    if (shotBlob) sections.push("<!-- Paste your copied screenshot here (Ctrl+V) -->");
+    if (includeDiag.checked) sections.push(`### Diagnostics\n${diagText}`);
+    return sections.filter(Boolean).join("\n\n");
+  };
+
+  const onPaste = (e) => {
+    const file = imagesIn(e.clipboardData).find((f) => f.type?.startsWith("image/"));
+    if (file) { e.preventDefault(); setShot(file); toast("Screenshot attached."); }
+  };
+
+  try {
+    const answer = await dialog((form) => {
+      form.className = "captain a-dlg";
+      form.addEventListener("paste", onPaste);
+      form.append(
+        el("h3", { textContent: "Report issue or feedback" }),
+        pills,
+        field("Title", title),
+        field("Details", details),
+        field("Screenshot (optional)", shotBox),
+        el("label", { className: "tick" }, includeDiag, "Include safe diagnostics (version, screen, agent/model — no prompts or tokens)"),
+        el("details", { className: "fb-diag" }, el("summary", { textContent: "Preview diagnostics" }), el("pre", { textContent: diagText })),
+        row(
+          el("button", { type: "button", className: "left quiet", textContent: "Copy report", onclick: () => copyText(`# ${title.value.trim() || "Ichor issue"}\n\n${buildMarkdown()}`, "Copied report Markdown.") }),
+          cancel(),
+          el("button", { value: "open", className: "primary", textContent: "Open on GitHub" }),
+        ),
+      );
+    });
+    if (answer?.value === "open") {
+      if (shotBlob) await copyShot().catch(() => {});
+      const params = new URLSearchParams({
+        title: title.value.trim(),
+        labels: kind,
+        body: buildMarkdown().slice(0, 6000),
+      });
+      window.open(`${REPO_ISSUES_URL}?${params}`, "_blank", "noopener");
+    }
+  } finally {
+    if (shotUrl) URL.revokeObjectURL(shotUrl);
+  }
+});
+$("report-issue").onclick = openFeedbackModal;
+
 $("find").onclick = openSearch;
 $("new-thread").prepend(html(picker.SIGNS.plus));
 $("new-thread").onclick = startThread;
@@ -4180,8 +4522,14 @@ async function drawAgents(box) {
     again.classList.toggle("turning", Boolean(h.scanning));
     const head = el("div", { className: "ag-head", innerHTML: `<span class="set-mark">${harnessIcon(h.id)}</span>` }, el("h3", { textContent: h.name }), el("code", { textContent: h.version ? `v${h.version}` : "" }), again);
     const about = !h.installed ? h.install_hint : h.error && h.enabled ? h.error : `${says(h)}${rest === null ? "" : ` · ${rest}% of its plan left`}`;
+    const liveCap = [...store.values()].find((s) => s.capabilities?.harness === h.id)?.capabilities;
+    const mcpText = ["claude", "codex", "pi"].includes(h.id) ? "Auto-registered per thread (artifacts, widgets, plans, threads)"
+      : liveCap?.mcp === true ? "Connected · auto-registered per thread (artifacts, widgets, plans, threads)"
+      : liveCap?.mcp === false ? "Not advertised by this agent — artifacts & workspace tools unavailable"
+      : "Auto-registered per thread when the agent supports HTTP MCP";
     side.replaceChildren(head,
       el("div", { className: "ag-status" }, el("b", { textContent: "Status" }), el("small", { className: h.installed && h.error && h.enabled ? "bad" : "", textContent: about })),
+      el("div", { className: "ag-status" }, el("b", { textContent: "Ichor MCP" }), el("small", { className: liveCap?.mcp === false ? "bad" : "", textContent: mcpText })),
       modelSettings(h),
       ...(owner ? [text(h, "Name", "What Ichor calls it.", c.name || (h.custom ? h.name : ""), h.name, "name")] : []),
       h.has_logs
@@ -4455,7 +4803,6 @@ async function openPanel(p) {
   $("plugin-frame").replaceChildren(frame);
 }
 $("plugin-close").onclick = () => { showPanel(null); drawHeader(); };
-$("plugin-wide").onclick = () => { $("plugin-wide").textContent = document.body.classList.toggle("wide") ? "Narrow" : "Wide"; };
 
 const readObject = (o) => { let data = {}; try { data = JSON.parse(o.data_json); } catch {} return { id: o.id, kind: o.kind, title: o.title, data }; };
 /** What apps can ask for. */

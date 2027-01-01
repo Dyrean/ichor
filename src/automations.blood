@@ -69,6 +69,77 @@ pub struct AutomationView {
     pub runs: Vec<AutomationRun>
 }
 
+@derive(std.Json, Eq, Show)
+pub struct AutomationPreset {
+    pub id: str
+    pub name: str
+    pub summary: str
+    pub prompt: str
+    pub cron: str
+    pub mode: str
+    pub single: bool
+}
+
+/// Curated starter presets for the Automations page and New automation dialog.
+pub fn automation_presets() -> Vec<AutomationPreset> {
+    [
+        AutomationPreset {
+            id: "nightly-tests"
+            name: "Nightly test & fix"
+            summary: "Run the test suite on weekdays, diagnose failures, and summarize fixes."
+            prompt: "Run the project's checks and test suite. If anything fails, investigate the root cause, fix it cleanly, re-run the tests, and summarize what broke and how you fixed it."
+            cron: "0 9 * * 1-5"
+            mode: "edit"
+            single: false
+        },
+        AutomationPreset {
+            id: "daily-digest"
+            name: "Morning repo digest"
+            summary: "Summarize yesterday's commits, open branches, and unfinished work."
+            prompt: "Inspect git log from the last 24 hours, uncommitted changes, and active branches. Write a concise morning briefing covering what shipped, what is still in progress, and any risks or blockers."
+            cron: "30 8 * * 1-5"
+            mode: "ask"
+            single: true
+        },
+        AutomationPreset {
+            id: "pr-review"
+            name: "PR & diff review"
+            summary: "Audit open pull requests or recent commits for bugs and regressions."
+            prompt: "Review recent commits and any open pull requests in this repository. Look for logic bugs, edge cases, missing tests, or security issues, and report prioritized findings with file and line references."
+            cron: "0 10 * * 1-5"
+            mode: "ask"
+            single: false
+        },
+        AutomationPreset {
+            id: "deps-audit"
+            name: "Weekly dependency audit"
+            summary: "Check for outdated packages, vulnerabilities, and breaking upgrades."
+            prompt: "Audit the project's dependencies and lockfiles for known vulnerabilities and outdated packages. Summarize safe patch/minor updates separately from major upgrades."
+            cron: "0 9 * * 1"
+            mode: "ask"
+            single: true
+        },
+        AutomationPreset {
+            id: "docs-sync"
+            name: "Docs & README sync"
+            summary: "Keep README and reference docs aligned with recent code changes."
+            prompt: "Compare recent code changes against README.md and docs/. Update any stale flags, shortcuts, commands, or API descriptions so the documentation matches the current implementation."
+            cron: "0 17 * * 5"
+            mode: "edit"
+            single: false
+        },
+        AutomationPreset {
+            id: "cleanup"
+            name: "Weekly dead-code sweep"
+            summary: "Spot unused helpers, TODOs, and lint warnings without risky refactors."
+            prompt: "Scan the repository for dead code, unused imports, stale TODOs, and compiler/linter warnings. Propose a short, low-risk cleanup list and apply only clearly safe fixes if tests stay green."
+            cron: "0 11 * * 5"
+            mode: "edit"
+            single: false
+        },
+    ]
+}
+
 @derive(sql.Row, Eq, Show)
 priv struct DueRow {
     id: str
@@ -456,5 +527,11 @@ test "schedules" {
     for bad in ["* * * * *", "*/2 * * * *", "0 9 * *", "61 * * * *", "0 9 * * 8", "5-1 * * * *", "0,58 * * * *", "a b c d e", "0 */0 * * *"] {
         let read = try parse_cron(bad)
         assert read.is_err()
+    }
+    let presets = automation_presets()
+    assert presets.len() >= 5
+    for p in presets {
+        assert !p.name.is_empty() && !p.prompt.is_empty()
+        let _ = parse_cron(p.cron)?
     }
 }

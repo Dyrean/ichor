@@ -1,0 +1,228 @@
+namespace ichor
+
+// Lightweight, zero-cost next-prompt suggestions derived from the latest turn in a thread.
+
+@derive(std.Json, Eq, Show)
+pub struct PromptSuggestion {
+    pub text: str
+}
+
+priv fn extract_assistant_text(body: str) -> str {
+    if !body.starts_with("{") { return body.trim().clone() }
+    let root = std.json.Cursor.new(std.bytes.of_str(body))
+    let cur = match field(root, "message") { .Some(inner) => inner, .None => root }
+    if json_str(cur, "role") != "assistant" { return "" }
+    let parts: Vec<str> = []
+    if field(cur, "content") is .Some(content) {
+        let blocks = content
+        while true {
+            let next = blocks.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(block) = next else { break }
+            if json_str(block, "type") == "text" {
+                let t = json_str(block, "text")
+                if !t.trim().is_empty() { parts.push(t) }
+            }
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn extract_tool_flags(body: str) -> (bool, bool) {
+    if !body.starts_with("{") { return (false, false) }
+    let root = std.json.Cursor.new(std.bytes.of_str(body))
+    let cur = match field(root, "message") { .Some(inner) => inner, .None => root }
+    let role = json_str(cur, "role")
+    if role == "toolResult" {
+        return (json_bool(cur, "isError", false), false)
+    }
+    if role != "assistant" { return (false, false) }
+    let edited = false
+    let failed = false
+    if field(cur, "content") is .Some(content) {
+        let blocks = content
+        while true {
+            let next = blocks.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(block) = next else { break }
+            if json_str(block, "type") == "toolCall" {
+                let name = json_str(block, "name").lower()
+                if name == "edit" || name == "write" || name == "multiedit" { edited = true }
+                if json_bool(block, "isError", false) { failed = true }
+            }
+        }
+    }
+    (failed, edited)
+}
+
+priv fn find_sub(s: str, needle: str) -> Option<u64> {
+    let i = std.text.find(s, needle) catch { std.NotFound { .. } => return .None }
+    .Some(i)
+}
+
+priv fn capitalize_first(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() == 0 { return s.clone() }
+    let b = bytes[0]
+    if b >= 97u8 && b <= 122u8 {
+        let upper = std.text.from_utf8([b - 32u8]) catch { _ => "" }
+        if !upper.is_empty() {
+            return "$upper${s[1..s.len()]}"
+        }
+    }
+    s.clone()
+}
+
+priv fn trim_suffix_ci(s: str, suffix: str) -> str {
+    if s.len() >= suffix.len() && s[s.len() - suffix.len()..s.len()].lower() == suffix {
+        return s[0..s.len() - suffix.len()].trim().clone()
+    }
+    s.clone()
+}
+
+priv fn clean_offer(raw: str) -> str {
+    let s = raw.trim().clone()
+    // Stop at end of clause/sentence or alternative branch.
+    for sep in ["\n", "?", ", or ", ";"] {
+        if find_sub(s, sep) is .Some(i) {
+            s = s[0..i].trim().clone()
+        }
+    }
+    while s.ends_with(".") || s.ends_with("!") || s.ends_with(",") || s.ends_with(":") {
+        s = s[0..s.len() - 1].trim().clone()
+    }
+    s = trim_suffix_ci(s, " right now")
+    s = trim_suffix_ci(s, " now")
+    s = trim_suffix_ci(s, " next")
+    s = trim_suffix_ci(s, " too")
+    s = trim_suffix_ci(s, " for you")
+    s = trim_suffix_ci(s, " please")
+    s = trim_suffix_ci(s, " first")
+    s = s.replace("**", "").replace("`", "").trim().clone()
+    if s.len() < 4 || s.len() > 140 { return "" }
+    capitalize_first(s)
+}
+
+priv fn offer_from_text(text: str) -> str {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return "" }
+    // Look only at the last few non-empty lines where closing questions/offers live (UTF-8 safe).
+    let raw_lines = std.text.split(trimmed, "\n")
+    let kept: Vec<str> = []
+    let idx = raw_lines.len()
+    while idx > 0 && kept.len() < 4 {
+        idx -= 1
+        let line = raw_lines[idx].trim()
+        if !line.is_empty() { kept.push(line.clone()) }
+    }
+    let ordered: Vec<str> = []
+    let j = kept.len()
+    while j > 0 {
+        j -= 1
+        ordered.push(kept[j].clone())
+    }
+    let tail = std.text.join(ordered, "\n").replace("’", "'")
+    let low = tail.lower()
+    let phrases = [
+        "would you like me to ",
+        "do you want me to ",
+        "let me know if you'd like me to ",
+        "let me know if you want me to ",
+        "let me know if you'd like to ",
+        "let me know if you want to ",
+        "would you like to ",
+        "do you want to ",
+        "want me to ",
+        "should i ",
+        "shall i ",
+        "ready for me to ",
+    ]
+    let best_pos: i64 = -1
+    let best_end: u64 = 0
+    for phrase in phrases {
+        let search_from: u64 = 0
+        while search_from < low.len() {
+            let sub = low[search_from..low.len()]
+            let .Some(rel) = find_sub(sub, phrase) else { break }
+            let abs = search_from + rel
+            if abs.to_i64() > best_pos {
+                best_pos = abs.to_i64()
+                best_end = abs + phrase.len()
+            }
+            search_from = abs + phrase.len()
+        }
+    }
+    if best_pos < 0 || best_end >= tail.len() { return "" }
+    clean_offer(tail[best_end..tail.len()].clone())
+}
+
+pub fn suggest_next_prompt(messages: Vec<Message>, has_plan: bool) -> str {
+    if messages.is_empty() { return "" }
+    let last_text = ""
+    let had_error = false
+    let had_edits = false
+    let saw_assistant = false
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        let m = messages[i]
+        if m.author_kind == "human" {
+            if !saw_assistant { return "" }
+            break
+        }
+        if m.author_kind == "pi" || m.author_kind == "agent" {
+            saw_assistant = true
+            let (err, ed) = extract_tool_flags(m.body)
+            if err { had_error = true }
+            if ed { had_edits = true }
+            if last_text.is_empty() {
+                let t = extract_assistant_text(m.body)
+                if !t.is_empty() { last_text = t }
+            }
+        }
+    }
+    if !saw_assistant { return "" }
+    let offer = offer_from_text(last_text)
+    if !offer.is_empty() { return offer }
+    if has_plan { return "Proceed with the plan" }
+    if had_error { return "Fix the failing command" }
+    if had_edits {
+        let low = last_text.lower()
+        if low.contains("passed") && !low.contains("committed") && !low.contains("pushed") {
+            return "Commit and push these changes"
+        }
+        return "Review the changes and run tests"
+    }
+    ""
+}
+
+pub fn session_suggestion(actor: Participant, session_id: str) -> PromptSuggestion needs { sql.Db } fails { RoamError } {
+    let _ = get_session(actor, session_id)?
+    let messages = list_messages(session_id)?
+    let plan = sql.query_opt<AboutRow>(
+        "SELECT plan_json AS about FROM session_plans WHERE session_id = ? AND plan_json <> 'null'",
+        [sql.text(session_id)],
+    ) catch { err => fail map_sql_err(err) }
+    let has_plan = match plan {
+        .Some(row) => !row.about.trim().is_empty()
+        .None => false
+    }
+    PromptSuggestion { text: suggest_next_prompt(messages, has_plan) }
+}
+
+priv fn test_msg(kind: str, body: str) -> Message {
+    Message { id: 1, session_id: "s1", author: "a", author_kind: kind.clone(), body: body.clone(), created_at: "", run_id: "", images: "" }
+}
+
+priv fn test_reply(text: str) -> Message {
+    test_msg("pi", "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":${json_quote(text)}}]}}")
+}
+
+test "prompt suggestions extract closing offers and fall back cleanly" {
+    assert suggest_next_prompt([test_msg("human", "hi")], false) == ""
+    assert suggest_next_prompt([test_msg("human", "hi"), test_reply("Done! Want me to fix those 4 bugs right now?")], false) == "Fix those 4 bugs"
+    assert suggest_next_prompt([test_msg("human", "hi"), test_reply("All tests passed. Would you like to commit and push this checkpoint now, or move on to the next task?")], false) == "Commit and push this checkpoint"
+    assert suggest_next_prompt([test_msg("human", "hi"), test_reply("Here is the plan.")], true) == "Proceed with the plan"
+    let edited = test_msg("pi", "{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"name\":\"Edit\"},{\"type\":\"text\",\"text\":\"Updated the sidebar. All 35 tests passed.\"}]}")
+    assert suggest_next_prompt([test_msg("human", "hi"), edited], false) == "Commit and push these changes"
+    let failed = test_msg("pi", "{\"role\":\"toolResult\",\"isError\":true}")
+    assert suggest_next_prompt([test_msg("human", "hi"), failed, test_reply("The build failed.")], false) == "Fix the failing command"
+}

@@ -75,7 +75,15 @@ priv fn ask_writer(ask: PiQuiz, prompt: str, tools: Vec<str>) -> str needs { std
     for option in options { cmd.args.push(option.clone()) }
     if ask.writer == "pi" {
         for t in tools { cmd.args.push(t.clone()) }
-        if !ask.model.is_empty() {
+    }
+    if !ask.model.is_empty() {
+        if ask.writer == "codex" {
+            cmd.args.push("-m")
+            cmd.args.push(strip_provider_prefix(ask.model, "codex"))
+        } else if ask.writer == "claude" {
+            cmd.args.push("--model")
+            cmd.args.push(strip_provider_prefix(ask.model, "claude"))
+        } else if ask.writer == "pi" {
             cmd.args.push("--model")
             cmd.args.push(ask.model.clone())
         }
