@@ -5,6 +5,8 @@ priv const ROUTE_ASSET: u32 = 23
 priv const ROUTE_HIGHLIGHT: u32 = 24
 priv const ROUTE_HEALTH: u32 = 2
 priv const ROUTE_ME: u32 = 3
+priv const ROUTE_IMPORTS: u32 = 126
+priv const ROUTE_IMPORT: u32 = 127
 priv const ROUTE_SESSIONS_LIST: u32 = 5
 priv const ROUTE_SESSIONS_CREATE: u32 = 6
 priv const ROUTE_MESSAGES_LIST: u32 = 7
@@ -93,6 +95,10 @@ priv const ROUTE_PROVIDER_REMOVE: u32 = 106
 priv const ROUTE_ICON: u32 = 107
 priv const ROUTE_CHANGES: u32 = 108
 priv const ROUTE_DIFF: u32 = 109
+priv const ROUTE_SETTLED: u32 = 130
+priv const ROUTE_BRANCHES: u32 = 128
+priv const ROUTE_EDITOR: u32 = 131
+priv const ROUTE_BRANCH_CREATE: u32 = 129
 priv const ROUTE_COMMIT: u32 = 110
 priv const ROUTE_PLUGIN_FETCHED_FILE: u32 = 111
 priv const ROUTE_PLUGIN_COMMANDS: u32 = 112
@@ -106,7 +112,19 @@ priv const ROUTE_UPDATE_RUN: u32 = 122
 priv const ROUTE_GITHUB: u32 = 125
 
 @derive(std.Json)
+priv struct ArchiveBatch {
+    ids: Vec<str>
+}
+
+@derive(std.Json)
+priv struct BranchBody {
+    name: str
+    base: str = "HEAD"
+}
+
+@derive(std.Json, Eq, Show)
 priv struct CommitBody {
+    staged: bool = false
     message: str
     paths: Vec<str> = []
 }
@@ -396,13 +414,21 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         remove_device(actor, req.param(0) ?? "")?
         return .Reply(http.Response.no_content())
     }
+    if rid == ROUTE_IMPORTS {
+        return .Reply(http.Response.json(200, local_imports(actor, "")?))
+    }
+    if rid == ROUTE_IMPORT {
+        let id = decode_json_body<ImportBody>(req)?.id
+        if id.is_empty() { fail .BadRequest { message: "Choose a thread." } }
+        let imported = local_imports(actor, id)?
+        publish_sync(actor.workspace_id, "session.created")
+        return .Reply(http.Response.json(201, imported))
+    }
     if rid == ROUTE_SESSIONS_LIST {
-        if (Role.parse(actor.role) ?? .Viewer).can_admin() {
-            refresh_pi_index(pi_sessions_dir())?
-        }
         let sessions = list_sessions(actor)?
         let home = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "." }
         for s in mut sessions {
+            if is_settled(s) { s.settled = 1 }
             if s.cwd.is_empty() {
                 s.cwd = home.clone()
             } else if !(std.sys.Fs.exists(s.cwd) catch { std.sys.IoError { .. } => false }) {
@@ -413,6 +439,12 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     }
     if rid == ROUTE_SESSIONS_CREATE {
         let body = decode_json_body<CreateSessionBody>(req)?
+        if body.harness.is_empty() {
+            for h in list_harnesses()? {
+                if h.available { body.harness = h.id.clone(); break }
+            }
+            if body.harness.is_empty() { fail .BadRequest { message: "Set up an agent in Settings first." } }
+        }
         let created = create_session(actor, body.title, body.cwd, body.harness)?
         if (Role.parse(actor.role) ?? .Viewer).can_decide() {
             set_mode(actor, created.id, body.mode)?
@@ -458,6 +490,20 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         let _ = get_session(actor, session_id)?
         PiRpc.abort(session_id)?
         return .Reply(http.Response.json(202, "ok"))
+    }
+    if rid == ROUTE_SETTLED {
+        require_write(actor)?
+        let body = decode_json_body<ArchiveBatch>(req)?
+        let busy = PiRpc.busy_sessions()
+        let archived: Vec<str> = []
+        for s in list_sessions(actor)? {
+            if body.ids.contains(s.id) && !busy.contains(s.id) && is_settled(s) {
+                set_archived(actor, s.id, true)?
+                archived.push(s.id.clone())
+            }
+        }
+        publish_sync(actor.workspace_id, "session.updated")
+        return .Reply(http.Response.json(200, archived))
     }
     if rid == ROUTE_ARCHIVE {
         require_write(actor)?
@@ -706,7 +752,22 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
         let root = session_root(get_session(actor, session_id)?)?
         let path = query_param(req, "path") ?? fail .BadRequest { message: "missing path" }
-        return .Reply(http.Response.json(200, git_diff(root, path)?))
+        return .Reply(http.Response.json(200, git_diff(root, path, query_param(req, "staged") == .Some("1"))?))
+    }
+    if rid == ROUTE_EDITOR {
+        open_editor(actor, req.param(0) ?? fail .BadRequest { message: "missing session id" })?
+        return .Reply(http.Response.no_content())
+    }
+    if rid == ROUTE_BRANCHES || rid == ROUTE_BRANCH_CREATE {
+        require_write(actor)?
+        let id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
+        let root = session_root(get_session(actor, id)?)?
+        if rid == ROUTE_BRANCHES { return .Reply(http.Response.json(200, local_branches(root)?)) }
+        require_decide(actor, "create a branch")?
+        if PiRpc.busy_sessions().contains(id) { fail .Conflict { message: "Wait for the agent to finish." } }
+        let body = decode_json_body<BranchBody>(req)?
+        new_branch(root, body.name, body.base)?
+        return .Reply(http.Response.no_content())
     }
     if rid == ROUTE_COMMIT {
         require_write(actor)?
@@ -714,7 +775,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
         let root = session_root(get_session(actor, session_id)?)?
         let body = decode_json_body<CommitBody>(req)?
-        return .Reply(http.Response.json(200, git_commit(root, body.message, body.paths)?))
+        return .Reply(http.Response.json(200, git_commit(root, body.message, body.paths, body.staged)?))
     }
     if rid == ROUTE_FILES_LIST {
         require_write(actor)?
@@ -727,6 +788,13 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
         let path = query_param(req, "path") ?? fail .BadRequest { message: "missing path" }
         let root = session_root(get_session(actor, session_id)?)?
+        if query_param(req, "image") == .Some("1") {
+            let full = std.sys.Fs.resolve(std.path.join(root, path)) catch { std.sys.IoError { .. } => fail .NotFound { message: "Image not found" } }
+            if !full.starts_with("$root/") { fail .Forbidden { message: "Image outside this project" } }
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(full, MAX_IMAGE_BYTES) catch { std.sys.IoError { .. } => fail .BadRequest { message: "Cannot read image (8 MB limit)." } }
+            let ending = image_ending(bytes.view_of()) ?? fail .BadRequest { message: "Unsupported image" }
+            return .Reply(http.Response.bytes(200, bytes.into_vec()).with_content_type(image_type("image.$ending")).with_header("X-Content-Type-Options", "nosniff"))
+        }
         return .Reply(http.Response.text(200, read_project_file(root, path)?))
     }
     if rid == ROUTE_OBJECTS_LIST {
@@ -882,6 +950,7 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Post, "/api/automations/{id}/hook", ROUTE_AUTOMATION_HOOK)?
         b.add(.Post, "/api/hooks/{secret}", ROUTE_HOOK)?
         b.add(.Post, "/api/limits/refresh", ROUTE_LIMITS_REFRESH)?
+        b.add(.Post, "/api/archive-settled", ROUTE_SETTLED)?
         b.add(.Post, "/api/sessions/{id}/archive", ROUTE_ARCHIVE)?
         b.add(.Post, "/api/sessions/{id}/fork", ROUTE_FORK)?
         b.add(.Post, "/api/sessions/{id}/images", ROUTE_IMAGE_SAVE)?
@@ -929,6 +998,8 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Get, "/api/folders", ROUTE_FOLDERS)?
         b.add(.Get, "/api/stream", ROUTE_SSE_STREAM)?
         b.add(.Get, "/api/me", ROUTE_ME)?
+        b.add(.Get, "/api/imports", ROUTE_IMPORTS)?
+        b.add(.Post, "/api/imports", ROUTE_IMPORT)?
         b.add(.Get, "/api/sessions", ROUTE_SESSIONS_LIST)?
         b.add(.Post, "/api/sessions", ROUTE_SESSIONS_CREATE)?
         b.add(.Get, "/api/sessions/{id}/messages", ROUTE_MESSAGES_LIST)?
@@ -948,6 +1019,9 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Post, "/api/runs/{id}/retry", ROUTE_RUNS_RETRY)?
         b.add(.Get, "/api/sessions/{id}/changes", ROUTE_CHANGES)?
         b.add(.Get, "/api/sessions/{id}/diff", ROUTE_DIFF)?
+        b.add(.Post, "/api/sessions/{id}/editor", ROUTE_EDITOR)?
+        b.add(.Get, "/api/sessions/{id}/branches", ROUTE_BRANCHES)?
+        b.add(.Post, "/api/sessions/{id}/branches", ROUTE_BRANCH_CREATE)?
         b.add(.Post, "/api/sessions/{id}/commit", ROUTE_COMMIT)?
         b.add(.Get, "/api/sessions/{id}/files", ROUTE_FILES_LIST)?
         b.add(.Get, "/api/sessions/{id}/file", ROUTE_FILE_READ)?

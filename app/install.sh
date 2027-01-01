@@ -20,7 +20,7 @@ cat > "$data/applications/dev.ichor.app.desktop" <<ENTRY
 [Desktop Entry]
 Type=Application
 Name=Ichor
-Comment=Your durable Pi harness, here or over Tailscale
+Comment=Your coding agents, in one place
 Exec="$bin/ichor-app"
 Icon=dev.ichor.app
 Terminal=false

@@ -13,14 +13,40 @@
 *{box-sizing:border-box}
 [hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,"Segoe UI","Noto Sans",sans-serif}
-main{max-width:580px;margin:0 auto;padding:min(10vh,76px) 24px 48px}
-.brand{margin:0 0 28px}
-h1{font:500 32px/1.15 "Iowan Old Style","Palatino Linotype",Georgia,serif;display:flex;align-items:center;gap:14px;margin:0;letter-spacing:-.015em}
-h1 svg{width:30px;height:30px;fill:var(--accent)}
-.sub{margin:8px 0 0 44px;color:var(--muted);font-size:14.5px}
-.card{background:var(--raise);border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin-bottom:16px;box-shadow:0 2px 12px color-mix(in srgb,#000 5%,transparent)}
-h2{font-size:13px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);margin:0 0 6px}
-.hint{margin:0 0 12px;color:var(--muted);font-size:13.5px}
+main{max-width:460px;min-height:100vh;margin:0 auto;padding:40px 24px;display:flex;flex-direction:column;justify-content:safe center;text-align:center}
+.sign{width:112px;height:107px;margin:0 auto 26px;flex:none}
+.sign .empty{fill:color-mix(in srgb,var(--accent) 14%,var(--panel))}
+.level{transform:translateY(68px);transition:transform 1.2s cubic-bezier(.3,.7,.3,1)}
+.wave{fill:var(--accent);animation:flow 3.4s linear infinite}
+.wave.back{opacity:.45;animation-duration:5.2s;animation-direction:reverse}
+/* Fast at first and then ever slower, as nobody knows how long it takes. */
+.starting .level{transform:translateY(27px);transition:transform 7s cubic-bezier(.05,.7,.1,1)}
+.starting .wave{animation-duration:1.7s}
+.starting .wave.back{animation-duration:2.6s}
+@keyframes flow{to{transform:translateX(44px)}}
+@media (prefers-reduced-motion:reduce){.wave{animation:none}.level,.starting .level{transition:none}}
+h1{font:500 32px/1.15 "Iowan Old Style","Palatino Linotype",Georgia,serif;margin:0;letter-spacing:-.015em}
+.sub{margin:12px 0 30px;color:var(--muted);text-wrap:balance}
+h2{font-size:13.5px;font-weight:600;margin:0}
+.hint{margin:0;color:var(--muted);font-size:13.5px;overflow-wrap:anywhere}
+code{font:.93em var(--mono)}
+/* What one can do keeps its place while Ichor starts, so that nothing jumps. */
+#choices{position:relative}
+#choices>:not(#starting){visibility:hidden}
+.ready:not(.starting) #choices>:not(#starting){visibility:visible}
+#starting{position:absolute;inset:12px 0 auto;margin:0;color:var(--muted)}
+#here{flex-direction:column;gap:14px}
+#where{display:flex;flex-direction:column;gap:8px;text-align:left;font-size:14px}
+#where input{flex:none}
+.big{padding:13px 16px;font-size:16px}
+.link{border:0;background:none;padding:2px 4px;font-size:inherit;color:var(--fg);text-decoration:underline;text-underline-offset:3px}
+.link:hover{background:none;color:var(--accent)}
+#known,#other{margin-top:28px;padding-top:20px;border-top:1px solid var(--line);text-align:left}
+#known+#other{margin-top:20px}
+summary{cursor:pointer;color:var(--muted);font-size:14px;width:fit-content;margin:0 auto;border-radius:6px;padding:2px 6px}
+summary:hover,[open]>summary{color:var(--fg)}
+ol{margin:14px 0;padding-left:22px;color:var(--muted);font-size:14px}
+ol li{padding:2px 0}
 form{display:flex;gap:8px}
 input:not([type]),input[type=text]{flex:1;min-width:0;font:14px var(--mono);color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:9px 12px;transition:border-color .12s}
 input:not([type]):focus,input[type=text]:focus{border-color:color-mix(in srgb,var(--fg) 35%,var(--line));outline:0}
@@ -31,19 +57,15 @@ button:disabled{opacity:.55;cursor:default;transform:none}
 .primary{background:var(--accent);color:var(--on-accent);border-color:transparent;font-weight:600}
 .primary:hover{background:var(--accent);border-color:transparent;filter:brightness(1.08)}
 :focus-visible{outline:2px solid var(--accent);outline-offset:1px}
-label.keep{display:flex;gap:9px;align-items:center;margin-top:14px;color:var(--muted);font-size:13.5px;cursor:pointer}
+label.keep{display:flex;gap:9px;align-items:center;justify-content:center;color:var(--muted);font-size:13.5px;cursor:pointer}
 input[type=checkbox]{accent-color:var(--accent);margin:0;width:15px;height:15px}
-ul{list-style:none;margin:6px -8px -6px;padding:0}
-li{display:flex;align-items:center;gap:6px;padding:3px 4px;border-radius:10px;transition:background-color .12s}
-li:hover{background:var(--panel)}
+ul{list-style:none;margin:6px -8px 0;padding:0}
+ul li{display:flex;align-items:center;gap:6px;padding:3px 4px;border-radius:10px;transition:background-color .12s}
+ul li:hover{background:var(--panel)}
 li button{border:0;border-radius:8px;background:none;padding:8px 10px}
 li button:hover{background:none;border-color:transparent}
 li .go{flex:1;display:flex;align-items:center;gap:10px;text-align:left;overflow:hidden;font-weight:500}
 li .go span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-li .dot{width:8px;height:8px;border-radius:50%;flex:none;background:var(--muted);opacity:.55}
-li .dot.local{background:var(--accent);opacity:1}
 li .no{color:var(--muted);font-size:13px;opacity:.65}
 li .no:hover{color:var(--accent);opacity:1}
-li label{display:flex;align-items:center;gap:7px;margin:0;padding:4px 8px;border-radius:7px;font-size:13px;color:var(--muted);white-space:nowrap;cursor:pointer}
-li label:hover{color:var(--fg)}
-#trouble{background:var(--raise);border:1px solid var(--accent);border-radius:12px;padding:12px 15px;margin:0 0 18px;font-size:14px;overflow-wrap:anywhere}
+#trouble{background:var(--raise);border:1px solid var(--accent);border-radius:12px;padding:12px 15px;margin:0 0 20px;font-size:14px;text-align:left;overflow-wrap:anywhere}

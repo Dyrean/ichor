@@ -10,6 +10,7 @@ priv const GIT_COMMIT_TIMEOUT_NS: u64 = 120000000000u64
 @derive(std.Json, Eq, Show)
 pub struct GitFileChange {
     pub path: str
+    pub staged: bool = false
     pub status: str
     pub add: Option<i64> = .None
     pub del: Option<i64> = .None
@@ -228,7 +229,7 @@ pub fn git_changes(cwd: str) -> GitChangesResult needs { std.sys.Process, std.sy
         let st = stats.lookup(rel)
         let add_n: Option<i64> = match st { .Some(v) => v.add, .None => .None }
         let del_n: Option<i64> = match st { .Some(v) => v.del, .None => .None }
-        files.push(GitFileChange { path: rel, status: kind, add: add_n, del: del_n })
+        files.push(GitFileChange { path: rel, staged: !code.starts_with(" ") && kind != "conflict", status: kind, add: add_n, del: del_n })
     }
     files.sort_by { a, b => if a.path < b.path { .Less } else if a.path > b.path { .Greater } else { .Equal } }
     GitChangesResult { repo: true, branch, files }
@@ -243,15 +244,50 @@ priv fn find_changed(files: Vec<GitFileChange>, path: str) -> Option<GitFileChan
     .None
 }
 
+/// Only allow local branch names already listed by Git as an alternative to HEAD.
+pub fn local_branches(cwd: str) -> Vec<str> needs { std.sys.Process, std.sys.Env } fails { RoamError } {
+    run_git_str(cwd, ["for-each-ref", "--format=%(refname:strip=2)", "refs/heads/"])?.lines()
+}
+
+pub fn new_branch(cwd: str, name: str, base: str) needs { std.sys.Process, std.sys.Env } fails { RoamError } {
+    if name.is_empty() || name.starts_with("-") || name == "HEAD" {
+        fail .BadRequest { message: "Choose a valid branch name." }
+    }
+    let _ = run_git_str(cwd, ["check-ref-format", "refs/heads/$name"])?
+    let start = if base.is_empty() || base == "HEAD" { "HEAD" } else {
+        if !local_branches(cwd)?.contains(base) { fail .BadRequest { message: "Choose a local branch." } }
+        "refs/heads/$base"
+    }
+    let _ = run_git_str(cwd, ["switch", "-c", name.clone(), start])?
+}
+
+/// An index commit includes the whole repository. Reject stale or incomplete selections,
+/// including staged paths outside a thread rooted in a subdirectory.
+priv fn check_staged(cwd: str, paths: Vec<str>) needs { std.sys.Process, std.sys.Env } fails { RoamError } {
+    let prefix = strip_trailing_newlines(run_git_str(cwd, ["rev-parse", "--show-prefix"])?)
+    let staged = split_nul(run_git_str(cwd, ["diff", "--cached", "--no-renames", "--name-only", "-z"])?)
+    let chosen: Vec<str> = []
+    for path in paths { chosen.push("$prefix$path") }
+    let ok = for path in staged {
+        if !chosen.contains(path) { break false }
+    } else { true }
+    if !ok || staged.is_empty() || staged.len() != paths.len() {
+        fail .Conflict { message: "The staged files differ from your selection. Refresh Changes or open the repository root." }
+    }
+}
+
 /// The unified diff of one changed file.
-pub fn git_diff(cwd: str, path: str) -> GitDiffResult needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { RoamError } {
+pub fn git_diff(cwd: str, path: str, staged: bool = false) -> GitDiffResult needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { RoamError } {
     let ch = git_changes(cwd)?
     let .Some(file) = find_changed(ch.files, path) else {
         fail .BadRequest { message: "$path has no uncommitted changes any more." }
     }
     let tracked_raw = run_git_str(cwd, ["ls-files", "-z", "--", path.clone()])?
     let tracked = !tracked_raw.is_empty() || file.status == "deleted"
-    let text = if tracked {
+    let text = if staged {
+        if !file.staged { fail .Conflict { message: "$path is no longer staged." } }
+        run_git_str(cwd, ["diff", "--cached", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv", "--", path.clone()])?
+    } else if tracked {
         let base = git_base(cwd)?
         run_git_str(cwd, ["diff", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv", base, "--", path.clone()])?
     } else {
@@ -268,7 +304,7 @@ pub fn git_diff(cwd: str, path: str) -> GitDiffResult needs { std.sys.Process, s
 }
 
 /// Commits exactly `paths`, leaving anything else that is staged as it was.
-pub fn git_commit(cwd: str, message: str, paths: Vec<str>) -> GitCommitResult needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { RoamError } {
+pub fn git_commit(cwd: str, message: str, paths: Vec<str>, staged: bool = false) -> GitCommitResult needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { RoamError } {
     let clean_msg = message.trim()
     if clean_msg.is_empty() {
         fail .BadRequest { message: "Write a commit message first." }
@@ -284,6 +320,11 @@ pub fn git_commit(cwd: str, message: str, paths: Vec<str>) -> GitCommitResult ne
         if f.status == "conflict" {
             fail .BadRequest { message: "Resolve the merge conflicts first." }
         }
+    }
+    if staged {
+        check_staged(cwd, paths)?
+        let _ = run_git_str(cwd, ["commit", "-q", "-m", clean_msg], false, GIT_COMMIT_TIMEOUT_NS)?
+        return GitCommitResult { commit: run_git_str(cwd, ["rev-parse", "--short", "HEAD"])?.trim() }
     }
     // Only run `git add -A` on paths that still exist on disk or in the index;
     // paths already `git rm`'d from the index fail `git add -A -- <path>` with pathspec mismatch.
@@ -342,6 +383,24 @@ test "git_changes, git_diff, and git_commit handle empty repo, staged delete, an
         assert d1.diff.contains("+hello")
         let c1 = git_commit(dir, "add a", ["a.txt"])?
         assert !c1.commit.is_empty()
+
+        std.sys.write_text(std.path.join(dir, "a.txt"), "staged line\n")?
+        let _ = run_git_str(dir, ["add", "a.txt"])?
+        std.sys.write_text(std.path.join(dir, "a.txt"), "private unstaged line\n")?
+        new_branch(dir, "feat/example", "HEAD")?
+        assert git_changes(dir)?.branch == "feat/example"
+        assert (try new_branch(dir, "feat/example", "HEAD")).is_err()
+        assert (try new_branch(dir, "-f", "HEAD")).is_err()
+        assert (try new_branch(dir, "other", "--discard-changes")).is_err()
+        let diff = git_diff(dir, "a.txt", true)?
+        assert diff.diff.contains("+staged line") && !diff.diff.contains("private")
+        assert (try git_commit(dir, "wrong selection", ["zero-link"], true)).is_err()
+        let _ = git_commit(dir, "test: staged only", ["a.txt"], true)?
+        assert run_git_str(dir, ["show", "HEAD:a.txt"])? == "staged line\n"
+        assert git_diff(dir, "a.txt")?.diff.contains("private")
+        let _ = run_git_str(dir, ["restore", "a.txt"])?
+        new_branch(dir, "next", "feat/example")?
+        assert git_changes(dir)?.branch == "next"
 
         // Staged deletion (`git rm`) commits cleanly
         let _ = run_git_str(dir, ["rm", "-q", "a.txt"])?

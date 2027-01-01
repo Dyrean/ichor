@@ -46,7 +46,7 @@ priv fn message_text(msg: std.json.Cursor) -> str {
         let next = cur.next_elem() catch { std.json.Bad { .. } => .None }
         let .Some(block) = next else { break }
         let kind = json_str(block, "type")
-        if kind == "text" {
+        if kind == "text" || kind == "Text" {
             parts.push(json_str(block, "text"))
         } else if kind == "image" {
             parts.push("[image]")
@@ -288,10 +288,14 @@ priv fn insert_adopted(session: Session, path: str, messages: Vec<Message>) need
     )?
     let _ = sql.exec("INSERT OR REPLACE INTO session_dirs(session_id, cwd) VALUES(?, ?)", [sql.text(session.id), sql.text(session.cwd)])?
     let _ = sql.exec("INSERT OR REPLACE INTO pi_imports(session_id, path) VALUES(?, ?)", [sql.text(session.id), sql.text(path)])?
+    insert_import_messages(session.id, messages)?
+}
+
+priv fn insert_import_messages(id: str, messages: Vec<Message>) needs { sql.Db } fails { sql.Error } {
     for m in messages {
         let _ = sql.exec(
             "INSERT INTO messages(session_id, author, author_kind, body, created_at) VALUES(?, ?, ?, ?, ?)",
-            [sql.text(session.id), sql.text(m.author), sql.text(m.author_kind), sql.text(m.body), sql.text(m.created_at)],
+            [sql.text(id), sql.text(m.author), sql.text(m.author_kind), sql.text(m.body), sql.text(m.created_at)],
         )?
     }
 }

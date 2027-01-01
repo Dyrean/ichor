@@ -1,0 +1,177 @@
+namespace ichor
+
+@derive(std.Json, Eq, Show)
+pub struct ImportItem {
+    pub id: str
+    pub harness: str
+    pub cwd: str = ""
+    pub title: str = ""
+    pub active_at: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ImportBody {
+    pub id: str
+}
+
+priv fn import_allowed(actor: Participant) fails { RoamError } {
+    if !participant_role(actor).can_admin() {
+        fail .Forbidden { message: "Only owners can import local history." }
+    }
+}
+
+// Read conversational events only. Codex also records the same messages as model
+// inputs alongside instructions, tool results and private reasoning.
+priv fn read_chat(text: str, mut item: ImportItem, author: str, preview: bool) -> Vec<Message> {
+    let out: Vec<Message> = []
+    for line in std.text.split_views(text, "\n") {
+        if !line.starts_with("{") { continue }
+        let cur = std.json.Cursor.new(std.bytes.of_str(line))
+        let kind = json_str(cur, "type")
+        let human = false
+        let body = ""
+        if item.harness == "codex" {
+            if kind != "session_meta" && kind != "event_msg" { continue }
+            let .Some(event) = (cur.opt_field("payload") catch { std.json.Bad { .. } => .None }) else { continue }
+            if kind == "session_meta" {
+                item.cwd = json_str(event, "cwd")
+                continue
+            }
+            let what = json_str(event, "type")
+            if what == "item_completed" {
+                let .Some(done) = (event.opt_field("item") catch { std.json.Bad { .. } => .None }) else { continue }
+                let tag = json_str(done, "type")
+                human = tag == "UserMessage"
+                if !human && tag != "AgentMessage" { continue }
+                body = message_text(done)
+            } else {
+                human = what == "user_message"
+                if !human && what != "agent_message" { continue }
+                body = json_str(event, "message")
+            }
+        } else {
+            human = kind == "user"
+            if !human && kind != "assistant" { continue }
+            if json_bool(cur, "isSidechain", false) || json_bool(cur, "isMeta", false) { continue }
+            let .Some(msg) = (cur.opt_field("message") catch { std.json.Bad { .. } => .None }) else { continue }
+            if item.cwd.is_empty() { item.cwd = json_str(cur, "cwd") }
+            body = message_text(msg)
+        }
+        if body.trim().is_empty() { continue }
+        if human && item.title.is_empty() { item.title = first_line_title(body) }
+        if preview {
+            if !item.title.is_empty() && !item.cwd.is_empty() { break }
+            continue
+        }
+        out.push(Message {
+            id: out.len().to_i64() + 1
+            session_id: item.id.clone()
+            author: if human { author.clone() } else { harness_display_name(item.harness) }
+            author_kind: if human { "human" } else { "agent" }
+            body
+            created_at: json_str(cur, "timestamp")
+            run_id: ""
+            images: ""
+        })
+    }
+    out
+}
+
+priv fn import_head(path: str, size: u64, limit: u64 = 262144) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.sys.Fs.read_exact_at(fd, 0, if size > limit { limit } else { size })?
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] != 10 && size > bytes.len() { end -= 1 }
+    std.text.from_utf8_slice(bytes[0..end])?
+}
+
+priv fn import_paths(agent: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? return []
+    if agent == "codex" {
+        let root = std.sys.Env.var_non_empty("CODEX_HOME") ?? std.path.join(home, ".codex")
+        return files_under(std.path.join(root, "sessions"), ".jsonl", 3)
+    }
+    if agent == "claude" {
+        let root = std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") ?? std.path.join(home, ".claude")
+        return files_under(std.path.join(root, "projects"), ".jsonl", 1)
+    }
+    files_under(pi_sessions_dir(), ".jsonl", 1)
+}
+
+// Re-discover files for POST. A caller can select a known ID, never supply a path.
+pub fn local_imports(actor: Participant, wanted: str) -> Vec<ImportItem> needs { sql.Db, std.sys.Env, std.sys.Fs } fails { RoamError } {
+    import_allowed(actor)?
+    let out: Vec<ImportItem> = []
+    let configs = provider_rows()?
+    let seen: std.Map<str, bool> = std.Map.new()
+    let existing = sql.query_as<PathRow>("SELECT id AS path FROM sessions", []) catch { err => fail map_sql_err(err) }
+    for row in existing { seen.insert(row.path.clone(), true) }
+    let linked = sql.query_as<PathRow>("SELECT external_session_id AS path FROM session_harnesses WHERE external_session_id <> ''", []) catch { err => fail map_sql_err(err) }
+    for agent in ["codex", "claude", "pi"] {
+        if !wanted.is_empty() && !wanted.starts_with("${agent}_") { continue }
+        if row_of(configs, agent) is .Some(r) {
+            if r.enabled == 0 || r.usage_access == 0 { continue }
+        }
+        for path in import_paths(agent) {
+            let file = base_name(path)
+            let id = "${agent}_${key_hash(file)}"
+            if agent != "pi" && !wanted.is_empty() && wanted != id { continue }
+            // Claude names logs by session ID. Codex prefixes it with a timestamp.
+            let ours = for row in linked {
+                if (agent == "claude" && file == "${row.path}.jsonl") || (agent == "codex" && file.ends_with("-${row.path}.jsonl")) { break true }
+            } else { false }
+            if ours || seen.contains(id) { continue }
+            let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
+            if stat.kind != .File || stat.len == 0 { continue }
+            let head = import_head(path, stat.len) catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+            let item = ImportItem { id, harness: agent.clone(), active_at: std.time.format_rfc3339(stat.modified) }
+            if agent == "pi" {
+                let info = read_pi_session_info(head) ?? continue
+                if info.id.contains("/") || info.id.contains("\\") { continue }
+                item.id = info.id
+                item.cwd = info.cwd
+                item.title = info.title
+            } else {
+                let _ = read_chat(head, mut item, actor.name, true)
+                // A large tool catalog can precede the first user event.
+                if item.title.is_empty() && stat.len > 262144 {
+                    let more = import_head(path, stat.len, 2097152) catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+                    let _ = read_chat(more, mut item, actor.name, true)
+                }
+            }
+            if item.cwd.is_empty() || item.title.is_empty() { continue }
+            if !wanted.is_empty() && item.id != wanted { continue }
+            if seen.contains(item.id) { continue }
+            seen.insert(item.id.clone(), true)
+            if !wanted.is_empty() {
+                copy_chat(actor, item, path)?
+                return [item]
+            }
+            out.push(item)
+        }
+    }
+    if !wanted.is_empty() { fail .NotFound { message: "Thread already imported or no longer available." } }
+    out
+}
+
+priv fn copy_chat(actor: Participant, item: ImportItem, path: str) needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 268435456) catch { std.sys.IoError { .. } => fail .BadRequest { message: "Cannot read this thread (256 MiB limit)." } }
+    let text = bytes.to_str() catch { std.Malformed { .. } => fail .BadRequest { message: "Invalid transcript." } }
+    let copy = item.clone()
+    let msgs = if item.harness == "pi" { pi_transcript(text, item.id, actor.name) } else { read_chat(text, mut copy, actor.name, false) }
+    if msgs.is_empty() { fail .BadRequest { message: "No messages to import." } }
+    if item.harness != "pi" { leave_history(item.id, msgs)? }
+    sql.tx { t =>
+        provide { sql.InTx(t.id()) } {
+            let _ = sql.exec("INSERT INTO sessions(id, workspace_id, title, created_by, created_at) VALUES(?, ?, ?, ?, ?)", [sql.text(item.id), sql.text(actor.workspace_id), sql.text(item.title), sql.text(actor.name), sql.text(msgs[0].created_at)])?
+            let _ = sql.exec("INSERT INTO session_dirs(session_id, cwd) VALUES(?, ?)", [sql.text(item.id), sql.text(item.cwd)])?
+            if item.harness == "pi" {
+                let _ = sql.exec("INSERT INTO pi_imports(session_id, path) VALUES(?, ?)", [sql.text(item.id), sql.text(path)])?
+            } else {
+                let _ = sql.exec("INSERT INTO session_harnesses(session_id, harness, external_session_id) VALUES(?, ?, '')", [sql.text(item.id), sql.text(item.harness)])?
+            }
+            insert_import_messages(item.id, msgs)?
+        }
+    } catch { err => fail map_sql_err(err) }
+}

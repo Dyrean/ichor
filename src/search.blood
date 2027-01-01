@@ -75,7 +75,7 @@ pub fn search(actor: Participant, query: str) -> Vec<SearchHit> needs { sql.Db }
         let from_pi = sql.query_as<SearchRow>(
             """
             SELECT i.id AS session_id, 'text' AS author_kind, t.text AS body FROM pi_text t JOIN pi_index i ON i.path = t.path
-            WHERE i.id <> '' AND t.text LIKE ? ESCAPE '\\' AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = i.id)
+            WHERE i.id IN (SELECT session_id FROM pinned_sessions) AND t.text LIKE ? ESCAPE '\\' AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = i.id)
             ORDER BY i.active_at DESC LIMIT 60
             """,
             [sql.text(like(needle))],

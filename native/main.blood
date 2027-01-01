@@ -52,7 +52,7 @@ pub enum Msg {
 /// The model the next message asks for. Empty until someone picks one, which leaves the choice to the agent.
 @derive(Eq)
 struct Choice {
-    harness: str = "pi"
+    harness: str = "codex"
     model: Model = Model { id: "" }
     level: str = ""
 }
@@ -205,6 +205,13 @@ fn load_page_data(mut s: App, page: Page) needs { http.Client } fails { Trouble 
     }
 }
 
+fn new_choice(catalog: Catalog) -> Choice {
+    for h in catalog.harnesses {
+        if h.available { return Choice { harness: h.id.clone() } }
+    }
+    Choice {}
+}
+
 fn tick(mut s: App) needs { http.Client } fails { Trouble } {
     // Often while an agent works, and now and then for what others do.
     if s.page == .Thread && (s.view.busy || s.ticks % 5 == 0) {
@@ -218,6 +225,9 @@ fn tick(mut s: App) needs { http.Client } fails { Trouble } {
         }
         if s.catalog.harnesses.is_empty() || s.ticks % 200 == 0 {
             s.catalog = catalog(s.base, s.key)?
+            if s.open.is_empty() && !s.catalog.harnesses.any(|h| h.available && h.id == s.choice.harness) {
+                s.choice = new_choice(s.catalog)
+            }
         }
         if s.page == .Home || s.page == .Usage {
             let _ = try load_page_data(mut s, s.page)
@@ -245,7 +255,7 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             s.page = .Home
             s.overlay = .None
             s.view = ThreadView { rev: "" }
-            s.choice = Choice {}
+            s.choice = new_choice(s.catalog)
             s.picking = false
             let _ = try load_page_data(mut s, .Home)
         }
@@ -349,6 +359,9 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             set_provider_enabled(s.base, s.key, id, enabled)?
             s.harnesses = harnesses(s.base, s.key)?
             s.catalog = catalog(s.base, s.key)?
+            if s.open.is_empty() && !s.catalog.harnesses.any(|h| h.available && h.id == s.choice.harness) {
+                s.choice = new_choice(s.catalog)
+            }
         }
         .PairDraft { change } => {
             let _ = s.pair_code.apply_change(change)

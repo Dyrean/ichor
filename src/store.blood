@@ -468,8 +468,8 @@ pub fn list_participants(workspace_id: str) -> Vec<Participant> needs { sql.Db }
     ) catch { err => fail map_sql_err(err) }
 }
 
-/// The sessions the actor can see, most recently active first. Pi's own sessions are the owner's
-/// private history, so only owners see them. `cwd` is empty for the server's folder.
+/// Workspace threads and the owner's existing external pins, most recently active first.
+/// `cwd` is empty for the server's folder.
 pub fn list_sessions(actor: Participant) -> Vec<Session> needs { sql.Db } fails { RoamError } {
     visible_sessions(actor, .None)?
 }
@@ -495,6 +495,11 @@ priv fn visible_sessions(actor: Participant, id: Option<str>) -> Vec<Session> ne
                COALESCE((SELECT x.title FROM goals x WHERE x.session_id = s.id AND x.status = 'active' ORDER BY x.id LIMIT 1), '') AS goal,
                COALESCE((SELECT CASE WHEN x.kind = 'metric' THEN MAX(0.0, MIN(1.0, (x.value - x.baseline) / (x.target - x.baseline))) ELSE -1.0 END FROM goals x WHERE x.session_id = s.id AND x.status = 'active' ORDER BY x.id LIMIT 1), -1.0) AS goal_share,
                (SELECT COUNT(*) FROM goals x WHERE x.session_id = s.id AND x.status = 'proposed') AS proposed,
+               0 AS settled, COALESCE((SELECT SUM(u.total) FROM session_usage u WHERE u.session_id = s.id), 0) AS tokens_used,
+               (EXISTS (SELECT 1 FROM queued q WHERE q.session_id = s.id)
+                OR EXISTS (SELECT 1 FROM automations a WHERE a.session_id = s.id AND a.enabled = 1)
+                OR EXISTS (SELECT 1 FROM session_plans p WHERE p.session_id = s.id AND p.plan_json <> 'null')
+                OR EXISTS (SELECT 1 FROM thread_parents t WHERE t.parent_id = s.id)) AS pending_work,
                COALESCE((SELECT h.harness FROM session_harnesses h WHERE h.session_id = s.id), 'pi') AS harness
         FROM sessions s LEFT JOIN session_dirs d ON d.session_id = s.id LEFT JOIN pulls g ON g.session_id = s.id
         WHERE s.workspace_id = ?
@@ -507,10 +512,13 @@ priv fn visible_sessions(actor: Participant, id: Option<str>) -> Vec<Session> ne
                '' AS about,
                '' AS timer_at,
                '' AS pull_url, 0 AS pull_number, '' AS pull_status, '' AS goal, -1.0 AS goal_share, 0 AS proposed,
-               'pi' AS harness
+               0 AS settled, 0 AS tokens_used, 0 AS pending_work, 'pi' AS harness
         FROM pi_index i
         WHERE ? = 1 AND i.id <> '' AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = i.id)
         """
+    if id.is_none() {
+        query = "SELECT * FROM ($query) WHERE source = '' OR pinned = 1"
+    }
     if id is .Some(value) {
         params.push(sql.text(value))
         query = "SELECT * FROM ($query) WHERE id = ?"
@@ -1340,4 +1348,12 @@ pub fn retry_run(actor: Participant, run_id: str) -> Option<AgentRun> needs { sq
         fail .NotFound { message: "run '$run_id' not found" }
     }
     start_durable_turn(actor, prev.session_id, prev.prompt, ModelChoice {}, run_images(prev)?)?
+}
+
+/// Only finished standalone threads with no scheduled or pending work.
+pub fn is_settled(s: Session) -> bool {
+    s.run_status == "completed" && s.archived == 0 && s.pinned == 0 && s.is_lead == 0 &&
+        s.pending_work == 0 && s.parent_id.is_empty() && s.timer_at.is_empty() &&
+        s.goal.is_empty() && s.proposed == 0 &&
+        (s.pull_url.is_empty() || s.pull_status == "merged" || s.pull_status == "closed")
 }

@@ -10,6 +10,7 @@ export function drop(share) {
 }
 const line = (d) => `<svg class="sign" viewBox="0 0 16 16" aria-hidden="true"><path d="${d}"/></svg>`;
 export const SIGNS = {
+  power: line("M8 1.5v6M4.5 3.7a5.6 5.6 0 1 0 7 0"),
   folder: line("M1.5 4.5v8h13v-7h-6l-1.5-2h-5.5z"),
   ask: line("M1 8s2.5-4.5 7-4.5S15 8 15 8s-2.5 4.5-7 4.5S1 8 1 8zM8 6a2 2 0 100 4 2 2 0 000-4z"),
   edit: line("M2.5 13.5l.8-3.3 7.4-7.4 2.5 2.5-7.4 7.4zM9 4.5L11.5 7"),
@@ -200,16 +201,17 @@ export function pool(stir) {
   const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5].map((n) => (n + 0.5) / 16);
   let t = Math.random() * 100, last = 0, speed = 1, picture, color, colored = 0;
   function frame(now) {
+    if (!canvas.isConnected) return;
     requestAnimationFrame(frame);
-    if (now - last < 66 || (!canvas.clientWidth && !canvas.hidden)) return; // not on this page, or drawn a moment ago
+    if (now - last < 66) return;
+    const how = stir();
+    canvas.hidden = how < 0;
+    if (canvas.hidden || !canvas.clientWidth || !canvas.clientHeight) return;
     // Never more than 400 dots across, so a large screen costs no more than a small one.
     const px = Math.max(4, Math.ceil(canvas.clientWidth / 400));
     const w = Math.ceil(canvas.clientWidth / px), h = Math.ceil(canvas.clientHeight / px);
     const sized = canvas.width !== w || canvas.height !== h;
     if (still.matches && !sized && now - colored < 2000) return;
-    const how = stir();
-    canvas.hidden = how < 0;
-    if (how < 0) return;
     speed += (1 + Math.min(4, how) * 0.9 - speed) * 0.05;
     if (!still.matches) t += (Math.min(200, now - last) / 1000) * speed;
     last = now;

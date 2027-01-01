@@ -1,7 +1,6 @@
 # Plugins
 
-A plugin is a folder with a `plugin.json` and at least one of the files below. Owners manage them under
-*Settings*, *Plugins*. An agent can build one for you: ask it.
+A plugin is a folder with a `plugin.json` and at least one of the files below. Owners manage plugins from the menu on each card in *Plugins*. An agent can build one for you: ask it.
 
 ```json
 { "id": "my-plugin", "title": "Shown to people", "description": "One line", "version": "1.0.0", "needs": [] }
@@ -91,7 +90,7 @@ repository. Sharing it again replaces only the Captain's files, not `plugin.json
 
 ## Settings
 
-`"settings"` in `plugin.json` gives the plugin a *Configure* button in Settings → Plugins, for owners:
+`"settings"` in `plugin.json` gives the plugin a *Configure* action in its card menu for owners.
 
 ```json
 "settings": [
