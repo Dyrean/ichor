@@ -30,8 +30,10 @@ test "threads, nav, picker and permission answers can be pressed" {
     let s = sample()
     let root = ui.key("frame").child("root")
     let side = root.child("side")
-    assert pressed(s, side.child("list").child("ts2"))[0] is .Open { id: "s2" }
-    assert pressed(s, side.child("head").child("new"))[0] is .New
+    assert pressed(s, side.child("list").child("grp_items_0").child("ts2"))[0] is .Open { id: "s2" }
+    assert pressed(s, side.child("new_primary"))[0] is .New
+    assert pressed(s, side.child("list").child("sec_scratch").child("new_sc"))[0] is .NewScratch
+    assert pressed(s, side.child("list").child("grp_0").child("add"))[0] is .NewIn { folder: "/x/site" }
     assert pressed(s, side.child("nav").child("nusage"))[0] is .Nav { page: .Usage }
     assert pressed(s, side.child("nav").child("nsettings"))[0] is .Nav { page: .Settings }
     assert pressed(s, side.child("brand").child("find"))[0] is .OpenSearch
@@ -150,5 +152,34 @@ test "a newer Ichor can be fetched from the sidebar" {
         http.ClientStubCtrl.on_get("/api/update", 200, r#"{"version":"1.0.0","latest":"1.1.0","url":"","on":true,"state":"getting","problem":""}"#)
         act(mut s, .UpdateIchor)?
         assert s.update.state == "getting"
+    }
+}
+
+test "sidebar groups projects, toggles collapse, and keeps scratch one-off" {
+    let s = sample()
+    s.folder = "/work/ichor"
+    s.threads = [
+        Thread { id: "p1", title: "Pinned", cwd: "/work/ichor", pinned: 1 },
+        Thread { id: "sc1", title: "Scratch", cwd: "/home/.ichor/scratch/a", scratch: 1 },
+        Thread { id: "a1", title: "One", cwd: "/work/ichor" },
+        Thread { id: "a2", title: "Two", cwd: "/work/ichor" },
+        Thread { id: "b1", title: "Other", cwd: "/work/site" },
+    ]
+    let groups = project_groups(s.threads)
+    assert groups.len() == 2 && groups[0] == "/work/ichor" && groups[1] == "/work/site"
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/api/limits", 200, "[]")
+        act(mut s, .ToggleProject { cwd: "/work/ichor" })?
+        assert is_collapsed(s.collapsed_projects, "/work/ichor")
+        act(mut s, .ToggleProject { cwd: "/work/ichor" })?
+        assert !is_collapsed(s.collapsed_projects, "/work/ichor")
+        act(mut s, .NewScratch)?
+        assert s.scratch && s.folder == "/work/ichor"
+        act(mut s, .ToggleSidebar)?
+        assert !s.sidebar_open
+        act(mut s, .ToggleSidebar)?
+        assert s.sidebar_open
+        act(mut s, .NewIn { folder: "/work/site" })?
+        assert !s.scratch && s.folder == "/work/site"
     }
 }

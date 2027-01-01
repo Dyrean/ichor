@@ -26,6 +26,10 @@ pub struct Thread {
     pub harness: str = "pi"
     pub run_status: str = ""
     pub archived: i64 = 0
+    pub pinned: i64 = 0
+    pub scratch: i64 = 0
+    pub project_name: str = ""
+    pub parent_id: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -237,6 +241,7 @@ pub struct Catalog {
 struct NewThread {
     cwd: str
     harness: str
+    scratch: bool = false
 }
 
 @derive(std.Json)
@@ -357,8 +362,8 @@ pub fn thread_view(base: str, key: str, id: str, rev: str) -> ThreadView needs {
     read<ThreadView>(base, "/api/sessions/$id/view?rev=$rev", key)?
 }
 
-pub fn create(base: str, key: str, cwd: str, harness: str) -> Thread needs { http.Client } fails { Trouble } {
-    let made = send<NewThread>(base, "/api/sessions", key, NewThread { cwd: cwd.clone(), harness: harness.clone() })?
+pub fn create(base: str, key: str, cwd: str, harness: str, scratch: bool = false) -> Thread needs { http.Client } fails { Trouble } {
+    let made = send<NewThread>(base, "/api/sessions", key, NewThread { cwd: cwd.clone(), harness: harness.clone(), scratch })?
     std.json.decode<Thread>(made) catch { std.json.Bad { .. } => fail Trouble { say: "This app and the Ichor server don't match. Update both." } }
 }
 

@@ -23,6 +23,10 @@ pub enum Msg {
     Nav { page: Page }
     Open { id: str }
     New
+    NewScratch
+    NewIn { folder: str }
+    ToggleSidebar
+    ToggleProject { cwd: str }
     Draft { change: ui.FieldChange }
     Send
     Stop
@@ -61,6 +65,10 @@ pub struct App {
     pub base: str
     pub key: str
     pub folder: str
+    /// One-off "No project" mode for the next thread; preserves `folder`.
+    pub scratch: bool = false
+    pub sidebar_open: bool = true
+    pub collapsed_projects: Vec<str> = []
     pub page: Page = .Home
     pub overlay: Overlay = .None
     pub threads: Vec<Thread> = []
@@ -173,7 +181,12 @@ fn send_draft(mut s: App) needs { http.Client } fails { Trouble } {
     }
     let c = s.choice.clone()
     if s.open.is_empty() || s.page != .Thread {
-        let made = create(s.base, s.key, s.folder, c.harness)?
+        let made = if s.scratch {
+            create(s.base, s.key, "", c.harness, true)?
+        } else {
+            create(s.base, s.key, s.folder, c.harness, false)?
+        }
+        s.scratch = false
         s.open = made.id
         s.page = .Thread
         s.view = ThreadView { rev: "", harness: c.harness.clone() }
@@ -254,12 +267,40 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         .Open { id } => open_thread(mut s, id)?
         .New => {
             s.open = ""
+            s.scratch = false
             s.page = .Home
             s.overlay = .None
             s.view = ThreadView { rev: "" }
             s.choice = new_choice(s.catalog)
             s.picking = false
             let _ = try load_page_data(mut s, .Home)
+        }
+        .NewScratch => {
+            s.open = ""
+            s.scratch = true
+            s.page = .Home
+            s.overlay = .None
+            s.view = ThreadView { rev: "" }
+            s.choice = new_choice(s.catalog)
+            s.picking = false
+            let _ = try load_page_data(mut s, .Home)
+        }
+        .NewIn { folder } => {
+            if !folder.is_empty() { s.folder = folder }
+            s.open = ""
+            s.scratch = false
+            s.page = .Home
+            s.overlay = .None
+            s.view = ThreadView { rev: "" }
+            s.choice = new_choice(s.catalog)
+            s.picking = false
+            let _ = try load_page_data(mut s, .Home)
+        }
+        .ToggleSidebar => {
+            s.sidebar_open = !s.sidebar_open
+        }
+        .ToggleProject { cwd } => {
+            toggle_collapsed(mut s.collapsed_projects, cwd)
         }
         .Draft { change } => {
             let _ = s.draft.apply_change(change)
@@ -344,6 +385,7 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         .PickFolder { path } => {
             if !path.is_empty() {
                 s.folder = path
+                s.scratch = false
             }
             s.overlay = .None
         }
@@ -388,25 +430,64 @@ pub fn button_style(mut v: ui.View<Msg>, on: bool) -> ui.StyleId {
     v.style(ui.Style { pad: ui.Insets.xy(9.0, 5.0), radius: 7.0, bg: if on { .Some(ink(CHOSEN)) } else { .None }, hover_bg: .Some(ink(HOVER)) })
 }
 
-fn thread_row(s: App, t: Thread, i: u64, mut v: ui.View<Msg>) {
+pub fn toggle_collapsed(mut list: Vec<str>, cwd: str) {
+    let found: Option<u64> = .None
+    for i in 0..list.len() {
+        if list[i] == cwd { found = .Some(i); break }
+    }
+    if found is .Some(ix) {
+        let next: Vec<str> = []
+        for i in 0..list.len() {
+            if i != ix { next.push(list[i].clone()) }
+        }
+        list = next
+    } else {
+        list.push(cwd.clone())
+    }
+}
+
+pub fn is_collapsed(list: Vec<str>, cwd: str) -> bool {
+    for item in list {
+        if item == cwd { return true }
+    }
+    false
+}
+
+pub fn project_groups(threads: Vec<Thread>) -> Vec<str> {
+    let groups: Vec<str> = []
+    for t in threads {
+        if t.archived != 0 || t.pinned != 0 || t.scratch != 0 || !t.parent_id.is_empty() || t.cwd.is_empty() { continue }
+        let seen = false
+        for g in groups {
+            if g == t.cwd { seen = true; break }
+        }
+        if !seen { groups.push(t.cwd.clone()) }
+    }
+    groups
+}
+
+fn thread_row(s: App, t: Thread, show_project: bool, mut v: ui.View<Msg>) {
     let on = s.page == .Thread && t.id == s.open
-    let box = v.style(ui.Style { pad: ui.Insets.xy(9.0, 7.0), radius: 8.0, bg: if on { .Some(ink(CHOSEN)) } else { .None }, hover_bg: .Some(ink(if on { CHOSEN } else { HOVER })) })
+    let box = v.style(ui.Style { pad: ui.Insets.xy(9.0, 6.0), radius: 8.0, bg: if on { .Some(ink(CHOSEN)) } else { .None }, hover_bg: .Some(ink(if on { CHOSEN } else { HOVER })) })
     let title = v.style(words(FG, font(13.5)))
-    let small = v.style(words(MUTED, font(12.0)))
-    let live = v.style(words(BLOOD, font(12.0)))
-    v.col("t${t.id}", ui.Box { style: box, gap: 3.0 }) { mut v =>
+    let small = v.style(words(MUTED, font(11.5)))
+    let live = v.style(words(BLOOD, font(11.5, ui.FACE_MEDIUM)))
+    v.col("t${t.id}", ui.Box { style: box, gap: 2.0 }) { mut v =>
         v.on_click(.Open { id: t.id.clone() })
-        v.text_box("title", if t.title.is_empty() { "New thread" } else { short(t.title, 30) }, .Fill, .Fixed { pt: 20.0 }, title)
+        v.text_box("title", if t.title.is_empty() { "New thread" } else { short(t.title, 30) }, .Fill, .Fixed { pt: 19.0 }, title)
         v.row("where", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-            let name = folder_name(t.cwd)
-            tag(mut v, name)
-            v.text("n", "$name  ·  ${harness_name(s, t.harness)}", small)
+            let label = if show_project {
+                let name = if t.scratch != 0 { "No project" } else if !t.project_name.is_empty() { t.project_name.clone() } else { folder_name(t.cwd) }
+                "$name · ${harness_name(s, t.harness)}"
+            } else {
+                harness_name(s, t.harness)
+            }
+            v.text("n", label, small)
             if if on { s.view.busy } else { t.run_status == "running" } {
-                v.text("live", "working", live)
+                v.text("live", "● working", live)
             }
         }
     }
-    let _ = i
 }
 
 /// What there is to say about a newer Ichor, or empty.
@@ -441,15 +522,20 @@ priv fn update_card(s: App, mut v: ui.View<Msg>) {
 }
 
 fn sidebar(s: App, mut v: ui.View<Msg>) {
+    if !s.sidebar_open {
+        return
+    }
     let side = v.style(ui.Style { bg: .Some(ink(PANEL)), pad: ui.Insets.xy(10.0, 12.0) })
-    let head = v.style(words(FG, font(13.0, ui.FACE_SEMIBOLD)))
+    let sec = v.style(words(MUTED, font(11.5, ui.FACE_SEMIBOLD)))
+    let proj_fg = v.style(words(FG, font(13.0, ui.FACE_SEMIBOLD)))
     let nav_fg = v.style(words(FG, font(13.0)))
-    let nav_muted = v.style(words(MUTED, font(12.5)))
+    let nav_muted = v.style(words(MUTED, font(12.0)))
+    let new_btn = v.style(ui.Style { bg: .Some(ink(RAISE)), hover_bg: .Some(ink(HOVER)), border: .Some(ink(LINE)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 7.0) })
     let plus = button_style(mut v, false)
-    let sign = v.style(words(MUTED, font(16.0)))
-    v.col("side", ui.Box { style: side, w: .Fixed { pt: 264.0 }, h: .Fill, gap: 8.0 }) { mut v =>
-        v.row("brand", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
-            v.row("id", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+    let sign = v.style(words(MUTED, font(15.0)))
+    v.col("side", ui.Box { style: side, w: .Fixed { pt: 268.0 }, h: .Fill, gap: 8.0 }) { mut v =>
+        v.row("brand", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(6.0, 2.0) }) { mut v =>
+            v.row("id", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                 drop(mut v, "drop", 1.4, BLOOD)
                 let name = v.style(words(FG, font(14.5, ui.FACE_SEMIBOLD)))
                 v.text("name", "Ichor", name)
@@ -457,11 +543,93 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
             let srch = button_style(mut v, s.overlay == .Search)
             v.row("find", ui.Box { style: srch, w: .Hug }) { mut v =>
                 v.on_click(.OpenSearch)
-                v.text("t", "⌘K", nav_muted)
+                v.text("t", "Search  Ctrl+K", nav_muted)
             }
         }
-        // Navigation row: Home / Usage / Settings
-        v.row("nav", ui.Box { gap: 4.0 }) { mut v =>
+        v.row("new_primary", ui.Box { style: new_btn, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.on_click(.New)
+            v.text("t", "+ New thread", nav_fg)
+            v.text("k", "Ctrl+N", nav_muted)
+        }
+        v.scroll("list", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+            // Pinned section
+            let pinned: Vec<Thread> = []
+            for t in s.threads {
+                if t.archived == 0 && t.pinned != 0 && t.parent_id.is_empty() { pinned.push(t.clone()) }
+            }
+            if !pinned.is_empty() {
+                v.row("sec_pin", ui.Box { pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                    v.text("t", "PINNED", sec)
+                }
+                for t in pinned {
+                    thread_row(s, t, true, mut v)
+                }
+            }
+
+            // No project (scratch) section
+            let scratch_list: Vec<Thread> = []
+            for t in s.threads {
+                if t.archived == 0 && t.pinned == 0 && t.scratch != 0 && t.parent_id.is_empty() { scratch_list.push(t.clone()) }
+            }
+            v.row("sec_scratch", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                v.text("t", "NO PROJECT", sec)
+                v.row("new_sc", ui.Box { style: plus, w: .Hug }) { mut v =>
+                    v.on_click(.NewScratch)
+                    v.text("plus", "+", sign)
+                }
+            }
+            for t in scratch_list {
+                thread_row(s, t, false, mut v)
+            }
+
+            // Projects section
+            let groups = project_groups(s.threads)
+            if !groups.is_empty() {
+                v.row("sec_proj", ui.Box { pad: ui.Insets.xy(6.0, 6.0) }) { mut v =>
+                    v.text("t", "PROJECTS", sec)
+                }
+                let gi: u64 = 0
+                for cwd in groups {
+                    let items: Vec<Thread> = []
+                    for t in s.threads {
+                        if t.archived == 0 && t.pinned == 0 && t.scratch == 0 && t.parent_id.is_empty() && t.cwd == cwd {
+                            items.push(t.clone())
+                        }
+                    }
+                    let closed = is_collapsed(s.collapsed_projects, cwd)
+                    let proj_label = if !items.is_empty() && !items[0].project_name.is_empty() { items[0].project_name.clone() } else { folder_name(cwd) }
+                    v.row("grp_$gi", ui.Box { align: .Center, justify: .SpaceBetween, gap: 4.0, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
+                        let tog = button_style(mut v, false)
+                        v.row("tog", ui.Box { style: tog, align: .Center, gap: 6.0 }) { mut v =>
+                            v.on_click(.ToggleProject { cwd: cwd.clone() })
+                            v.text("ch", if closed { "▸" } else { "▾" }, nav_muted)
+                            tag(mut v, proj_label)
+                            v.text("nm", short(proj_label, 18), proj_fg)
+                            v.text("cnt", "${items.len()}", nav_muted)
+                        }
+                        v.row("add", ui.Box { style: plus, w: .Hug }) { mut v =>
+                            v.on_click(.NewIn { folder: cwd.clone() })
+                            v.text("plus", "+", sign)
+                        }
+                    }
+                    if !closed {
+                        v.col("grp_items_$gi", ui.Box { pad: ui.Insets { left: 10.0, top: 0.0, right: 0.0, bottom: 4.0 }, gap: 2.0 }) { mut v =>
+                            let shown: u64 = 0
+                            for t in items {
+                                if shown < 12 {
+                                    thread_row(s, t, false, mut v)
+                                    shown += 1
+                                }
+                            }
+                        }
+                    }
+                    gi += 1
+                }
+            }
+        }
+        update_card(s, mut v)
+        // Bottom navigation: Home / Usage / Settings
+        v.row("nav", ui.Box { gap: 4.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
             let b_home = button_style(mut v, s.page == .Home)
             v.row("nhome", ui.Box { style: b_home, w: .Hug }) { mut v =>
                 v.on_click(.Nav { page: .Home })
@@ -478,23 +646,6 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
                 v.text("t", "Settings", nav_fg)
             }
         }
-        v.row("head", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
-            v.text("threads", "Threads", head)
-            v.row("new", ui.Box { style: plus, w: .Hug }) { mut v =>
-                v.on_click(.New)
-                v.text("plus", "+", sign)
-            }
-        }
-        v.scroll("list", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
-            let shown: u64 = 0
-            for t in s.threads {
-                if t.archived == 0 && shown < 60 {
-                    thread_row(s, t, shown, mut v)
-                    shown += 1
-                }
-            }
-        }
-        update_card(s, mut v)
     }
 }
 
@@ -804,7 +955,10 @@ fn draw(s: App, mut v: ui.View<Msg>) {
     }
     v.key(.Escape, ui.Mods {}, .Dismiss)
     v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .New)
+    v.key(.Char { ch: 'n' }, ui.Mods { cmd: true, shift: true }, .NewScratch)
     v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .OpenSearch)
+    v.key(.Char { ch: 'b' }, ui.Mods { cmd: true }, .ToggleSidebar)
+    v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .Nav { page: .Settings })
     v.key(.Char { ch: 'g' }, ui.Mods { cmd: true, shift: true }, .ToggleChanges)
 }
 

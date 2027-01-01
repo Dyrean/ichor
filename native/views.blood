@@ -36,7 +36,8 @@ pub fn home_view(s: App, mut v: ui.View<Msg>) {
                     v.text("ask", "What should ${harness_name(s, s.choice.harness)} work on?", big)
                     v.row("folder", ui.Box { style: folder_btn, w: .Hug, gap: 6.0, align: .Center }) { mut v =>
                         v.on_click(.OpenFolders)
-                        v.text("where", "In ${short(s.folder, 52)}  ▾", muted)
+                        let loc = if s.scratch { "No project (scratch folder)" } else { "In ${short(s.folder, 52)}" }
+                        v.text("where", "$loc  ▾", muted)
                     }
                 }
 
@@ -421,6 +422,11 @@ pub fn folder_overlay(s: App, mut v: ui.View<Msg>) {
             v.row("fhead", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
                 v.text("t", "Choose Project Folder", head)
                 v.row("fbtns", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                    let sc_btn = pill_style(mut v, s.scratch)
+                    v.row("noproj", ui.Box { style: sc_btn, w: .Hug }) { mut v =>
+                        v.on_click(.NewScratch)
+                        v.text("t", "No project", fg)
+                    }
                     if !s.folders.parent.is_empty() {
                         let up = pill_style(mut v, false)
                         v.row("up", ui.Box { style: up, w: .Hug }) { mut v =>
