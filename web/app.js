@@ -49,13 +49,44 @@ async function api(path, { method = "GET", body, text } = {}) {
   return text || !raw ? raw : JSON.parse(raw);
 }
 
-function toast(message) {
-  const t = el("div", { className: "toast", textContent: message });
-  $("toasts").append(t);
-  setTimeout(() => t.remove(), 7000);
+const TOAST_ICONS = {
+  error: '<svg class="sign" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 5v3.5M8 11h.01"/></svg>',
+  ok: '<svg class="sign" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M5.5 8.2l1.7 1.7 3.5-3.8"/></svg>',
+  info: '<svg class="sign" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 7.5v3.5M8 5h.01"/></svg>',
+};
+function toast(message, tone) {
+  const text = String(message ?? "").trim();
+  if (!text) return;
+  const kind = tone ?? (/^(copied|saved|switched|captured|screenshot|archived|created|done)/i.test(text) ? "ok" : "info");
+  const host = $("toasts");
+  for (const existing of host.querySelectorAll(".toast")) {
+    if (existing.dataset.msg === text) existing.remove();
+  }
+  while (host.children.length >= 4) host.firstElementChild.remove();
+  let timer = null;
+  let left = kind === "error" ? 6500 : 4200;
+  let started = Date.now();
+  const dismiss = () => {
+    clearTimeout(timer);
+    if (t.classList.contains("out")) return;
+    t.classList.add("out");
+    setTimeout(() => t.remove(), 180);
+  };
+  const arm = () => { started = Date.now(); timer = setTimeout(dismiss, left); };
+  const pause = () => { clearTimeout(timer); left = Math.max(1200, left - (Date.now() - started)); };
+  const close = el("button", { type: "button", className: "toast-x", ariaLabel: "Dismiss", textContent: "×", onclick: dismiss });
+  const t = el("div", { className: `toast ${kind}`, role: kind === "error" ? "alert" : "status" },
+    el("span", { className: "toast-i", innerHTML: TOAST_ICONS[kind] ?? TOAST_ICONS.info }),
+    el("span", { className: "toast-m", textContent: text }),
+    close);
+  t.dataset.msg = text;
+  t.onmouseenter = pause;
+  t.onmouseleave = arm;
+  host.append(t);
+  arm();
 }
 const guard = (fn) => async (...args) => {
-  try { return await fn(...args); } catch (err) { toast(err.message); }
+  try { return await fn(...args); } catch (err) { toast(err.message || String(err), "error"); }
 };
 
 // ---- Themes: files in themes/, or the built-in one that follows the system ----------------------
@@ -3910,7 +3941,15 @@ function collectDiagnostics() {
 
 async function captureWindowPng() {
   if (!navigator.mediaDevices?.getDisplayMedia) throw new Error("Window capture isn't available here — paste a screenshot with Ctrl+V instead.");
-  const stream = await navigator.mediaDevices.getDisplayMedia({ video: { preferCurrentTab: true }, audio: false });
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia({ video: { preferCurrentTab: true }, audio: false });
+  } catch (err) {
+    if (err?.name === "NotAllowedError" || err?.name === "SecurityError" || err?.name === "NotSupportedError") {
+      throw new Error("Screen capture isn't allowed in this window — take a screenshot and paste it with Ctrl+V.");
+    }
+    throw err;
+  }
   try {
     const video = el("video", { srcObject: stream, muted: true });
     await video.play();
@@ -4144,13 +4183,26 @@ function onOff(label, on, change, disabled = false) {
   box.onchange = guard(async () => { try { await change(box.checked); } catch (err) { box.checked = !box.checked; throw err; } });
   return el("span", { className: "a-switch" }, box, el("i"));
 }
+const SETTINGS_ICONS = {
+  general: '<svg class="sign" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v1.8M8 12.4v1.8M1.8 8h1.8M12.4 8h1.8M3.6 3.6l1.3 1.3M11.1 11.1l1.3 1.3M12.4 3.6l-1.3 1.3M4.9 11.1l-1.3 1.3"/></svg>',
+  look: '<svg class="sign" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2a6 6 0 100 12 1.8 1.8 0 001.8-1.8c0-.5-.2-.9-.5-1.2-.3-.3-.1-.8.3-.8H11a3 3 0 003-3c0-2.9-2.7-5.2-6-5.2z"/><circle cx="5.2" cy="6.5" r=".7"/><circle cx="8" cy="5" r=".7"/><circle cx="10.8" cy="6.5" r=".7"/></svg>',
+  shortcuts: '<svg class="sign" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.8" y="3.5" width="12.4" height="9" rx="1.8"/><path d="M4.5 6.5h1M7.5 6.5h1M10.5 6.5h1M5 9.5h6"/></svg>',
+  agents: '<svg class="sign" viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="4" width="10" height="8" rx="2"/><path d="M8 2v2M6 8h.01M10 8h.01M6 10.5h4"/></svg>',
+  instructions: '<svg class="sign" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5h9a1 1 0 011 1v9a1 1 0 01-1 1h-9a1 1 0 01-1-1v-9a1 1 0 011-1zM5.5 6h5M5.5 8.5h5M5.5 11h3"/></svg>',
+  import: '<svg class="sign" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v7M5.5 7L8 9.5 10.5 7M3 11.5v1.5a1 1 0 001 1h8a1 1 0 001-1v-1.5"/></svg>',
+  devices: '<svg class="sign" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="8" rx="1.3"/><path d="M5.5 13.5h5M8 11v2.5"/></svg>',
+};
 function drawSettings() {
   $("settings-page").scrollTop = 0;
   const parts = SETTINGS.filter(([, , allowed]) => allowed());
   const part = parts.find(([id]) => id === view.id) ?? parts[0];
   const box = el("div", { className: "set-box" });
   $("settings-page").firstElementChild.replaceChildren(el("div", { className: "set-in" },
-    el("nav", { ariaLabel: "Settings" }, ...parts.map(([id, name]) => { const a = el("a", { href: `#/settings/${id}`, textContent: name }); if (id === part[0]) a.setAttribute("aria-current", "page"); return a; })), box));
+    el("nav", { ariaLabel: "Settings" }, ...parts.map(([id, name]) => {
+      const a = el("a", { href: `#/settings/${id}`, innerHTML: `${SETTINGS_ICONS[id] ?? ""}<span>${esc(name)}</span>` });
+      if (id === part[0]) a.setAttribute("aria-current", "page");
+      return a;
+    })), box));
   guard(() => part[3](box))();
 }
 const agentPreference = () => pickOne("Agent for new threads", harnesses.filter((h) => h.available).map((h) => [h.id, h.name]), localStorage.getItem("ichor_harness") ?? newHarness, (id) => { draftModel = null; localStorage.setItem("ichor_harness", id); keepHarness(); });
@@ -4522,14 +4574,17 @@ async function drawAgents(box) {
     again.classList.toggle("turning", Boolean(h.scanning));
     const head = el("div", { className: "ag-head", innerHTML: `<span class="set-mark">${harnessIcon(h.id)}</span>` }, el("h3", { textContent: h.name }), el("code", { textContent: h.version ? `v${h.version}` : "" }), again);
     const about = !h.installed ? h.install_hint : h.error && h.enabled ? h.error : `${says(h)}${rest === null ? "" : ` · ${rest}% of its plan left`}`;
-    const liveCap = [...store.values()].find((s) => s.capabilities?.harness === h.id)?.capabilities;
-    const mcpText = ["claude", "codex", "pi"].includes(h.id) ? "Auto-registered per thread (artifacts, widgets, plans, threads)"
-      : liveCap?.mcp === true ? "Connected · auto-registered per thread (artifacts, widgets, plans, threads)"
-      : liveCap?.mcp === false ? "Not advertised by this agent — artifacts & workspace tools unavailable"
+    const caps = [...store.values()].map((s) => s.capabilities).filter((cap) => cap?.harness === h.id);
+    const mcpState = ["claude", "codex", "pi"].includes(h.id) ? "builtin"
+      : caps.some((cap) => cap.mcp === true) ? "connected"
+      : caps.some((cap) => cap.mcp === false) ? "unsupported" : "auto";
+    const mcpText = mcpState === "builtin" ? "Auto-registered per thread (artifacts, widgets, plans, threads)"
+      : mcpState === "connected" ? "Connected · auto-registered per thread (artifacts, widgets, plans, threads)"
+      : mcpState === "unsupported" ? "Not advertised in the last handshake — artifacts & workspace tools may be unavailable"
       : "Auto-registered per thread when the agent supports HTTP MCP";
     side.replaceChildren(head,
       el("div", { className: "ag-status" }, el("b", { textContent: "Status" }), el("small", { className: h.installed && h.error && h.enabled ? "bad" : "", textContent: about })),
-      el("div", { className: "ag-status" }, el("b", { textContent: "Ichor MCP" }), el("small", { className: liveCap?.mcp === false ? "bad" : "", textContent: mcpText })),
+      el("div", { className: "ag-status" }, el("b", { textContent: "Ichor MCP" }), el("small", { className: mcpState === "unsupported" ? "bad" : mcpState === "connected" ? "good" : "", textContent: mcpText })),
       modelSettings(h),
       ...(owner ? [text(h, "Name", "What Ichor calls it.", c.name || (h.custom ? h.name : ""), h.name, "name")] : []),
       h.has_logs

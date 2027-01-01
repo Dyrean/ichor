@@ -1157,7 +1157,8 @@ pub fn acp_handle_command(mut s: AcpSession, cmd_json: str) -> AcpStep needs { s
             std.json.encode(ps)
         }
         let proto = if s.harness == "pi" { "rpc" } else if s.harness == "codex" { "app-server" } else if s.harness == "claude" { "stream-json" } else { "acp" }
-        let data = "{\"model\":$model_json,\"thinkingLevel\":${json_quote(s.current_level)},\"questions\":${pi_questions_json(s)},\"permissions\":$perms_json,\"canRedo\":${s.can_redo},\"review\":${s.review_json},\"reviewing\":${s.reviewing},\"plan\":$plan_json,\"checks\":${s.checks_json},\"project\":${s.project_json},\"artifacts\":$arts_json,\"capabilities\":{\"harness\":$h,\"protocol\":\"$proto\",\"undo\":true,\"compact\":${s.harness == "pi"},\"costTracking\":${s.harness == "claude"},\"mcp\":${s.http_mcp_supported || s.harness == "pi"}}}"
+        let mcp_json = if s.http_mcp_supported || s.harness == "pi" { "true" } else if s.initialized { "false" } else { "null" }
+        let data = "{\"model\":$model_json,\"thinkingLevel\":${json_quote(s.current_level)},\"questions\":${pi_questions_json(s)},\"permissions\":$perms_json,\"canRedo\":${s.can_redo},\"review\":${s.review_json},\"reviewing\":${s.reviewing},\"plan\":$plan_json,\"checks\":${s.checks_json},\"project\":${s.project_json},\"artifacts\":$arts_json,\"capabilities\":{\"harness\":$h,\"protocol\":\"$proto\",\"undo\":true,\"compact\":${s.harness == "pi"},\"costTracking\":${s.harness == "claude"},\"mcp\":$mcp_json}}"
         step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":$data}")
         return step
     }
