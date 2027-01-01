@@ -11,6 +11,7 @@ export function drop(share) {
 const line = (d) => `<svg class="sign" viewBox="0 0 16 16" aria-hidden="true"><path d="${d}"/></svg>`;
 export const SIGNS = {
   power: line("M8 1.5v6M4.5 3.7a5.6 5.6 0 1 0 7 0"),
+  scratch: line("M3 2.5h10a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H7l-4.5 2.5v-2.6a1 1 0 0 1-.5-.9v-7a1 1 0 0 1 1-1Z"),
   folder: line("M1.5 4.5v8h13v-7h-6l-1.5-2h-5.5z"),
   ask: line("M1 8s2.5-4.5 7-4.5S15 8 15 8s-2.5 4.5-7 4.5S1 8 1 8zM8 6a2 2 0 100 4 2 2 0 000-4z"),
   edit: line("M2.5 13.5l.8-3.3 7.4-7.4 2.5 2.5-7.4 7.4zM9 4.5L11.5 7"),

@@ -219,7 +219,7 @@ priv fn parse_codex_models(mut s: AcpSession, res: std.json.Cursor) -> bool {
     while true {
         let next = c.next_elem() catch { std.json.Bad { .. } => .None }
         let .Some(item) = next else { break }
-        if json_bool(item, "hidden", false) {
+        if !model_visible(item) {
             continue
         }
         let mid = json_str(item, "id")
@@ -249,6 +249,7 @@ priv fn parse_codex_models(mut s: AcpSession, res: std.json.Cursor) -> bool {
         }
         parsed.push(AcpModelInfo {
             provider: "codex"
+            is_default: mid == default_id
             id: mid.clone()
             name: if name.is_empty() { mid } else { name }
             levels
@@ -433,6 +434,15 @@ pub fn codex_handle_line(mut s: AcpSession, line: str) -> AcpStep {
                             step.events.push("{\"type\":\"tool_execution_start\",\"toolCallId\":${json_quote(call_id)},\"toolName\":${json_quote(name)},\"detail\":${json_quote(title)}}")
                         }
                     }
+                }
+            }
+            return step
+        }
+        if method == "item/completed" {
+            if params is .Some(p) {
+                if field(p, "item") is .Some(it) {
+                    let failed = json_str(it, "status") == "failed" || (opt_cursor_i64(it, "exitCode") ?? 0) != 0
+                    finish_tool(mut s, mut step, json_str(it, "id"), failed)
                 }
             }
             return step
@@ -701,7 +711,7 @@ test "codex app-server handshake, model/list, thread/start, streaming, and turn 
     assert st1.outgoing[1].contains("\"method\":\"model/list\"")
 
     let st2 = codex_handle_line(mut s, "{\"id\":2,\"result\":{\"data\":[{\"id\":\"gpt-6.3-astra\",\"displayName\":\"GPT-6.3-Astra\",\"isDefault\":true,\"defaultReasoningEffort\":\"medium\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"low\"},{\"reasoningEffort\":\"medium\"},{\"reasoningEffort\":\"high\"}]}]}}")
-    assert s.models.len() == 1 && s.models[0].id == "gpt-6.3-astra" && s.models[0].levels.len() == 3
+    assert s.models.len() == 1 && s.models[0].is_default && s.models[0].id == "gpt-6.3-astra" && s.models[0].levels.len() == 3
     assert st2.outgoing.len() == 2
     assert st2.outgoing[0].contains("\"method\":\"account/rateLimits/read\"")
     assert st2.outgoing[1].contains("\"method\":\"thread/start\"")
@@ -732,4 +742,13 @@ test "codex asks about tools of MCP servers, and never waits for an answer that 
     assert codex_answer(s.pending_permissions[0], true, true).contains("\"persist\":\"session\"") && codex_answer(s.pending_permissions[0], false, false).contains("\"decline\"")
     let form = codex_handle_line(mut s, ask.replace("\"codex_approval_kind\":\"mcp_tool_call\",", ""))
     assert form.outgoing[0].contains("\"decline\"") && s.pending_permissions.len() == 1
+}
+
+test "Codex command failures survive in saved activity" {
+    let (s, _) = codex_new("/tmp/proj", "edit", "", 0)
+    let _ = codex_handle_line(mut s, r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"cmd","command":"false"}}}"#)
+    let end = codex_handle_line(mut s, r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"cmd","exitCode":1}}}"#)
+    assert end.events.len() == 1 && end.events[0].contains("tool_execution_end")
+    let saved = codex_handle_line(mut s, r#"{"method":"turn/completed","params":{"turn":{"status":"completed"}}}"#)
+    assert saved.events[0].contains("\"isError\":true")
 }

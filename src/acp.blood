@@ -11,6 +11,8 @@ pub struct AcpModelInfo {
     pub name: str
     pub levels: Vec<str> = []
     pub context_window: i64 = 0
+    pub is_default: bool = false
+    pub is_initial: bool = false
     pub description: str = ""
 }
 
@@ -49,6 +51,18 @@ pub struct AcpToolBlock {
     pub id: str
     pub name: str
     pub title: str
+    pub failed: bool = false
+}
+
+// Keep the outcome with the saved call even when the agent sends no Pi toolResult.
+priv fn finish_tool(mut s: AcpSession, mut step: AcpStep, id: str, failed: bool) {
+    for i in 0..s.turn_tools.len() {
+        if s.turn_tools[i].id == id {
+            s.turn_tools[i].failed = failed
+            step.events.push("{\"type\":\"tool_execution_end\",\"toolCallId\":${json_quote(id)},\"isError\":$failed}")
+            return
+        }
+    }
 }
 
 @derive(Eq, Show)
@@ -240,6 +254,18 @@ pub fn is_current(s: AcpSession, m: AcpModelInfo) -> bool {
     (if s.harness == "pi" { pi_model_id(m) } else { m.id.clone() }) == s.current_model_id
 }
 
+/// Only an isolated catalog scan can tell us what an agent starts with.
+/// A resumed thread or a later selection must never replace that choice.
+priv fn scan_catalog(mut s: AcpSession) -> str {
+    if !s.session_id.is_empty() || !s.resume_session_id.is_empty() { return "" }
+    let initial = s.current_model_id.clone()
+    let pi = s.harness == "pi"
+    for m in mut s.models {
+        m.is_initial = (if pi { pi_model_id(m) } else { m.id.clone() }) == initial
+    }
+    std.json.encode(s.models)
+}
+
 /// Whether the current model can be set to `level`. Asking for one it lacks is an error in ACP.
 priv fn has_level(s: AcpSession, level: str) -> bool {
     if level.is_empty() || (s.level_config_id.is_empty() && s.harness != "pi") {
@@ -406,6 +432,11 @@ priv struct AcpChoice {
     value: str
     name: str
     description: str
+    is_default: bool = false
+}
+
+priv fn model_visible(item: std.json.Cursor) -> bool {
+    !json_bool(item, "hidden", false) && json_bool(item, "available", true) && json_bool(item, "isAvailable", true)
 }
 
 /// The entries of a select option. Some servers put them in named groups, which are flattened here.
@@ -415,10 +446,11 @@ priv fn acp_choices(options: std.json.Cursor) -> Vec<AcpChoice> {
     while true {
         let next = c.next_elem() catch { std.json.Bad { .. } => .None }
         let .Some(item) = next else { break }
+        if !model_visible(item) { continue }
         let value = json_str(item, "value")
         if !value.is_empty() {
             let name = json_str(item, "name")
-            out.push(AcpChoice { value: value.clone(), name: if name.is_empty() { value } else { name }, description: json_str(item, "description") })
+            out.push(AcpChoice { value: value.clone(), name: if name.is_empty() { value } else { name }, description: json_str(item, "description"), is_default: json_bool(item, "isDefault", false) })
             continue
         }
         let inner = item.opt_field("options") catch { std.json.Bad { .. } => .None }
@@ -451,8 +483,10 @@ priv fn paired_levels(pairs: Vec<AcpModelInfo>, model_id: str) -> Vec<str> {
 priv fn read_models(mut s: AcpSession, result: std.json.Cursor) -> bool {
     let listed: Vec<AcpModelInfo> = []
     let listed_current = ""
+    let default_id = ""
     let models_obj = result.opt_field("models") catch { std.json.Bad { .. } => .None }
     if models_obj is .Some(mo) {
+        default_id = json_str(mo, "defaultModelId")
         listed_current = json_str(mo, "currentModelId")
         let avail = mo.opt_field("availableModels") catch { std.json.Bad { .. } => .None }
         if avail is .Some(arr) {
@@ -462,7 +496,8 @@ priv fn read_models(mut s: AcpSession, result: std.json.Cursor) -> bool {
                 let .Some(item) = next else { break }
                 let mid = json_str(item, "modelId")
                 let name = json_str(item, "name")
-                if !mid.is_empty() {
+                if !mid.is_empty() && model_visible(item) {
+                    if json_bool(item, "isDefault", false) { default_id = mid.clone() }
                     listed.push(AcpModelInfo {
                         provider: s.harness.clone()
                         id: mid.clone()
@@ -498,6 +533,8 @@ priv fn read_models(mut s: AcpSession, result: std.json.Cursor) -> bool {
                 .None => []
             }
             if is_model {
+                let preset = json_str(opt, "defaultValue")
+                if !preset.is_empty() { default_id = preset }
                 s.model_config_id = cid
                 s.current_model_id = json_str(opt, "currentValue")
                 choices = move found
@@ -545,6 +582,7 @@ priv fn read_models(mut s: AcpSession, result: std.json.Cursor) -> bool {
             provider: s.harness.clone()
             id: ch.value.clone()
             name: ch.name.clone()
+            is_default: ch.is_default || ch.value == default_id
             levels: if paired && ch.value != s.current_model_id { paired_levels(listed, ch.value) } else { levels.clone() }
             description: ch.description.clone()
         })
@@ -562,7 +600,6 @@ priv fn sync_config(mut s: AcpSession, result: std.json.Cursor, mut step: AcpSte
         return
     }
     if s.models != models {
-        step.models_json = std.json.encode(s.models)
         step.events.push("{\"type\":\"models_changed\"}")
     }
     if s.current_model_id != model || s.current_level != level {
@@ -582,7 +619,7 @@ priv fn build_message_end_event(mut s: AcpSession, stop_reason: str, error_msg: 
         blocks.push("{\"type\":\"thinking\",\"thinking\":${json_quote(s.turn_thinking)}}")
     }
     for tb in s.turn_tools {
-        blocks.push("{\"type\":\"toolCall\",\"id\":${json_quote(tb.id)},\"name\":${json_quote(tb.name)},\"arguments\":{\"title\":${json_quote(tb.title)}}}")
+        blocks.push("{\"type\":\"toolCall\",\"id\":${json_quote(tb.id)},\"name\":${json_quote(tb.name)},\"isError\":${tb.failed},\"arguments\":{\"title\":${json_quote(tb.title)}}}")
     }
     if !s.turn_text.is_empty() {
         blocks.push("{\"type\":\"text\",\"text\":${json_quote(s.turn_text)}}")
@@ -715,6 +752,9 @@ priv fn handle_session_update(mut s: AcpSession, update: std.json.Cursor, mut st
         let title = json_str(update, "title")
         let status = json_str(update, "status")
         if !call_id.is_empty() {
+            if status == "completed" || status == "failed" {
+                finish_tool(mut s, mut step, call_id, status == "failed")
+            }
             let summary = if !title.is_empty() && !status.is_empty() { "$title ($status)" } else if !title.is_empty() { title } else { status }
             if !summary.is_empty() {
                 step.events.push("{\"type\":\"tool_execution_update\",\"toolCallId\":${json_quote(call_id)},\"partialResult\":{\"content\":[{\"type\":\"text\",\"text\":${json_quote(summary)}}]}}")
@@ -996,7 +1036,7 @@ pub fn acp_handle_line(mut s: AcpSession, line: str) -> AcpStep {
             s.external_session_id = s.resume_session_id.clone()
         }
         if read_models(mut s, res) && !s.models.is_empty() {
-            step.models_json = std.json.encode(s.models)
+            step.models_json = scan_catalog(mut s)
             step.events.push("{\"type\":\"models_changed\"}")
         }
         ask_limits(mut s, mut step)
@@ -1379,8 +1419,9 @@ test "acp splits models from efforts, and sends both before the prompt" {
     let (s, _) = acp_new("antigravity", "/tmp/proj", "edit", "", 0)
     let _ = acp_send_prompt(mut s, "hi", "antigravity/sonnet", "run_1", [], "low")
     let _ = acp_handle_line(mut s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}")
-    let opened = acp_handle_line(mut s, r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"x","models":{"currentModelId":"neon-high","availableModels":[{"modelId":"neon-xhigh","name":"Neon (XHigh)"},{"modelId":"neon-high","name":"Neon (High)"},{"modelId":"sonnet-high","name":"Sonnet (High)"},{"modelId":"sonnet-low","name":"Sonnet (Low)"},{"modelId":"orchestrator","name":"Orchestrator"}]},"configOptions":[{"id":"model","category":"model","currentValue":"neon","options":[{"value":"neon","name":"Neon"},{"group":"more","name":"More","options":[{"value":"sonnet","name":"Sonnet"},{"value":"orchestrator","name":"Orchestrator"}]}]},{"id":"thought_level","category":"thought_level","currentValue":"high","options":[{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]}]}}"#)
+    let opened = acp_handle_line(mut s, r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"x","models":{"currentModelId":"neon-high","availableModels":[{"modelId":"neon-xhigh","name":"Neon (XHigh)"},{"modelId":"neon-high","name":"Neon (High)"},{"modelId":"sonnet-high","name":"Sonnet (High)"},{"modelId":"sonnet-low","name":"Sonnet (Low)"},{"modelId":"orchestrator","name":"Orchestrator"}]},"configOptions":[{"id":"model","category":"model","currentValue":"neon","defaultValue":"sonnet","options":[{"value":"hidden","available":false},{"value":"neon","name":"Neon"},{"group":"more","name":"More","options":[{"value":"sonnet","name":"Sonnet"},{"value":"orchestrator","name":"Orchestrator"}]}]},{"id":"thought_level","category":"thought_level","currentValue":"high","options":[{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]}]}}"#)
     assert s.models.len() == 3
+    assert !s.models[0].is_default && s.models[1].is_default && s.models[0].is_initial
     assert s.models[0].levels == ["high", "xhigh"]
     assert s.models[1].name == "Sonnet" && s.models[1].levels == ["low", "high"]
     assert s.models[2].levels.is_empty()
@@ -1425,4 +1466,21 @@ test "acp reports what a turn used and what is left of the plan" {
     let one = acp_handle_line(mut c, r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"token_usage","usage":{"totalTokens":50,"inputTokens":40,"outputTokens":10}}}}"#)
     let call = std.json.decode<UsageEvent>(one.events[0])?
     assert call.adds && call.total == 50 && call.cost_micros == -1 && call.used == -1
+}
+
+test "ACP activity retains reported failures without a separate tool result" {
+    let (s, _) = acp_new("antigravity", "/tmp/proj", "edit", "", 0)
+    let _ = acp_handle_line(mut s, r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","kind":"read","title":"Read file","toolCallId":"a"}}}"#)
+    let _ = acp_handle_line(mut s, r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","status":"failed","toolCallId":"a"}}}"#)
+    assert s.turn_tools.len() == 1 && s.turn_tools[0].failed
+}
+
+test "catalog startup hints come only from scans and include the Pi provider" {
+    let (s, _) = pi_new("/tmp", "ask", 0, "existing", "", "", [])
+    s.current_model_id = "second/same"
+    s.models = [AcpModelInfo { provider: "first", id: "same", name: "A" }, AcpModelInfo { provider: "second", id: "same", name: "B" }]
+    assert scan_catalog(mut s).is_empty()
+    s.session_id = ""
+    let json = scan_catalog(mut s)
+    assert !json.is_empty() && !s.models[0].is_initial && s.models[1].is_initial
 }

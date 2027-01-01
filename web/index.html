@@ -12,11 +12,12 @@
 <body>
 <nav id="side" aria-label="Workspace">
   <div class="side-top">
-    <button id="find" class="dock-btn" title="Search (Ctrl K)" aria-label="Search"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg></button>
+    <button id="find" class="dock-btn" title="Search (Ctrl K)" aria-label="Search"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg><span>Search</span></button>
     <button id="side-hide" class="dock-btn" title="Hide sidebar" aria-label="Hide sidebar"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.8"/><path d="M6 2.5v11"/></svg></button>
     <button id="go-back" class="dock-btn" title="Back" aria-label="Back"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.8 4L6 8l3.8 4"/></svg></button>
     <button id="go-on" class="dock-btn" title="Forward" aria-label="Forward"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.2 4L10 8l-3.8 4"/></svg></button>
   </div>
+  <button id="new-thread" class="side-new" type="button" hidden>New thread</button>
   <div class="side-scroll">
     <div id="sessions"></div>
   </div>
@@ -58,13 +59,17 @@
     <div class="home-in">
       <h2 id="home-title">What should we build?</h2>
       <div id="home-slot"></div>
-      <div id="plans" hidden></div>
+      <button type="button" id="plans" class="quiet" aria-haspopup="menu" hidden></button>
       <div id="recent"></div>
     </div>
   </section>
 
   <section id="chat" hidden>
-    <div id="scroll"><div id="log" aria-live="polite"></div></div>
+    <div id="transcript">
+      <div id="scroll"><div id="log" aria-live="polite"></div></div>
+      <nav id="timeline" aria-label="Conversation turns" hidden></nav>
+      <div id="turn-preview" role="tooltip" hidden><b></b><span></span></div>
+    </div>
     <button id="jump" hidden>Jump to latest</button>
     <div id="chat-slot">
       <div id="needs" hidden></div>

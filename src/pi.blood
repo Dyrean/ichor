@@ -271,7 +271,8 @@ priv fn read_pi_models(data: std.json.Cursor) -> Vec<AcpModelInfo> {
         let .Some(m) = next else { break }
         let name = json_str(m, "name")
         let id = json_str(m, "id")
-        out.push(AcpModelInfo { provider: json_str(m, "provider"), id: id.clone(), name: if name.is_empty() { id } else { name }, levels: pi_levels(m), context_window: number_at(m, "contextWindow") })
+        if id.is_empty() || !model_visible(m) { continue }
+        out.push(AcpModelInfo { is_default: json_bool(m, "isDefault", false), provider: json_str(m, "provider"), id: id.clone(), name: if name.is_empty() { id } else { name }, levels: pi_levels(m), context_window: number_at(m, "contextWindow") })
     }
     out
 }
@@ -347,7 +348,7 @@ priv fn pi_answer(mut s: AcpSession, kind: str, cur: std.json.Cursor, mut step: 
         }
         s.external_session_id = if s.session_id.is_empty() { "pi" } else { s.session_id.clone() }
         step.bound_external_id = s.external_session_id.clone()
-        step.models_json = std.json.encode(s.models)
+        step.models_json = scan_catalog(mut s)
         step.events.push("{\"type\":\"models_changed\"}")
         send_pending(mut s, mut step)
     } else if (kind == "model" || kind == "level") && !ok {
@@ -685,7 +686,7 @@ priv fn started_pi(mode: str) -> AcpSession needs { std.sys.Fs, std.sys.Env } {
     let _ = pi_handle_line(mut s, r#"{"type":"extension_ui_request","id":"u","method":"setStatus","statusKey":"ichor","statusText":"ready"}"#)
     let _ = pi_handle_line(mut s, r#"{"id":"ichor:state","type":"response","command":"get_state","success":true,"data":{"model":{"id":"one","provider":"p"},"thinkingLevel":"low"}}"#)
     let _ = pi_handle_line(mut s, r#"{"id":"ichor:commands","type":"response","command":"get_commands","success":true,"data":{"commands":[{"name":"ichor-run","source":"extension"},{"name":"skill:x","description":"X","source":"skill"}]}}"#)
-    let _ = pi_handle_line(mut s, r#"{"id":"ichor:models","type":"response","command":"get_available_models","success":true,"data":{"models":[{"id":"one","name":"One","provider":"p","reasoning":true,"contextWindow":100,"thinkingLevelMap":{"off":null,"xhigh":"xhigh"}},{"id":"two","provider":"p"}]}}"#)
+    let _ = pi_handle_line(mut s, r#"{"id":"ichor:models","type":"response","command":"get_available_models","success":true,"data":{"models":[{"id":"one","name":"One","provider":"p","reasoning":true,"contextWindow":100,"thinkingLevelMap":{"off":null,"xhigh":"xhigh"}},{"id":"skip","hidden":true},{"id":"two","provider":"p","isDefault":true}]}}"#)
     move s
 }
 
@@ -695,6 +696,7 @@ test "Pi: starting, a run with its mark, steering and the end" {
     provide { std.sys.Host } {
         let s = started_pi("edit")
         assert s.external_session_id == "sess_1" && s.current_model_id == "p/one" && s.commands.len() == 1
+        assert s.models.len() == 2 && s.models[1].is_default
         assert s.models[0].levels == ["minimal", "low", "medium", "high", "xhigh"] && s.models[1].levels == ["off"] && s.models[1].name == "two"
 
         let first = pi_send_prompt(mut s, AcpPendingPrompt { text: "hi", model: "p/one", request_id: "run_1", level: "high" })

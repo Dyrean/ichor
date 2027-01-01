@@ -479,7 +479,7 @@ pub fn plugin_guides() -> str needs { sql.Db, std.sys.Fs } fails { RoamError } {
             out.push("## ${p.title} (plugin \"${p.id}\")\n${cut(text, 12000)}")
         }
     }
-    // Some agents get this as an argument, and Linux allows no longer ones than 128 KB.
+    // Bound the combined guide text returned by list_documents.
     cut(std.text.join(out, "\n\n"), 60000)
 }
 

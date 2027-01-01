@@ -135,9 +135,8 @@ pub fn write_note(session_id: str, raw_name: str, text: str) -> str needs { sql.
     name
 }
 
-/// What an agent has to know about its place before it goes on, or empty when it was told already. The second
-/// value is what `note_told` keeps, once the prompt with it was sent.
-pub fn standing_text(session: Session) -> (str, str) needs { sql.Db, std.sys.Fs } fails { RoamError } {
+/// Only a Captain or its crew gets a role description.
+priv fn thread_role_text(session: Session) -> str needs { sql.Db } fails { RoamError } {
     let about = captain_about(session.id)?
     let text = if about is .Some(purpose) {
         let rules = note_text(session.id, "AGENTS.md")?
@@ -159,25 +158,7 @@ pub fn standing_text(session: Session) -> (str, str) needs { sql.Db, std.sys.Fs 
     } else {
         ""
     }
-    let root: Option<str> = try session_root(session)
-    let notes = memory_text(root ?? "")
-    text = if text.is_empty() { notes } else if notes.is_empty() { text } else { "$text\n\n$notes" }
-    if !takes_system_prompt(session.harness) {
-        let context = "[${build_agent_context(session.workspace_id)?}]"
-        text = if text.is_empty() { context } else { "$context\n\n$text" }
-    }
-    if text.is_empty() {
-        return ("", "")
-    }
-    // Another agent, or another session of the same one, hasn't heard it.
-    let mark = key_hash("${session.harness}\n$text")
-    let told = sql.query_opt<AboutRow>("SELECT mark AS about FROM told_standing WHERE session_id = ?", [sql.text(session.id)]) catch { err => fail map_sql_err(err) }
-    if told is .Some(row) {
-        if row.about == mark {
-            return ("", "")
-        }
-    }
-    ("$text\n\n", mark)
+    text
 }
 
 pub fn note_told(session_id: str, mark: str) needs { sql.Db } fails { RoamError } {
@@ -219,11 +200,7 @@ test "a Captain knows its rules, and its crew theirs" {
         let member = get_session(owner, t.id)?
         assert member.parent_id == c.id
         assert standing_text(member)?.0.contains("Write a test.")
-        // Pi and Claude Code have it in their system prompt; every other agent reads it once.
         let codex = create_session(owner, "Other", "", "codex")?
-        let (first, heard) = standing_text(codex)?
-        assert first.contains("running inside Ichor") && !told.contains("running inside Ichor")
-        note_told(codex.id, heard)?
         assert standing_text(codex)?.0.is_empty()
         let nested = try set_captain_info(owner, t.id, SetCaptainInfoBody {})
         assert nested.is_err()

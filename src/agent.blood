@@ -51,7 +51,6 @@ pub struct AgentTurnRequest {
     pub prefix: str = ""
     /// What to switch the session to before the prompt.
     pub choice: ModelChoice = ModelChoice {}
-    pub system_context: str
     pub cwd: str
     /// The number of its newest message from an agent.
     pub after_entry: i64 = 0
@@ -421,10 +420,6 @@ priv fn spawn_claude(config: PiConfig, req: AgentTurnRequest, servers: Vec<Plugi
         launch.args.push("--resume")
         launch.args.push(req.external_session_id.clone())
     }
-    if !req.system_context.is_empty() {
-        launch.args.push("--append-system-prompt")
-        launch.args.push(req.system_context.clone())
-    }
     spawn_in(config, req, launch, req.cwd)?
 }
 
@@ -436,7 +431,7 @@ priv fn spawn_pi(config: PiConfig, req: AgentTurnRequest, extensions: Vec<str>, 
     launch.env.push("ICHOR_MCP_URL=$mcp_url")
     launch.env.push("ICHOR_MCP_TOKEN=$mcp_token")
     launch.env.push("ICHOR_PLUGIN_SERVERS=${std.json.encode(servers)}")
-    for a in ["--session-dir", config.pi_dir.clone(), "--session-id", req.session_id.clone(), "--extension", config.extension_path.clone(), "--append-system-prompt", req.system_context.clone()] {
+    for a in ["--session-dir", config.pi_dir.clone(), "--session-id", req.session_id.clone(), "--extension", config.extension_path.clone()] {
         launch.args.push(a.clone())
     }
     if !req.import_path.is_empty() && pi_session_file(config.pi_dir, req.session_id).is_empty() {
@@ -904,7 +899,6 @@ priv fn start_scan_in(mut pool: PiPool, config: PiConfig, scan: Scan, harness: s
         spawn_in(config, AgentTurnRequest {
             session_id: session_id.clone()
             workspace_id: ""
-            system_context: ""
             cwd: config.durable_dir.clone()
             harness: harness.clone()
         }, how, config.durable_dir)?

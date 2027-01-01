@@ -2,6 +2,22 @@
 
 [Back to Ichor](../README.md)
 
+## Start without a project
+
+Choose **No project** in the composer’s folder picker or press **Ctrl+Shift+N**
+(**Cmd+Option+N** on macOS). Owners and editors can start these threads.
+The first message creates an empty folder under `~/.ichor/scratch/` on the
+server. Your previous project selection stays saved for your next draft.
+
+In the sidebar’s project view, look under **No project**. Right-click a thread
+or open its Tools menu to copy the folder path or choose **Turn into project**.
+Naming the project keeps the folder, files, conversation and agent session in
+place. Forks that share that folder follow the project. Deleting a thread
+leaves its files on disk.
+
+The working folder is separate from your project. Agent permissions still
+apply, including Full access. A scratch thread does not sandbox the agent.
+
 ## Agent permissions
 
 Choose **Settings → Agents → Permissions for new threads**. Your choice applies
@@ -15,7 +31,46 @@ a separate composer control.
 Personal and shared preferences are saved separately. Automations keep their own
 permission settings, and delegated threads inherit their parent’s permissions.
 
+## Agent instructions
+
+Workspace owners can open **Settings → Instructions** and choose a thread to preview.
+Global instructions apply to every writer and agent in that workspace. Project
+instructions apply to threads in the selected folder and their Ichor working
+copies. Both fields start empty. Save an empty field to clear it.
+
+Each agent receives these rules with the first regular turn and when they change.
+The preview shows what Ichor will add to the next regular turn. Use **Refresh**
+after a turn to see what remains pending. Existing conversation history stays
+intact. Start a new thread for a clean history.
+
+Project memory, Captain and crew roles, and plan mode apply separately. Agents
+still load their native instructions. Plugin guides are available on demand
+through `list_documents`.
+
+## Model settings
+
+In **Settings → Agents**, select an agent and open **Models**. Choose a default
+or expand **Manage models** to rename a model on this device. Clear its display
+name to restore the original. The model ID stays the same for requests and pricing.
+
+Codex and Claude Code also accept **Add model**. Enter the exact ID and an optional
+display name. Ichor checks the ID format and duplicates. A **Custom** model is
+unverified until the agent lists it. Saving it sends no test prompt. Pi, Antigravity
+and other ACP agents use their own catalogs. An **Unavailable** preference stays
+visible in settings and is skipped for new threads.
+
+For a project, open a thread’s **Project settings → Models & budget**. A selection
+in the composer wins for that draft, followed by the project default, the preferred
+agent’s default, its last selection, then the agent’s own choice. No project skips
+the project preference. These preferences are local to this device.
+
 ## Model prices and usage
+
+The picker lists models reported by installed, enabled agents. Search by name
+or exact model ID. The details panel shows the ID, and short names include a
+version when the ID supplies one. **Default** marks your agent preference, the
+agent’s reported default, or the starting model from a fresh scan, in that order. The checkmark shows your selection. Use **Look for new models**
+to refresh the list after changing accounts or updating an agent.
 
 The model picker shows USD per million input and output tokens for matching
 OpenAI, Anthropic, Google, xAI and Meta models. Ichor downloads the public
@@ -126,17 +181,19 @@ On Linux, building `native/` requires a Vulkan driver, `wgpu-native` v29, and de
 
 ## Keyboard Shortcuts
 
-In **Settings → Shortcuts**, select an action and press a new key combination. Backspace clears it, Esc cancels, and Reset restores the default. Bindings are saved on this device. You can also assign keys for New Captain, Files and focusing the message box. Composer and folder navigation keys are fixed.
+In **Settings → Shortcuts**, select an action and press a new key combination. Backspace clears it, Esc cancels, and Reset restores the default. Bindings are saved on this device. You can also assign keys for New Captain and focusing the message box. Composer and folder navigation keys are fixed.
 
-Use Cmd in place of Ctrl on macOS. Some shortcuts may be reserved by your browser or desktop.
+Use Cmd in place of Ctrl on macOS. If your browser reserves Ctrl+N or Ctrl+Shift+N, use Alt+N for a new thread or Ctrl+Alt+N for a thread without a project.
 
 | Shortcut | Action |
 |---|---|
 | `Ctrl+K` / `Cmd+K` | Search threads and messages |
 | `Ctrl+\` / `Cmd+\` | Toggle right panel (Artifacts / Changes / Files) |
-| `Alt+N` / `Ctrl+Shift+N` | Start a new thread |
+| `Ctrl+N` | Start a new thread |
+| `Ctrl+Shift+N` | Start without a project |
 | `Ctrl+B` | Toggle sidebar |
 | `Ctrl+,` | Open settings |
+| `Ctrl+Shift+E` | Toggle Files panel |
 | `Ctrl+Shift+A` | Toggle Artifacts panel |
 | `Ctrl+Shift+G` | Toggle Changes panel |
 | `Enter` / `Shift+Enter` | Send message / insert newline |

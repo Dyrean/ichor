@@ -24,6 +24,9 @@ priv const ROUTE_RPC_ABORT: u32 = 19
 priv const ROUTE_RPC_COMMAND: u32 = 20
 priv const ROUTE_FILES_LIST: u32 = 21
 priv const ROUTE_FILE_READ: u32 = 22
+priv const ROUTE_PROMOTE: u32 = 138
+priv const ROUTE_INSTRUCTIONS: u32 = 136
+priv const ROUTE_INSTRUCTIONS_SAVE: u32 = 137
 priv const ROUTE_AGENT_DEFAULT: u32 = 134
 priv const ROUTE_AGENT_DEFAULT_SET: u32 = 135
 priv const ROUTE_MODE: u32 = 32
@@ -456,7 +459,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
             if body.mode.is_empty() { body.mode = agent_default(actor)?.mode }
             validate_mode(body.mode)?
         }
-        let created = create_session(actor, body.title, body.cwd, body.harness)?
+        let created = if body.scratch { create_scratch(actor, body)? } else { create_session(actor, body.title, body.cwd, body.harness)? }
         if decide {
             set_mode(actor, created.id, body.mode)?
             created.mode = body.mode
@@ -502,6 +505,11 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         let _ = get_session(actor, session_id)?
         PiRpc.abort(session_id)?
         return .Reply(http.Response.json(202, "ok"))
+    }
+    if rid == ROUTE_PROMOTE {
+        promote_scratch(actor, req.param(0) ?? "", decode_json_body<TitleBody>(req)?.title)?
+        publish_sync(actor.workspace_id, "session.updated")
+        return .Reply(http.Response.json(200, "ok"))
     }
     if rid == ROUTE_ORGANIZE {
         require_write(actor)?
@@ -738,6 +746,14 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         publish_sync(actor.workspace_id, "session.updated")
         return .Reply(http.Response.json(200, "ok"))
     }
+    if rid == ROUTE_INSTRUCTIONS {
+        return .Reply(http.Response.json(200, instruction_settings(actor, query_param(req, "session") ?? "")?))
+    }
+    if rid == ROUTE_INSTRUCTIONS_SAVE {
+        let body = decode_json_body<InstructionEdit>(req)?
+        save_instructions(actor, body)?
+        return .Reply(http.Response.json(200, instruction_settings(actor, body.session)?))
+    }
     if rid == ROUTE_AGENT_DEFAULT {
         return .Reply(http.Response.json(200, agent_default(actor)?))
     }
@@ -948,6 +964,8 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Get, "/", ROUTE_INDEX)?
         b.add(.Get, "/{name}", ROUTE_ASSET)?
         b.add(.Post, "/api/highlight", ROUTE_HIGHLIGHT)?
+        b.add(.Get, "/api/instructions", ROUTE_INSTRUCTIONS)?
+        b.add(.Post, "/api/instructions", ROUTE_INSTRUCTIONS_SAVE)?
         b.add(.Get, "/api/default-mode", ROUTE_AGENT_DEFAULT)?
         b.add(.Post, "/api/default-mode", ROUTE_AGENT_DEFAULT_SET)?
         b.add(.Post, "/api/sessions/{id}/mode", ROUTE_MODE)?
@@ -982,6 +1000,7 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Post, "/api/automations/{id}/hook", ROUTE_AUTOMATION_HOOK)?
         b.add(.Post, "/api/hooks/{secret}", ROUTE_HOOK)?
         b.add(.Post, "/api/limits/refresh", ROUTE_LIMITS_REFRESH)?
+        b.add(.Post, "/api/sessions/{id}/promote", ROUTE_PROMOTE)?
         b.add(.Post, "/api/sessions/{id}/organize", ROUTE_ORGANIZE)?
         b.add(.Post, "/api/archive-settled", ROUTE_SETTLED)?
         b.add(.Post, "/api/sessions/{id}/archive", ROUTE_ARCHIVE)?

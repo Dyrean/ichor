@@ -123,6 +123,8 @@ pub struct Session {
     pub created_at: str
     /// Folder the agent works in; empty for the server's own folder.
     pub cwd: str
+    pub scratch: i64 = 0
+    pub project_name: str = ""
     pub active_at: str
     /// `pi` while the session exists only in Pi's own files, else empty.
     pub source: str
@@ -210,6 +212,7 @@ pub struct CountRow {
 /// Request payloads for HTTP JSON endpoints.
 @derive(std.Json, Eq, Show)
 pub struct CreateSessionBody {
+    pub scratch: bool = false
     pub title: str = ""
     pub cwd: str = ""
     pub mode: str = ""

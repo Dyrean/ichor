@@ -6,6 +6,15 @@ namespace ichor
 
 pub struct ClaudeState {
     pub active_turn: bool = false
+    pub pending_model_req: str = ""
+    pub pending_model_id: str = ""
+    pub pending_model_prompt: Option<AcpPendingPrompt> = .None
+    pub rpc_model_req: str = ""
+    pub rpc_model_prev: str = ""
+}
+
+priv fn claude_busy(s: AcpSession) -> bool {
+    s.claude.active_turn || !s.claude.pending_model_req.is_empty()
 }
 
 /// Creates a new native Claude Code stream-json session and returns the initial `initialize` control_request.
@@ -59,20 +68,28 @@ priv fn claude_build_user_msg(mut s: AcpSession, text: str, images: Vec<AcpImage
     "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[${std.text.join(blocks, ",")}]}}"
 }
 
-priv fn claude_dispatch_prompt(mut s: AcpSession, p: AcpPendingPrompt, mut step: AcpStep) {
-    if !p.model.is_empty() {
-        let bare = strip_provider_prefix(p.model, "claude")
-        if !bare.is_empty() && bare != s.current_model_id {
-            s.current_model_id = bare.clone()
-            let rid = acp_alloc_id(mut s)
-            step.outgoing.push("{\"type\":\"control_request\",\"request_id\":\"ichor_$rid\",\"request\":{\"subtype\":\"set_model\",\"model\":${json_quote(bare)}}}")
-        }
-    }
+priv fn claude_send_user_prompt(mut s: AcpSession, p: AcpPendingPrompt, mut step: AcpStep) {
     if !p.level.is_empty() {
         s.current_level = p.level.clone()
     }
     step.outgoing.push(claude_build_user_msg(mut s, p.text, p.images))
     step.events.push("{\"type\":\"agent_start\"}")
+}
+
+priv fn claude_dispatch_prompt(mut s: AcpSession, p: AcpPendingPrompt, mut step: AcpStep) {
+    if !p.model.is_empty() {
+        let bare = strip_provider_prefix(p.model, "claude")
+        if !bare.is_empty() && bare != s.current_model_id {
+            let rid = acp_alloc_id(mut s)
+            let req_id = "ichor_$rid"
+            s.claude.pending_model_req = req_id.clone()
+            s.claude.pending_model_id = bare.clone()
+            s.claude.pending_model_prompt = .Some(p.clone())
+            step.outgoing.push("{\"type\":\"control_request\",\"request_id\":${json_quote(req_id)},\"request\":{\"subtype\":\"set_model\",\"model\":${json_quote(bare)}}}")
+            return
+        }
+    }
+    claude_send_user_prompt(mut s, p, mut step)
 }
 
 /// Queues or immediately dispatches a user prompt over Claude Code stream-json.
@@ -85,7 +102,7 @@ pub fn claude_send_prompt(mut s: AcpSession, text: str, model: str, request_id: 
         images: images.clone()
         level: level.clone()
     }
-    if !s.initialized || s.claude.active_turn || s.holding {
+    if !s.initialized || claude_busy(s) || s.holding {
         s.pending_prompts.push(move pending)
         return step
     }
@@ -97,7 +114,7 @@ pub fn claude_send_prompt(mut s: AcpSession, text: str, model: str, request_id: 
 pub fn claude_release(mut s: AcpSession) -> AcpStep {
     let step = AcpStep {}
     s.holding = false
-    if s.initialized && !s.claude.active_turn {
+    if s.initialized && !claude_busy(s) {
         if pop_front_prompt(mut s.pending_prompts) is .Some(p) {
             claude_dispatch_prompt(mut s, p, mut step)
         }
@@ -108,14 +125,18 @@ pub fn claude_release(mut s: AcpSession) -> AcpStep {
 /// Interrupts the current Claude Code turn, denies pending permissions, and drops queued prompts.
 pub fn claude_abort(mut s: AcpSession) -> AcpStep {
     let step = AcpStep {}
-    let had_queued = !s.pending_prompts.is_empty()
+    let had_waiting = !s.claude.pending_model_req.is_empty()
+    s.claude.pending_model_req = ""
+    s.claude.pending_model_id = ""
+    s.claude.pending_model_prompt = .None
+    let had_queued = !s.pending_prompts.is_empty() || had_waiting
     s.pending_prompts.clear()
     let perms = std.mem.replace(mut s.pending_permissions, [])
     for p in perms {
         step.outgoing.push("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":${p.rpc_id_raw},\"response\":{\"behavior\":\"deny\",\"message\":\"Aborted by user\"}}}")
         step.events.push("{\"type\":\"permission_done\",\"id\":${p.id}}")
     }
-    if !s.initialized || (s.holding && !s.claude.active_turn) {
+    if !s.initialized || (!s.claude.active_turn && (s.holding || had_waiting)) {
         s.holding = false
         if had_queued {
             step.events.push("{\"type\":\"agent_settled\",\"aborted\":true,\"error\":\"\"}")
@@ -132,20 +153,22 @@ priv fn parse_claude_init(mut s: AcpSession, resp: std.json.Cursor) -> bool {
     let models = resp.opt_field("models") catch { std.json.Bad { .. } => .None }
     if models is .Some(arr) {
         let parsed: Vec<AcpModelInfo> = []
+        let default_id = ""
         let c = arr
         while true {
             let next = c.next_elem() catch { std.json.Bad { .. } => .None }
             let .Some(item) = next else { break }
             let val = json_str(item, "value")
             if val == "default" || val.is_empty() {
-                if val == "default" && s.current_model_id.is_empty() {
-                    let rm = json_str(item, "resolvedModel")
-                    if !rm.is_empty() {
-                        s.current_model_id = rm
+                if val == "default" {
+                    default_id = json_str(item, "resolvedModel")
+                    if s.current_model_id.is_empty() {
+                        s.current_model_id = default_id.clone()
                     }
                 }
                 continue
             }
+            if !model_visible(item) { continue }
             let mid = json_str(item, "resolvedModel")
             if mid.is_empty() {
                 mid = val.clone()
@@ -166,12 +189,16 @@ priv fn parse_claude_init(mut s: AcpSession, resp: std.json.Cursor) -> bool {
             }
             parsed.push(AcpModelInfo {
                 provider: "claude"
+                is_default: json_bool(item, "isDefault", false)
                 id: mid.clone()
                 name: if name.is_empty() { mid } else { name }
                 levels
             })
         }
         if !parsed.is_empty() {
+            for model in mut parsed {
+                if model.id == default_id { model.is_default = true }
+            }
             if s.current_model_id.is_empty() {
                 s.current_model_id = parsed[0].id.clone()
             }
@@ -289,6 +316,36 @@ pub fn claude_handle_line(mut s: AcpSession, line: str) -> AcpStep {
                     claude_dispatch_prompt(mut s, p, mut step)
                 }
             }
+        } else if !s.claude.pending_model_req.is_empty() && req_id == s.claude.pending_model_req {
+            let pending_id = std.mem.replace(mut s.claude.pending_model_id, "")
+            s.claude.pending_model_req = ""
+            let pending_prompt = std.mem.replace(mut s.claude.pending_model_prompt, .None)
+            if sub == "error" {
+                let err_msg = json_str(r, "error")
+                if err_msg.is_empty() {
+                    err_msg = "Claude Code rejected model $pending_id"
+                }
+                s.pending_prompts.clear()
+                step.events.push("{\"type\":\"agent_settled\",\"aborted\":false,\"error\":${json_quote(err_msg)}}")
+            } else {
+                s.current_model_id = pending_id
+                if pending_prompt is .Some(p) {
+                    claude_send_user_prompt(mut s, p, mut step)
+                }
+            }
+        } else if !s.claude.rpc_model_req.is_empty() && req_id == s.claude.rpc_model_req {
+            let prev = std.mem.replace(mut s.claude.rpc_model_prev, "")
+            s.claude.rpc_model_req = ""
+            if sub == "error" {
+                let error = json_str(r, "error")
+                s.current_model_id = prev
+                let model_json = current_model_json(s)
+                step.events.push("{\"type\":\"agent_changed\",\"model\":$model_json,\"thinkingLevel\":${json_quote(s.current_level)}}")
+                step.events.push("{\"type\":\"server_error\",\"message\":${json_quote(error)}}")
+            }
+        } else if sub == "error" && req_id.starts_with("ichor_") {
+            let error = json_str(r, "error")
+            step.events.push("{\"type\":\"server_error\",\"message\":${json_quote(error)}}")
         }
         return step
     }
@@ -310,6 +367,21 @@ pub fn claude_handle_line(mut s: AcpSession, line: str) -> AcpStep {
         return step
     }
 
+    if kind == "user" {
+        if field(cur, "message") is .Some(message) {
+            if field(message, "content") is .Some(content) {
+                let blocks = content
+                while true {
+                    let next = blocks.next_elem() catch { std.json.Bad { .. } => .None }
+                    let .Some(block) = next else { break }
+                    if json_str(block, "type") == "tool_result" {
+                        finish_tool(mut s, mut step, json_str(block, "tool_use_id"), json_bool(block, "is_error", false))
+                    }
+                }
+            }
+        }
+        return step
+    }
     if kind == "stream_event" {
         let ev = cur.opt_field("event") catch { std.json.Bad { .. } => .None }
         let .Some(e) = ev else { return step }
@@ -428,9 +500,13 @@ pub fn claude_command(mut s: AcpSession, cmd_type: str, cur: std.json.Cursor, qi
     if cmd_type == "set_model" {
         let mid = json_str(cur, "modelId")
         if !mid.is_empty() {
+            let prev = if !s.claude.rpc_model_req.is_empty() { s.claude.rpc_model_prev.clone() } else { s.current_model_id.clone() }
             s.current_model_id = mid.clone()
             let rid = acp_alloc_id(mut s)
-            step.outgoing.push("{\"type\":\"control_request\",\"request_id\":\"ichor_$rid\",\"request\":{\"subtype\":\"set_model\",\"model\":${json_quote(mid)}}}")
+            let req_id = "ichor_$rid"
+            s.claude.rpc_model_req = req_id.clone()
+            s.claude.rpc_model_prev = prev
+            step.outgoing.push("{\"type\":\"control_request\",\"request_id\":${json_quote(req_id)},\"request\":{\"subtype\":\"set_model\",\"model\":${json_quote(mid)}}}")
             let model_json = current_model_json(s)
             step.events.push("{\"type\":\"agent_changed\",\"model\":$model_json,\"thinkingLevel\":${json_quote(s.current_level)}}")
             step.events.push("{\"type\":\"response\",\"id\":$qid,\"command\":$qcmd,\"success\":true,\"data\":$model_json}")
@@ -501,8 +577,8 @@ test "claude stream-json handshake, streaming deltas, permissions, and result" {
     assert init_req.contains("\"subtype\":\"initialize\"")
     let _ = claude_send_prompt(mut s, "hello claude", "", "run_1", [], "medium")
 
-    let st1 = claude_handle_line(mut s, "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"ichor_init\",\"response\":{\"models\":[{\"value\":\"opus\",\"resolvedModel\":\"claude-opus-5-6\",\"displayName\":\"Opus\",\"supportedEffortLevels\":[\"low\",\"medium\",\"high\"]}],\"commands\":[{\"name\":\"compact\",\"description\":\"Compact\"}]}}}")
-    assert s.initialized && s.models.len() == 1 && s.models[0].id == "claude-opus-5-6"
+    let st1 = claude_handle_line(mut s, "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"ichor_init\",\"response\":{\"models\":[{\"value\":\"opus\",\"resolvedModel\":\"claude-opus-5-6\",\"displayName\":\"Opus\",\"supportedEffortLevels\":[\"low\",\"medium\",\"high\"]},{\"value\":\"default\",\"resolvedModel\":\"claude-opus-5-6\"}],\"commands\":[{\"name\":\"compact\",\"description\":\"Compact\"}]}}}")
+    assert s.initialized && s.models.len() == 1 && s.models[0].is_default && s.models[0].id == "claude-opus-5-6"
     assert st1.outgoing.len() == 1 && st1.outgoing[0].contains("\"hello claude\"")
 
     let st2 = claude_handle_line(mut s, "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi!\"}}}")
@@ -524,4 +600,46 @@ test "claude uses Ichor's own harmless tools without asking, and asks for others
         assert asked.outgoing.is_empty() && asked.events[0].contains("permission_request")
     }
     assert is_free_tool("edit", "mcp__ichor__ichor_object_upsert") && !is_free_tool("ask", "mcp__ichor__ichor_object_upsert") && !is_free_tool("edit", "mcp__plugin-x__y") && is_free_tool("ask", "mcp__ichor__notify_person")
+}
+
+test "Claude tool results mark only the matching activity as failed" {
+    let (s, _) = claude_new("/tmp/proj", "edit", "", 0)
+    let _ = claude_handle_line(mut s, r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"Bash","id":"one"}}}"#)
+    let _ = claude_handle_line(mut s, r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"Read","id":"two"}}}"#)
+    let end = claude_handle_line(mut s, r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"two","is_error":true}]}}"#)
+    assert end.events.len() == 1 && !s.turn_tools[0].failed && s.turn_tools[1].failed
+}
+
+test "Claude waits for set_model before sending a prompt and settles on rejection" {
+    let (s, _) = claude_new("/tmp/proj", "edit", "", 0, "sess_1")
+    let _ = claude_handle_line(mut s, "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"ichor_init\",\"response\":{\"models\":[{\"value\":\"opus\",\"resolvedModel\":\"claude-opus-5-6\",\"displayName\":\"Opus\"},{\"value\":\"default\",\"resolvedModel\":\"claude-opus-5-6\"}]}}}")
+    assert s.current_model_id == "claude-opus-5-6"
+
+    let req1 = claude_send_prompt(mut s, "hi", "claude-unknown-9", "run_1", [], "")
+    assert req1.outgoing.len() == 1 && req1.outgoing[0].contains("\"subtype\":\"set_model\"") && req1.events.is_empty()
+    let rej = claude_handle_line(mut s, "{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":\"ichor_2\",\"error\":\"Unknown model\"}}")
+    assert s.current_model_id == "claude-opus-5-6" && !s.claude.active_turn
+    assert rej.outgoing.is_empty() && rej.events.len() == 1 && rej.events[0].contains("\"type\":\"agent_settled\"") && rej.events[0].contains("Unknown model")
+
+    let req2 = claude_send_prompt(mut s, "hi again", "claude-sonnet-5-6", "run_2", [], "high")
+    assert req2.outgoing.len() == 1 && req2.outgoing[0].contains("\"subtype\":\"set_model\"")
+    let ok = claude_handle_line(mut s, "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"ichor_3\",\"response\":{}}}")
+    assert s.current_model_id == "claude-sonnet-5-6" && s.claude.active_turn && s.current_level == "high"
+    assert ok.outgoing.len() == 1 && ok.outgoing[0].contains("\"hi again\"") && ok.events.len() == 1 && ok.events[0].contains("\"type\":\"agent_start\"")
+}
+
+test "Claude reverts current_model_id when an in-chat set_model command is rejected" {
+    let (s, _) = claude_new("/tmp/proj", "edit", "", 0, "sess_1")
+    let _ = claude_handle_line(mut s, "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"ichor_init\",\"response\":{\"models\":[{\"value\":\"opus\",\"resolvedModel\":\"claude-opus-5-6\",\"displayName\":\"Opus\"},{\"value\":\"default\",\"resolvedModel\":\"claude-opus-5-6\"}]}}}")
+    assert s.current_model_id == "claude-opus-5-6"
+
+    let cmd_step = AcpStep {}
+    let cur = std.json.Cursor.new(std.bytes.of_str("{\"id\":\"c1\",\"type\":\"set_model\",\"modelId\":\"claude-bad-id\"}"))
+    assert claude_command(mut s, "set_model", cur, "\"c1\"", mut cmd_step)
+    assert s.current_model_id == "claude-bad-id" && cmd_step.outgoing.len() == 1 && cmd_step.outgoing[0].contains("\"request_id\":\"ichor_2\"")
+
+    let rej = claude_handle_line(mut s, "{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":\"ichor_2\",\"error\":\"Model not found\"}}")
+    assert s.current_model_id == "claude-opus-5-6"
+    assert rej.events.len() == 2 && rej.events[0].contains("\"type\":\"agent_changed\"") && rej.events[0].contains("claude-opus-5-6")
+    assert rej.events[1].contains("\"type\":\"server_error\"") && rej.events[1].contains("Model not found")
 }

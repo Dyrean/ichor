@@ -1,0 +1,68 @@
+namespace ichor
+
+// A blank cwd has historically meant the server folder. Scratch is an explicit choice.
+priv fn create_scratch(actor: Participant, body: CreateSessionBody) -> Session needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Fs } fails { RoamError } {
+    if !participant_role(actor).can_decide() { fail .Forbidden { message: "Only owners and editors can create folders." } }
+    if !body.cwd.is_empty() { fail .BadRequest { message: "Choose either a project folder or No project." } }
+    let harness = normalize_harness(body.harness)?
+    check_enabled(harness)?
+    let home = std.sys.Env.var_non_empty("HOME") ?? fail .Storage { message: "No home folder for scratch threads." }
+    let base = std.path.join(home, ".ichor/scratch")
+    std.sys.Fs.make_dir_all(base) catch { std.sys.IoError { .. } => fail .Storage { message: "Cannot create $base" } }
+    let root = std.sys.Fs.resolve(base) catch { std.sys.IoError { .. } => fail .Storage { message: "Cannot resolve $base" } }
+    let path = root.clone()
+    while !path.is_empty() {
+        if std.sys.Fs.exists(std.path.join(path, ".git")) catch { std.sys.IoError { .. } => fail .Storage { message: "Cannot inspect $path" } } {
+            fail .Conflict { message: "The scratch folder is inside a Git checkout at $path. Choose a project folder instead." }
+        }
+        let parent = std.path.parent(path) catch { std.NotFound { .. } => "" }
+        if parent == path { break }
+        path = parent
+    }
+    let key = std.enc.hex_str(std.sys.Random.bytes(16) catch { _ => fail .Storage { message: "Cannot name a scratch folder." } })
+    let dir = std.path.join(root, key)
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail .Storage { message: "Cannot create $dir" } }
+    let _ = sql.exec("INSERT INTO scratch_folders(workspace_id, cwd) VALUES(?, ?)", [sql.text(actor.workspace_id), sql.text(dir)]) catch { err => fail map_sql_err(err) }
+    let made = create_session(actor, body.title, dir, harness)?
+    made.scratch = 1
+    made
+}
+
+// Naming the folder in place keeps agent history, files and forked threads together.
+priv fn promote_scratch(actor: Participant, id: str, title: str) needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    if !participant_role(actor).can_decide() { fail .Forbidden { message: "Only owners and editors can create projects." } }
+    let s = get_session(actor, id)?
+    if s.scratch != 1 { fail .Conflict { message: "This thread already has a project." } }
+    let _ = session_root(s)?
+    let name = title.trim().clone()
+    if name.is_empty() || name.len() > 200 || name.contains("\n") || name.contains("\r") {
+        fail .BadRequest { message: "Use a short, single-line project name." }
+    }
+    let _ = sql.exec("UPDATE scratch_folders SET name = ? WHERE workspace_id = ? AND cwd = ? AND name = ''", [sql.text(name), sql.text(actor.workspace_id), sql.text(s.cwd)]) catch { err => fail map_sql_err(err) }
+}
+
+test "scratch threads have separate roots and promotion preserves work" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Env.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        std.sys.Env.Test.set("HOME", "/user")
+        init_schema()?
+        let owner = bootstrap_default("token")?
+        let body = CreateSessionBody { scratch: true, harness: "codex" }
+        let one = create_scratch(owner, body)?
+        let two = create_scratch(owner, body)?
+        assert one.cwd != two.cwd && one.cwd.starts_with("/user/.ichor/scratch/")
+        assert get_session(owner, one.id)?.scratch == 1
+        assert turn_request(owner, one.id)?.cwd == one.cwd
+        assert standing_text(one)?.0.is_empty()
+        std.sys.write_text("${one.cwd}/draft.txt", "kept")?
+        promote_scratch(owner, one.id, "Drafts")?
+        let now = get_session(owner, one.id)?
+        assert now.project_name == "Drafts" && now.scratch == 0 && now.cwd == one.cwd
+        assert std.sys.Fs.read_text("${now.cwd}/draft.txt")? == "kept"
+        assert get_session(owner, two.id)?.scratch == 1
+        let guest = create_invite(owner, "Guest", "guest")?
+        assert (try create_scratch(guest, body)).is_err()
+        assert (try promote_scratch(guest, two.id, "Other")).is_err()
+        std.sys.Fs.make_dir_all("/user/.git")?
+        assert (try create_scratch(owner, body)).is_err()
+    }
+}

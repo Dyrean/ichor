@@ -34,6 +34,7 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
         role TEXT NOT NULL,
         created_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS data_migrations (name TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY,
         workspace_id TEXT NOT NULL,
@@ -80,6 +81,10 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
         error TEXT NOT NULL,
         created_at TEXT NOT NULL,
         finished_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS scratch_folders (
+        workspace_id TEXT NOT NULL, cwd TEXT NOT NULL, name TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY(workspace_id, cwd)
     );
     CREATE TABLE IF NOT EXISTS session_dirs (
         session_id TEXT PRIMARY KEY,
@@ -176,6 +181,10 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
     CREATE TABLE IF NOT EXISTS thread_copies (session_id TEXT PRIMARY KEY, dir TEXT NOT NULL, home TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS captain_threads (session_id TEXT PRIMARY KEY, about TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS captain_notes (session_id TEXT NOT NULL, name TEXT NOT NULL, text TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (session_id, name));
+    CREATE TABLE IF NOT EXISTS agent_instructions (
+        workspace_id TEXT NOT NULL, folder TEXT NOT NULL, body TEXT NOT NULL,
+        PRIMARY KEY(workspace_id, folder)
+    );
     CREATE TABLE IF NOT EXISTS told_standing (session_id TEXT PRIMARY KEY, mark TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS timers (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, at_ns INTEGER NOT NULL, note TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS pulls (
@@ -358,6 +367,7 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
     """
     sql.exec_script(ddl) catch { err => fail map_sql_err(err) }
     sql.exec_script(OLD_TEAMS) catch { err => fail map_sql_err(err) }
+    repair_thread_titles()?
 }
 
 /// Teams, as Pi had them before every agent could be a Captain: the lead becomes one, and its helpers its crew.
@@ -491,6 +501,7 @@ priv fn visible_sessions(actor: Participant, id: Option<str>) -> Vec<Session> ne
     let params: Vec<sql.Val> = [sql.text(actor.workspace_id), sql.text(actor.workspace_id), sql.int(with_pi)]
     let query = """
         SELECT s.id, s.workspace_id, s.title, s.created_by, s.created_at, COALESCE(d.cwd, '') AS cwd,
+               CASE WHEN f.name = '' THEN 1 ELSE 0 END AS scratch, COALESCE(f.name, '') AS project_name,
                COALESCE((SELECT m.created_at FROM messages m WHERE m.session_id = s.id ORDER BY m.id DESC LIMIT 1), s.created_at) AS active_at,
                '' AS source, 0 AS folder_gone,
                COALESCE((SELECT r.status FROM agent_runs r WHERE r.session_id = s.id ORDER BY r.created_at DESC LIMIT 1), '') AS run_status,
@@ -515,9 +526,10 @@ priv fn visible_sessions(actor: Participant, id: Option<str>) -> Vec<Session> ne
                 OR EXISTS (SELECT 1 FROM thread_parents t WHERE t.parent_id = s.id)) AS pending_work,
                COALESCE((SELECT h.harness FROM session_harnesses h WHERE h.session_id = s.id), 'pi') AS harness
         FROM sessions s LEFT JOIN session_dirs d ON d.session_id = s.id LEFT JOIN pulls g ON g.session_id = s.id
+        LEFT JOIN scratch_folders f ON f.workspace_id = s.workspace_id AND f.cwd = d.cwd
         WHERE s.workspace_id = ?
         UNION ALL
-        SELECT i.id, ?, i.title, 'Pi', i.created_at, i.cwd, i.active_at, 'pi', 0, '', 'edit',
+        SELECT i.id, ?, i.title, 'Pi', i.created_at, i.cwd, 0, '', i.active_at, 'pi', 0, '', 'edit',
                EXISTS (SELECT 1 FROM archived_sessions a WHERE a.session_id = i.id) AS archived,
                EXISTS (SELECT 1 FROM pinned_sessions q WHERE q.session_id = i.id) AS pinned,
                '' AS parent_id,
@@ -857,8 +869,77 @@ pub fn list_messages(session_id: str, after_id: i64 = 0) -> Vec<Message> needs {
     ) catch { err => fail map_sql_err(err) }
 }
 
-/// A session title from its first message: the first line, at most 60 characters.
+// Snapshot only pre-upgrade titles. A later explicit rename, even to "Hey", must stick.
+@derive(sql.Row, Eq, Show)
+priv struct OldTitle {
+    id: str
+    title: str
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct TitleMessage {
+    body: str
+}
+
+priv fn repair_thread_titles() needs { sql.Db } fails { RoamError } {
+    let done = sql.query_one<CountRow>("SELECT COUNT(*) AS total FROM data_migrations WHERE name = 'thread_titles'", []) catch { err => fail map_sql_err(err) }
+    if done.total > 0 { return }
+    let old = sql.query_as<OldTitle>("SELECT id, title FROM sessions WHERE title <> ''", []) catch { err => fail map_sql_err(err) }
+    for row in old {
+        if !first_line_title(row.title).is_empty() { continue }
+        let messages = sql.query_as<TitleMessage>(
+            "SELECT body FROM messages m WHERE session_id = ? AND author_kind = 'human' AND NOT EXISTS (SELECT 1 FROM undone_messages u WHERE u.message_id = m.id) ORDER BY id LIMIT 20",
+            [sql.text(row.id)],
+        ) catch { err => fail map_sql_err(err) }
+        if messages.is_empty() || short_title(messages[0].body) != row.title { continue }
+        let title = ""
+        for message in messages {
+            title = first_line_title(message.body)
+            if !title.is_empty() { break }
+        }
+        let _ = sql.exec("UPDATE sessions SET title = ? WHERE id = ? AND title = ?", [sql.text(title), sql.text(row.id), sql.text(row.title)]) catch { err => fail map_sql_err(err) }
+    }
+    let _ = sql.exec("INSERT OR IGNORE INTO data_migrations(name) VALUES('thread_titles')", []) catch { err => fail map_sql_err(err) }
+}
+
+/// Leave the title open until the person says what the thread is about.
 pub fn first_line_title(body: str) -> str {
+    for raw in std.text.split_views(body.trim(), "\n") {
+        let line = raw.trim().clone()
+        let lower = line.lower()
+        // A handoff or instruction block can occupy the rest of the message.
+        for marker in ["handoff context", "context handoff", "<assistant_citations>", "<t3_context", "# agents.md instructions", "<environment_context>"] {
+            if lower.starts_with(marker) { return "" }
+        }
+        if line.is_empty() { continue }
+        if lower.starts_with("[assistant-quote-") || lower.starts_with("[image:") {
+            let parts = line.split("]")
+            if parts.len() < 2 { continue }
+            line = line[parts[0].len() + 1..line.len()].trim().clone()
+            if line.is_empty() { continue }
+            lower = line.lower()
+        }
+        if "hi|hey|hello|hey there|thanks|ok|okay|yes|yeah".split("|").contains(lower.replace("!", "").replace(".", "").replace(",", "").replace("?", "")) { continue }
+        let stripped = false
+        for prefix in ["hey, ", "hi, ", "hello, ", "please ", "can you ", "could you ", "can we ", "let's ", "lets "] {
+            if line.lower().starts_with(prefix) {
+                line = line[prefix.len()..line.len()].trim().clone()
+                stripped = true
+            }
+        }
+        if stripped {
+            if line.ends_with("?") { line = line[0..line.len() - 1].trim().clone() }
+            for c in line.chars() {
+                if c >= 'a' && c <= 'z' { line = "${line[0..1].upper()}${line[1..line.len()]}" }
+                break
+            }
+        }
+        if !line.is_empty() { return short_title(line) }
+    }
+    ""
+}
+
+priv fn short_title(body: str) -> str {
     let out = ""
     let count: u64 = 0
     for c in body.trim().chars() {
@@ -1101,38 +1182,6 @@ pub fn list_runs(workspace_id: str) -> Vec<AgentRun> needs { sql.Db } fails { Ro
     ) catch { err => fail map_sql_err(err) }
 }
 
-/// Whether Ichor can add to the system prompt of this agent. Others read the same with their first message. Codex has a
-/// place for it too, but that would put the person's own `developer_instructions` out of use.
-pub fn takes_system_prompt(harness: str) -> bool { harness == "pi" || harness == "claude" }
-
-/// What every agent should know about Ichor and the plugins in use.
-pub fn build_agent_context(workspace_id: str) -> str needs { sql.Db, std.sys.Fs } fails { RoamError } {
-    let plugins_dir = std.sys.Fs.resolve("plugins") catch { std.sys.IoError { .. } => "plugins" }
-    let docs = std.sys.Fs.resolve("docs/plugins.md") catch { std.sys.IoError { .. } => "docs/plugins.md" }
-    let plugin_names: Vec<str> = []
-    for p in list_plugins(workspace_id)? {
-        plugin_names.push("${p.id} (${p.title})")
-    }
-    let people: Vec<str> = []
-    for p in list_participants(workspace_id)? {
-        people.push("${p.name} (${p.role})")
-    }
-    let lines: Vec<str> = [
-        "You are running inside Ichor, a multi-agent coding workspace."
-        "People: ${std.text.join(people, ", ")}. When several people take part, each message starts with [Name]."
-        "Installed apps: ${std.text.join(plugin_names, ", ")}."
-        "Apps are the simplest plugins. Plugins can also add a panel beside each session with its own documents, roles, themes and more: read $docs before you build one."
-        "An app is a folder $plugins_dir/<id>/ with plugin.json ({\"id\",\"title\",\"description\"}) and index.html, a full page or a fragment with its own <style> and <script>. Write those files to create or change an app; it reloads for everyone when your turn ends."
-        "For a dashboard, chart, diagram, prototype or report, use create_artifact, so it shows beside the chat; for numbers, a small table or chart, or choices inside your answer, use render_widget. Both can use the theme's CSS variables."
-        "Apps run in a sandboxed iframe without network, cookies or localStorage. They keep shared data through these async globals: ichor.list(kind) returns [{id, kind, title, data}], ichor.save({id?, kind, title, data}) creates or updates, ichor.remove(id), ichor.onChange(fn) runs fn when anyone changes data, ichor.onTheme(fn) runs fn on theme change, and ichor.toast(msg) shows a short notice. Colours follow the theme through the CSS variables --bg, --fg, --muted, --line, --panel, --accent and --on-accent."
-    ]
-    let guides = plugin_guides()?
-    if !guides.is_empty() {
-        lines.push("# Plugins\n\n$guides")
-    }
-    std.text.join(lines, "\n")
-}
-
 @derive(sql.Row, Eq, Show)
 priv struct ExternalSessionRow {
     external_session_id: str
@@ -1230,7 +1279,6 @@ pub fn turn_request(actor: Participant, session_id: str) -> AgentTurnRequest nee
     AgentTurnRequest {
         session_id: session.id.clone()
         workspace_id: actor.workspace_id.clone()
-        system_context: if takes_system_prompt(session.harness) { build_agent_context(actor.workspace_id)? } else { "" }
         cwd: session_root(session)?
         after_entry: last_entry(session_id)?
         import_path: pi_source(session)?
@@ -1249,10 +1297,14 @@ pub fn session_root(session: Session) -> str needs { std.sys.Fs } fails { RoamEr
     std.sys.Fs.resolve(dir) catch { std.sys.IoError { .. } => fail .NotFound { message: "folder no longer exists: $dir" } }
 }
 
-/// Whether messages need their writer's name for Pi to tell people apart. One person can have several keys.
-priv fn several_people(workspace_id: str) -> bool needs { sql.Db } fails { RoamError } {
-    let row = sql.query_one<CountRow>("SELECT COUNT(DISTINCT name) AS total FROM participants WHERE workspace_id = ?", [sql.text(workspace_id)]) catch { err => fail map_sql_err(err) }
-    row.total > 1
+/// Only writers need attribution. A viewer or a second key for one writer adds no speaker.
+priv fn speaker_prefix(actor: Participant) -> str needs { sql.Db } fails { RoamError } {
+    for p in list_participants(actor.workspace_id)? {
+        if p.name != actor.name && participant_role(p).can_write() {
+            return "[${actor.name}]: "
+        }
+    }
+    ""
 }
 
 /// Sends `prompt` to the session's agent. An idle session gets a new run; a busy one is
@@ -1265,9 +1317,7 @@ pub fn start_durable_turn(actor: Participant, session_id: str, prompt: str, choi
     req.prompt = prompt.clone()
     req.choice = choice.clone()
     req.images = images.clone()
-    if several_people(actor.workspace_id)? {
-        req.prefix = "[${actor.name}]: "
-    }
+    req.prefix = speaker_prefix(actor)?
     start_turn(actor, mut req)?
 }
 
@@ -1374,4 +1424,18 @@ pub fn can_archive_settled(s: Session) -> bool {
         s.pending_work == 0 && s.parent_id.is_empty() && s.timer_at.is_empty() &&
         s.goal.is_empty() && s.proposed == 0 &&
         (s.pull_url.is_empty() || s.pull_status == "merged" || s.pull_status == "closed")
+}
+
+test "viewers do not turn a personal prompt into a named group message" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_schema()?
+        let owner = bootstrap_default("owner-tok")?
+        assert speaker_prefix(owner)?.is_empty()
+        let _ = create_invite(owner, "Observer", "viewer")?
+        assert speaker_prefix(owner)?.is_empty()
+        assert standing_text(get_session(owner, "sess_welcome")?)?.0.is_empty()
+        let editor = create_invite(owner, "Alice", "editor")?
+        assert speaker_prefix(owner)? == "[Host]: "
+        assert speaker_prefix(editor)? == "[Alice]: "
+    }
 }

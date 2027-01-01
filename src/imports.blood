@@ -24,6 +24,7 @@ priv fn import_allowed(actor: Participant) fails { RoamError } {
 // inputs alongside instructions, tool results and private reasoning.
 priv fn read_chat(text: str, mut item: ImportItem, author: str, preview: bool) -> Vec<Message> {
     let out: Vec<Message> = []
+    let saw_user = false
     for line in std.text.split_views(text, "\n") {
         if !line.starts_with("{") { continue }
         let cur = std.json.Cursor.new(std.bytes.of_str(line))
@@ -58,7 +59,10 @@ priv fn read_chat(text: str, mut item: ImportItem, author: str, preview: bool) -
             body = message_text(msg)
         }
         if body.trim().is_empty() { continue }
-        if human && item.title.is_empty() { item.title = first_line_title(body) }
+        if human && item.title.is_empty() {
+            saw_user = true
+            item.title = first_line_title(body)
+        }
         if preview {
             if !item.title.is_empty() && !item.cwd.is_empty() { break }
             continue
@@ -74,6 +78,7 @@ priv fn read_chat(text: str, mut item: ImportItem, author: str, preview: bool) -
             images: ""
         })
     }
+    if preview && saw_user && item.title.is_empty() { item.title = "New thread" }
     out
 }
 
@@ -135,8 +140,9 @@ pub fn local_imports(actor: Participant, wanted: str) -> Vec<ImportItem> needs {
             } else {
                 let _ = read_chat(head, mut item, actor.name, true)
                 // A large tool catalog can precede the first user event.
-                if item.title.is_empty() && stat.len > 262144 {
+                if (item.title.is_empty() || item.title == "New thread") && stat.len > 262144 {
                     let more = import_head(path, stat.len, 2097152) catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+                    item.title = ""
                     let _ = read_chat(more, mut item, actor.name, true)
                 }
             }
@@ -159,12 +165,13 @@ priv fn copy_chat(actor: Participant, item: ImportItem, path: str) needs { sql.D
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 268435456) catch { std.sys.IoError { .. } => fail .BadRequest { message: "Cannot read this thread (256 MiB limit)." } }
     let text = bytes.to_str() catch { std.Malformed { .. } => fail .BadRequest { message: "Invalid transcript." } }
     let copy = item.clone()
+    if item.harness != "pi" { copy.title = "" }
     let msgs = if item.harness == "pi" { pi_transcript(text, item.id, actor.name) } else { read_chat(text, mut copy, actor.name, false) }
     if msgs.is_empty() { fail .BadRequest { message: "No messages to import." } }
     if item.harness != "pi" { leave_history(item.id, msgs)? }
     sql.tx { t =>
         provide { sql.InTx(t.id()) } {
-            let _ = sql.exec("INSERT INTO sessions(id, workspace_id, title, created_by, created_at) VALUES(?, ?, ?, ?, ?)", [sql.text(item.id), sql.text(actor.workspace_id), sql.text(item.title), sql.text(actor.name), sql.text(msgs[0].created_at)])?
+            let _ = sql.exec("INSERT INTO sessions(id, workspace_id, title, created_by, created_at) VALUES(?, ?, ?, ?, ?)", [sql.text(item.id), sql.text(actor.workspace_id), sql.text(copy.title), sql.text(actor.name), sql.text(msgs[0].created_at)])?
             let _ = sql.exec("INSERT INTO session_dirs(session_id, cwd) VALUES(?, ?)", [sql.text(item.id), sql.text(item.cwd)])?
             if item.harness == "pi" {
                 let _ = sql.exec("INSERT INTO pi_imports(session_id, path) VALUES(?, ?)", [sql.text(item.id), sql.text(path)])?

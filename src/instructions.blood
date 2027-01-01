@@ -1,0 +1,145 @@
+namespace ichor
+
+@derive(std.Json)
+priv struct InstructionEdit {
+    session: str
+    scope: str
+    text: str
+}
+
+@derive(std.Json)
+priv struct InstructionSettings {
+    workspace: str = ""
+    folder: str = ""
+    project: str = ""
+    effective: str = ""
+    pending: str = ""
+    mark: str = ""
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct InstructionRow {
+    body: str
+}
+
+priv fn instructions_at(workspace: str, folder: str) -> str needs { sql.Db } fails { RoamError } {
+    let row = sql.query_opt<InstructionRow>("SELECT body FROM agent_instructions WHERE workspace_id = ? AND folder = ?", [sql.text(workspace), sql.text(folder)]) catch { err => fail map_sql_err(err) }
+    match row {
+        .Some(r) => r.body
+        .None => ""
+    }
+}
+
+// Empty is reserved for workspace-wide instructions. A crew copy shares its original project's rules.
+priv fn instruction_folder(session: Session) -> str needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    if !session.parent_id.is_empty() && !copy_of(session.id)?.is_empty() {
+        let home = copy_home(session.id)?
+        if !home.is_empty() { return home }
+    }
+    if !session.cwd.is_empty() { return session.cwd.clone() }
+    session_root(session)?
+}
+
+priv fn save_instructions(actor: Participant, edit: InstructionEdit) needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    if !participant_role(actor).can_admin() { fail .Forbidden { message: "Only owners can edit agent instructions." } }
+    let folder = match edit.scope {
+        "global" => ""
+        "project" => instruction_folder(get_session(actor, edit.session)?)?
+        _ => fail .BadRequest { message: "Choose global or project instructions." }
+    }
+    let text = edit.text.trim().clone()
+    if text.len() > 16384 { fail .BadRequest { message: "Keep instructions under 16 KiB." } }
+    if text.is_empty() {
+        let _ = sql.exec("DELETE FROM agent_instructions WHERE workspace_id = ? AND folder = ?", [sql.text(actor.workspace_id), sql.text(folder)]) catch { err => fail map_sql_err(err) }
+    } else {
+        let _ = sql.exec("INSERT OR REPLACE INTO agent_instructions(workspace_id, folder, body) VALUES(?, ?, ?)", [sql.text(actor.workspace_id), sql.text(folder), sql.text(text)]) catch { err => fail map_sql_err(err) }
+    }
+}
+
+priv fn instruction_settings(actor: Participant, id: str) -> InstructionSettings needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    if !participant_role(actor).can_admin() { fail .Forbidden { message: "Only owners can inspect agent instructions." } }
+    if id.is_empty() {
+        let workspace = instructions_at(actor.workspace_id, "")?
+        let text = if workspace.is_empty() { "" } else { "[Global instructions]\n$workspace" }
+        return InstructionSettings { workspace, effective: text.clone(), pending: text }
+    }
+    let settings = thread_instructions(get_session(actor, id)?)?
+    let suffix = "${speaker_prefix(actor)?}${if plan_mode_on(id) { PLAN_NOTE } else { "" }}"
+    if !suffix.is_empty() {
+        if !settings.pending.is_empty() { settings.pending.push("\n\n") }
+        settings.pending.push(suffix)
+    }
+    settings
+}
+
+/// The preview and the agent use the same assembled text. Never replace native provider instructions.
+priv fn thread_instructions(session: Session) -> InstructionSettings needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    let folder = instruction_folder(session)?
+    let workspace = instructions_at(session.workspace_id, "")?
+    let project = instructions_at(session.workspace_id, folder)?
+    let parts: Vec<str> = []
+    if !workspace.is_empty() { parts.push("[Global instructions]\n$workspace") }
+    if !project.is_empty() { parts.push("[Project instructions]\n$project") }
+    let custom = !parts.is_empty()
+    let role = thread_role_text(session)?
+    if !role.is_empty() { parts.push(role.clone()) }
+    let notes = memory_text(if session.cwd.is_empty() { folder.clone() } else { session.cwd.clone() })
+    if !notes.is_empty() { parts.push(notes.clone()) }
+    let effective = std.text.join(parts, "\n\n")
+    let mark = (if custom { "custom:" } else { "base:" }).clone()
+    mark.push(key_hash("${session.harness}\n$effective"))
+    let told = sql.query_opt<AboutRow>("SELECT mark AS about FROM told_standing WHERE session_id = ?", [sql.text(session.id)]) catch { err => fail map_sql_err(err) }
+    let prior = match told { .Some(row) => row.about, .None => "" }
+    let pending = ""
+    if prior != mark {
+        if prior.starts_with("custom:") {
+            pending = "[Disregard previous Ichor global and project instructions.]"
+            if !effective.is_empty() { pending.push("\n\n") }
+        }
+        pending.push(effective)
+    }
+    InstructionSettings { workspace, folder, project, effective, pending, mark }
+}
+
+pub fn standing_text(session: Session) -> (str, str) needs { sql.Db, std.sys.Fs } fails { RoamError } {
+    let settings = thread_instructions(session)?
+    if settings.pending.is_empty() { return ("", "") }
+    ("${settings.pending}\n\n", settings.mark)
+}
+
+test "agent instructions are optional, scoped, previewable and sent once per change" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_schema()?
+        let owner = bootstrap_default("token")?
+        std.sys.Fs.make_dir_all("/one")?
+        std.sys.Fs.make_dir_all("/two")?
+        let first = create_session(owner, "First", "/one", "codex")?
+        let same = create_session(owner, "Same", "/one", "claude")?
+        let other = create_session(owner, "Other", "/two", "pi")?
+        assert standing_text(first)?.0.is_empty() && standing_text(same)?.0.is_empty() && standing_text(other)?.0.is_empty()
+        let edit = InstructionEdit { session: first.id.clone(), scope: "global", text: "Be concise." }
+        save_instructions(owner, edit)?
+        edit.scope = "project"
+        edit.text = "Use tabs."
+        save_instructions(owner, edit)?
+        let preview = instruction_settings(owner, first.id)?
+        let (sent, mark) = standing_text(first)?
+        assert sent == "${preview.pending}\n\n" && sent.contains("Use tabs.") && sent.contains("Be concise.")
+        assert standing_text(same)?.0 == sent
+        assert standing_text(other)?.0.contains("Be concise.") && !standing_text(other)?.0.contains("Use tabs.")
+        note_told(first.id, mark)?
+        assert standing_text(first)?.0.is_empty()
+        assert instruction_settings(owner, first.id)?.effective == preview.effective
+        edit.text = ""
+        save_instructions(owner, edit)?
+        edit.scope = "global"
+        save_instructions(owner, edit)?
+        let (reset, cleared) = standing_text(first)?
+        assert reset.contains("Disregard") && !reset.contains("Use tabs.")
+        note_told(first.id, cleared)?
+        assert standing_text(first)?.0.is_empty() && standing_text(same)?.0.is_empty()
+        let editor = create_invite(owner, "Alice", "editor")?
+        assert (try save_instructions(editor, edit)).is_err()
+        assert (try instruction_settings(editor, first.id)).is_err()
+    }
+}

@@ -13,7 +13,7 @@ of the session's folder.
 |---|---|---|
 | `themes/*.json` | Colour themes, as in Ichor's own `themes/` | Colours only |
 | `roles/*.md` | Roles for threads that agents start, as in `roles/` | Words agents follow |
-| `guide.md` | What agents should know to work with the plugin | Words agents follow |
+| `guide.md` | What agents should know to work with the plugin | Available through `list_documents` |
 | `index.html` | An app in the sidebar | A sealed frame |
 | `panel.html` | A panel beside each session | A sealed frame |
 | `commands/NAME.md` | A `/NAME` command for every agent | Words agents follow |
@@ -29,7 +29,7 @@ The *Plugins* page shows every plugin with what it does and how to try it. Give 
 - `"examples"` in `plugin.json`: up to four things to ask an agent, such as `"Put what is left to do on the Board"`.
   A click writes it in a new thread.
 - `icon.svg`: a picture of one colour, up to 8 KB. It is drawn in the theme's colour.
-- `guide.md`: how agents work with it. Without one they don't know that they can.
+- `guide.md` explains how to use the plugin. Agents can request it with `list_documents`.
 
 Look at the ones that come with Ichor: `plugins/kanban` (an app with shared data), `plugins/notes` (a panel with
 documents), `plugins/inbox` (an app agents write to) and `plugins/excalidraw` (a larger panel).

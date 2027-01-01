@@ -71,9 +71,10 @@ pub fn typed_text(text: str) -> str {
 pub fn read_pi_session_info(text: str) -> Option<PiSessionInfo> {
     let info = PiSessionInfo {}
     let first = ""
+    let saw_user = false
     let name = ""
     for line in std.text.split_views(text, "\n") {
-        // Only these short record types and the first user message are parsed; files can be large.
+        // Only these short record types and messages up to the first useful request are parsed; files can be large.
         if info.id.is_empty() && line.starts_with("{\"type\":\"session\"") {
             let cur = std.json.Cursor.new(std.bytes.of_str(line))
             info.id = "pi_${json_str(cur, "id")}"
@@ -85,14 +86,17 @@ pub fn read_pi_session_info(text: str) -> Option<PiSessionInfo> {
             let msg = std.json.Cursor.new(std.bytes.of_str(line)).opt_field("message") catch { std.json.Bad { .. } => .None }
             if msg is .Some(m) {
                 if json_str(m, "role") == "user" {
-                    first = first_line_title(typed_text(message_text(m)))
+                    let text = typed_text(message_text(m))
+                    if !text.trim().is_empty() { saw_user = true }
+                    first = first_line_title(text)
                 }
             }
         }
     }
-    if info.id == "" || info.id == "pi_" || first.is_empty() {
+    if info.id == "" || info.id == "pi_" || !saw_user {
         return .None
     }
+    if first.is_empty() { first = "New thread" }
     info.title = if name.trim().is_empty() { first } else { name.trim().clone() }
     .Some(info)
 }

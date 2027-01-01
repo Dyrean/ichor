@@ -3,7 +3,7 @@ namespace ichor
 // What `ichor status`, `ichor threads` and `ichor usage` print.
 
 /// This version of Ichor, which `tools/release.sh` raises. The desktop app replaces a running server whose version isn't the built one's.
-pub const VERSION: str = "0.20.0"
+pub const VERSION: str = "0.21.0"
 
 /// Text for a terminal, plain when colours aren't wanted.
 pub struct Paint {

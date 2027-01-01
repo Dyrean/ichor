@@ -872,3 +872,47 @@ test "completion never settles a thread, and bulk archive requires explicit sett
         assert !can_archive_settled(s)
     }
 }
+
+test "thread titles wait for a request and respect manual names" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_schema()?
+        let owner = bootstrap_default("owner-tok")?
+        let s = create_session(owner, "")?
+        let _ = post_message(owner, s.id, "Hey!")?
+        let _ = post_message(owner, s.id, "Context handoff (full_thread_summary):\nInternal note")?
+        assert get_session(owner, s.id)?.title.is_empty()
+        let _ = post_message(owner, s.id, "[assistant-quote-1]\nCan you fix startup?")?
+        assert get_session(owner, s.id)?.title == "Fix startup"
+        rename_session(owner, s.id, "Hey!")?
+        init_schema()?
+        let _ = post_message(owner, s.id, "Another task")?
+        assert get_session(owner, s.id)?.title == "Hey!"
+    }
+}
+
+test "legacy greeting titles are repaired once and explicit names survive" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_schema()?
+        let owner = bootstrap_default("owner-tok")?
+        let s = create_session(owner, "Hey")?
+        let _ = post_message(owner, s.id, "Hey")?
+        let _ = post_message(owner, s.id, "Fix desktop startup")?
+        let named = create_session(owner, "Hi")?
+        let _ = post_message(owner, named.id, "Keep this name")?
+        let _ = sql.exec("DELETE FROM data_migrations WHERE name = 'thread_titles'", [])?
+        init_schema()?
+        assert get_session(owner, s.id)?.title == "Fix desktop startup"
+        assert get_session(owner, named.id)?.title == "Hi"
+        rename_session(owner, s.id, "Hey")?
+        init_schema()?
+        assert get_session(owner, s.id)?.title == "Hey"
+    }
+}
+
+test "title extraction skips wrappers and keeps the actual request" {
+    assert first_line_title("[assistant-quote-1] Can we upgrade Blood to 0.0.30?") == "Upgrade Blood to 0.0.30"
+    assert first_line_title("[assistant-quote-1]\n<assistant_citations>\nprivate") == ""
+    assert first_line_title("Hey, please fix the sidebar") == "Fix the sidebar"
+    assert first_line_title("Can you düzelt?") == "Düzelt"
+    assert first_line_title("Can you 调整布局?") == "调整布局"
+}

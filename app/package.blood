@@ -1,6 +1,6 @@
 Package {
     name: "ichor-app"
-    version: "0.20.0"
+    version: "0.21.0"
     toolchain: "0.0.30"
     entry: "app.main"
     deps: [
