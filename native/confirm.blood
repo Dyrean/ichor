@@ -95,7 +95,11 @@ pub fn report_body(s: App, mut v: ui.View<Msg>) {
         let well = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(LINE)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(12.0, 8.0) })
         v.col("diag", ui.Box { style: well }) { mut v => v.text_box("t", diagnostics(s), .Fill, .Hug, v.style(words(MUTED, font(12.0, ui.FACE_MONO, 18.0)))) }
     }
-    v.text_box("shot", "You can paste a screenshot on GitHub with Ctrl+V. Everyone can read what you send there.", .Fill, .Hug, v.style(words(MUTED, font(12.5, ui.FACE_REGULAR, 18.0))))
+    v.row("pic", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        quiet(mut v, "take", "Copy a screenshot", .Screenshot { copy: true })
+        v.text("t", "Then paste it on GitHub with Ctrl+V.", v.style(words(MUTED, font(12.5))))
+    }
+    v.text_box("shot", "Everyone can read what you send there.", .Fill, .Hug, v.style(words(MUTED, font(12.5, ui.FACE_REGULAR, 18.0))))
 }
 
 test "reports have what was written, and nothing private" {

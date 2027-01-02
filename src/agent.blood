@@ -1312,7 +1312,7 @@ priv fn own_command(mut pool: PiPool, config: PiConfig, i: u64, cmd_type: str, t
             let settings = project_settings(cwd)
             let now = match pool.procs[i].acp { .Some(acp) => if acp.harness == "pi" { acp.current_model_id.clone() } else { "" }, .None => "" }
             let writer = if review { "pi" } else { json_str(cur, "writer") }
-            if writer != "codex" && writer != "claude" && writer != "pi" {
+            if writer != "codex" && writer != "claude" && writer != "antigravity" && writer != "pi" {
                 fail .BadRequest { message: "Choose a commit message agent." }
             }
             check_enabled(writer)?

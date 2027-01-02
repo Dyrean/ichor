@@ -131,7 +131,7 @@ pub fn meter_card(s: App, mut v: ui.View<Msg>) {
     let x = if right - w < 8.0 { 8.0 } else { right - w }
     let y = if s.menu.y <= 0.0 { v.height() - 60.0 } else { s.menu.y }
     // Over the message box, or under it when there is no room.
-    let up = y > 340.0
+    let up = y > 430.0
     let pad = if up { ui.Insets { left: x, top: 0.0, right: 0.0, bottom: v.height() - y + 8.0 } } else { ui.Insets { left: x, top: y + 40.0, right: 0.0, bottom: 0.0 } }
     v.col("menu", ui.Box { style: back, w: .Fill, h: .Fill, justify: if up { .End } else { .Start }, pad }) { mut v =>
         v.on_click(.Dismiss)
@@ -147,6 +147,20 @@ pub fn meter_card(s: App, mut v: ui.View<Msg>) {
                     v.row("total", ui.Box { justify: .SpaceBetween }) { mut v =>
                         v.text("n", "Used so far", quiet)
                         v.text("s", if u.cost_micros > 0 { "${short_count(u.total)} tokens  ·  ${money(u.cost_micros)}" } else { "${short_count(u.total)} tokens" }, soft)
+                    }
+                    for (name, n) in [("Read", u.input), ("From cache", u.cached), ("Written", u.output)] {
+                        if n > 0 {
+                            v.row("u$name", ui.Box { justify: .SpaceBetween }) { mut v =>
+                                v.text("n", name, quiet)
+                                v.text("s", short_count(n), soft)
+                            }
+                        }
+                    }
+                    if u.estimated_micros > 0 {
+                        v.row("est", ui.Box { justify: .SpaceBetween }) { mut v =>
+                            v.text("n", "Worth at API prices", quiet)
+                            v.text("s", "≈${money(u.estimated_micros)}", soft)
+                        }
                     }
                 }
             }

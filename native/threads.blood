@@ -17,6 +17,10 @@ pub enum Act {
     CopyId
     CopyFolder
     NewHere
+    /// A new thread that reads this one, or this one named in the message that is being written.
+    About
+    Mention
+    CopyLink
 }
 
 /// The menu of a thread, where it was opened.
@@ -184,7 +188,10 @@ pub fn menu_overlay(s: App, mut v: ui.View<Msg>) {
         let x = if s.menu.x > v.width() - w - 8.0 { v.width() - w - 8.0 } else { s.menu.x }
         // In the lower half it grows upwards, so that all of it is seen.
         let low = s.menu.y > v.height() * 0.5
-        let pad = if low { ui.Insets { left: x, top: 0.0, right: 0.0, bottom: v.height() - s.menu.y } } else { ui.Insets { left: x, top: s.menu.y, right: 0.0, bottom: 0.0 } }
+        // The long one is moved until it fits.
+        let room = v.height() - (if s.menu.page.is_empty() { 530.0 } else { 200.0 })
+        let over = if room < 8.0 { 8.0 } else { room }
+        let pad = if low { ui.Insets { left: x, top: 0.0, right: 0.0, bottom: if v.height() - s.menu.y > over { over } else { v.height() - s.menu.y } } } else { ui.Insets { left: x, top: if s.menu.y > over { over } else { s.menu.y }, right: 0.0, bottom: 0.0 } }
         let id = t.id
         v.col("menu", ui.Box { style: back, w: .Fill, h: .Fill, justify: if low { .End } else { .Start }, pad }) { mut v =>
             v.on_click(.Dismiss)
@@ -196,6 +203,12 @@ pub fn menu_overlay(s: App, mut v: ui.View<Msg>) {
                     for (name, minutes) in [("1 hour", 60i64), ("4 hours", 240), ("A day", 1440), ("A week", 10080)] {
                         item(mut v, "z$minutes", s.icons.clock, name, .Do { id: id.clone(), act: .Snooze { minutes } })
                     }
+                    return
+                }
+                if s.menu.page == "copy" {
+                    item(mut v, "copylink", s.icons.copy, "Link to this thread", .Do { id: id.clone(), act: .CopyLink })
+                    item(mut v, "copyid", s.icons.copy, "ID", .Do { id: id.clone(), act: .CopyId })
+                    item(mut v, "copydir", s.icons.copy, "Folder path", .Do { id: id.clone(), act: .CopyFolder })
                     return
                 }
                 if s.menu.page == "crew" {
@@ -224,6 +237,8 @@ pub fn menu_overlay(s: App, mut v: ui.View<Msg>) {
                 item(mut v, "rename", s.icons.pen, "Rename…", .OpenSheet { kind: .Rename, id: id.clone() })
                 item(mut v, "fork", s.icons.fork, "Fork", .Do { id: id.clone(), act: .Fork })
                 item(mut v, "new", s.icons.plus_m, "New thread here", .Do { id: id.clone(), act: .NewHere })
+                item(mut v, "about", s.icons.sidechat_m, "New thread about this", .Do { id: id.clone(), act: .About })
+                if s.open != id && (s.page == .Thread || s.page == .Home) { item(mut v, "mention", s.icons.mention, "Mention in this message", .Do { id: id.clone(), act: .Mention }) }
                 if alone && !works(s, t) {
                     if t.settled != 0 || asleep(s, t) {
                         item(mut v, "reopen", s.icons.restore, "Reopen", .Do { id: id.clone(), act: .Reopen })
@@ -245,17 +260,23 @@ pub fn menu_overlay(s: App, mut v: ui.View<Msg>) {
                 }
                 if t.scratch != 0 { item(mut v, "promote", s.icons.folder, "Turn into a project…", .OpenSheet { kind: .Promote, id: id.clone() }) }
                 gap_line(mut v, "g2")
-                item(mut v, "copyid", s.icons.copy, "Copy ID", .Do { id: id.clone(), act: .CopyId })
+                item(mut v, "copies", s.icons.copy, "Copy", .MenuPage { page: "copy" }, false, s.icons.next)
                 item(mut v, "watch", s.icons.pull, if t.pull_url.is_empty() { "Watch a pull request…" } else { "Watching #${t.pull_number}…" }, .OpenSheet { kind: .Watch, id: id.clone() })
                 item(mut v, "project", s.icons.tune_m, "Project settings…", .OpenSheet { kind: .Project, id: id.clone() })
                 item(mut v, "editor", s.icons.open, "Open in your editor", .OpenEditor { id: id.clone() })
-                item(mut v, "copydir", s.icons.copy, "Copy folder path", .Do { id: id.clone(), act: .CopyFolder })
                 gap_line(mut v, "g3")
                 item(mut v, "archive", if t.archived != 0 { s.icons.restore } else { s.icons.archive }, if t.archived != 0 { "Restore" } else { "Archive" }, .Do { id: id.clone(), act: if t.archived != 0 { .Restore } else { .Archive } })
                 item(mut v, "delete", s.icons.trash_a, "Delete…", .DeleteThread { id: id.clone() }, true)
             }
         }
     }
+}
+
+/// Names a thread at the end of the message, so that the agent can read it.
+priv fn mention(mut s: App, t: Thread) {
+    let had = s.draft.text()
+    s.draft.set("$had${if had.is_empty() || had.ends_with(" ") || had.ends_with("\n") { "" } else { " " }}#${title_of(t)} ")
+    s.mentioned.push(("#${title_of(t)}", t.id.clone()))
 }
 
 /// Does what was chosen in the menu, and says so when it can't be seen.
@@ -297,6 +318,15 @@ pub fn do_act(mut s: App, id: str, act: Act) needs { http.Client } fails { Troub
             if thread_of(s, id) is .Some(t) { s.copy = t.cwd }
             said = "Copied the folder path."
         }
+        .CopyLink => {
+            s.copy = "ichor://open?thread=${url_encode(id)}"
+            said = "Copied a link that opens it in Ichor on this computer."
+        }
+        .About => if thread_of(s, id) is .Some(t) {
+            act_new(mut s, if t.scratch != 0 { "" } else { t.cwd }, t.scratch != 0)
+            mention(mut s, t)
+        }
+        .Mention => if thread_of(s, id) is .Some(t) { mention(mut s, t) }
         .NewHere => {
             if thread_of(s, id) is .Some(t) { act_new(mut s, if t.scratch != 0 { "" } else { t.cwd }, t.scratch != 0) }
         }

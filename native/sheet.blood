@@ -258,7 +258,9 @@ pub fn open_sheet(mut s: App, kind: SheetKind, id: str) needs { http.Client } fa
             k.crew.set(std.text.join(list, "\n"))
             if p.budgetUsd > 0.0 { k.money.set("${p.budgetUsd}") }
         }
-        .Agent => for a in agent_setups(s.base, s.key)? {
+        .Agent => {
+            k.plan.set(own_lines(s.prefs, id))
+            for a in agent_setups(s.base, s.key)? {
             if a.id != id || id.is_empty() { continue }
             k.name.set(a.name)
             k.when = if a.name.is_empty() { "" } else { "own" }
@@ -267,7 +269,7 @@ pub fn open_sheet(mut s: App, kind: SheetKind, id: str) needs { http.Client } fa
             k.rules.set(std.text.join(a.env, "\n"))
             k.crew.set(a.notes)
             k.body = std.text.join(a.command, " ")
-        }
+        } }
         .SaveFile | .AddPlugin | .Branch | .Undo | .None => ()
         .Report => {
             k.single = true
@@ -402,8 +404,9 @@ pub fn save_sheet(mut s: App) needs { http.Client } fails { Trouble } {
             if id.is_empty() && name.is_empty() { fail Trouble { say: "Give it a name." } }
             let a = AgentSetup { id: id.clone(), name, bin: s.sheet.time.value.trim().clone(), args: full_lines(s.sheet.about.text()), env: full_lines(s.sheet.rules.text()), notes: s.sheet.crew.text() }
             save_agent(base, key, a)?
+            if !id.is_empty() { keep_own(mut s.prefs, id, full_lines(s.sheet.plan.text())) }
             s.harnesses = harnesses(base, key)?
-            s.catalog = (try catalog(base, key)).ok() ?? s.catalog
+            if (try catalog(base, key)).ok() is .Some(c) { s.catalog = with_own(c, s.prefs) }
             tell(mut s, "Saved. New threads start it like this.")
         }
         .Branch => {
@@ -702,12 +705,14 @@ pub fn sheet_overlay(s: App, mut v: ui.View<Msg>) {
                     .Report => report_body(s, mut v)
                     .Watch => label(mut v, "name", "Address", "") { mut v => line(mut v, "f", "https://github.com/owner/repo/pull/12", k.name, .Name) }
                     .Project => {
+                        project_model_row(s, mut v)
                         label(mut v, "memory", "Notes for agents", "How tests and builds run, quirks, conventions") { mut v => words_box(mut v, "b", "Run the tests with: make check", k.plan, .Plan, 5) }
                         label(mut v, "checks", "Checks", "Run when an agent says it is done. One on a line, as name: command") { mut v => words_box(mut v, "b", "Tests: make check", k.rules, .Rules, 3) }
                         label(mut v, "short", "Shortcuts", "One on a line, as name: what it asks. Then /name sends that") { mut v => words_box(mut v, "b", "review: Review my changes, and fix nothing yet.", k.crew, .Crew, 3) }
                         label(mut v, "money", "Dollars for each thread", "At API prices. Empty for no limit") { mut v => line(mut v, "f", "No limit", k.money, .Money) }
                     }
                     .Agent => {
+                        if !k.id.is_empty() { label(mut v, "models", "Models of your own", "One on a line, as id: name. For those it doesn't list itself") { mut v => words_box(mut v, "b", "my-model-1: My model", k.plan, .Plan, 2) } }
                         if k.id.is_empty() || k.when == "own" { label(mut v, "name", "Name", "") { mut v => line(mut v, "f", "My agent", k.name, .Name) } }
                         label(mut v, "bin", "Command", if k.body.is_empty() { "" } else { "Now: ${short(k.body, 60)}" }) { mut v => line(mut v, "f", "/usr/local/bin/agent", k.time, .Time) }
                         label(mut v, "args", "Arguments", "One on a line") { mut v => words_box(mut v, "b", "--acp", k.about, .About, 2) }
@@ -730,8 +735,26 @@ pub fn sheet_overlay(s: App, mut v: ui.View<Msg>) {
     }
 }
 
+/// What new threads in this project start with.
+priv fn project_model_row(s: App, mut v: ui.View<Msg>) {
+    let folder = if thread_of(s, s.sheet.id) is .Some(t) { t.cwd.clone() } else { "" }
+    let muted = v.style(words(MUTED, font(12.5)))
+    label(mut v, "model", "New threads start with", "") { mut v =>
+        v.row("row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            if entry_of(s.catalog, project_model(s.prefs, folder)) is .Some(e) {
+                let (_, mark) = vendor_of(e)
+                draw_brand(s, mut v, "m", mark, 15.0)
+                v.text("t", "${model_label(e.model)} in ${e.harness_name}", v.style(words(FG, font(13.0))))
+                quiet(mut v, "clear", "Use the last one instead", .ProjectModel { folder: folder.clone(), key: "" })
+            } else {
+                v.text("t", "The model you used last. To change that, open the model picker on a new thread of this project.", muted)
+            }
+        }
+    }
+}
+
 /// `name: the rest`, cut at the first colon with a space. Without one all of it is the first.
-priv fn halves(line: str) -> (str, str) {
+pub fn halves(line: str) -> (str, str) {
     match (try line.find(": ")).ok() {
         .Some(at) => (line[0..at].trim().clone(), line[at + 2..line.len()].trim().clone())
         .None => (line.trim().clone(), "")
@@ -751,7 +774,7 @@ priv fn undo_body(s: App, mut v: ui.View<Msg>) {
     v.col("text", ui.Box { style: well }) { mut v => v.text_box("t", short(s.undoing.text, 220), .Fill, .Hug, soft) }
     let files = s.undoing.look.files
     if files.is_empty() {
-        v.text_box("none", if s.undoing.look.known { "No files changed that still need putting back." } else { "Files stay as they are: this folder has no git repository, or the message is from before Ichor could put files back." }, .Fill, .Hug, soft)
+        v.text_box("none", if s.undoing.look.known { "No files changed that still need putting back." } else { "Files stay as they are: this folder has no git repository, or the message is from an old session or came while the agent was working." }, .Fill, .Hug, soft)
         return
     }
     tick_line(s, mut v, "single", "Also put back ${files.len()} ${if files.len() == 1 { "file" } else { "files" }}", if files.any(|f| f.edited) { "Those marked * changed again since, and lose that too" } else { "To how they were before the message" }, s.sheet.single)

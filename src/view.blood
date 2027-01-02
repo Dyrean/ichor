@@ -18,6 +18,8 @@ pub struct Block {
     pub lines: Vec<Vec<Piece>> = []
     /// The words of `text` in parts, when some are bold, code or a link.
     pub runs: Vec<Piece> = []
+    /// Who wrote a message, when that was no person: `Thread: …` or `Automation: …`.
+    pub by: str = ""
     /// Individual tool steps inside a `steps` block.
     pub items: Vec<str> = []
 }
@@ -504,7 +506,7 @@ priv fn said_by_person(m: Message) -> Block {
     // The skills that it names, which the agent got the paths of.
     if (try text.find(SKILLS_MARK)).ok() is .Some(at) { text = text[0..at].clone() }
     // By its run it can be taken back.
-    Block { kind: "you", text, items, mark: m.run_id.clone(), level: m.id }
+    Block { kind: "you", text, items, mark: m.run_id.clone(), level: m.id, by: if m.author.starts_with(FROM_THREAD) || m.author.starts_with("Automation: ") { m.author.clone() } else { "" } }
 }
 
 @derive(sql.Row)
@@ -592,6 +594,12 @@ pub fn commands_of(s: Session) -> Vec<Command> needs { sql.Db, std.sys.Fs, PiRpc
     out
 }
 
+/// What an agent thought, as one of its steps: the first words, and all of it once it is open.
+priv fn thought(text: str) -> ToolCall {
+    let first = text.split("\n")[0].replace("**", "").trim().clone()
+    ToolCall { tool: "thinking", about: cut(first, 160), out: kept(text) }
+}
+
 pub fn message_blocks(msgs: Vec<Message>) -> Vec<Block> {
     let out: Vec<Block> = []
     // Where each call is, for the result that comes later.
@@ -646,6 +654,9 @@ pub fn message_blocks(msgs: Vec<Message>) -> Vec<Block> {
                         for b in markdown_blocks(json_str(part, "text")) {
                             out.push(b.clone())
                         }
+                    } else if kind == "thinking" {
+                        let said = json_str(part, "thinking").trim().clone()
+                        if !said.is_empty() { add_step(mut out, "thinking", thought(said)) }
                     } else if kind == "toolCall" {
                         let call = call_of(part)
                         // What it shows speaks for itself.
@@ -710,8 +721,6 @@ pub fn thread_view(actor: Participant, session_id: str, have: str) -> str needs 
     }
     let blocks: Vec<Block> = []
     let kept_ones = list_session_artifacts(session_id)?
-    let ran: i64 = 0
-    for m in msgs { if !m.run_id.is_empty() { ran = m.id; break } }
     for b in message_blocks(shown) {
         // An artifact that someone deleted can't be opened any more.
         if b.kind == "artifact" {
@@ -719,8 +728,9 @@ pub fn thread_view(actor: Participant, session_id: str, have: str) -> str needs 
             for a in kept_ones { is = is || a.id == b.mark }
             if !is { continue }
         }
-        // What was said before Ichor ran the thread, as in an old session, has no run. Pi can only go back to a run.
-        if b.kind == "you" && b.mark.is_empty() && session.harness != "pi" && b.level > 0 && (ran == 0 || b.level < ran) {
+        // What was said before Ichor ran the thread, as in an old session, or while the agent worked, has no run of its own.
+        // Pi can only go back to a run.
+        if b.kind == "you" && b.mark.is_empty() && session.harness != "pi" && b.level > 0 {
             let old = b.clone()
             old.mark = "$OLD_MESSAGE${b.level}"
             blocks.push(old)
@@ -729,7 +739,9 @@ pub fn thread_view(actor: Participant, session_id: str, have: str) -> str needs 
         blocks.push(b.clone())
     }
     for p in live.parts {
-        if !p.thinking {
+        if p.thinking {
+            if !p.text.trim().is_empty() { add_step(mut blocks, "thinking", thought(p.text.trim())) }
+        } else {
             for b in markdown_blocks(p.text) {
                 blocks.push(b.clone())
             }

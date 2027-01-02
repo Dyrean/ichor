@@ -63,6 +63,8 @@ pub enum Msg {
     PickEnter
     PickGroup
     ToggleFavorite { key: str }
+    /// What new threads of a project start with. An empty key leaves it to the model used last.
+    ProjectModel { folder: str, key: str }
     ScanModels { harness: str }
     /// Puts the caret where typing goes now.
     FocusField
@@ -209,6 +211,9 @@ pub enum Msg {
     SendSecret
     DeclineSecret
     ShowPicture { key: str }
+    StepPicture { by: i64 }
+    /// A part of the screen: for the next message, or for the clipboard.
+    Screenshot { copy: bool }
     ReadPast
     FindPast { change: ui.FieldChange }
     PastAgent { id: str }
@@ -353,7 +358,8 @@ pub struct App {
     pub pick_dir: str = ""
     pub want_pick: bool = false
     pub want_paste: bool = false
-    pub pasting: bool = false
+    /// What `pick_dir` waits for: "files", "clip", "shot" or "copy".
+    pub picking: str = "files"
     /// The list over the message box, and what it is made from: files and commands of the thread `known_of`.
     pub options: Vec<Offer> = []
     pub option_at: u64 = 0
@@ -547,7 +553,7 @@ pub fn act_new(mut s: App, folder: str, scratch: bool) {
     s.page = .Home
     s.overlay = .None
     s.view = ThreadView { rev: "" }
-    s.choice = new_choice(s.catalog, s.prefs)
+    s.choice = new_choice(s.catalog, s.prefs, if s.scratch { "" } else { s.folder })
     s.pick.open = false
 }
 
@@ -700,9 +706,10 @@ priv fn load_page(mut s: App, id: str, panel: bool) needs { http.Client } fails 
     s.pages = kept
 }
 
-/// The model used last, or the first agent there is.
-fn new_choice(catalog: Catalog, prefs: Prefs) -> Choice {
-    if entry_of(catalog, prefs.last) is .Some(e) {
+/// The model of the project, the one used last, or the first agent there is.
+fn new_choice(catalog: Catalog, prefs: Prefs, folder: str = "") -> Choice {
+    let own = project_model(prefs, folder)
+    if entry_of(catalog, if own.is_empty() { prefs.last } else { own }) is .Some(e) {
         return Choice { harness: e.harness.clone(), level: usual_level(prefs, e), model: e.model }
     }
     for h in catalog.harnesses {
@@ -730,7 +737,7 @@ fn tick(mut s: App) needs { http.Client } fails { Trouble } {
         }
     }
     if s.ticks % 3 == 0 && s.catalog.harnesses.any(|h| h.scanning) {
-        s.catalog = catalog(s.base, s.key)?
+        s.catalog = with_own(catalog(s.base, s.key)?, s.prefs)
     }
     if s.ticks % 5 == 0 { news_for_pages(mut s) }
     if s.sheet.kind == .AddPlugin && s.sheet.found.status == "working" && !s.sheet.token.is_empty() {
@@ -748,9 +755,9 @@ fn tick(mut s: App) needs { http.Client } fails { Trouble } {
             s.first_version = s.update.version.clone()
         }
         if s.catalog.harnesses.is_empty() || s.ticks % 200 == 0 {
-            s.catalog = catalog(s.base, s.key)?
+            s.catalog = with_own(catalog(s.base, s.key)?, s.prefs)
             if s.open.is_empty() && !s.catalog.harnesses.any(|h| h.available && h.id == s.choice.harness) {
-                s.choice = new_choice(s.catalog, s.prefs)
+                s.choice = new_choice(s.catalog, s.prefs, if s.scratch { "" } else { s.folder })
             }
         }
         if s.page == .Thread && is_captain(s) {
@@ -955,7 +962,8 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         }
         .PickGroup => s.prefs.by_vendor = !s.prefs.by_vendor
         .ToggleFavorite { key } => toggle_favorite(mut s.prefs, key)
-        .ScanModels { harness } => s.catalog = scan_models(s.base, s.key, harness)?
+        .ProjectModel { folder, key } => set_project_model(mut s.prefs, folder, key)
+        .ScanModels { harness } => s.catalog = with_own(scan_models(s.base, s.key, harness)?, s.prefs)
         .FocusField | .Nothing => ()
         .SetDefaultMode { mode } => {
             set_default_mode(s.base, s.key, mode)?
@@ -1071,6 +1079,7 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             if !path.is_empty() {
                 s.folder = path
                 s.scratch = false
+                if s.open.is_empty() && !project_model(s.prefs, s.folder).is_empty() { s.choice = new_choice(s.catalog, s.prefs, s.folder) }
             }
             s.overlay = .None
         }
@@ -1085,9 +1094,9 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         .ToggleAgent { id, enabled } => {
             set_provider_enabled(s.base, s.key, id, enabled)?
             s.harnesses = harnesses(s.base, s.key)?
-            s.catalog = catalog(s.base, s.key)?
+            s.catalog = with_own(catalog(s.base, s.key)?, s.prefs)
             if s.open.is_empty() && !s.catalog.harnesses.any(|h| h.available && h.id == s.choice.harness) {
-                s.choice = new_choice(s.catalog, s.prefs)
+                s.choice = new_choice(s.catalog, s.prefs, if s.scratch { "" } else { s.folder })
             }
         }
         .PairDraft { change } => {
@@ -1366,11 +1375,11 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         }
         .PickFiles => {
             s.want_pick = true
-            s.pasting = false
+            s.picking = "files"
         }
         .PastePicture => {
             s.want_pick = true
-            s.pasting = true
+            s.picking = "clip"
         }
         .Paste => s.want_paste = true
         .PickTick => ()
@@ -1513,13 +1522,23 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             for f in s.changes.files { if !s.left_out.contains(f.path) { paths.push(f.path.clone()) } }
             if paths.is_empty() { fail Trouble { say: "Tick the files to commit." } }
             let h = s.view.harness
-            let writer = if h == "codex" || h == "claude" || h == "pi" { h.clone() } else { "codex" }
+            // The thread's own agent, or another that can do it and is there.
+            let writer = ""
+            for w in [h.clone(), "claude", "codex", "antigravity", "pi"] {
+                if writer.is_empty() && has(["claude", "codex", "antigravity", "pi"], w) && (w == h || s.catalog.harnesses.any(|x| x.id == w && x.available)) { writer = w.clone() }
+            }
+            if writer.is_empty() { fail Trouble { say: "Claude Code, Codex or Antigravity has to be installed for that." } }
             ask_thread(mut s, "git_commit_message", ",\"paths\":${std.json.encode(paths)},\"staged\":false,\"writer\":\"$writer\",\"model\":\"\"", .CommitWords)?
         }
         .SecretLine { at, change } => if at < s.secret_lines.len() { let _ = s.secret_lines[at].apply_change(change) }
         .SendSecret => answer_secret(mut s, false)?
         .DeclineSecret => answer_secret(mut s, true)?
         .ShowPicture { key } => s.picture = key
+        .StepPicture { by } => step_picture(mut s, by)
+        .Screenshot { copy } => {
+            s.want_pick = true
+            s.picking = if copy { "copy" } else { "shot" }
+        }
         .ReadPast => load_past(mut s)?
         .FindPast { change } => { let _ = s.past_find.apply_change(change) }
         .PastAgent { id } => s.past_agent = id
@@ -2598,7 +2617,7 @@ pub fn main() -> u8 {
                         }
                         if s.want_pick {
                             s.want_pick = false
-                            if s.pick_dir.is_empty() { s.pick_dir = start_pick(s.pasting) }
+                            if s.pick_dir.is_empty() { s.pick_dir = start_pick(s.picking) }
                         } else if !s.pick_dir.is_empty() { take_picked(mut s) }
                         if field_id(s) != was { cmds.after(std.time.millis(30), .FocusField) }
                         if s.prefs != s.saved {
@@ -2632,7 +2651,7 @@ pub fn main() -> u8 {
                         let text = ui.engine.host_clipboard_read(r.window_handle(ui.app.MAIN)) ?? ""
                         let copied = if text.is_empty() || are_places(text) { copied_files() } else { [] }
                         if !copied.is_empty() {
-                            s.pasting = false
+                            s.picking = "files"
                             carry(mut s, copied)
                         } else if !text.is_empty() {
                             if r.find_slot(ui.app.MAIN) is .Some(ix) {
@@ -2643,8 +2662,8 @@ pub fn main() -> u8 {
                                 }
                             }
                         } else if s.pick_dir.is_empty() {
-                            s.pasting = true
-                            s.pick_dir = start_pick(true)
+                            s.picking = "clip"
+                            s.pick_dir = start_pick("clip")
                         }
                         r.invalidate(ui.app.MAIN)
                     }

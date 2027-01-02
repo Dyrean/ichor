@@ -189,6 +189,7 @@ pub fn sum_of(s: App, calls: Vec<Call>) -> str {
             "Read" | "Edited" | "Wrote" => "${did.lower()} ${if !only[i].is_empty() && only[i].str_width() < 90 { folder_name(only[i]) } else { many(n, "a file", "files") }}"
             "Searched" => if n == 1 { "searched" } else { "searched $n times" }
             "Looked up" => "looked up ${many(n, "a page", "pages")}"
+            "Thought" => "thought"
             "Asked a helper" => if n == 1 { "asked a helper" } else { "asked $n helpers" }
             _ => if n == 1 { did.lower() } else { "${did.lower()} ×$n" }
         })
@@ -239,7 +240,7 @@ priv fn call_detail(s: App, c: Call, did: str, about: str, n: u64, w: f32, mut v
     v.col("more", ui.Box { pad: ui.Insets { left: 13.0, top: 2.0, right: 13.0, bottom: 11.0 } }) { mut v =>
         v.col("well", ui.Box { style: well }) { mut v =>
             // What didn't fit in the line above is here in full.
-            if did != "Ran" && !about.is_empty() && (about.str_width() > about_room(w) || (c.out.is_empty() && c.diff.is_empty())) {
+            if did != "Ran" && did != "Thought" && !about.is_empty() && (about.str_width() > about_room(w) || (c.out.is_empty() && c.diff.is_empty())) {
                 v.row("about", ui.Box { gap: 8.0, pad: ui.Insets { left: 12.0, top: 8.0, right: 6.0, bottom: 8.0 } }) { mut v =>
                     v.text_box("c", about, .Fill, .Hug, v.style(words(0xe0e0e6, f)))
                     copy_button(s, mut v, "copy", "", .CopyText { text: about.clone() })
@@ -268,6 +269,10 @@ priv fn call_detail(s: App, c: Call, did: str, about: str, n: u64, w: f32, mut v
                         i += 1
                     }
                 }
+            }
+            if did == "Thought" {
+                v.col("said", ui.Box { pad: ui.Insets.xy(13.0, 9.0) }) { mut v => v.text_box("t", c.out.replace("**", ""), .Fill, .Hug, v.style(words(SOFT, font(13.0, ui.FACE_REGULAR, 20.0)))) }
+                return
             }
             // What an edit answers says no more than its diff.
             if !c.out.is_empty() && (c.diff.is_empty() || c.state == "failed") {
@@ -450,6 +455,13 @@ priv fn yours(s: App, b: Block, side: bool, i: u64, n: u64, w: f32, size: f32, m
             if !side && b.level > 0 { icon_button(s, mut v, "fork", s.icons.fork, "Fork the thread from here", .ForkAt { message: b.level }) }
         }
         v.col("bubble", ui.Box { style: bubble, w: .Hug, max_w: w * 0.82, gap: 6.0 }) { mut v =>
+            if !b.by.is_empty() {
+                let robot = b.by.starts_with("Automation: ")
+                v.row("by", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    draw_ui_icon(mut v, "i", if robot { s.icons.auto_m } else { s.icons.sidechat_m }, 12.0)
+                    v.text("t", short(if robot { "From the automation ${b.by[12..b.by.len()]}" } else { "From the thread ${b.by[8..b.by.len()]}" }, 60), muted)
+                }
+            }
             let ws = words_in(s, b, n, w, size, mut v)
             rich(s, side, i, mut v, "t", ws, FG, true)
             if !b.items.is_empty() {
@@ -496,6 +508,40 @@ priv fn artifact_card(s: App, b: Block, mut v: ui.View<Msg>) {
     }
 }
 
+/// Whether an agent says that its plan is used up.
+pub fn is_limit(text: str) -> bool {
+    let low = text.lower()
+    if text.len() > 600 { return false }
+    for a in ["hit your", "reached your"] { if low.contains(a) && low.contains("limit") { return true } }
+    for a in ["quota reached", "usage limit reached", "quota exceeded", "rate limit reached"] { if low.contains(a) { return true } }
+    false
+}
+
+/// What can be done about a plan that is used up.
+priv fn limit_card(s: App, text: str, size: f32, mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(15.0, 13.0) })
+    let wait = ""
+    let minutes: i64 = 0
+    for l in limits_now(s) {
+        if l.used < 100 { continue }
+        let left = time_left(l.resets, s.now)
+        let m = (epoch(l.resets) - s.now) / 60 + 1
+        if !left.is_empty() && m > minutes { wait = left; minutes = m }
+    }
+    v.col("limit", ui.Box { style: card, gap: 9.0 }) { mut v =>
+        v.row("h", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+            draw_ui_icon(mut v, "i", s.icons.clock, 15.0)
+            v.text("t", if wait.is_empty() { "Usage limit reached" } else { "Usage limit reached. It is full again in $wait" }, v.style(words(FG, font(14.0, ui.FACE_SEMIBOLD))))
+        }
+        v.text_box("said", text, .Fill, .Hug, v.style(words(MUTED, font(size - 1.5, ui.FACE_REGULAR, 19.0))))
+        v.row("do", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            primary(mut v, "model", "Choose another model", .Picking)
+            if minutes > 0 && minutes < 50000 { quiet(mut v, "sleep", "Snooze until then", .Do { id: s.open.clone(), act: .Snooze { minutes } }) }
+            quiet(mut v, "again", "Try again", .QuickReply { text: "Go on where you stopped" })
+        }
+    }
+}
+
 /// One block. `w` is the room it has, and `n` its number, by which it is opened and closed.
 priv fn block(s: App, b: Block, side: bool, i: u64, n: u64, last: bool, reply: str, w: f32, size: f32, mut v: ui.View<Msg>) {
     let line = size * 1.55
@@ -533,6 +579,7 @@ priv fn block(s: App, b: Block, side: bool, i: u64, n: u64, last: bool, reply: s
                 rich(s, side, i, mut v, "t", ws, SOFT)
             }
         }
+        "error" | "text" if !side && is_limit(b.text) && i + 1 == s.view.blocks.len() && !s.view.busy => limit_card(s, b.text, size, mut v)
         "error" => {
             let card = v.style(ui.Style { bg: .Some(ink(0x221317)), border: .Some(ink(0x55262d)), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(13.0, 10.0) })
             v.row("e", ui.Box { style: card, gap: 10.0 }) { mut v =>

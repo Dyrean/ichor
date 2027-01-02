@@ -36,6 +36,61 @@ pub struct UsualLevel {
     pub level: str = ""
 }
 
+@derive(std.Json, Eq, Show)
+pub struct ProjectModel {
+    pub folder: str = ""
+    pub key: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OwnModel {
+    pub harness: str = ""
+    pub id: str = ""
+    pub name: str = ""
+}
+
+/// The key of the model a project starts with, or empty.
+pub fn project_model(p: Prefs, folder: str) -> str {
+    for m in p.projects { if m.folder == folder && !folder.is_empty() { return m.key.clone() } }
+    ""
+}
+
+/// Keeps a model for a project. An empty one forgets it.
+pub fn set_project_model(mut p: Prefs, folder: str, key: str) {
+    let kept: Vec<ProjectModel> = []
+    for m in p.projects { if m.folder != folder { kept.push(m.clone()) } }
+    if !key.is_empty() && !folder.is_empty() { kept.push(ProjectModel { folder: folder.clone(), key: key.clone() }) }
+    p.projects = kept
+}
+
+/// The catalog with the models that someone added themselves.
+pub fn with_own(c: Catalog, p: Prefs) -> Catalog {
+    let out = c.clone()
+    for i in 0..out.harnesses.len() {
+        for m in p.own {
+            let listed = out.harnesses[i].id != m.harness || out.harnesses[i].models.any(|x| x.id == m.id)
+            if !listed { out.harnesses[i].models.push(Model { provider: m.harness.clone(), id: m.id.clone(), name: m.name.clone(), description: "You added this one yourself." }) }
+        }
+    }
+    out
+}
+
+pub fn own_lines(p: Prefs, harness: str) -> str {
+    let out: Vec<str> = []
+    for m in p.own { if m.harness == harness { out.push(if m.name == m.id { m.id.clone() } else { "${m.id}: ${m.name}" }) } }
+    std.text.join(out, "\n")
+}
+
+pub fn keep_own(mut p: Prefs, harness: str, lines: Vec<str>) {
+    let kept: Vec<OwnModel> = []
+    for m in p.own { if m.harness != harness { kept.push(m.clone()) } }
+    for l in lines {
+        let (id, name) = halves(l)
+        if !id.is_empty() { kept.push(OwnModel { harness: harness.clone(), id: id.clone(), name: if name.is_empty() { id.clone() } else { name } }) }
+    }
+    p.own = kept
+}
+
 /// What this window remembers between starts, in `~/.ichor/native.json`.
 @derive(std.Json, Eq, Show)
 pub struct Prefs {
@@ -52,6 +107,10 @@ pub struct Prefs {
     pub quiet: bool = false
     /// Blood stands still, and Home has none.
     pub still: bool = false
+    /// What new threads of a project start with.
+    pub projects: Vec<ProjectModel> = []
+    /// Models that an agent doesn't list itself.
+    pub own: Vec<OwnModel> = []
 }
 
 pub fn prefs_path(home: str) -> str { std.path.join(home, ".ichor/native.json") }
@@ -466,6 +525,15 @@ priv fn details(s: App, e: Entry, current: bool, mut v: ui.View<Msg>) {
                 draw_ui_icon(mut v, "ic", if fav { s.icons.starred } else { s.icons.star_m }, 13.0)
                 v.text("t", if fav { "In favorites" } else { "Add to favorites" }, fg)
             }
+            let folder = if s.page == .Thread { s.view.folder.clone() } else if s.scratch { "" } else { s.folder.clone() }
+            if !folder.is_empty() {
+                let on = project_model(s.prefs, folder) == e.key
+                v.row("here", ui.Box { style: act, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+                    v.on_click(.ProjectModel { folder: folder.clone(), key: if on { "" } else { e.key.clone() } })
+                    draw_ui_icon(mut v, "ic", if on { s.icons.check } else { s.icons.folder }, 13.0)
+                    v.text("t", if on { "New threads in ${short(folder_name(folder), 12)}" } else { "Always in ${short(folder_name(folder), 16)}" }, fg)
+                }
+            }
         }
     }
 }
@@ -530,4 +598,17 @@ test "models get the version their ID names" {
     assert model_label(Model { id: "gemini-helium", name: "Gemini Helium" }) == "Gemini Helium"
     assert model_label(Model { id: "gpt-6.3-astra", name: "GPT-6.3-Astra" }) == "GPT-6.3-Astra"
     assert context_label(272000) == "272K" && context_label(1000000) == "1M" && context_label(1500000) == "1.5M"
+}
+
+test "a project starts with its own model, and models can be added" {
+    let p = Prefs { last: "claude:claude/opus" }
+    let c = Catalog { harnesses: [Harness { id: "claude", name: "Claude Code", available: true, models: [Model { provider: "claude", id: "opus", name: "Opus 5" }] }] }
+    keep_own(mut p, "claude", ["my-1: My model", "opus"])
+    assert own_lines(p, "claude") == "my-1: My model\nopus"
+    let c = with_own(c, p)
+    assert c.harnesses[0].models.len() == 2 && entry_of(c, "claude:claude/my-1") is .Some(_)
+    set_project_model(mut p, "/x/site", "claude:claude/my-1")
+    assert new_choice(c, p, "/x/site").model.id == "my-1" && new_choice(c, p, "/x/other").model.id == "opus"
+    set_project_model(mut p, "/x/site", "")
+    assert p.projects.is_empty()
 }

@@ -63,12 +63,15 @@ priv fn ask_writer(ask: PiQuiz, prompt: str, tools: Vec<str>) -> str needs { std
     cmd.cwd = if ask.what == "review" { ask.cwd.clone() } else { std.sys.temp_dir() }
     cmd.timeout_ns = ASK_NS
     cmd.env = .Some(agent_env([]))
-    // The question can be longer than a command may be.
-    cmd.args = ["-c", r#"file=$1; shift; exec "$@" <"$file""#, "sh", ask.file.clone(), ask.bin.clone()]
+    // The question can be longer than a command may be. Antigravity only takes it as one, and a commit's is short.
+    let script = if ask.writer == "antigravity" { r#"file=$1; shift; exec "$@" "$(cat "$file")" </dev/null"# } else { r#"file=$1; shift; exec "$@" <"$file""# }
+    cmd.args = ["-c", script, "sh", ask.file.clone(), ask.bin.clone()]
     let options: Vec<str> = if ask.writer == "codex" {
         ["exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check", "--sandbox", "read-only", "-c", "features.shell_tool=false", "-"]
     } else if ask.writer == "claude" {
         ["-p", "--no-session-persistence", "--tools", "", "--strict-mcp-config", "--output-format", "text"]
+    } else if ask.writer == "antigravity" {
+        ["--mode", "plan", "--sandbox", "--print"]
     } else {
         ["--print", "--no-session", "--no-mcp"]
     }
@@ -76,7 +79,7 @@ priv fn ask_writer(ask: PiQuiz, prompt: str, tools: Vec<str>) -> str needs { std
     if ask.writer == "pi" {
         for t in tools { cmd.args.push(t.clone()) }
     }
-    if !ask.model.is_empty() {
+    if !ask.model.is_empty() && ask.writer != "antigravity" {
         if ask.writer == "codex" {
             cmd.args.push("-m")
             cmd.args.push(strip_provider_prefix(ask.model, "codex"))

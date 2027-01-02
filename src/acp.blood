@@ -297,7 +297,8 @@ priv fn acp_dispatch_prompt(mut s: AcpSession, text: str, model: str, level: str
     if !model.is_empty() {
         let bare = strip_provider_prefix(model, s.harness)
         // One it doesn't have was chosen for another agent, just before this one took over.
-        let known = s.models.is_empty()
+        // One that someone added themselves names the agent, and is asked for as it is.
+        let known = s.models.is_empty() || model.starts_with("${s.harness}/")
         for m in s.models {
             known = known || m.id == bare
         }

@@ -186,6 +186,7 @@ pub fn compose_buttons(s: App, tight: bool, mut v: ui.View<Msg>) {
     }
     hint_on(s, mut v, if on { "Plan mode is on: you approve a plan first" } else { "Make a plan before changing anything" })
     icon_button(s, mut v, "attach", s.icons.clip, "Attach files. Ctrl+V pastes a screenshot", .PickFiles)
+    icon_button(s, mut v, "shot", s.icons.camera, "Take a screenshot", .Screenshot { copy: false })
 }
 
 /// What an agent may do, to choose from.
@@ -451,7 +452,7 @@ pub fn files_panel(s: App, mut v: ui.View<Msg>) {
 
 /// Starts a file dialog, or reads a picture from the clipboard. It writes what it got into the folder it returns, so
 /// that the app goes on meanwhile.
-pub fn start_pick(clipboard: bool) -> str needs { std.sys.Process } {
+pub fn start_pick(what: str) -> str needs { std.sys.Process } {
     let cmd = std.sys.command("sh")
     let script = r#"
 d=$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/ichor-pick.XXXXXX") || exit 1
@@ -465,6 +466,22 @@ d=$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/ichor-pick.XXXXXX") || exit 1
     elif command -v osascript >/dev/null 2>&1; then osascript -e 'set f to open for access POSIX file "'"$p"'" with write permission' -e 'write (the clipboard as «class PNGf») to f' -e 'close access f' >/dev/null 2>&1
     else echo none >"$d/missing"; fi
     [ -s "$p" ] && printf '%s\n' "$p" >"$d/got"
+  elif [ "$1" = shot ] || [ "$1" = copy ]; then
+    p="$d/screenshot.png"
+    if command -v spectacle >/dev/null 2>&1; then spectacle -b -n -r -o "$p"
+    elif command -v grim >/dev/null 2>&1 && command -v slurp >/dev/null 2>&1; then area=$(slurp) && grim -g "$area" "$p"
+    elif command -v gnome-screenshot >/dev/null 2>&1; then gnome-screenshot -a -f "$p"
+    elif command -v maim >/dev/null 2>&1; then maim -s "$p"
+    elif command -v screencapture >/dev/null 2>&1; then screencapture -i "$p"
+    else echo none >"$d/missing"; fi
+    if [ -s "$p" ]; then
+      if [ "$1" = copy ]; then
+        if command -v wl-copy >/dev/null 2>&1 && [ -n "$WAYLAND_DISPLAY" ]; then wl-copy -t image/png <"$p"
+        elif command -v xclip >/dev/null 2>&1; then xclip -selection clipboard -t image/png "$p"
+        elif command -v osascript >/dev/null 2>&1; then osascript -e 'set the clipboard to (read (POSIX file "'"$p"'") as «class PNGf»)'; fi
+      fi
+      printf '%s\n' "$p" >"$d/got"
+    fi
   elif command -v kdialog >/dev/null 2>&1; then kdialog --title "Attach files" --multiple --separate-output --getopenfilename "$HOME" >"$d/got" 2>/dev/null
   elif command -v zenity >/dev/null 2>&1; then zenity --file-selection --multiple --separator="
 " >"$d/got" 2>/dev/null
@@ -474,7 +491,7 @@ d=$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/ichor-pick.XXXXXX") || exit 1
 ) </dev/null >/dev/null 2>&1 &
 printf %s "$d"
 "#
-    for a in ["-c", script, "sh", if clipboard { "clip" } else { "files" }] { cmd.args.push(a.clone()) }
+    for a in ["-c", script, "sh", what.clone()] { cmd.args.push(a.clone()) }
     cmd.stderr = .Null
     match try std.sys.Process.run_status(cmd) {
         .Ok(out) => out.stdout.trim().clone()
@@ -486,8 +503,8 @@ printf %s "$d"
 pub fn take_picked(mut s: App) needs { std.sys.Fs } {
     let dir = s.pick_dir.clone()
     let .Some(got) = picked_files(dir) else { return }
-    if (try std.sys.Fs.exists(std.path.join(dir, "missing"))).ok() ?? false { tell(mut s, if s.pasting { "Install wl-clipboard or xclip to paste pictures." } else { "Install kdialog or zenity to choose files." }) } else if s.pasting && got.is_empty() { tell(mut s, "There is no picture on the clipboard.") }
-    carry(mut s, got)
+    if (try std.sys.Fs.exists(std.path.join(dir, "missing"))).ok() ?? false { tell(mut s, match s.picking { "clip" => "Install wl-clipboard or xclip to paste pictures.", "files" => "Install kdialog or zenity to choose files.", _ => "Install Spectacle, or grim and slurp, to take screenshots." }) } else if s.picking == "clip" && got.is_empty() { tell(mut s, "There is no picture on the clipboard.") }
+    if s.picking != "copy" { carry(mut s, got) } else if !got.is_empty() { tell(mut s, "Copied the screenshot. Paste it on GitHub with Ctrl+V.") }
     if dir.contains("/ichor-pick.") { let _: Option<()> = try std.sys.Fs.remove_tree(dir) }
     s.pick_dir = ""
 }
@@ -500,7 +517,7 @@ pub fn carry(mut s: App, got: Vec<str>) needs { std.sys.Fs } {
             break
         }
         match try std.sys.Fs.read_regular_bounded_nofollow(path, 8000000) {
-            .Ok(bytes) => s.attached.push(Carried { path: path.clone(), bytes: bytes.into_vec(), own: s.pasting })
+            .Ok(bytes) => s.attached.push(Carried { path: path.clone(), bytes: bytes.into_vec(), own: s.picking != "files" })
             .Err(_) => tell(mut s, "${folder_name(path)} can't be read, or is larger than 8 MB.")
         }
     }

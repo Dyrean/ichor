@@ -58,6 +58,7 @@ pub struct Block {
     pub runs: Vec<Piece> = []
     pub items: Vec<str> = []
     pub calls: Vec<Call> = []
+    pub by: str = ""
 }
 
 /// What a tool call did.
@@ -178,6 +179,11 @@ pub struct Ask {
 @derive(std.Json, Eq, Show)
 pub struct Usage {
     pub total: i64 = 0
+    pub input: i64 = 0
+    pub output: i64 = 0
+    pub cached: i64 = 0
+    /// What it would cost at API prices, for what an agent doesn't put a price on.
+    pub estimated_micros: i64 = -1
     pub cost_micros: i64 = -1
     /// How much of the context is full, and how large it is.
     pub used: i64 = -1

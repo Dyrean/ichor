@@ -859,3 +859,35 @@ test "the message box leaves pasting to the app, and pasted words go to the care
         assert pics_wanted(s) == ["mine:/a/shot.png"]
     }
 }
+
+test "a used up plan, an agent's thoughts, and who wrote a message are shown" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/api/sessions", 200, r#"[{"id":"s9","title":"Nine"}]"#)
+        let s = sample()
+        s.open = "s1"
+        s.page = .Thread
+        s.now = 1798855361 - 8040
+        s.limits = [PlanLimits { id: "codex", limits: [PlanLimitItem { name: "Week", used: 100, resets: "2027-01-02T02:02:41Z" }] }]
+        s.choice = Choice { harness: "codex" }
+        s.view = ThreadView { rev: "1", harness: "codex", blocks: [Block { kind: "you", text: "Go", by: "Automation: Nightly" }, Block { kind: "steps", calls: [Call { tool: "thinking", about: "Hm", out: "Hm, **well**" }] }, Block { kind: "text", text: "You've hit your weekly limit · resets 2am" }] }
+        toggle_open_step(mut s.open_steps, call_index(1, 0))
+        let w = ui.Scene.open<Msg>(8192, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let lines = ui.key("frame").child("root").child("main").child("view").child("log").child("middle").child("lines")
+        let card = lines.child("b2").child("limit").child("do")
+        assert pressed(s, card.child("model"))[0] is .Picking
+        assert pressed(s, card.child("sleep"))[0] is .Do { act, .. } && act is .Snooze { minutes } && minutes == 135
+        assert is_limit("Individual quota reached.") && !is_limit("The limit of the loop is 5.")
+        // Pictures go round.
+        s.attached = [Carried { path: "/a.png" }, Carried { path: "/b.png" }]
+        s.pics = [Pic { key: "mine:/a.png", image: ui.ImageId { raw: 1u32 } }, Pic { key: "mine:/b.png", image: ui.ImageId { raw: 2u32 } }]
+        s.picture = "mine:/b.png"
+        act(mut s, .StepPicture { by: 1 })?
+        assert s.picture == "mine:/a.png"
+        // A thread is named in a message.
+        s.threads = [Thread { id: "s9", title: "Nine" }]
+        act(mut s, .Do { id: "s9", act: .Mention })?
+        assert mentions_in(s, s.draft.text()) == ["s9"]
+    }
+}
