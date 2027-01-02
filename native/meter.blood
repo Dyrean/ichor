@@ -45,7 +45,7 @@ pub fn context_full(s: App) -> i64 {
 
 fn ring(mut v: ui.View<Msg>, key: str, size: f32, share: i64, color: u32) {
     let at = v.spring("s$key", share.to_f32() / 100.0, motion.REFLOW)
-    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
         let mid = ui.canvas.Pt.new(size * 0.5, size * 0.5)
         let r = size * 0.5 - 1.5
         c.arc(mid, r, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: 2.2, ink: ink(if share <= 0 { BLOOD_DEEP } else { EDGE }) })

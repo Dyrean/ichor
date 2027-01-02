@@ -272,15 +272,6 @@ pub fn vdivider(mut v: ui.View<Msg>, key: str) {
     v.rect(key, ui.Box { style: line, w: .Fixed { pt: 1.0 }, h: .Fill })
 }
 
-priv fn fill_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, col: ui.Color) {
-    let a = pt(x, y)
-    let b = pt(x + w, y)
-    let d = pt(x + w, y + h)
-    let e = pt(x, y + h)
-    c.tri_solid(a, b, d, col, 0u32)
-    c.tri_solid(a, d, e, col, 0u32)
-}
-
 /// Stacked multi-agent time-series column chart rendered on GPU canvas.
 /// Each slot holds stacked values `[claude, antigravity, pi, codex, opencode]`.
 pub struct ChartSlot {
@@ -325,7 +316,13 @@ pub fn usage_chart(mut v: ui.View<Msg>, key: str, w: f32, h: f32, slots: Vec<Cha
                     let draw_h = if seg_h < 2.0 { 2.0 } else { seg_h }
                     let top_y = base_y - draw_h
                     // Lines: a canvas holds 256 of them, but only 128 triangles, and drops the rest.
-                    c.line(pt(x + bar_w * 0.5, top_y + 0.8), pt(x + bar_w * 0.5, base_y), ui.canvas.StrokeStyle { width: bar_w, ink: ink(cols[k]) })
+                    let last = true
+                    for more in (k + 1)..5 { last = last && vals[more] <= 0 }
+                    // The top of a column is round: a thick line with round ends lies across it.
+                    let r = if !last { 0.0 } else if draw_h < 6.0 { draw_h * 0.5 } else if bar_w < 6.0 { bar_w * 0.5 } else { 3.0 }
+                    let from = top_y + (if last { r } else { 1.5 })
+                    if last { c.line(pt(x + r, from), pt(x + bar_w - r, from), ui.canvas.StrokeStyle { width: r * 2.0, ink: ink(cols[k]), caps: 3u32 }) }
+                    if base_y > from { c.line(pt(x + bar_w * 0.5, from), pt(x + bar_w * 0.5, base_y), ui.canvas.StrokeStyle { width: bar_w, ink: ink(cols[k]) }) }
                     base_y = top_y
                 }
                 idx += 1
@@ -334,23 +331,38 @@ pub fn usage_chart(mut v: ui.View<Msg>, key: str, w: f32, h: f32, slots: Vec<Cha
     }
 }
 
-/// Horizontal segmented bar showing Input / Cached / Written / Output shares.
-pub fn kinds_bar(mut v: ui.View<Msg>, key: str, w: f32, h: f32, v_in: i64, v_cached: i64, v_written: i64, v_out: i64) {
-    v.canvas_static(key, ui.Size { w, h }) { mut c =>
-        let total = v_in + v_cached + v_written + v_out
-        if total <= 0 {
-            fill_rect(mut c, 0.0, 0.0, w, h, ink(RAISE))
-            return
+/// The colours of new input, what came from the cache, what went into it, and output.
+pub const KIND_COLORS: [u32; 4] = [0x8ab8f0, 0x9ccc8f, 0xe5a86b, BLOOD]
+
+/// One bar of `w` points, divided among `parts`.
+pub fn kinds_bar(mut v: ui.View<Msg>, key: str, w: f32, parts: [i64; 4]) {
+    let total: i64 = 0
+    let some: f32 = 0.0
+    for p in parts { if p > 0 { total += p; some += 1.0 } }
+    if total <= 0 { return }
+    let room = w - (some - 1.0) * 2.0
+    let round = v.style(ui.Style { corners: .Capsule, clip_children: true })
+    v.row(key, ui.Box { style: round, w: .Fixed { pt: w }, h: .Fixed { pt: 8.0 }, gap: 2.0 }) { mut v =>
+        for i in 0..4u64 {
+            if parts[i] <= 0 { continue }
+            let st = v.style(ui.Style { bg: .Some(ink(KIND_COLORS[i])) })
+            v.rect("p$i", ui.Box { style: st, w: .Fixed { pt: parts[i].to_f32() / total.to_f32() * room }, h: .Fill })
         }
-        let vals: [i64; 4] = [v_in, v_cached, v_written, v_out]
-        let cols: [u32; 4] = [0x8ab8f0, 0x9ccc8f, 0xe5a86b, BLOOD]
-        let x: f32 = 0.0
-        for i in 0..4 {
-            if vals[i] <= 0 { continue }
-            let seg = (vals[i].to_f32() / total.to_f32()) * w
-            let draw = if seg < 2.0 { 2.0 } else { seg }
-            fill_rect(mut c, x, 0.0, draw - 1.5, h, ink(cols[i]))
-            x += draw
+    }
+}
+
+/// How much is left, 0 to 100, as a slim round bar. `even` marks how much would be left with even use, or is -1.
+pub fn left_bar(mut v: ui.View<Msg>, key: str, w: f32, left: i64, color: u32, even: i64 = -1) {
+    let at = v.spring("s$key", left.to_f32() / 100.0, motion.REFLOW)
+    v.canvas_static(key, ui.Size { w, h: 14.0 }) { mut c =>
+        let long = w - 6.0
+        c.line(pt(3.0, 7.0), pt(3.0 + long, 7.0), stroke(CHOSEN, 6.0))
+        if at > 0.005 { c.line(pt(3.0, 7.0), pt(3.0 + long * at, 7.0), stroke(color, 6.0)) }
+        if even > 0 && even < 100 {
+            let x = 3.0 + long * even.to_f32() / 100.0
+            // A dark rim keeps the mark apart from the bar.
+            c.line(pt(x, 2.0), pt(x, 12.0), ui.canvas.StrokeStyle { width: 6.0, ink: ink(PANEL) })
+            c.line(pt(x, 2.0), pt(x, 12.0), stroke(FG, 2.0))
         }
     }
 }

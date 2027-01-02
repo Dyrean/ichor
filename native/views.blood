@@ -299,9 +299,7 @@ pub fn usage_view(s: App, mut v: ui.View<Msg>) {
     let fg = v.style(words(FG, font(13.5)))
     let bold = v.style(words(FG, font(13.5, ui.FACE_SEMIBOLD)))
     let muted = v.style(words(MUTED, font(12.0)))
-    let ok = v.style(words(0x9ccc8f, font(12.0, ui.FACE_MEDIUM)))
-    let warn = v.style(words(BLOOD, font(12.5, ui.FACE_SEMIBOLD)))
-    let warn_small = v.style(words(BLOOD_HI, font(12.0)))
+    let early = v.style(words(0xe5a86b, font(12.0)))
     let card = card_style(mut v)
     let btn = pill_style(mut v, false)
 
@@ -496,23 +494,28 @@ pub fn usage_view(s: App, mut v: ui.View<Msg>) {
                     let k_ou = if by_cost { cost_out } else { sum_out }
                     v.col("kinds", ui.Box { style: card, gap: 10.0 }) { mut v =>
                         v.text("h", if by_cost { "What the money went to" } else { "What the tokens were" }, head)
-                        kinds_bar(mut v, "kbar", wide - 34.0, 12.0, k_in, k_ca, k_wr, k_ou)
-                        v.row("kleg", ui.Box { gap: 18.0, align: .Center }) { mut v =>
-                            let s_in = v.style(words(0x8ab8f0, font(12.0, ui.FACE_MEDIUM)))
-                            let s_ca = v.style(words(0x9ccc8f, font(12.0, ui.FACE_MEDIUM)))
-                            let s_wr = v.style(words(0xe5a86b, font(12.0, ui.FACE_MEDIUM)))
-                            let s_ou = v.style(words(BLOOD, font(12.0, ui.FACE_MEDIUM)))
-                            v.text("l1", "● New input ${if by_cost { money(k_in) } else { short_count(k_in) }}", s_in)
-                            v.text("l2", "● From cache ${if by_cost { money(k_ca) } else { short_count(k_ca) }}", s_ca)
-                            v.text("l3", "● Into cache ${if by_cost { money(k_wr) } else { short_count(k_wr) }}", s_wr)
-                            v.text("l4", "● Output ${if by_cost { money(k_ou) } else { short_count(k_ou) }}", s_ou)
+                        kinds_bar(mut v, "kbar", wide - 34.0, [k_in, k_ca, k_wr, k_ou])
+                        v.row("kleg", ui.Box { gap: 20.0, align: .Center }) { mut v =>
+                            let kinds: [(str, i64); 4] = [("New input", k_in), ("From cache", k_ca), ("Into cache", k_wr), ("Output", k_ou)]
+                            for i in 0..4u64 {
+                                let (name, n) = kinds[i]
+                                let sw = v.style(ui.Style { bg: .Some(ink(KIND_COLORS[i])), radius: 2.5 })
+                                v.row("k$i", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                                    v.rect("sw", ui.Box { style: sw, w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 } })
+                                    v.text("t", name, muted)
+                                    v.text("n", metric(n, by_cost), v.style(words(SOFT, font(12.0, ui.FACE_MEDIUM))))
+                                }
+                            }
                         }
                     }
                 }
 
-                // Live Plan Limits with group names, animated liquid bars & even-pace markers
+                // Live Plan Limits with group names, a bar for what is left and a mark for even use
                 v.col("plans", ui.Box { style: card, gap: 14.0 }) { mut v =>
-                    v.text("h", "Plan limits", head)
+                    v.row("ht", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("h", "Plan limits", head)
+                        if !s.limits.is_empty() { v.text("m", "The mark is where even use would be now", muted) }
+                    }
                     if s.limits.is_empty() {
                         v.text("none", "No plan limits reported yet. Click Refresh limits to scan Claude, Codex, and Antigravity.", muted)
                     } else {
@@ -539,12 +542,15 @@ pub fn usage_view(s: App, mut v: ui.View<Msg>) {
                                             // An agent that hasn't run for a while tells of a limit that is over.
                                             let old = !l.resets.is_empty() && wait.is_empty() && s.now > 0
                                             let says = if old { "Has reset since it was last read" } else if pace.is_empty() { full } else if full.is_empty() { pace } else { "$pace, $full" }
-                                            if !says.is_empty() { v.text("rs", says, if pace.starts_with("Runs") && !old { warn_small } else { muted }) }
+                                            if !says.is_empty() { v.text("rs", says, if pace.starts_with("Runs") && !old { early } else { muted }) }
                                         }
                                         v.row("r", ui.Box { w: .Hug, align: .Center, gap: 12.0 }) { mut v =>
-                                            liquid_bar(mut v, "lb_${p.id}_$li", 260.0, 16.0, left, if left >= 100 { -1 } else { even_left(l.name, l.resets, s.now) })
+                                            // What was read before a reset says little about now.
+                                            let old = !l.resets.is_empty() && s.now > 0 && time_left(l.resets, s.now).is_empty()
+                                            let color = if old { 0x4a4a58 } else { left_color(left) }
+                                            left_bar(mut v, "lb_${p.id}_$li", 260.0, left, color, if left == 0 || left >= 100 { -1 } else { even_left(l.name, l.resets, s.now) })
                                             v.col("pctw", ui.Box { w: .Fixed { pt: 68.0 }, align: .End }) { mut v =>
-                                                v.text("pct", "$left% left", if l.used >= 85 { warn } else if left >= 60 { ok } else { fg })
+                                                v.text("pct", "$left% left", v.style(words(if old { MUTED } else { color }, font(13.0))))
                                             }
                                         }
                                     }
