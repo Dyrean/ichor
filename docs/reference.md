@@ -195,6 +195,8 @@ Use Cmd in place of Ctrl on macOS. If your browser reserves Ctrl+N or Ctrl+Shift
 | `Ctrl+,` | Open settings |
 | `Ctrl+Shift+E` | Toggle Files panel |
 | `Ctrl+Shift+A` | Toggle Artifacts panel |
+| `Ctrl+Shift+V` | Attach the picture on the clipboard |
+| `Alt+←` / `Alt+→` | Go back and forward |
 | `Ctrl+Shift+G` | Toggle Changes panel |
 | `Enter` / `Shift+Enter` | Send message / insert newline |
 | `Alt+Enter` | Queue message to send next |

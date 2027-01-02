@@ -216,7 +216,7 @@ priv fn call_line(s: App, c: Call, n: u64, running: bool, w: f32, mut v: ui.View
     let (icon, name, about) = step_of(s, "${c.tool} ${c.about}")
     let more = !c.out.is_empty() || !c.diff.is_empty() || about.str_width() > about_room(w) || about.contains("\n")
     let open = more && is_step_open(s.open_steps, n)
-    let st = v.style(ui.Style { pad: ui.Insets.xy(13.0, 0.0), hover_bg: if more { .Some(ink(RAISE)) } else { .None }, animate: true })
+    let st = v.style(ui.Style { pad: ui.Insets.xy(13.0, 0.0), hover_bg: if more { .Some(ink(RAISE)) } else { .None } })
     v.row("call", ui.Box { style: st, h: .Fixed { pt: 34.0 }, align: .Center, gap: 10.0 }) { mut v =>
         v.on_click(if more { .ToggleStep { index: n } } else { .Nothing })
         if running { spinner(mut v, "i", 14.0) } else { draw_ui_icon(mut v, "i", if c.state == "failed" { s.icons.cross } else { icon }, 14.0) }
@@ -297,7 +297,7 @@ priv fn plain_lines(text: str) -> Vec<Vec<Piece>> {
 }
 
 priv fn copy_button_plain(mut v: ui.View<Msg>, key: str, name: str, move msg: Msg) {
-    let st = v.style(ui.Style { pad: ui.Insets.xy(7.0, 4.0), radius: 6.0, hover_bg: .Some(ink(HOVER)), animate: true })
+    let st = v.style(ui.Style { pad: ui.Insets.xy(7.0, 4.0), radius: 6.0, hover_bg: .Some(ink(HOVER)) })
     v.row(key, ui.Box { style: st, w: .Hug }) { mut v =>
         v.on_click(move msg)
         v.text("t", name, v.style(words(MUTED, font(12.0))))
@@ -319,7 +319,7 @@ priv fn steps(s: App, b: Block, n: u64, last: bool, w: f32, mut v: ui.View<Msg>)
     let failed: u64 = 0
     for c in calls { if c.state == "failed" { failed += 1 } }
     let muted = v.style(words(MUTED, font(12.0)))
-    let st = v.style(ui.Style { pad: ui.Insets.xy(13.0, 0.0), hover_bg: .Some(ink(RAISE)), animate: true })
+    let st = v.style(ui.Style { pad: ui.Insets.xy(13.0, 0.0), hover_bg: .Some(ink(RAISE)) })
     v.col("steps", ui.Box { style: box }) { mut v =>
         v.row("head", ui.Box { style: st, h: .Fixed { pt: 36.0 }, align: .Center, gap: 10.0 }) { mut v =>
             v.on_click(.ToggleStep { index: n })
@@ -347,7 +347,7 @@ priv fn steps(s: App, b: Block, n: u64, last: bool, w: f32, mut v: ui.View<Msg>)
 
 /// A small button that copies.
 priv fn copy_button(s: App, mut v: ui.View<Msg>, key: str, name: str, move msg: Msg) {
-    let st = v.style(ui.Style { pad: ui.Insets.xy(7.0, 4.0), radius: 6.0, hover_bg: .Some(ink(HOVER)), animate: true })
+    let st = v.style(ui.Style { pad: ui.Insets.xy(7.0, 4.0), radius: 6.0, hover_bg: .Some(ink(HOVER)) })
     let muted = v.style(words(MUTED, font(12.0)))
     v.row(key, ui.Box { style: st, w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
         v.on_click(move msg)
@@ -437,6 +437,21 @@ priv fn yours(s: App, b: Block, side: bool, i: u64, n: u64, w: f32, size: f32, m
         v.col("bubble", ui.Box { style: bubble, w: .Hug, max_w: w * 0.82, gap: 6.0 }) { mut v =>
             let ws = words_in(s, b, n, w, size, mut v)
             rich(s, side, i, mut v, "t", ws, FG, true)
+            if !b.items.is_empty() {
+                v.row("files", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                    let n: u64 = 0
+                    for f in b.items {
+                        if n < 4 {
+                            v.row("f$n", ui.Box { style: v.style(ui.Style { bg: .Some(ink(EDGE)), radius: 7.0, pad: ui.Insets.xy(8.0, 3.0) }), w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                                draw_ui_icon(mut v, "i", if f == "Picture" || is_picture(f) { s.icons.picture } else { s.icons.file }, 12.0)
+                                v.text("t", short(f, 24), v.style(words(SOFT, font(12.0))))
+                            }
+                        }
+                        n += 1
+                    }
+                    if n > 4 { v.text("more", "+${n - 4}", muted) }
+                }
+            }
             if start_of(b.text) is .Some(_) {
                 let bare = v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(0.0, 2.0), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()) })
                 v.row("more", ui.Box { style: bare, w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
@@ -450,7 +465,7 @@ priv fn yours(s: App, b: Block, side: bool, i: u64, n: u64, w: f32, size: f32, m
 }
 
 priv fn artifact_card(s: App, b: Block, mut v: ui.View<Msg>) {
-    let box = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(RAISE)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(14.0, 11.0), animate: true })
+    let box = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(RAISE)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(14.0, 11.0) })
     let tile = v.style(ui.Style { bg: .Some(ink(CHOSEN)), radius: 9.0 })
     v.row("art", ui.Box { style: box, align: .Center, gap: 13.0 }) { mut v =>
         v.on_click(.OpenArtifact { session: if s.show_sidechat && s.sidechat_view.blocks.any(|x| x == b) { s.sidechat_id.clone() } else { s.open.clone() }, id: b.mark.clone() })
@@ -607,12 +622,18 @@ pub fn transcript(s: App, mut v: ui.View<Msg>) {
                         }
                     }
                     transcript_of(s, s.view, false, w, mut v)
+                    if !s.view.again.is_empty() && !s.view.busy {
+                        v.row("again", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                            v.text("t", match s.view.ended { "interrupted" => "A restart interrupted this run.", "aborted" => "You stopped this run.", _ => "This run didn't finish." }, v.style(words(MUTED, font(13.0))))
+                            quiet(mut v, "go", "Run again", .RunAgain)
+                        }
+                    }
                 }
             }
         }
         turn_rail(s, mut v)
         if s.away {
-            let pill = v.style(ui.Style { bg: .Some(ink(CHOSEN)), hover_bg: .Some(ink(EDGE)), border: .Some(ink(0x4a4a58)), border_w: 1.0, corners: .Capsule, pad: ui.Insets.xy(13.0, 6.0), shadow_blur: 16.0, shadow_dy: 5.0, shadow_alpha: 0.35, animate: true })
+            let pill = v.style(ui.Style { bg: .Some(ink(CHOSEN)), hover_bg: .Some(ink(EDGE)), border: .Some(ink(0x4a4a58)), border_w: 1.0, corners: .Capsule, pad: ui.Insets.xy(13.0, 6.0), shadow_blur: 16.0, shadow_dy: 5.0, shadow_alpha: 0.35 })
             v.col("newest", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 10.0 } }) { mut v =>
                 v.row("go", ui.Box { style: pill, w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
                     v.on_click(.ToNewest)

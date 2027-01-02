@@ -30,6 +30,33 @@ pub fn Area.is_empty(a: Area) -> bool { a.text().trim().is_empty() }
 
 pub fn Area.set(mut a: Area, text: str) { a = Area.new(a.name, text, a.made + 1) }
 
+/// What is before the caret.
+pub fn Area.before_caret(a: Area) -> str {
+    let text = a.text()
+    if a.doc is .Some(d) {
+        if a.pane is .Some(p) {
+            if d.session(p) is .Some(at) { return text[0..text.floor_char_boundary(at.selection.caret)].clone() }
+        }
+    }
+    text
+}
+
+/// Puts `new` in place of what is from `from` to the caret, and the caret after it.
+pub fn Area.replace_before(mut a: Area, from: u64, new: str) {
+    let text = a.text()
+    let caret = a.before_caret().len()
+    let start = "${text[0..from]}$new"
+    let end = start.len()
+    a = Area.new(a.name, "$start${text[caret..text.len()]}", a.made + 1)
+    if a.pane is .Some(p) {
+        let doc = std.mem.replace(mut a.doc, .None)
+        if move doc is .Some(d) {
+            let _ = d.position(p, 0, ui.doc.Selection { anchor: end, caret: end }, 0.0)
+            a.doc = .Some(move d)
+        }
+    }
+}
+
 pub fn Area.edit(mut a: Area, move change: ui.EditorChange) {
     let doc = std.mem.replace(mut a.doc, .None)
     if move doc is .Some(d) {

@@ -190,7 +190,7 @@ pub fn widget_block(s: App, key: str, text: str, w: f32, reply: str, mut v: ui.V
                         let says = if o.reply.is_empty() { o.label.clone() } else { o.reply.clone() }
                         let mine = !reply.is_empty() && reply.trim() == says.trim()
                         let over = !reply.is_empty()
-                        let st = v.style(ui.Style { bg: .Some(ink(if mine { CHOSEN } else { RAISE })), hover_bg: .Some(ink(if over { if mine { CHOSEN } else { RAISE } } else { HOVER })), border: .Some(ink(if mine { BLOOD } else { EDGE })), hover_border: .Some(ink(if over { if mine { BLOOD } else { EDGE } } else { 0x6a6a78 })), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(13.0, 10.0), opacity: if over && !mine { 0.5 } else { 1.0 }, animate: true })
+                        let st = v.style(ui.Style { bg: .Some(ink(if mine { CHOSEN } else { RAISE })), hover_bg: .Some(ink(if over { if mine { CHOSEN } else { RAISE } } else { HOVER })), border: .Some(ink(if mine { BLOOD } else { EDGE })), hover_border: .Some(ink(if over { if mine { BLOOD } else { EDGE } } else { 0x6a6a78 })), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(13.0, 10.0), opacity: if over && !mine { 0.5 } else { 1.0 } })
                         v.row("c$i", ui.Box { style: st, align: .Center, gap: 12.0 }) { mut v =>
                             v.on_click(if over { .Nothing } else { .QuickReply { text: says.clone() } })
                             v.col("w", ui.Box { gap: 2.0 }) { mut v =>

@@ -1,0 +1,453 @@
+namespace native
+
+// What the message box has besides words: files, what may be done without asking, a plan first, what waits for its
+// turn, and the list that opens after `@`, `#` or `/`.
+
+/// A file on this computer that goes with the next message.
+@derive(Eq)
+pub struct Carried {
+    pub path: str
+    pub bytes: Vec<u8> = []
+    /// A copy of the clipboard, which nobody else needs.
+    pub own: bool = false
+}
+
+pub fn is_picture(path: str) -> bool {
+    let p = path.lower()
+    for e in [".png", ".jpg", ".jpeg", ".gif", ".webp"] { if p.ends_with(e) { return true } }
+    false
+}
+
+/// One thing to choose in the list over the message box.
+@derive(Eq)
+pub struct Offer {
+    pub label: str
+    pub hint: str = ""
+    /// Takes the place of what was typed from `from` to the caret.
+    pub text: str
+    pub from: u64
+    pub thread: str = ""
+}
+
+/// What is typed after the last `mark` before the caret, when a list can help with it.
+priv fn after_mark(before: str, mark: str, spaces: bool) -> Option<(u64, str)> {
+    let at = (try before.rfind(mark)).ok()?
+    if at > 0 && !before[0..at].ends_with(" ") && !before[0..at].ends_with("\n") { return .None }
+    let word = before[at + 1..before.len()].clone()
+    if word.len() > 40 || word.contains("\n") || word.starts_with(" ") || (!spaces && word.contains(" ")) { return .None }
+    .Some((at, word))
+}
+
+/// Threads to mention, files of the project, or commands, as the words before the caret ask for.
+pub fn options_for(s: App, before: str) -> Vec<Offer> {
+    let out: Vec<Offer> = []
+    if before.starts_with("/") && !before.contains(" ") && !before.contains("\n") {
+        let q = before[1..before.len()].lower()
+        for c in s.commands {
+            if c.name.lower().contains(q) && out.len() < 30 { out.push(Offer { label: "/${c.name}", hint: c.description.clone(), text: "/${c.name} ", from: 0 }) }
+        }
+        return out
+    }
+    if after_mark(before, "@", false) is .Some((at, word)) {
+        let q = word.lower()
+        // Names that begin with it come first.
+        for first in [true, false] {
+            for f in s.files {
+                let name = folder_name(f)
+                if !f.lower().contains(q) || name.lower().starts_with(q) != first || out.len() >= 30 { continue }
+                let dir = if f.len() > name.len() { f[0..f.len() - name.len() - 1].clone() } else { "" }
+                out.push(Offer { label: name, hint: dir, text: "@$f ", from: at })
+            }
+        }
+        return out
+    }
+    if after_mark(before, "#", true) is .Some((at, word)) {
+        let q = word.lower()
+        for t in s.threads {
+            if t.id == s.open || t.archived != 0 || out.len() >= 30 { continue }
+            if "${title_of(t)} ${place_of(t)}".lower().contains(q) { out.push(Offer { label: title_of(t), hint: place_of(t), text: "#${title_of(t)} ", from: at, thread: t.id.clone() }) }
+        }
+    }
+    out
+}
+
+/// Fills the list after something was typed.
+pub fn suggest(mut s: App) needs { http.Client } {
+    let before = s.draft.before_caret()
+    let asks_files = after_mark(before, "@", false) is .Some(_)
+    if s.page == .Thread && !s.open.is_empty() && (before.starts_with("/") || asks_files) && s.known_of != s.open {
+        s.known_of = s.open.clone()
+        s.commands = (try commands(s.base, s.key, s.open)).ok() ?? []
+        s.files = (try files(s.base, s.key, s.open)).ok() ?? []
+    }
+    s.options = if s.page == .Home && !before.contains("#") { [] } else { options_for(s, before) }
+    s.option_at = 0
+}
+
+pub fn choose_option(mut s: App, at: u64) {
+    if at >= s.options.len() { return }
+    let o = s.options[at]
+    s.draft.replace_before(o.from, o.text)
+    if !o.thread.is_empty() { s.mentioned.push((o.text.trim().clone(), o.thread.clone())) }
+    s.options = []
+}
+
+/// The threads that a message still mentions.
+pub fn mentions_in(s: App, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in s.mentioned {
+        let (name, id) = m
+        if text.contains(name) && !out.contains(id) { out.push(id.clone()) }
+    }
+    out
+}
+
+/// Sends the files and tells what to add to the message: names of pictures, and words with the paths of the rest.
+pub fn send_files(mut s: App) -> (Vec<str>, str) needs { http.Client } fails { Trouble } {
+    let pictures: Vec<str> = []
+    let paths: Vec<str> = []
+    for a in s.attached {
+        let name = upload(s.base, s.key, s.open, if is_picture(a.path) { "" } else { folder_name(a.path) }, a.bytes)?
+        if is_picture(a.path) { pictures.push(name) } else { paths.push("- $name") }
+    }
+    (pictures, if paths.is_empty() { "" } else { "\n\nAttached files:\n${std.text.join(paths, "\n")}" })
+}
+
+pub fn mode_name(mode: str) -> (str, str) {
+    match mode {
+        "ask" => ("Ask first", "Looks around freely, and asks before it changes or runs anything")
+        "full" => ("Full access", "Edits files and runs commands without asking. For projects you trust")
+        _ => ("Allow edits", "Edits the project and runs routine commands. Asks about the rest")
+    }
+}
+
+pub fn mode_now(s: App) -> str {
+    if s.page == .Thread { s.view.mode.clone() } else if !s.next_mode.is_empty() { s.next_mode.clone() } else { s.default_mode.clone() }
+}
+
+priv fn mode_icon(s: App, mode: str) -> ui.ImageId { match mode { "ask" => s.icons.shield_m, "full" => s.icons.unlock, _ => s.icons.pen } }
+
+/// The buttons at the left of the message box, after the model.
+pub fn compose_buttons(s: App, tight: bool, mut v: ui.View<Msg>) {
+    let quiet = v.style(words(MUTED, font(13.0)))
+    let mode = mode_now(s)
+    let (name, _) = mode_name(mode)
+    if !mode.is_empty() {
+        v.row("mode", ui.Box { style: button_style(mut v, s.menu.page == "mode"), w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.on_click(.OpenMode { x: 0.0, y: 0.0 })
+            v.describe_click_label("What it may do: $name")
+            draw_ui_icon(mut v, "i", mode_icon(s, mode), 13.0)
+            if !tight { v.text("t", name, quiet) }
+        }
+        v.on_input { move ev =>
+            if ev.kind is .Down { button, .. } {
+                if button == .Left { return .Send(.OpenMode { x: ev.rect.x, y: ev.rect.y }) }
+            }
+            .Pass
+        }
+    }
+    let on = if s.page == .Thread { s.view.planning } else { s.next_plan }
+    let st = v.style(ui.Style { pad: ui.Insets.xy(9.0, 6.0), radius: 8.0, bg: if on { .Some(ink_a(BLOOD, 0.16)) } else { .None }, hover_bg: .Some(if on { ink_a(BLOOD, 0.24) } else { ink(HOVER) }) })
+    v.row("plan", ui.Box { style: st, w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.on_click(.TogglePlan)
+        v.describe_click_label(if on { "Plan mode is on" } else { "Plan mode" })
+        draw_ui_icon(mut v, "i", if on { s.icons.plan_a } else { s.icons.plan_m }, 14.0)
+        if on && !tight { v.text("t", "Plan", v.style(words(BLOOD_HI, font(13.0)))) }
+    }
+    hint_on(s, mut v, if on { "Plan mode is on: you approve a plan first" } else { "Make a plan before changing anything" })
+    icon_button(s, mut v, "attach", s.icons.clip, "Attach files. Ctrl+Shift+V pastes a picture", .PickFiles)
+}
+
+/// What an agent may do, to choose from.
+pub fn mode_menu(s: App, mut v: ui.View<Msg>) {
+    let back = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()) })
+    let pane = v.style(ui.Style { bg: .Some(ink(RAISE)), hover_bg: .Some(ink(RAISE)), pressed_bg: .Some(ink(RAISE)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.all(5.0), shadow_blur: 26.0, shadow_dy: 8.0, shadow_alpha: 0.4, fade_enter: true })
+    let name_st = v.style(words(FG, font(13.0, ui.FACE_MEDIUM)))
+    let muted = v.style(words(MUTED, font(12.0, ui.FACE_REGULAR, 16.0)))
+    let y = if s.menu.y <= 0.0 { v.height() - 60.0 } else { s.menu.y }
+    let up = y > 260.0
+    let pad = if up { ui.Insets { left: s.menu.x, top: 0.0, right: 0.0, bottom: v.height() - y + 8.0 } } else { ui.Insets { left: s.menu.x, top: y + 40.0, right: 0.0, bottom: 0.0 } }
+    v.col("menu", ui.Box { style: back, w: .Fill, h: .Fill, justify: if up { .End } else { .Start }, pad }) { mut v =>
+        v.on_click(.Dismiss)
+        v.col("pane", ui.Box { style: pane, w: .Fixed { pt: 330.0 }, gap: 1.0 }) { mut v =>
+            v.on_click(.Nothing)
+            for m in ["ask", "edit", "full"] {
+                let (name, text) = mode_name(m)
+                let st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 8.0), radius: 8.0, hover_bg: .Some(ink(CHOSEN)) })
+                v.row(m, ui.Box { style: st, align: .Center, gap: 11.0 }) { mut v =>
+                    v.on_click(.SetMode { mode: m.clone() })
+                    draw_ui_icon(mut v, "i", mode_icon(s, m), 15.0)
+                    v.col("t", ui.Box { gap: 1.0 }) { mut v =>
+                        v.text("n", name, name_st)
+                        v.text_box("d", text, .Fill, .Hug, muted)
+                    }
+                    if mode_now(s) == m { draw_ui_icon(mut v, "c", s.icons.check, 14.0) }
+                }
+            }
+        }
+    }
+}
+
+/// What is over the words in the message box: files that go along.
+pub fn attached_row(s: App, mut v: ui.View<Msg>) {
+    if s.attached.is_empty() { return }
+    v.row("files", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        let n: u64 = 0
+        for a in s.attached {
+            if n < 5 {
+                let at = n
+                v.row("f$n", ui.Box { style: pill_style(mut v, false), w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                    v.on_click(.Unattach { index: at })
+                    v.describe_click_label("Leave it out")
+                    draw_ui_icon(mut v, "i", if is_picture(a.path) { s.icons.picture } else { s.icons.file }, 13.0)
+                    v.text("t", if a.own { "Pasted picture" } else { short(folder_name(a.path), 22) }, v.style(words(FG, font(12.5))))
+                    draw_ui_icon(mut v, "x", s.icons.close, 10.0)
+                }
+            }
+            n += 1
+        }
+        if n > 5 { v.text("more", "and ${n - 5} more", v.style(words(MUTED, font(12.5)))) }
+    }
+}
+
+/// The list after `@`, `#` or `/`.
+pub fn option_list(s: App, mut v: ui.View<Msg>) {
+    if s.options.is_empty() { return }
+    let pane = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.all(5.0) })
+    let name = v.style(words(FG, font(13.0, ui.FACE_MEDIUM)))
+    let muted = v.style(words(MUTED, font(12.5)))
+    // The chosen one stays in view.
+    let from = if s.option_at > 6 { s.option_at - 6 } else { 0 }
+    v.col("options", ui.Box { style: pane, gap: 1.0 }) { mut v =>
+        for i in from..(from + 8) {
+            if i >= s.options.len() { break }
+            let o = s.options[i]
+            let on = i == s.option_at
+            let st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0), radius: 7.0, bg: if on { .Some(ink(CHOSEN)) } else { .None }, hover_bg: .Some(ink(CHOSEN)) })
+            v.row("o$i", ui.Box { style: st, h: .Fixed { pt: 29.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                v.on_click(.TakeOption { at: i })
+                v.text("n", short(o.label, 44), name)
+                v.text_box("h", short(o.hint, 60), .Fill, .Hug, muted)
+            }
+        }
+    }
+}
+
+/// Messages that wait for their turn.
+pub fn queue_list(s: App, mut v: ui.View<Msg>) {
+    if s.view.queue.is_empty() { return }
+    let box = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, radius: 11.0, pad: ui.Insets { left: 13.0, top: 5.0, right: 6.0, bottom: 5.0 } })
+    let muted = v.style(words(MUTED, font(12.5, ui.FACE_MEDIUM)))
+    let fg = v.style(words(FG, font(13.0)))
+    let room = ((main_width(s, mut v) - 340.0) / 7.4).to_u64()
+    v.col("queue", ui.Box { style: box, gap: 1.0 }) { mut v =>
+        for q in s.view.queue {
+            v.row("q${q.id}", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: 3.0 }) { mut v =>
+                v.text("n", "Next", muted)
+                v.spacer("s", .Fixed { pt: 7.0 }, .Fixed { pt: 1.0 })
+                v.text_box("t", short(q.body.replace("\n", " "), if room > 62 { 62 } else { room }), .Fill, .Hug, fg)
+                small(mut v, "now", if s.view.busy { "Steer now" } else { "Send now" }, .SendQueued { id: q.id })
+                small(mut v, "edit", "Edit", .EditQueued { id: q.id })
+                small(mut v, "no", "Remove", .DropQueued { id: q.id })
+            }
+        }
+    }
+}
+
+priv fn small(mut v: ui.View<Msg>, key: str, name: str, move msg: Msg) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 4.0), radius: 6.0, hover_bg: .Some(ink(HOVER)) })
+    v.row(key, ui.Box { style: st, w: .Hug }) { mut v =>
+        v.on_click(move msg)
+        v.text("t", name, v.style(words(SOFT, font(12.5))))
+    }
+}
+
+/// The plan that waits for a yes, or how far one is.
+pub fn plan_card(s: App, mut v: ui.View<Msg>) {
+    let .Some(p) = s.view.plan else { return }
+    let draft = p.status == "draft"
+    let box = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(if draft { BLOOD_DEEP } else { EDGE })), border_w: 1.0, radius: 13.0, pad: ui.Insets.xy(14.0, 12.0) })
+    let head = v.style(words(FG, font(14.0, ui.FACE_MEDIUM)))
+    let muted = v.style(words(MUTED, font(12.5)))
+    let done: u64 = 0
+    for x in p.steps { if x.status == "done" { done += 1 } }
+    v.col("plan", ui.Box { style: box, gap: 10.0 }) { mut v =>
+        v.row("h", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+            draw_ui_icon(mut v, "i", if draft { s.icons.plan_a } else { s.icons.plan_m }, 16.0)
+            v.text_box("t", short(p.title, 64), .Fill, .Hug, head)
+            v.text("n", if draft { "Waits for your yes" } else { "$done of ${p.steps.len()} done" }, muted)
+        }
+        v.scroll("steps", ui.Box { max_h: 200.0, gap: 3.0 }) { mut v =>
+            let i: u64 = 0
+            for x in p.steps {
+                let at = i
+                let color = if x.status == "done" { MUTED } else if x.status == "in_progress" { FG } else { SOFT }
+                v.row("s$i", ui.Box { align: .Center, gap: 9.0, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
+                    v.row("m", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 19.0 }, align: .Center }) { mut v =>
+                        if x.status == "done" { draw_ui_icon(mut v, "d", s.icons.settle, 13.0) } else if x.status == "in_progress" { spinner(mut v, "w", 12.0) } else { v.text("n", "${at + 1}", muted) }
+                    }
+                    v.text_box("t", x.title, .Fill, .Hug, v.style(words(color, font(13.0, ui.FACE_REGULAR, 19.0))))
+                    if draft && p.steps.len() > 1 { icon_button(s, mut v, "x", s.icons.close, "Leave this step out", .DropStep { index: at }) }
+                }
+                i += 1
+            }
+        }
+        v.row("do", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+            v.text_box("why", if draft { "To change it, write what should be different." } else { "" }, .Fill, .Hug, muted)
+            quiet(mut v, "no", if draft { "Dismiss" } else { "Clear" }, .ClearPlan)
+            if draft { primary(mut v, "yes", "Approve and run", .ApprovePlan) }
+        }
+    }
+}
+
+// ---- Files of the project ----
+
+pub fn files_panel(s: App, mut v: ui.View<Msg>) {
+    let pane = v.style(ui.Style { bg: .Some(ink(PANEL)) })
+    let title = v.style(words(FG, font(14.0, ui.FACE_SEMIBOLD)))
+    let muted = v.style(words(MUTED, font(12.5)))
+    let fg = v.style(words(FG, font(13.0)))
+    let whole = if s.panel_wide { v.width() - (if s.sidebar_open { 269.0 } else { 0.0 }) } else { 560.0 }
+    let most = ((whole - 90.0) / 7.4).to_u64()
+    v.col("files", ui.Box { style: pane, w: .Fixed { pt: whole }, h: .Fill }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 2.0, h: .Fixed { pt: PAGE_HEAD - 1.0 }, pad: ui.Insets { left: if s.file.is_empty() { 16.0 } else { 8.0 }, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+            if s.file.is_empty() {
+                v.text("t", "Files", title)
+            } else {
+                icon_button(s, mut v, "back", s.icons.back, "All files", .ShowFile { path: "" })
+                v.spacer("b", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
+                v.text("t", short(folder_name(s.file), 34), title)
+            }
+            v.spacer("g", .Fill, .Fixed { pt: 1.0 })
+            if !s.file.is_empty() {
+                icon_button(s, mut v, "at", s.icons.mention, "Mention it in the message", .MentionFile)
+                icon_button(s, mut v, "copy", s.icons.copy, "Copy the path", .CopyText { text: s.file.clone() })
+            }
+            icon_button(s, mut v, "ed", s.icons.open, "Open the project in your editor", .OpenEditor { id: s.open.clone() })
+            icon_button(s, mut v, "wide", if s.panel_wide { s.icons.shrink } else { s.icons.expand }, if s.panel_wide { "Narrower" } else { "Wider" }, .ToggleWide)
+            icon_button(s, mut v, "x", s.icons.close, "Close", .OpenPanel { id: "" })
+        }
+        divider(mut v, "l")
+        if !s.file.is_empty() {
+            let n = font(12.5, ui.FACE_MONO, 18.5)
+            v.scroll("text", ui.Box { h: .Fill, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
+                if is_picture(s.file) { v.row("p", ui.Box { pad: ui.Insets.xy(16.0, 6.0) }) { mut v => v.text("t", "Pictures open in your editor.", muted) } }
+                let i: u64 = 0
+                for l in s.file_lines.lines {
+                    i += 1
+                    let part: u64 = 0
+                    // What doesn't fit goes on below, without a number.
+                    for row in wrapped([l.clone()], ((whole - 70.0) / 7.7).to_u64()) {
+                        v.row("l$i.$part", ui.Box { h: .Fixed { pt: 18.5 } }) { mut v =>
+                            v.row("n", ui.Box { w: .Fixed { pt: 46.0 }, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v => if part == 0 { v.text("t", "$i", v.style(words(0x50505c, n))) } }
+                            let j: u64 = 0
+                            for p in row {
+                                v.text("p$j", p.t, v.style(words(code_color(p.k), n)))
+                                j += 1
+                            }
+                        }
+                        part += 1
+                    }
+                }
+                if s.file_lines.cut { v.row("cut", ui.Box { pad: ui.Insets.xy(16.0, 8.0) }) { mut v => v.text("t", "Only the first 1500 lines are shown.", muted) } }
+            }
+            return
+        }
+        v.row("find", ui.Box { pad: ui.Insets.xy(12.0, 10.0) }) { mut v =>
+            v.text_field("f", "Find a file", s.file_find, ui.FieldSpec { style: field_style(mut v) }) { move change => .FindFile { change: move change } }
+        }
+        v.scroll("list", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 12.0 } }) { mut v =>
+            let q = s.file_find.value.trim().lower()
+            let n: u64 = 0
+            for f in s.files {
+                if !q.is_empty() && !f.lower().contains(q) { continue }
+                n += 1
+                if n > 300 { continue }
+                let name = folder_name(f)
+                v.row("f$f", ui.Box { style: button_style(mut v, false), h: .Fixed { pt: 29.0 }, align: .Center, gap: 9.0 }) { mut v =>
+                    v.on_click(.ShowFile { path: f.clone() })
+                    draw_ui_icon(mut v, "i", if is_picture(f) { s.icons.picture } else { s.icons.file }, 13.0)
+                    v.text("n", short(name, 40), fg)
+                    if f.len() > name.len() { v.text_box("d", short(f[0..f.len() - name.len() - 1].clone(), if most > 48 { most - 40 } else { 8 }), .Fill, .Hug, muted) }
+                }
+            }
+            if n > 300 { v.row("more", ui.Box { pad: ui.Insets.xy(10.0, 6.0) }) { mut v => v.text("t", "${n - 300} more. Type to find them.", muted) } }
+            if n == 0 { v.row("none", ui.Box { pad: ui.Insets.xy(10.0, 6.0) }) { mut v => v.text("t", if s.files.is_empty() { "There are no files here yet." } else { "No file has that in its name." }, muted) } }
+        }
+    }
+}
+
+// ---- Choosing files, and pictures from the clipboard ----
+
+/// Starts a file dialog, or reads a picture from the clipboard. It writes what it got into the folder it returns, so
+/// that the app goes on meanwhile.
+pub fn start_pick(clipboard: bool) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    let script = r#"
+d=$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/ichor-pick.XXXXXX") || exit 1
+(
+  if [ "$1" = clip ]; then
+    p="$d/picture.png"
+    if command -v wl-paste >/dev/null 2>&1 && [ -n "$WAYLAND_DISPLAY" ]; then timeout 3 wl-paste -t image/png >"$p" 2>/dev/null
+    elif command -v xclip >/dev/null 2>&1; then timeout 3 xclip -selection clipboard -t image/png -o >"$p" 2>/dev/null
+    elif command -v osascript >/dev/null 2>&1; then osascript -e 'set f to open for access POSIX file "'"$p"'" with write permission' -e 'write (the clipboard as «class PNGf») to f' -e 'close access f' >/dev/null 2>&1; fi
+    [ -s "$p" ] && printf '%s\n' "$p" >"$d/got"
+  elif command -v kdialog >/dev/null 2>&1; then kdialog --title "Attach files" --multiple --separate-output --getopenfilename "$HOME" >"$d/got" 2>/dev/null
+  elif command -v zenity >/dev/null 2>&1; then zenity --file-selection --multiple --separator="
+" >"$d/got" 2>/dev/null
+  elif command -v osascript >/dev/null 2>&1; then osascript -e 'set out to ""' -e 'repeat with f in (choose file with multiple selections allowed)' -e 'set out to out & POSIX path of f & linefeed' -e 'end repeat' -e 'out' >"$d/got" 2>/dev/null
+  else echo none >"$d/missing"; fi
+  : >"$d/done"
+) </dev/null >/dev/null 2>&1 &
+printf %s "$d"
+"#
+    for a in ["-c", script, "sh", if clipboard { "clip" } else { "files" }] { cmd.args.push(a.clone()) }
+    cmd.stderr = .Null
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => out.stdout.trim().clone()
+        .Err(_) => ""
+    }
+}
+
+/// Takes what was chosen, once it is there.
+pub fn take_picked(mut s: App) needs { std.sys.Fs } {
+    let dir = s.pick_dir.clone()
+    let .Some(got) = picked_files(dir) else { return }
+    if (try std.sys.Fs.exists(std.path.join(dir, "missing"))).ok() ?? false { tell(mut s, "Install kdialog or zenity to choose files.") }
+    if s.pasting && got.is_empty() { tell(mut s, "There is no picture on the clipboard.") }
+    for path in got {
+        if s.attached.len() >= 10 {
+            tell(mut s, "10 files at most.")
+            break
+        }
+        match try std.sys.Fs.read_regular_bounded_nofollow(path, 8000000) {
+            .Ok(bytes) => s.attached.push(Carried { path: path.clone(), bytes: bytes.into_vec(), own: s.pasting })
+            .Err(_) => tell(mut s, "${folder_name(path)} can't be read, or is larger than 8 MB.")
+        }
+    }
+    if dir.contains("/ichor-pick.") { let _: Option<()> = try std.sys.Fs.remove_tree(dir) }
+    s.pick_dir = ""
+}
+
+priv fn picked_files(dir: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    if !((try std.sys.Fs.exists(std.path.join(dir, "done"))).ok() ?? false) { return .None }
+    let out: Vec<str> = []
+    let got = std.sys.Fs.read_text(std.path.join(dir, "got")) catch { _ => "" }
+    for l in got.split("\n") { if l.starts_with("/") { out.push(l.clone()) } }
+    .Some(out)
+}
+
+test "lists help with what is before the caret" {
+    let s = App { base: "", key: "", folder: "" }
+    s.open = "a"
+    s.threads = [Thread { id: "a", title: "This" }, Thread { id: "b", title: "Fix login", cwd: "/x/site" }]
+    s.files = ["src/main.blood", "docs/domain.md", "main.c"]
+    s.commands = [Command { name: "goal", description: "d" }]
+    let f = options_for(s, "look at @mai")
+    assert f.len() == 3 && f[0].text == "@src/main.blood " && f[0].from == 8 && f[1].label == "main.c" && f[2].label == "domain.md"
+    assert options_for(s, "like #fix lo")[0].thread == "b" && options_for(s, "/go")[0].text == "/goal "
+    assert options_for(s, "me@mai").is_empty() && options_for(s, "a @main.c b").is_empty() && options_for(s, "see /go").is_empty()
+    s.mentioned = [("#Fix login", "b")]
+    assert mentions_in(s, "as in #Fix login") == ["b"] && mentions_in(s, "no").is_empty()
+    assert is_picture("/x/A.PNG") && !is_picture("/x/a.pdf")
+}

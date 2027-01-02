@@ -6,7 +6,7 @@ priv fn tab(s: App, mut v: ui.View<Msg>, key: str, name: str, at: SettingsTab, o
     let here = s.settings_tab == at
     let text = v.style(words(if here { FG } else { SOFT }, font(13.5, if here { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })))
     let muted = v.style(words(MUTED, font(12.0)))
-    let st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0), radius: 8.0, bg: if here { .Some(ink(RAISE)) } else { .None }, hover_bg: .Some(ink(RAISE)), animate: true })
+    let st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0), radius: 8.0, bg: if here { .Some(ink(RAISE)) } else { .None }, hover_bg: .Some(ink(RAISE)) })
     v.row(key, ui.Box { style: st, h: .Fixed { pt: 34.0 }, align: .Center, gap: 10.0 }) { mut v =>
         v.on_click(.SetSettingsTab { tab: at })
         draw_ui_icon(mut v, "ic", if here { on } else { off }, 15.0)

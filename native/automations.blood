@@ -33,7 +33,7 @@ pub fn automations_view(s: App, mut v: ui.View<Msg>) {
                         for item in s.automations {
                             let a = item.automation
                             let on = a.enabled == 1
-                            let row = v.style(ui.Style { pad: ui.Insets.xy(12.0, 11.0), radius: 10.0, hover_bg: .Some(ink(RAISE)), opacity: if on { 1.0 } else { 0.6 }, animate: true })
+                            let row = v.style(ui.Style { pad: ui.Insets.xy(12.0, 11.0), radius: 10.0, hover_bg: .Some(ink(RAISE)), opacity: if on { 1.0 } else { 0.6 } })
                             v.row("a_${a.id}", ui.Box { style: row, align: .Center, gap: 13.0 }) { mut v =>
                                 v.on_click(.OpenSheet { kind: .Automation, id: a.id.clone() })
                                 switch(mut v, "tog", on, .ToggleAutomation { id: a.id.clone() })
@@ -69,7 +69,7 @@ pub fn automations_view(s: App, mut v: ui.View<Msg>) {
                 if !s.presets.is_empty() {
                     v.col("presets", ui.Box { gap: 10.0 }) { mut v =>
                         v.text("h", if s.automations.is_empty() { "Start from one of these. You can change everything before it runs." } else { "Presets" }, head)
-                        let card = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(RAISE)), border: .Some(ink(LINE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(15.0, 13.0), animate: true })
+                        let card = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(RAISE)), border: .Some(ink(LINE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(15.0, 13.0) })
                         let at: u64 = 0
                         while at < s.presets.len() {
                             v.row("r$at", ui.Box { gap: 10.0 }) { mut v =>

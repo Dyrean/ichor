@@ -379,7 +379,7 @@ pub fn mark_menu(s: App, text: str, mut v: ui.View<Msg>) {
 }
 
 priv fn choice(mut v: ui.View<Msg>, key: str, icon: ui.ImageId, name: str, move msg: Msg) {
-    let st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), radius: 7.0, hover_bg: .Some(ink(0x383845)), animate: true })
+    let st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), radius: 7.0, hover_bg: .Some(ink(0x383845)) })
     v.row(key, ui.Box { style: st, w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
         v.on_click(move msg)
         draw_ui_icon(mut v, "i", icon, 14.0)

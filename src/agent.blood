@@ -1758,6 +1758,7 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
                     match pool.procs[i].acp {
                         .Some(acp) => {
                             now.level = acp.current_level.clone()
+                            now.commands = acp.commands.clone()
                             for m in acp.models {
                                 if is_current(acp, m) {
                                     now.model = m.name.clone()

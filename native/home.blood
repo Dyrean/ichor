@@ -49,7 +49,7 @@ priv fn captain_cards(s: App, mut v: ui.View<Msg>) {
                 v.text("t", "New Captain", head)
             }
         }
-        let card = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(RAISE)), border: .Some(ink(LINE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(13.0, 11.0), animate: true })
+        let card = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(RAISE)), border: .Some(ink(LINE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(13.0, 11.0) })
         if all.is_empty() {
             v.row("none", ui.Box { style: card, align: .Center, gap: 13.0 }) { mut v =>
                 v.on_click(.OpenSheet { kind: .Captain, id: "" })

@@ -14,7 +14,6 @@ pub fn pill_style(mut v: ui.View<Msg>, active: bool) -> ui.StyleId {
         hover_bg: .Some(if active { ink_a(BLOOD, 0.24) } else { ink(HOVER) })
         border: .Some(if active { ink_a(BLOOD, 0.48) } else { ink(LINE) })
         border_w: 1.0
-        animate: true
     })
 }
 
@@ -28,7 +27,7 @@ pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
     let del_st = v.style(words(0xf07178, font(12.0, ui.FACE_MONO)))
     let hunk_st = v.style(words(0x8fc3cf, font(12.0, ui.FACE_MONO)))
     let field_st = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(LINE)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(9.0, 6.0), font: font(13.0) })
-    let commit_btn = v.style(ui.Style { bg: .Some(ink(BLOOD)), hover_bg: .Some(ink(0xf0666f)), radius: 8.0, pad: ui.Insets.xy(12.0, 6.0), animate: true })
+    let commit_btn = v.style(ui.Style { bg: .Some(ink(BLOOD)), hover_bg: .Some(ink(0xf0666f)), radius: 8.0, pad: ui.Insets.xy(12.0, 6.0) })
     let dark = v.style(words(0x190506, font(12.5, ui.FACE_SEMIBOLD)))
 
     let total_add: i64 = 0
@@ -73,6 +72,15 @@ pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
                 for f in s.changes.files {
                     let on = s.diff.path == f.path
                     let row = button_style(mut v, on)
+                    let out = s.left_out.contains(f.path)
+                    v.row("cr_${f.path}", ui.Box { align: .Center, gap: 2.0 }) { mut v =>
+                    v.row("tick", ui.Box { style: button_style(mut v, false), w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
+                        v.on_click(.ToggleCommit { path: f.path.clone() })
+                        v.describe_click_label(if out { "Commit this file" } else { "Leave it out of the commit" })
+                        v.row("b", ui.Box { style: v.style(ui.Style { bg: if out { .None } else { .Some(ink(CHOSEN)) }, border: .Some(ink(0x4a4a58)), border_w: 1.0, radius: 4.0 }), w: .Fixed { pt: 15.0 }, h: .Fixed { pt: 15.0 }, align: .Center, justify: .Center }) { mut v =>
+                            if !out { draw_ui_icon(mut v, "c", s.icons.check, 10.0) }
+                        }
+                    }
                     v.row("cf_${f.path}", ui.Box { style: row, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
                         v.on_click(.OpenDiff { path: f.path.clone() })
                         let name = folder_name(f.path)
@@ -96,6 +104,7 @@ pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
                                 if d > 0 { v.text("d", "-$d", del_st) }
                             }
                         }
+                    }
                     }
                 }
             }
@@ -124,11 +133,28 @@ pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
                 v.on_key(.Enter, ui.Mods {}, .CommitAll)
                 v.row("go", ui.Box { style: commit_btn, w: .Hug }) { mut v =>
                     v.on_click(.CommitAll)
-                    v.text("t", "Commit", dark)
+                    let n: u64 = 0
+                    for f in s.changes.files { if !s.left_out.contains(f.path) { n += 1 } }
+                    v.text("t", if n == s.changes.files.len() { "Commit all" } else { "Commit $n" }, dark)
                 }
             }
             if !s.commit_note.is_empty() {
                 v.text("cnote", s.commit_note, muted)
+            }
+            v.row("ch_more", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                v.row("branch", ui.Box { style: pill_style(mut v, false), w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                    v.on_click(.OpenSheet { kind: .Branch, id: s.open.clone() })
+                    draw_ui_icon(mut v, "i", s.icons.changes_m, 12.0)
+                    v.text("t", if s.changes.branch.is_empty() { "New branch" } else { short(s.changes.branch, 24) }, fg)
+                }
+                hint_on(s, mut v, "Make a new branch")
+                v.row("pull", ui.Box { style: pill_style(mut v, false), w: .Hug }) { mut v =>
+                    v.on_click(.AskPull)
+                    v.text("t", "Open a pull request", fg)
+                }
+                hint_on(s, mut v, "Writes the request in the message box")
+                v.spacer("g", .Fill, .Fixed { pt: 1.0 })
+                icon_button(s, mut v, "ed", s.icons.open, "Open the project in your editor", .OpenEditor { id: s.open.clone() })
             }
         }
     }
@@ -604,7 +630,7 @@ pub fn folder_overlay(s: App, mut v: ui.View<Msg>) {
     let fg = v.style(words(FG, font(13.5)))
     let muted = v.style(words(MUTED, font(12.0)))
     let git_st = v.style(words(0x9ccc8f, font(11.5, ui.FACE_MEDIUM)))
-    let use_btn = v.style(ui.Style { bg: .Some(ink(BLOOD)), hover_bg: .Some(ink(0xf0666f)), radius: 8.0, pad: ui.Insets.xy(12.0, 6.0), animate: true })
+    let use_btn = v.style(ui.Style { bg: .Some(ink(BLOOD)), hover_bg: .Some(ink(0xf0666f)), radius: 8.0, pad: ui.Insets.xy(12.0, 6.0) })
     let dark = v.style(words(0x190506, font(13.0, ui.FACE_SEMIBOLD)))
 
     v.row("folder_bg", ui.Box { style: backdrop, w: .Fill, h: .Fill, align: .Start, justify: .Center, pad: ui.Insets { left: 20.0, top: 72.0, right: 20.0, bottom: 20.0 } }) { mut v =>

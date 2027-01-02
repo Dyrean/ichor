@@ -197,7 +197,7 @@ pub fn spinner(mut v: ui.View<Msg>, key: str, size: f32) {
 /// A switch: green and to the right when it is on.
 pub fn switch(mut v: ui.View<Msg>, key: str, on: bool, move msg: Msg) {
     let x = v.spring("switch$key", if on { 18.0 } else { 2.0 }, motion.SNAP)
-    let track = v.style(ui.Style { bg: .Some(ink(if on { 0x4f8a52 } else { CHOSEN })), hover_bg: .Some(ink(if on { 0x5a9a5d } else { EDGE })), corners: .Capsule, animate: true })
+    let track = v.style(ui.Style { bg: .Some(ink(if on { 0x4f8a52 } else { CHOSEN })), hover_bg: .Some(ink(if on { 0x5a9a5d } else { EDGE })), corners: .Capsule })
     let knob = v.style(ui.Style { bg: .Some(ink(if on { 0xffffff } else { SOFT })), corners: .Circle })
     v.row(key, ui.Box { style: track, w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 20.0 }, align: .Center, pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
         v.on_click(move msg)

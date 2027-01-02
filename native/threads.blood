@@ -112,7 +112,7 @@ pub fn mark_of(s: App, t: Thread, mut v: ui.View<Msg>, size: f32) {
 pub fn thread_row(s: App, t: Thread, show_project: bool, mut v: ui.View<Msg>) {
     let on = s.page == .Thread && t.id == s.open
     let here = on || s.menu.id == t.id
-    let box = v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0), radius: 8.0, bg: if here { .Some(ink(CHOSEN)) } else { .None }, hover_bg: .Some(ink(if here { CHOSEN } else { HOVER })), animate: true })
+    let box = v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0), radius: 8.0, bg: if here { .Some(ink(CHOSEN)) } else { .None }, hover_bg: .Some(ink(if here { CHOSEN } else { HOVER })) })
     let title = v.style(words(if on || works(s, t) { FG } else { SOFT }, font(13.0)))
     let small = v.style(words(MUTED, font(11.5)))
     v.row("t${t.id}", ui.Box { style: box, h: .Fixed { pt: 31.0 }, gap: 9.0, align: .Center }) { mut v =>
@@ -132,7 +132,7 @@ pub fn thread_row(s: App, t: Thread, show_project: bool, mut v: ui.View<Msg>) {
 
 /// A wider line for a page: what it is, what it does, where it is, and since when.
 pub fn thread_line(s: App, t: Thread, mut v: ui.View<Msg>) {
-    let box = v.style(ui.Style { pad: ui.Insets.xy(12.0, 9.0), radius: 10.0, bg: if s.menu.id == t.id { .Some(ink(HOVER)) } else { .None }, hover_bg: .Some(ink(RAISE)), animate: true })
+    let box = v.style(ui.Style { pad: ui.Insets.xy(12.0, 9.0), radius: 10.0, bg: if s.menu.id == t.id { .Some(ink(HOVER)) } else { .None }, hover_bg: .Some(ink(RAISE)) })
     let title = v.style(words(FG, font(14.0, ui.FACE_MEDIUM)))
     let muted = v.style(words(MUTED, font(12.5)))
     let hot = v.style(words(BLOOD_HI, font(12.5)))
@@ -243,6 +243,7 @@ pub fn menu_overlay(s: App, mut v: ui.View<Msg>) {
                 if t.scratch != 0 { item(mut v, "promote", s.icons.folder, "Turn into a project…", .OpenSheet { kind: .Promote, id: id.clone() }) }
                 gap_line(mut v, "g2")
                 item(mut v, "copyid", s.icons.copy, "Copy ID", .Do { id: id.clone(), act: .CopyId })
+                item(mut v, "editor", s.icons.open, "Open in your editor", .OpenEditor { id: id.clone() })
                 item(mut v, "copydir", s.icons.copy, "Copy folder path", .Do { id: id.clone(), act: .CopyFolder })
                 gap_line(mut v, "g3")
                 item(mut v, "archive", if t.archived != 0 { s.icons.restore } else { s.icons.archive }, if t.archived != 0 { "Restore" } else { "Archive" }, .Do { id: id.clone(), act: if t.archived != 0 { .Restore } else { .Archive } })

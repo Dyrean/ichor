@@ -3,6 +3,7 @@ namespace ichor
 priv const ROUTE_INDEX: u32 = 1
 priv const ROUTE_ASSET: u32 = 23
 priv const ROUTE_HIGHLIGHT: u32 = 24
+priv const ROUTE_COMMANDS: u32 = 163
 priv const ROUTE_HEALTH: u32 = 2
 priv const ROUTE_ME: u32 = 3
 priv const ROUTE_IMPORTS: u32 = 126
@@ -902,6 +903,10 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         let body = decode_json_body<CommitBody>(req)?
         return .Reply(http.Response.json(200, git_commit(root, body.message, body.paths, body.staged)?))
     }
+    if rid == ROUTE_COMMANDS {
+        require_write(actor)?
+        return .Reply(http.Response.json(200, commands_of(get_session(actor, req.param(0) ?? "")?)?))
+    }
     if rid == ROUTE_FILES_LIST {
         require_write(actor)?
         let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
@@ -920,6 +925,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
             let ending = image_ending(bytes.view_of()) ?? fail .BadRequest { message: "Unsupported image" }
             return .Reply(http.Response.bytes(200, bytes.into_vec()).with_content_type(image_type("image.$ending")).with_header("X-Content-Type-Options", "nosniff"))
         }
+        if query_param(req, "lines") == .Some("1") { return .Reply(http.Response.json(200, file_lines(read_project_file(root, path)?, path))) }
         return .Reply(http.Response.text(200, read_project_file(root, path)?))
     }
     if rid == ROUTE_OBJECTS_LIST {
@@ -1183,6 +1189,7 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Post, "/api/sessions/{id}/branches", ROUTE_BRANCH_CREATE)?
         b.add(.Post, "/api/sessions/{id}/commit", ROUTE_COMMIT)?
         b.add(.Get, "/api/sessions/{id}/files", ROUTE_FILES_LIST)?
+        b.add(.Get, "/api/sessions/{id}/commands", ROUTE_COMMANDS)?
         b.add(.Get, "/api/sessions/{id}/file", ROUTE_FILE_READ)?
     }
 

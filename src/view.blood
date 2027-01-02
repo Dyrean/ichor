@@ -56,6 +56,14 @@ pub struct ThreadView {
     pub usage: ThreadUsage = ThreadUsage {}
     /// The limit of the plan that would stop this thread first.
     pub limit: Option<Limit> = .None
+    /// Messages that wait until the agent is done.
+    pub queue: Vec<QueuedMessage> = []
+    /// Whether it makes a plan before it changes anything, and the plan.
+    pub planning: bool = false
+    pub plan: Option<SessionPlan> = .None
+    /// The last run when it ended early: its ID, and what became of it.
+    pub again: str = ""
+    pub ended: str = ""
 }
 
 /// What an agent has said and done since its last finished message.
@@ -69,6 +77,8 @@ pub struct LiveTurn {
     pub asks: Vec<Ask> = []
     pub model: str = ""
     pub level: str = ""
+    /// What the agent offers after a `/`.
+    pub commands: Vec<AcpCommandInfo> = []
 }
 
 @derive(Eq, Show)
@@ -460,13 +470,76 @@ priv fn add_step(mut out: Vec<Block>, text: str, call: ToolCall = ToolCall { too
 }
 
 /// The blocks of messages as they are stored.
+/// What messages have before the paths of files that came with them.
+priv const FILES_MARK: str = "\n\nAttached files:\n"
+
+/// A message of a person. `items` are the names of what came with it.
+priv fn said_by_person(m: Message) -> Block {
+    let text = without_mentions(m.body)
+    let items: Vec<str> = []
+    for p in m.images.split(",") { if !p.trim().is_empty() { items.push("Picture") } }
+    if (try text.find(FILES_MARK)).ok() is .Some(at) {
+        let names: Vec<str> = []
+        let paths = true
+        for l in text[at + FILES_MARK.len()..text.len()].clone().split("\n") {
+            if !l.starts_with("- /") { paths = false }
+            let parts = l.split("/")
+            names.push(parts[parts.len() - 1].clone())
+        }
+        if paths {
+            for n in names { items.push(n.clone()) }
+            text = text[0..at].clone()
+        }
+    }
+    Block { kind: "you", text, items }
+}
+
+@derive(sql.Row)
+priv struct EndedRow { id: str, status: str }
+
+/// The thread's last run, when it can be run again.
+priv fn last_ended(session_id: str) -> (str, str) needs { sql.Db } fails { RoamError } {
+    let row = sql.query_opt<EndedRow>("SELECT id, status FROM agent_runs WHERE session_id = ? AND id NOT IN (SELECT r.run_id FROM run_messages r JOIN undone_messages u ON u.message_id = r.message_id) ORDER BY created_at DESC LIMIT 1", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    match row {
+        .Some(r) => if r.status == "interrupted" || r.status == "failed" || r.status == "aborted" { (r.id.clone(), r.status.clone()) } else { ("", "") }
+        .None => ("", "")
+    }
+}
+
+/// A file of the project in coloured lines.
+@derive(std.Json, Eq, Show)
+pub struct FileLines { pub lines: Vec<Vec<Piece>> = [], pub cut: bool = false }
+
+pub fn file_lines(text: str, path: str) -> FileLines {
+    let all: Vec<Vec<Piece>> = if text.len() > 200000 { [] } else { highlight(text, language_of(path)) ?? [] }
+    if all.is_empty() { for l in text.split("\n") { all.push([Piece { k: "", t: l.clone() }]) } }
+    let cut = all.len() > 1500
+    if cut { all = all[0..1500].to_vec() }
+    FileLines { lines: all, cut }
+}
+
+/// What can follow a `/`: Ichor's own, those of plugins, and those of the agent.
+@derive(std.Json, Eq, Show)
+pub struct Command { pub name: str, pub description: str = "" }
+
+pub fn commands_of(s: Session) -> Vec<Command> needs { sql.Db, std.sys.Fs, PiRpc } fails { RoamError } {
+    let out: Vec<Command> = []
+    if s.is_lead == 1 {
+        out.push(Command { name: "goal", description: "Propose something to reach, with a way to prove it" })
+        out.push(Command { name: "swarm", description: "Plan waves of threads that work on one goal at the same time" })
+    }
+    for c in all_plugin_commands()? { if !out.any(|o| o.name == c.name) { out.push(Command { name: c.name.clone(), description: c.description.clone() }) } }
+    for c in PiRpc.live(s.id).commands { if !out.any(|o| o.name == c.name) { out.push(Command { name: c.name.clone(), description: c.description.clone() }) } }
+    out
+}
+
 pub fn message_blocks(msgs: Vec<Message>) -> Vec<Block> {
     let out: Vec<Block> = []
     // Where each call is, for the result that comes later.
     let made: Vec<(str, u64, u64)> = []
     for m in msgs {
         if m.author_kind == "human" {
-            out.push(Block { kind: "you", text: without_mentions(m.body) })
+            out.push(said_by_person(m))
         } else if m.author_kind == "error" {
             out.push(Block { kind: "error", text: m.body.clone() })
         } else if m.author_kind == "widget" {
@@ -554,7 +627,14 @@ pub fn thread_view(actor: Participant, session_id: str, have: str) -> str needs 
         .Some(l) => l.used
         .None => -1
     }
-    let rev = "$left.${usage.total}.${usage.used}.$newest.${msgs.len()}.${live.seq}.${live.busy}.${session.harness}.${session.mode}.${session.run_status}"
+    let queue = sql.query_as<QueuedMessage>("SELECT id, session_id, author, body, images FROM queued WHERE session_id = ? ORDER BY id", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
+    let planned = get_session_plan(session_id)?
+    let (again, ended) = if live.busy { ("", "") } else { last_ended(session_id)? }
+    let waiting: i64 = 0
+    for q in queue { waiting = (waiting * 31 + q.id) % 1000003 }
+    let plan_rev: i64 = if planned.mode { 1 } else { 0 }
+    if planned.plan is .Some(p) { for b in std.bytes.of_str(std.json.encode(p)) { plan_rev = (plan_rev * 31 + b.to_i64()) % 1000003 } }
+    let rev = "$waiting.$plan_rev.$again.$left.${usage.total}.${usage.used}.$newest.${msgs.len()}.${live.seq}.${live.busy}.${session.harness}.${session.mode}.${session.run_status}"
     if rev == have {
         return "{\"rev\":${std.json.encode(rev)},\"same\":true}"
     }
@@ -597,6 +677,11 @@ pub fn thread_view(actor: Participant, session_id: str, have: str) -> str needs 
         cut: first > 0
         usage
         limit
+        queue
+        planning: planned.mode
+        plan: planned.plan
+        again
+        ended
     })
 }
 
@@ -652,4 +737,12 @@ test "results find their calls, and cards and artifacts stand for themselves" {
     let call = blocks[0].calls[0]
     assert call.state == "failed" && call.out == "a\nb" && call.ms == 1200
     assert blocks[1].kind == "widget" && blocks[1].mark == "chart" && blocks[2] == Block { kind: "artifact", mark: "My-page", text: "Page" }
+}
+
+test "files that came with a message are named apart from its words" {
+    let m = Message { id: 1, session_id: "s", author: "Me", author_kind: "human", body: "Look\n\nAttached files:\n- /x/a b.txt\n- /y/c.pdf", created_at: "", run_id: "", images: "a.png" }
+    assert said_by_person(m) == Block { kind: "you", text: "Look", items: ["Picture", "a b.txt", "c.pdf"] }
+    m.body = "Look\n\nAttached files:\nnone"
+    assert said_by_person(m).items.len() == 1 && said_by_person(m).text == m.body
+    assert file_lines("fn x() {}\n", "a.blood").lines[0][0].k == "kw" && file_lines("a\nb", "x.unknown").lines.len() == 2
 }

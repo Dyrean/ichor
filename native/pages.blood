@@ -4,7 +4,7 @@ namespace native
 
 /// A button that is only a sign, with a hint.
 pub fn icon_button(s: App, mut v: ui.View<Msg>, key: str, icon: ui.ImageId, name: str, move msg: Msg) {
-    let st = v.style(ui.Style { radius: 7.0, hover_bg: .Some(ink(HOVER)), animate: true })
+    let st = v.style(ui.Style { radius: 7.0, hover_bg: .Some(ink(HOVER)) })
     v.row(key, ui.Box { style: st, w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
         v.on_click(move msg)
         v.describe_click_label(name)

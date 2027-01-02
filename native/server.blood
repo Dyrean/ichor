@@ -333,6 +333,48 @@ pub struct ThreadView {
     pub cut: bool = false
     pub usage: Usage = Usage {}
     pub limit: Option<Limit> = .None
+    pub queue: Vec<Queued> = []
+    pub planning: bool = false
+    pub plan: Option<Plan> = .None
+    /// The last run when it ended early, and how: `interrupted`, `failed` or `aborted`.
+    pub again: str = ""
+    pub ended: str = ""
+}
+
+/// A message that waits until the agent is done.
+@derive(std.Json, Eq, Show)
+pub struct Queued {
+    pub id: i64
+    pub body: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PlanStep {
+    pub id: str = ""
+    pub title: str = ""
+    /// `pending`, `in_progress` or `done`.
+    pub status: str = "pending"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Plan {
+    pub title: str = ""
+    /// `draft` until someone approves it.
+    pub status: str = ""
+    pub steps: Vec<PlanStep> = []
+}
+
+/// Something that can follow a `/`.
+@derive(std.Json, Eq, Show)
+pub struct Command {
+    pub name: str
+    pub description: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FileLines {
+    pub lines: Vec<Vec<Piece>> = []
+    pub cut: bool = false
 }
 
 @derive(std.Json, Eq, Show)
@@ -395,6 +437,8 @@ struct NewMessage {
     thinking: str
     /// Other threads that its agent may read.
     threads: Vec<str> = []
+    images: Vec<str> = []
+    queue: bool = false
 }
 
 @derive(std.Json)
@@ -733,8 +777,8 @@ pub fn set_limits(base: str, key: str, id: str, limits: LimitsBody) needs { http
 }
 
 /// `model` is `provider/id`; empty keeps what the thread has.
-pub fn say(base: str, key: str, id: str, body: str, model: str, level: str, threads: Vec<str> = []) needs { http.Client } fails { Trouble } {
-    let _ = send<NewMessage>(base, "/api/sessions/$id/messages", key, NewMessage { body: body.clone(), model: model.clone(), thinking: level.clone(), threads: threads.clone() })?
+pub fn say(base: str, key: str, id: str, body: str, model: str, level: str, threads: Vec<str> = [], images: Vec<str> = [], queue: bool = false) needs { http.Client } fails { Trouble } {
+    let _ = send<NewMessage>(base, "/api/sessions/$id/messages", key, NewMessage { body: body.clone(), model: model.clone(), thinking: level.clone(), threads: threads.clone(), images: images.clone(), queue })?
 }
 
 pub fn stop(base: str, key: str, id: str) needs { http.Client } fails { Trouble } {
@@ -1055,3 +1099,48 @@ pub fn save_object(base: str, key: str, id: str, kind: str, title: str, data: st
 pub fn remove_object(base: str, key: str, id: str) needs { http.Client } fails { Trouble } { raw_delete(base, key, "/api/objects/${url_encode(id)}")? }
 
 pub fn documents(base: str, key: str, session: str) -> Vec<DocumentInfo> needs { http.Client } fails { Trouble } { read<Vec<DocumentInfo>>(base, "/api/sessions/$session/documents", key)? }
+
+// ---- What goes with a message, plans, and files ----
+
+pub fn commands(base: str, key: str, id: str) -> Vec<Command> needs { http.Client } fails { Trouble } { read<Vec<Command>>(base, "/api/sessions/$id/commands", key)? }
+
+pub fn files(base: str, key: str, id: str) -> Vec<str> needs { http.Client } fails { Trouble } { read<Vec<str>>(base, "/api/sessions/$id/files", key)? }
+
+pub fn file_lines(base: str, key: str, id: str, path: str) -> FileLines needs { http.Client } fails { Trouble } {
+    let text = raw_get(base, key, "/api/sessions/$id/file?lines=1&path=${url_encode(path)}")?
+    std.json.decode<FileLines>(text) catch { std.json.Bad { .. } => fail Trouble { say: "This app and the Ichor server don't match. Update both." } }
+}
+
+/// Sends a file. A picture has no `name`. The answer is what a message calls it by.
+pub fn upload(base: str, key: str, id: str, name: str, bytes: Vec<u8>) -> str needs { http.Client } fails { Trouble } {
+    let path = if name.is_empty() { "/api/sessions/$id/images" } else { "/api/sessions/$id/attachments?name=${url_encode(name)}" }
+    let raw = call(http.ClientRequest.post("$base$path").with_bytes_body(bytes.clone()), key)?
+    std.json.decode<str>(raw) catch { std.json.Bad { .. } => fail Trouble { say: "That file could not be sent." } }
+}
+
+pub fn set_mode(base: str, key: str, id: str, mode: str) needs { http.Client } fails { Trouble } { let _ = send<ModeBody>(base, "/api/sessions/$id/mode", key, ModeBody { mode: mode.clone() })? }
+
+/// Tells the agent's own process something. `more` is the rest of the JSON object, from its comma.
+pub fn tell_agent(base: str, key: str, id: str, what: str, more: str) needs { http.Client } fails { Trouble } { let _ = raw_post(base, key, "/api/sessions/$id/command", "{\"id\":\"native\",\"type\":\"$what\"$more}")? }
+
+pub fn send_queued(base: str, key: str, q: i64) needs { http.Client } fails { Trouble } { let _ = raw_post(base, key, "/api/queue/$q/send", "{}")? }
+
+pub fn drop_queued(base: str, key: str, q: i64) needs { http.Client } fails { Trouble } { raw_delete(base, key, "/api/queue/$q")? }
+
+pub fn run_again(base: str, key: str, run: str) needs { http.Client } fails { Trouble } { let _ = raw_post(base, key, "/api/runs/$run/retry", "{}")? }
+
+pub fn open_editor(base: str, key: str, id: str) needs { http.Client } fails { Trouble } { let _ = raw_post(base, key, "/api/sessions/$id/editor", "{}")? }
+
+@derive(std.Json)
+struct BranchBody { name: str }
+
+pub fn new_branch(base: str, key: str, id: str, name: str) needs { http.Client } fails { Trouble } { let _ = send<BranchBody>(base, "/api/sessions/$id/branches", key, BranchBody { name: name.clone() })? }
+
+@derive(std.Json)
+struct IdsBody { ids: Vec<str> }
+
+/// Archives settled threads. Those with something unfinished stay. Returns how many went.
+pub fn archive_settled(base: str, key: str, ids: Vec<str>) -> u64 needs { http.Client } fails { Trouble } {
+    let raw = send<IdsBody>(base, "/api/archive-settled", key, IdsBody { ids: ids.clone() })?
+    (std.json.decode<Vec<str>>(raw) catch { std.json.Bad { .. } => [] }).len()
+}

@@ -306,7 +306,7 @@ pub fn picker_overlay(s: App, mut v: ui.View<Msg>) {
 }
 
 priv fn rail_button(mut v: ui.View<Msg>, key: str, on: bool, move msg: Msg, draw: |mut ui.View<Msg>| -> ()) {
-    let st = v.style(ui.Style { radius: 8.0, bg: .Some(if on { ink(CHOSEN) } else { ink(RAISE) }), hover_bg: .Some(ink(if on { CHOSEN } else { HOVER })), animate: true })
+    let st = v.style(ui.Style { radius: 8.0, bg: .Some(if on { ink(CHOSEN) } else { ink(RAISE) }), hover_bg: .Some(ink(if on { CHOSEN } else { HOVER })) })
     v.row(key, ui.Box { style: st, w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
         v.on_click(move msg)
         draw(mut v)
@@ -443,7 +443,7 @@ priv fn details(s: App, e: Entry, current: bool, mut v: ui.View<Msg>) {
             divider(mut v, "l2")
             effort(s, e, if current { chosen_level(s) } else { usual_level(s.prefs, e) }, mut v)
         }
-        let act = v.style(ui.Style { bg: .Some(ink(CHOSEN)), hover_bg: .Some(ink(EDGE)), radius: 8.0, animate: true })
+        let act = v.style(ui.Style { bg: .Some(ink(CHOSEN)), hover_bg: .Some(ink(EDGE)), radius: 8.0 })
         if e.model.id.is_empty() {
             v.row("look", ui.Box { style: act, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
                 v.on_click(.ScanModels { harness: e.harness.clone() })

@@ -26,7 +26,7 @@ pub fn artifacts_view(s: App, mut v: ui.View<Msg>) {
     }
     let name = v.style(words(FG, font(14.0, ui.FACE_MEDIUM)))
     let muted = v.style(words(MUTED, font(12.5)))
-    let card = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(RAISE)), border: .Some(ink(LINE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(15.0, 13.0), animate: true })
+    let card = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(RAISE)), border: .Some(ink(LINE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(15.0, 13.0) })
     let across: u64 = if main_width(s, mut v) > 900.0 { 3 } else { 2 }
     v.scroll("artifacts", ui.Box { h: .Fill }) { mut v =>
         v.row("center", ui.Box { justify: .Center, pad: ui.Insets.xy(28.0, 34.0) }) { mut v =>

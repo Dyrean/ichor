@@ -14,6 +14,7 @@ pub enum SheetKind {
     SaveFile
     AddPlugin
     PluginSettings
+    Branch
 }
 
 @derive(Eq, Copy)
@@ -237,7 +238,7 @@ pub fn open_sheet(mut s: App, kind: SheetKind, id: str) needs { http.Client } fa
                 }
             }
         }
-        .SaveFile | .AddPlugin | .None => ()
+        .SaveFile | .AddPlugin | .Branch | .None => ()
     }
     s.sheet = move k
 }
@@ -330,6 +331,12 @@ pub fn save_sheet(mut s: App) needs { http.Client } fails { Trouble } {
             if name.is_empty() { fail Trouble { say: "Give the project a name." } }
             promote_thread(base, key, id, name)?
             tell(mut s, "Made a project. The files stayed where they are.")
+        }
+        .Branch => {
+            if name.is_empty() { fail Trouble { say: "Give it a name." } }
+            new_branch(base, key, id, name)?
+            s.changes = changes(base, key, id)?
+            tell(mut s, "Switched to $name.")
         }
         .Captain => {
             save_captain(mut s, name)?
@@ -492,7 +499,7 @@ priv fn words_box(mut v: ui.View<Msg>, key: str, hint: str, a: Area, which: Word
 
 /// A choice among a few, as a row of pills.
 priv fn pill(s: App, mut v: ui.View<Msg>, key: str, text: str, mark: str, on: bool, what: str, value: str) {
-    let st = v.style(ui.Style { bg: .Some(ink(if on { CHOSEN } else { PANEL })), hover_bg: .Some(ink(if on { CHOSEN } else { HOVER })), border: .Some(ink(if on { 0x5a5a6a } else { LINE })), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(11.0, 6.0), animate: true })
+    let st = v.style(ui.Style { bg: .Some(ink(if on { CHOSEN } else { PANEL })), hover_bg: .Some(ink(if on { CHOSEN } else { HOVER })), border: .Some(ink(if on { 0x5a5a6a } else { LINE })), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(11.0, 6.0) })
     let fg = v.style(words(if on { FG } else { SOFT }, font(12.5, ui.FACE_MEDIUM)))
     v.row(key, ui.Box { style: st, w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
         v.on_click(.SetSheet { what: what.clone(), value: value.clone() })
@@ -540,7 +547,7 @@ priv fn tick_line(s: App, mut v: ui.View<Msg>, key: str, text: str, hint: str, o
 }
 
 pub fn primary(mut v: ui.View<Msg>, key: str, text: str, move msg: Msg) {
-    let st = v.style(ui.Style { bg: .Some(ink(BLOOD)), hover_bg: .Some(ink(0xf0666f)), radius: 8.0, pad: ui.Insets.xy(15.0, 7.0), animate: true })
+    let st = v.style(ui.Style { bg: .Some(ink(BLOOD)), hover_bg: .Some(ink(0xf0666f)), radius: 8.0, pad: ui.Insets.xy(15.0, 7.0) })
     let dark = v.style(words(0x190506, font(13.0, ui.FACE_SEMIBOLD)))
     v.row(key, ui.Box { style: st, w: .Hug }) { mut v =>
         v.on_click(move msg)
@@ -549,7 +556,7 @@ pub fn primary(mut v: ui.View<Msg>, key: str, text: str, move msg: Msg) {
 }
 
 pub fn quiet(mut v: ui.View<Msg>, key: str, text: str, move msg: Msg) {
-    let st = v.style(ui.Style { bg: .Some(ink(RAISE)), hover_bg: .Some(ink(HOVER)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(13.0, 6.0), animate: true })
+    let st = v.style(ui.Style { bg: .Some(ink(RAISE)), hover_bg: .Some(ink(HOVER)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(13.0, 6.0) })
     let fg = v.style(words(FG, font(13.0)))
     v.row(key, ui.Box { style: st, w: .Hug }) { mut v =>
         v.on_click(move msg)
@@ -574,9 +581,10 @@ pub fn sheet_overlay(s: App, mut v: ui.View<Msg>) {
         .SaveFile => ("Save to the project", "", "Save")
         .AddPlugin => if k.found.status == "ready" { (k.found.title.clone(), k.found.description.clone(), "Add") } else { ("Add a plugin", "From a Git repository or a folder on this computer. You see what is in it before anything of it is used.", "Look inside") }
         .PluginSettings => (plugin_title(s, k.id), "", "Save")
+        .Branch => ("New branch", "Starts from where the project is now, and switches the folder to it for every thread that uses it.", "Create and switch")
         .None => return
     }
-    let small = k.kind == .Rename || k.kind == .Promote || k.kind == .Limits || k.kind == .SaveFile
+    let small = k.kind == .Rename || k.kind == .Promote || k.kind == .Limits || k.kind == .SaveFile || k.kind == .Branch
     v.col("sheet", ui.Box { style: back, w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
         // A press beside it does nothing: what was written would be lost.
         v.on_click(.Nothing)
@@ -611,6 +619,7 @@ pub fn sheet_overlay(s: App, mut v: ui.View<Msg>) {
                     }
                     .AddPlugin => add_plugin_body(s, mut v)
                     .PluginSettings => plugin_settings_body(s, mut v)
+                    .Branch => label(mut v, "name", "Name", "") { mut v => line(mut v, "f", "feat/sidebar", k.name, .Name) }
                     .None => ()
                 }
             }
@@ -697,7 +706,7 @@ priv fn captain_body(s: App, mut v: ui.View<Msg>) {
                     }
                     let (id, title, text) = all[i]
                     let on = k.kit == id
-                    let st = v.style(ui.Style { bg: .Some(ink(if on { RAISE } else { BG })), hover_bg: .Some(ink(HOVER)), border: .Some(ink(if on { BLOOD } else { LINE })), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(11.0, 9.0), animate: true })
+                    let st = v.style(ui.Style { bg: .Some(ink(if on { RAISE } else { BG })), hover_bg: .Some(ink(HOVER)), border: .Some(ink(if on { BLOOD } else { LINE })), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(11.0, 9.0) })
                     v.row("k$id", ui.Box { style: st, h: .Fixed { pt: 66.0 }, align: .Center, gap: 11.0 }) { mut v =>
                         v.on_click(.SetSheet { what: "kit", value: id.clone() })
                         face(mut v, "f", if id.is_empty() { "own" } else { id }, 32.0)
