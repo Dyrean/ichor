@@ -52,24 +52,28 @@ pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
                 if many {
                     v.row("all", ui.Box { style: button_style(mut v, s.all_diffs), w: .Hug }) { mut v =>
                         v.on_click(.AllDiffs)
+                        v.describe_click_label(if s.all_diffs { "One file at a time" } else { "All files under each other" })
                         draw_ui_icon(mut v, "t", s.icons.layers, 13.0)
                     }
                     hint_on(s, mut v, if s.all_diffs { "One file at a time" } else { "All files under each other" })
                 }
                 v.row("wrap", ui.Box { style: button_style(mut v, s.prefs.wrap), w: .Hug }) { mut v =>
                     v.on_click(.WrapDiff)
+                    v.describe_click_label(if s.prefs.wrap { "Cut long lines" } else { "Wrap long lines" })
                     draw_ui_icon(mut v, "t", s.icons.restore, 13.0)
                 }
                 hint_on(s, mut v, if s.prefs.wrap { "Cut long lines" } else { "Wrap long lines" })
                 let wide_btn = button_style(mut v, s.panel_wide)
                 v.row("wide", ui.Box { style: wide_btn, w: .Hug }) { mut v =>
                     v.on_click(.ToggleWide)
+                    v.describe_click_label(if s.panel_wide { "Narrower" } else { "Wider" })
                     draw_ui_icon(mut v, "t", if s.panel_wide { s.icons.shrink } else { s.icons.expand }, 13.0)
                 }
                 hint_on(s, mut v, "Wider or narrower")
                 let close = button_style(mut v, false)
                 v.row("x", ui.Box { style: close, w: .Hug }) { mut v =>
                     v.on_click(.ToggleChanges)
+                    v.describe_click_label("Close")
                     draw_ui_icon(mut v, "t", s.icons.close, 14.0)
                 }
                 hint_on(s, mut v, "Close")
@@ -109,7 +113,7 @@ pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
                     v.row("cf_${f.path}", ui.Box { style: row, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
                         v.on_click(.OpenDiff { path: f.path.clone() })
                         let name = folder_name(f.path)
-                        let dir = f.path[0..f.path.len() - name.len()].clone()
+                        let dir = if f.path.len() > name.len() { f.path[0..f.path.len() - name.len()].clone() } else { "" }
                         v.row("p", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
                             let (letter, color) = match f.status {
                                 "new" | "added" | "untracked" => ("A", add_st)
@@ -628,7 +632,7 @@ pub fn usage_view(s: App, mut v: ui.View<Msg>) {
                                 v.row("top", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
                                     v.row("l", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                                         draw_brand(s, mut v, "ic", m.agent, 15.0)
-                                        v.text("nm", m.model, bold)
+                                        v.text("nm", short(m.model, 42), bold)
                                     }
                                     v.row("r", ui.Box { w: .Hug, gap: 16.0, align: .Center }) { mut v =>
                                         v.text("cost", money(m.cost_micros), bold)
@@ -650,17 +654,18 @@ pub fn usage_view(s: App, mut v: ui.View<Msg>) {
 /// Modal overlay for picking a project folder.
 pub fn folder_overlay(s: App, mut v: ui.View<Msg>) {
     let backdrop = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), hover_bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), pressed_bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), overlay: true })
-    let modal = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(PANEL)), pressed_bg: .Some(ink(PANEL)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 14.0, pad: ui.Insets.all(14.0), shadow_blur: 32.0, shadow_dy: 12.0, shadow_alpha: 0.4 })
+    let modal = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(PANEL)), pressed_bg: .Some(ink(PANEL)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 14.0, pad: ui.Insets.all(14.0), shadow_blur: 32.0, shadow_dy: 12.0, shadow_alpha: 0.4, fade_enter: true })
     let head = v.style(words(FG, font(14.0, ui.FACE_SEMIBOLD)))
     let fg = v.style(words(FG, font(13.5)))
     let muted = v.style(words(MUTED, font(12.0)))
     let git_st = v.style(words(0x9ccc8f, font(11.5, ui.FACE_MEDIUM)))
     let use_btn = v.style(ui.Style { bg: .Some(ink(BLOOD)), hover_bg: .Some(ink(0xf0666f)), radius: 8.0, pad: ui.Insets.xy(12.0, 6.0) })
     let dark = v.style(words(0x190506, font(13.0, ui.FACE_SEMIBOLD)))
+    let pw = if v.width() > 580.0 { 540.0 } else if v.width() > 300.0 { v.width() - 40.0 } else { 260.0 }
 
     v.row("folder_bg", ui.Box { style: backdrop, w: .Fill, h: .Fill, align: .Start, justify: .Center, pad: ui.Insets { left: 20.0, top: 72.0, right: 20.0, bottom: 20.0 } }) { mut v =>
         v.on_click(.Dismiss)
-        v.col("folder_modal", ui.Box { style: modal, w: .Fixed { pt: 540.0 }, gap: 10.0 }) { mut v =>
+        v.col("folder_modal", ui.Box { style: modal, w: .Fixed { pt: pw }, gap: 10.0 }) { mut v =>
             v.on_click(.Nothing)
             v.row("fhead", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
                 v.text("t", "Choose a project folder", head)
@@ -686,13 +691,18 @@ pub fn folder_overlay(s: App, mut v: ui.View<Msg>) {
             v.text("cur", short(s.folders.path, 68), muted)
             divider(mut v, "fdiv")
             v.scroll("flist", ui.Box { h: .Fixed { pt: 320.0 }, gap: 2.0 }) { mut v =>
+                if s.folders.entries.is_empty() {
+                    v.col("empty", ui.Box { align: .Center, pad: ui.Insets.xy(0.0, 48.0) }) { mut v =>
+                        v.text("t", "No subfolders here.", muted)
+                    }
+                }
                 for e in s.folders.entries {
                     let row = button_style(mut v, false)
                     v.row("fe_${e.path}", ui.Box { style: row, align: .Center, justify: .SpaceBetween }) { mut v =>
                         v.on_click(.BrowseFolder { path: e.path.clone() })
                         v.row("l", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
                             draw_ui_icon(mut v, "ic", s.icons.folder, 14.0)
-                            v.text("n", e.name, fg)
+                            v.text("n", short(e.name, 52), fg)
                         }
                         if e.git {
                             v.text("g", "git", git_st)

@@ -709,7 +709,8 @@ pub fn transcript_of(s: App, view: ThreadView, side: bool, w: f32, mut v: ui.Vie
             let (_, name, about) = step_of(s, view.doing)
             orb(mut v, "orb", 28.0, name)
             let doing = if view.doing.is_empty() || view.doing == "Thinking" { "Thinking" } else { "${now_of(name)}  $about" }
-            v.text_box("doing", short(doing, ((w - 100.0) / 7.6).to_u64()), .Fill, .Hug, v.style(words(SOFT, font(13.0))))
+            let max_chars: u64 = if w > 180.0 { ((w - 100.0) / 7.6).to_u64() } else { 12 }
+            v.text_box("doing", short(doing, max_chars), .Fill, .Hug, v.style(words(SOFT, font(13.0))))
             if !side && s.busy_ticks > 8 { v.text("et", elapsed_label(s.busy_ticks), muted) }
         }
     }
@@ -756,7 +757,7 @@ pub fn transcript(s: App, mut v: ui.View<Msg>) {
         turn_rail(s, mut v)
         find_bar(s, mut v)
         if s.away {
-            let pill = v.style(ui.Style { bg: .Some(ink(CHOSEN)), hover_bg: .Some(ink(EDGE)), border: .Some(ink(0x4a4a58)), border_w: 1.0, corners: .Capsule, pad: ui.Insets.xy(13.0, 6.0), shadow_blur: 16.0, shadow_dy: 5.0, shadow_alpha: 0.35 })
+            let pill = v.style(ui.Style { bg: .Some(ink(CHOSEN)), hover_bg: .Some(ink(EDGE)), border: .Some(ink(0x4a4a58)), border_w: 1.0, corners: .Capsule, pad: ui.Insets.xy(13.0, 6.0), shadow_blur: 16.0, shadow_dy: 5.0, shadow_alpha: 0.35, fade_enter: true })
             v.col("newest", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 10.0 } }) { mut v =>
                 v.row("go", ui.Box { style: pill, w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
                     v.on_click(.ToNewest)

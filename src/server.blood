@@ -459,11 +459,28 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     if rid == ROUTE_SESSIONS_LIST {
         let sessions = list_sessions(actor)?
         let home = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "." }
+        let remote_cache: Vec<(str, bool)> = []
         for s in mut sessions {
             if s.cwd.is_empty() {
                 s.cwd = home.clone()
             } else if !(std.sys.Fs.exists(s.cwd) catch { std.sys.IoError { .. } => false }) {
                 s.folder_gone = 1
+            }
+            if s.folder_gone == 0 && s.scratch == 0 {
+                let known: Option<bool> = .None
+                for item in remote_cache {
+                    let (dir, ok) = item
+                    if dir == s.cwd { known = .Some(ok); break }
+                }
+                let ok = match known {
+                    .Some(v) => v
+                    .None => {
+                        let v = has_git_remote(s.cwd)
+                        remote_cache.push((s.cwd.clone(), v))
+                        v
+                    }
+                }
+                s.git_remote = if ok { 1 } else { 0 }
             }
             s.needs = if !PiRpc.live(s.id).asks.is_empty() { "asks for permission" } else if secret_ask(s.id)?.is_some() { "needs something private" } else if get_session_plan(s.id)?.plan is .Some(p) && p.status == "draft" { "has a plan for you" } else { "" }
         }

@@ -352,6 +352,80 @@ pub fn git_commit(cwd: str, message: str, paths: Vec<str>, staged: bool = false)
     GitCommitResult { commit: hash }
 }
 
+priv fn config_has_remote(text: str) -> bool {
+    let in_remote = false
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        if line.starts_with("[") {
+            in_remote = line.starts_with("[remote ")
+            continue
+        }
+        if in_remote {
+            let parts = line.split("=")
+            if parts.len() >= 2 && parts[0].trim().lower() == "url" {
+                let rest = line[parts[0].len() + 1..line.len()].trim()
+                if !rest.is_empty() { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn git_config_path(dir: str, dot: str) -> str needs { std.sys.Fs } {
+    let direct = std.path.join(dot, "config")
+    if std.sys.Fs.exists(direct) catch { std.sys.IoError { .. } => false } { return direct }
+    let link = std.sys.Fs.read_text(dot) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    let trimmed = link.trim()
+    if !trimmed.starts_with("gitdir:") { return "" }
+    let raw_gd = trimmed[7..trimmed.len()].trim().clone()
+    if raw_gd.is_empty() { return "" }
+    let gd = if raw_gd.starts_with("/") || (raw_gd.len() >= 2 && raw_gd[1..2] == ":") { raw_gd } else { std.path.join(dir, raw_gd) }
+    let common_file = std.path.join(gd, "commondir")
+    let common_raw = std.sys.Fs.read_text(common_file) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    let common = common_raw.trim()
+    if !common.is_empty() {
+        let base = if common.starts_with("/") || (common.len() >= 2 && common[1..2] == ":") { common.clone() } else { std.path.join(gd, common) }
+        return std.path.join(base, "config")
+    }
+    std.path.join(gd, "config")
+}
+
+/// Whether `cwd` is inside a Git repository that has at least one configured remote URL.
+pub fn has_git_remote(cwd: str) -> bool needs { std.sys.Fs } {
+    if cwd.is_empty() { return false }
+    let dir = cwd.clone()
+    for _ in 0..32u64 {
+        let dot = std.path.join(dir, ".git")
+        if std.sys.Fs.exists(dot) catch { std.sys.IoError { .. } => false } {
+            let cfg = git_config_path(dir, dot)
+            if cfg.is_empty() { return false }
+            let text = std.sys.Fs.read_text(cfg) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+            return config_has_remote(text)
+        }
+        let parent = std.path.parent(dir) catch { std.NotFound { .. } => "" }
+        if parent.is_empty() || parent == dir { break }
+        dir = parent
+    }
+    false
+}
+
+test "has_git_remote detects initialized repos with a configured remote" {
+    assert !config_has_remote("[core]\n\trepositoryformatversion = 0\n")
+    assert config_has_remote("[core]\n\tbare = false\n[remote \"origin\"]\n\turl = git@github.com:Dyrean/ichor.git\n")
+    assert !config_has_remote("[remote \"origin\"]\n\turl = \n")
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ichor-remote-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path().clone()
+        assert !has_git_remote(dir)
+        let _ = run_git_str(dir, ["init", "-q"])?
+        assert !has_git_remote(dir)
+        let _ = run_git_str(dir, ["remote", "add", "origin", "https://github.com/Dyrean/ichor.git"])?
+        assert has_git_remote(dir)
+    }
+}
+
 test "git_changes, git_diff, and git_commit handle empty repo, staged delete, and symlinks" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ichor-git-")?

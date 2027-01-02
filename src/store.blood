@@ -560,7 +560,7 @@ priv fn visible_sessions(actor: Participant, id: Option<str>) -> Vec<Session> ne
                 OR EXISTS (SELECT 1 FROM automations a WHERE a.session_id = s.id AND a.enabled = 1)
                 OR EXISTS (SELECT 1 FROM session_plans p WHERE p.session_id = s.id AND p.plan_json <> 'null')
                 OR EXISTS (SELECT 1 FROM thread_parents t WHERE t.parent_id = s.id)) AS pending_work,
-               COALESCE((SELECT h.harness FROM session_harnesses h WHERE h.session_id = s.id), 'pi') AS harness, '' AS needs
+               COALESCE((SELECT h.harness FROM session_harnesses h WHERE h.session_id = s.id), 'pi') AS harness, '' AS needs, 0 AS git_remote
         FROM sessions s LEFT JOIN session_dirs d ON d.session_id = s.id LEFT JOIN pulls g ON g.session_id = s.id
         LEFT JOIN scratch_folders f ON f.workspace_id = s.workspace_id AND f.cwd = d.cwd
         WHERE s.workspace_id = ?
@@ -573,7 +573,7 @@ priv fn visible_sessions(actor: Participant, id: Option<str>) -> Vec<Session> ne
                '' AS about,
                '' AS timer_at,
                '' AS pull_url, 0 AS pull_number, '' AS pull_status, '' AS goal, -1.0 AS goal_share, 0 AS proposed,
-               0 AS settled, 0 AS snoozed_until, 0 AS tokens_used, 0 AS pending_work, 'pi' AS harness, '' AS needs
+               0 AS settled, 0 AS snoozed_until, 0 AS tokens_used, 0 AS pending_work, 'pi' AS harness, '' AS needs, 0 AS git_remote
         FROM pi_index i
         WHERE ? = 1 AND i.id <> '' AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = i.id)
         """

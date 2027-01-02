@@ -110,12 +110,12 @@ priv struct HubAsk {
     to: i64 = 0
 }
 
-/// Projects with a thread to ask through: the folder, its name and the thread.
+/// Projects with a Git remote and a thread to ask through: the folder, its name and the thread.
 pub fn hub_folders(s: App) -> Vec<(str, str, str)> {
     let out: Vec<(str, str, str)> = []
     for cwd in project_groups(s.threads) {
         for t in s.threads {
-            if t.cwd == cwd && t.archived == 0 {
+            if t.cwd == cwd && t.archived == 0 && t.git_remote != 0 {
                 out.push((cwd.clone(), place_of(t), t.id.clone()))
                 break
             }
@@ -375,7 +375,7 @@ pub fn hub_view(s: App, mut v: ui.View<Msg>) {
                 }
                 let all = hub_folders(s)
                 if all.is_empty() {
-                    nothing(s, mut v, s.icons.pull, "No projects yet", "Start a thread in a project first. Its issues and pull requests show up here.")
+                    nothing(s, mut v, s.icons.pull, "No GitHub projects yet", "Start a thread in a Git repository with a remote first. Its issues and pull requests show up here.")
                     return
                 }
                 if s.hub.making {
@@ -401,7 +401,8 @@ pub fn hub_view(s: App, mut v: ui.View<Msg>) {
                         v.text("t", "Asking GitHub…", muted)
                     }
                 } else if s.hub.rows.is_empty() {
-                    nothing(s, mut v, s.icons.pull, if s.hub.kind == "issue" && !s.hub.repo.issues { "Issues are switched off here" } else { "Nothing here" }, "No ${s.hub.state} ${if s.hub.kind == "pull" { "pull requests" } else { "issues" }} in ${s.hub.repo.name}.")
+                    let repo = if s.hub.repo.name.is_empty() { "" } else { " in ${s.hub.repo.name}" }
+                    nothing(s, mut v, s.icons.pull, if s.hub.kind == "issue" && !s.hub.repo.issues { "Issues are switched off here" } else { "Nothing here" }, "No ${s.hub.state} ${if s.hub.kind == "pull" { "pull requests" } else { "issues" }}$repo.")
                 }
                 v.col("rows", ui.Box { gap: 1.0 }) { mut v => for r in s.hub.rows { hub_row(s, r, mut v) } }
                 if s.hub.rows.len() >= 50 { v.text("cut", "These are the 50 that changed last. Search to find others.", muted) }
@@ -427,7 +428,7 @@ priv fn hub_row(s: App, r: HubRow, mut v: ui.View<Msg>) {
         dot(mut v, "s", color)
         v.col("t", ui.Box { gap: 1.0 }) { mut v =>
             v.row("h", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                v.text("n", short(r.title, 72), title)
+                v.text("n", short(r.title, if r.labels.is_empty() { 72 } else { 54 }), title)
                 let n: u64 = 0
                 for l in r.labels {
                     if n < 2 { v.row("l$n", ui.Box { style: v.style(ui.Style { bg: .Some(ink(CHOSEN)), corners: .Capsule, pad: ui.Insets.xy(8.0, 1.0) }), w: .Hug }) { mut v => v.text("t", short(l.name, 18), v.style(words(SOFT, font(11.5)))) } }

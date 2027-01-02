@@ -115,7 +115,7 @@ pub fn segments(mut v: ui.View<Msg>, key: str, items: Vec<(str, str)>, now: str,
         all += w
     }
     let box = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, radius: 9.0, pad: ui.Insets.all(3.0) })
-    let plate = v.style(ui.Style { bg: .Some(ink(CHOSEN)), radius: 6.5, shadow_blur: 5.0, shadow_dy: 1.0, shadow_alpha: 0.25 })
+    let plate = v.style(ui.Style { bg: .Some(ink(CHOSEN)), radius: 6.0, shadow_blur: 5.0, shadow_dy: 1.0, shadow_alpha: 0.25 })
     let left = v.spring("x$key", x, motion.SNAP)
     let w = v.spring("w$key", wide, motion.SNAP)
     v.stack(key, ui.Box { style: box, w: .Fixed { pt: all + 6.0 }, h: .Fixed { pt: 32.0 } }) { mut v =>
@@ -126,7 +126,7 @@ pub fn segments(mut v: ui.View<Msg>, key: str, items: Vec<(str, str)>, now: str,
             for i in 0..items.len() {
                 let (id, label) = items[i]
                 let on = id == now
-                let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), radius: 6.5 })
+                let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), radius: 6.0 })
                 let text = v.style(ui.Style { color: .Some(ink(if on { FG } else { MUTED })), hover_color: .Some(ink(FG)), font: f })
                 v.row(id, ui.Box { style: st, w: .Fixed { pt: widths[i] }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                     v.on_click(send(id))
@@ -161,6 +161,10 @@ pub struct Hint {
     pub y: f32 = 0.0
     /// It waits a moment first, so that crossing buttons shows nothing.
     pub open: bool = false
+    /// When moving from one hint to another, it shows right away without fading again.
+    pub instant: bool = false
+    /// Until this millisecond timestamp, a new hint opens immediately without waiting.
+    pub warm_until: i64 = 0
 }
 
 /// Gives the button that was just drawn a hint. Presses go on to the button.
@@ -184,7 +188,7 @@ pub fn hint_overlay(s: App, mut v: ui.View<Msg>) {
     // Under the button, or over it at the lower edge.
     let low = s.hint.y > v.height() - 44.0
     let over = v.style(ui.Style { overlay: true, blocks_input: false })
-    let box = v.style(ui.Style { bg: .Some(ink(0x30303b)), border: .Some(ink(0x484856)), border_w: 1.0, radius: 7.0, pad: ui.Insets.xy(9.0, 4.0), shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.35, fade_enter: true })
+    let box = v.style(ui.Style { bg: .Some(ink(0x30303b)), border: .Some(ink(0x484856)), border_w: 1.0, radius: 7.0, pad: ui.Insets.xy(9.0, 4.0), shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.35, fade_enter: !s.hint.instant })
     v.col("hint", ui.Box { style: over, w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: if low { s.hint.y - 66.0 } else { s.hint.y + 6.0 }, right: 0.0, bottom: 0.0 } }) { mut v =>
         v.row("b", ui.Box { style: box, w: .Hug }) { mut v => v.text("t", s.hint.text, v.style(words(FG, f))) }
     }

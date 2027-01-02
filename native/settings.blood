@@ -205,7 +205,7 @@ priv fn skills_page(s: App, mut v: ui.View<Msg>) {
     for k in s.skills {
         if q.is_empty() || "${k.name} ${k.description} ${k.source}".lower().contains(q) { list.push(k.clone()) }
     }
-    v.text_field("filter", "Filter ${s.skills.len()} skills", s.skill_filter, ui.FieldSpec { style: st }) { move change => .SkillFilterDraft { change: move change } }
+    v.text_field("filter", "Filter ${s.skills.len()} ${if s.skills.len() == 1 { "skill" } else { "skills" }}", s.skill_filter, ui.FieldSpec { style: st }) { move change => .SkillFilterDraft { change: move change } }
     if list.is_empty() {
         nothing(s, mut v, s.icons.skills_m, if s.skills.is_empty() { "No skills yet" } else { "Nothing found" }, if s.skills.is_empty() { "Ichor looks in ~/.agents, ~/.claude, ~/.codex and the project." } else { "Try another word." })
         return
@@ -215,7 +215,7 @@ priv fn skills_page(s: App, mut v: ui.View<Msg>) {
         for k in list {
             setting(mut v, "s${k.name}_${k.source}", first) { mut v =>
                 names(mut v, k.reference, k.source, short(k.description, 92))
-                v.text("tok", "${k.tokens} tokens", v.style(words(MUTED, font(12.0))))
+                v.text("tok", "${short_count(k.tokens)} ${if k.tokens == 1 { "token" } else { "tokens" }}", v.style(words(MUTED, font(12.0))))
             }
             first = false
         }
@@ -233,6 +233,10 @@ priv fn devices_page(s: App, mut v: ui.View<Msg>) {
         quiet(mut v, "link", "Copy a link instead", .LinkDevice)
     }
     note_line(mut v, "note", s.pair_note)
+    if s.access.devices.is_empty() {
+        nothing(s, mut v, s.icons.devices_m, "No paired devices yet", "Pair your phone or another computer to use Ichor from there.")
+        return
+    }
     block_of(mut v, "list", "Devices that may sign in", "") { mut v =>
         let first = true
         for d in s.access.devices {

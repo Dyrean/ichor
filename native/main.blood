@@ -1806,7 +1806,14 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         .SheetField { at, change } => {
             if at < s.sheet.fields.len() { let _ = s.sheet.fields[at].apply_change(change) }
         }
-        .HintAt { text, x, y } => s.hint = Hint { text, x, y }
+        .HintAt { text, x, y } => {
+            if text.is_empty() {
+                s.hint = Hint { warm_until: s.hint.warm_until }
+            } else {
+                let instant = s.hint.open || s.hint.instant
+                s.hint = Hint { text, x, y, open: instant, instant, warm_until: s.hint.warm_until }
+            }
+        }
         .HintOpen { text } => s.hint.open = s.hint.text == text
         .Dismiss => {
             if !s.recording.is_empty() {
@@ -2198,7 +2205,7 @@ pub fn message_box(s: App, home: bool, mut v: ui.View<Msg>) {
     let tall = area_height(s.draft, mut v, wide, if home { 3 } else { 1 }, 10) + 4.0 + 8.0 + 32.0 + 9.0
     let rim = v.style(ui.Style { radius: 15.5, clip_children: true })
     v.stack("rim", ui.Box { style: rim, h: .Fixed { pt: tall + 3.0 } }) { mut v =>
-        if busy { beam(mut v, "beam", wide + 20.0, tall + 3.0) }
+        if busy && !s.prefs.still { beam(mut v, "beam", wide + 20.0, tall + 3.0) }
         v.col("in", ui.Box { pad: ui.Insets.all(1.5) }) { mut v =>
             v.col("box", ui.Box { style: box, h: .Fixed { pt: tall }, gap: 8.0 }) { mut v =>
                 let ghost_on = s.page == .Thread && !s.view.busy && s.draft.is_empty() && !s.suggestion.is_empty()
@@ -2823,8 +2830,19 @@ pub fn main() -> u8 {
                         if msg is .FocusField { cmds.focus(was) }
                         // A hint opens after a moment, and goes as soon as anything else is done.
                         if msg is .HintAt { text, .. } {
-                            if !text.is_empty() { cmds.after(std.time.millis(420), .HintOpen { text: text.clone() }) }
-                        } else if !(msg is .Tick | .StageTick | .PickTick | .AskTick | .LiquidTick | .HintOpen { .. } | .FocusField | .ChartAt { .. } | .RailAt { .. }) { s.hint = Hint {} }
+                            let now_ms = std.time.wall_ns() / 1000000
+                            let warm = s.hint.open || now_ms <= s.hint.warm_until
+                            if text.is_empty() {
+                                if s.hint.open { s.hint.warm_until = now_ms + 300 }
+                            } else if warm {
+                                s.hint.instant = true
+                                s.hint.warm_until = now_ms + 300
+                            } else {
+                                cmds.after(std.time.millis(420), .HintOpen { text: text.clone() })
+                            }
+                        } else if msg is .HintOpen { text } {
+                            if s.hint.text == text { s.hint.warm_until = std.time.wall_ns() / 1000000 + 300 }
+                        } else if !(msg is .Tick | .StageTick | .PickTick | .AskTick | .LiquidTick | .FocusField | .ChartAt { .. } | .RailAt { .. }) { s.hint = Hint {} }
                         if msg is .New | .NewScratch | .NewIn { .. } | .Open { .. } | .Dismiss | .SelUp | .Cite { .. } | .AskAside { .. } | .TakeOption { .. } | .EditQueued { .. } | .MentionFile | .AskPull | .SetMode { .. } | .TogglePlan { cmds.after(std.time.millis(30), .FocusField) }
                         let sends = msg is .Send | .Steer
                         // With a file that is missing nothing is sent, and the message stays.

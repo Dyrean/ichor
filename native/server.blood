@@ -45,6 +45,8 @@ pub struct Thread {
     pub snoozed_until: i64 = 0
     /// What its agent waits for, such as `asks for permission`.
     pub needs: str = ""
+    /// 1 when `cwd` is inside a Git repository with a configured remote.
+    pub git_remote: i64 = 0
 }
 
 @derive(std.Json, Eq, Show)

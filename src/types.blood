@@ -161,6 +161,8 @@ pub struct Session {
     pub harness: str = "pi"
     /// What its agent waits for a person with, in a few words that go after its name. Only lists of threads have it.
     pub needs: str = ""
+    /// 1 when `cwd` is inside a Git repository with a configured remote. Only lists of threads have it.
+    pub git_remote: i64 = 0
 }
 
 /// A message in a session. `author_kind` is `human`, `agent` (plain text), `error`, `output` (of a

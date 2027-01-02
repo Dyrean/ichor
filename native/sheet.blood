@@ -737,10 +737,12 @@ pub fn sheet_overlay(s: App, mut v: ui.View<Msg>) {
         .None => return
     }
     let small = k.kind == .Rename || k.kind == .Promote || k.kind == .Limits || k.kind == .SaveFile || k.kind == .Branch || k.kind == .KeepApp || k.kind == .Undo || k.kind == .Watch
+    let want = if small { 460.0 } else { SHEET_W }
+    let pw = if v.width() > want + 48.0 { want } else if v.width() > 308.0 { v.width() - 48.0 } else { 260.0 }
     v.col("sheet", ui.Box { style: back, w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
         // A press beside it does nothing: what was written would be lost.
         v.on_click(.Nothing)
-        v.col("pane", ui.Box { style: pane, w: .Fixed { pt: if small { 460.0 } else { SHEET_W } }, max_h: v.height() - 48.0 }) { mut v =>
+        v.col("pane", ui.Box { style: pane, w: .Fixed { pt: pw }, max_h: v.height() - 48.0 }) { mut v =>
             v.on_click(.Nothing)
             v.scroll("body", ui.Box { gap: 16.0, max_h: v.height() - 124.0, pad: ui.Insets { left: 22.0, top: 20.0, right: 22.0, bottom: 18.0 } }) { mut v =>
                 v.col("head", ui.Box { gap: 5.0 }) { mut v =>

@@ -127,10 +127,11 @@ pub fn drop(mut v: ui.View<Msg>, key: str, px: f32, color: u32) {
 
 /// A plain bar for a share of something, 0 to 100.
 pub fn flat_bar(mut v: ui.View<Msg>, key: str, w: f32, share: i64, color: u32) {
+    let clamped = if share < 0 { 0.0 } else if share > 100 { 100.0 } else { share.to_f32() }
     let track = v.style(ui.Style { bg: .Some(ink(CHOSEN)), corners: .Capsule, clip_children: true })
     let fill = v.style(ui.Style { bg: .Some(ink(color)), corners: .Capsule })
     v.row(key, ui.Box { style: track, w: .Fixed { pt: w }, h: .Fixed { pt: 5.0 } }) { mut v =>
-        v.rect("f", ui.Box { style: fill, w: .Fixed { pt: w * share.to_f32() / 100.0 }, h: .Fill })
+        v.rect("f", ui.Box { style: fill, w: .Fixed { pt: w * clamped / 100.0 }, h: .Fill })
     }
 }
 
@@ -335,7 +336,8 @@ pub fn short_count(n: i64) -> str {
 
 /// Millionths of a dollar as dollars and cents.
 pub fn money(micros: i64) -> str {
-    if micros > 0 && micros < 10000 { return "<$$0.01" }
+    if micros <= 0 { return "$$0.00" }
+    if micros < 10000 { return "<$$0.01" }
     let cents = (micros + 5000) / 10000
     let rest = cents % 100
     "$$${cents / 100}.${if rest < 10 { "0" } else { "" }}$rest"
@@ -375,12 +377,14 @@ pub fn letters(name: str) -> str {
     }
     if out.str_width() < 2 {
         out = ""
-        for c in name.chars() {
+        for c in name.trim().chars() {
+            if c == ' ' { continue }
             if out.str_width() < 2 {
                 out.push_char(c)
             }
         }
     }
+    if out.is_empty() { return "?" }
     out.upper()
 }
 
@@ -418,5 +422,6 @@ test "names of projects" {
     assert folder_name("/home/me/ichor/") == "ichor"
     assert format_reset("2027-01-02T02:02:41Z") == "Jan 2 · 02:02 UTC"
     assert short_count(1250) == "1.3K"
-    assert money(1500000) == "$1.50"
+    assert money(1500000) == "$1.50" && money(0) == "$0.00" && money(-500000) == "$0.00"
+    assert letters("") == "?" && letters("   ") == "?"
 }

@@ -190,6 +190,7 @@ pub fn menu_overlay(s: App, mut v: ui.View<Msg>) {
         let pane = v.style(ui.Style { bg: .Some(ink(RAISE)), hover_bg: .Some(ink(RAISE)), pressed_bg: .Some(ink(RAISE)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 11.0, pad: ui.Insets.all(5.0), shadow_blur: 26.0, shadow_dy: 8.0, shadow_alpha: 0.4, fade_enter: true })
         let w: f32 = 232.0
         let x = if s.menu.x > v.width() - w - 8.0 { v.width() - w - 8.0 } else { s.menu.x }
+        let x = if x < 8.0 { 8.0 } else { x }
         // In the lower half it grows upwards, so that all of it is seen.
         let low = s.menu.y > v.height() * 0.5
         // The long one is moved until it fits.

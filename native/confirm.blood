@@ -43,9 +43,10 @@ pub fn sure_overlay(s: App, mut v: ui.View<Msg>) {
     let back = v.style(ui.Style { overlay: true, bg: .Some(dim), hover_bg: .Some(dim), pressed_bg: .Some(dim), fade_enter: true })
     let pane = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(PANEL)), pressed_bg: .Some(ink(PANEL)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 14.0, pad: ui.Insets { left: 22.0, top: 20.0, right: 16.0, bottom: 16.0 }, shadow_blur: 34.0, shadow_dy: 14.0, shadow_alpha: 0.45 })
     let tile = v.style(ui.Style { bg: .Some(if k.loss { ink_a(BLOOD, 0.16) } else { ink(CHOSEN) }), radius: 10.0 })
+    let pw = if v.width() > 480.0 { 440.0 } else if v.width() > 280.0 { v.width() - 40.0 } else { 240.0 }
     v.col("sure", ui.Box { style: back, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
         v.on_click(.Dismiss)
-        v.col("pane", ui.Box { style: pane, w: .Fixed { pt: 440.0 }, gap: 18.0 }) { mut v =>
+        v.col("pane", ui.Box { style: pane, w: .Fixed { pt: pw }, gap: 18.0 }) { mut v =>
             v.on_click(.Nothing)
             v.row("what", ui.Box { gap: 14.0, align: .Start }) { mut v =>
                 v.row("i", ui.Box { style: tile, w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center }) { mut v => draw_ui_icon(mut v, "i", if k.loss { s.icons.trash_a } else { s.icons.pull }, 17.0) }

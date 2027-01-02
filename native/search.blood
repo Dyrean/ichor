@@ -111,15 +111,16 @@ pub fn cap(mut v: ui.View<Msg>, key: str, text: str) {
 pub fn search_overlay(s: App, mut v: ui.View<Msg>) {
     let dim = ui.Color.from_rgb(0x000000, 0.55)
     let back = v.style(ui.Style { overlay: true, bg: .Some(dim), hover_bg: .Some(dim), pressed_bg: .Some(dim) })
-    let pane = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(PANEL)), pressed_bg: .Some(ink(PANEL)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 14.0, shadow_blur: 34.0, shadow_dy: 14.0, shadow_alpha: 0.45, fade_enter: true })
+    let pane = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(PANEL)), pressed_bg: .Some(ink(PANEL)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 14.0, shadow_blur: 34.0, shadow_dy: 14.0, shadow_alpha: 0.45 })
     let field = v.style(ui.Style { bg: .Some(ink(PANEL)), font: font(16.0), pad: ui.Insets.xy(4.0, 6.0) })
     let head = v.style(words(MUTED, font(12.0, ui.FACE_MEDIUM)))
     let fg = v.style(words(FG, font(13.5)))
     let muted = v.style(words(MUTED, font(12.0)))
     let hits = found(s)
+    let pw = if v.width() > 660.0 { 620.0 } else if v.width() > 280.0 { v.width() - 40.0 } else { 240.0 }
     v.col("search", ui.Box { style: back, w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 20.0, top: if v.height() > 700.0 { 110.0 } else { 40.0 }, right: 20.0, bottom: 20.0 } }) { mut v =>
         v.on_click(.Dismiss)
-        v.col("pane", ui.Box { style: pane, w: .Fixed { pt: 620.0 } }) { mut v =>
+        v.col("pane", ui.Box { style: pane, w: .Fixed { pt: pw } }) { mut v =>
             v.on_click(.Nothing)
             v.row("bar", ui.Box { align: .Center, gap: 10.0, pad: ui.Insets.xy(16.0, 9.0) }) { mut v =>
                 draw_ui_icon(mut v, "i", s.icons.search_m, 17.0)

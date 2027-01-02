@@ -222,11 +222,12 @@ pub fn is_hit_block(s: App, side: bool, i: u64) -> bool {
 
 pub fn find_bar(s: App, mut v: ui.View<Msg>) {
     if !s.find.on { return }
-    let pane = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 11.0, pad: ui.Insets { left: 12.0, top: 5.0, right: 6.0, bottom: 5.0 }, shadow_blur: 22.0, shadow_dy: 7.0, shadow_alpha: 0.4, fade_enter: true })
+    let pane = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 11.0, pad: ui.Insets { left: 12.0, top: 5.0, right: 6.0, bottom: 5.0 }, shadow_blur: 22.0, shadow_dy: 7.0, shadow_alpha: 0.4 })
     let bare = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: font(13.5) })
     let n = s.find.hits.len()
+    let pw = if v.width() > 396.0 { 360.0 } else if v.width() > 256.0 { v.width() - 36.0 } else { 220.0 }
     v.col("findbar", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { left: 16.0, top: 12.0, right: 20.0, bottom: 0.0 } }) { mut v =>
-        v.row("pane", ui.Box { style: pane, w: .Fixed { pt: 360.0 }, align: .Center, gap: 4.0 }) { mut v =>
+        v.row("pane", ui.Box { style: pane, w: .Fixed { pt: pw }, align: .Center, gap: 4.0 }) { mut v =>
             v.on_click(.Nothing)
             draw_ui_icon(mut v, "i", s.icons.search_m, 14.0)
             v.text_field("f", "Find in this thread", s.find.words, ui.FieldSpec { style: bare }) { move change => .FindWords { change: move change } }

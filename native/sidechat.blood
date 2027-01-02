@@ -62,12 +62,12 @@ pub fn sidechat_panel(s: App, mut v: ui.View<Msg>) {
                         v.col("none", ui.Box { gap: 6.0, pad: ui.Insets { left: 0.0, top: 34.0, right: 0.0, bottom: 16.0 }, align: .Center }) { mut v =>
                             draw_ui_icon(mut v, "i", s.icons.sidechat_m, 22.0)
                             v.text("a", "Ask without losing your place", v.style(words(FG, font(14.5, ui.FACE_MEDIUM))))
-                            v.text("b", "It can read this thread. Nothing you say here goes there.", muted)
+                            v.text_box("b", "It can read this thread. Nothing you say here goes there.", .Fill, .Hug, muted)
                         }
                         for i in 0..4u64 {
                             v.row("idea$i", ui.Box { style: idea }) { mut v =>
                                 v.on_click(.SideAsk { text: IDEAS[i].clone() })
-                                v.text("t", IDEAS[i], soft)
+                                v.text_box("t", IDEAS[i], .Fill, .Hug, soft)
                             }
                         }
                     } else {
