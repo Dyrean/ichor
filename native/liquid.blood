@@ -1,0 +1,279 @@
+namespace native
+
+// Blood that moves: behind Home, and in the tubes that show how much is left of something. Each picture is worked out dot
+// by dot and handed to the window as a whole, since a canvas takes only a few hundred strokes.
+
+/// By these the dots of a picture come and go, so that few colours look like many.
+priv const GRAIN: [f32; 16] = [0.03125, 0.53125, 0.15625, 0.65625, 0.78125, 0.28125, 0.90625, 0.40625, 0.21875, 0.71875, 0.09375, 0.59375, 0.96875, 0.46875, 0.84375, 0.34375]
+
+/// How tall tubes are. All of one height share a picture, and each shows another part of it.
+pub const TUBES: [f32; 3] = [28.0, 16.0, 10.0]
+priv const FLOW_W: u64 = 740
+/// Pictures of tubes: the height of each. There are some of the smaller ones, so that neighbours don't move alike.
+priv const FLOWS: [u64; 7] = [0, 1, 1, 1, 1, 2, 2]
+
+/// The pictures as they are now.
+pub struct Liquid {
+    pub pool: ui.ImageId = ui.ImageId.none()
+    pub tubes: [ui.ImageId; 7] = [ui.ImageId.none(); 7]
+    priv pool_t: f32 = 40.0
+    priv tube_t: f32 = 20.0
+    priv speed: f32 = 1.0
+    priv last_pool: i64 = 0
+    priv last_tubes: i64 = 0
+    /// What the last pictures were made for, as they stand still while nobody looks.
+    priv pool_for: str = ""
+    priv tubes_for: str = ""
+    priv dots: Vec<u8> = []
+    priv flow: Vec<u8> = []
+    /// How strong each dot behind Home was last, so that only those that changed are written again.
+    priv was: Vec<u8> = []
+}
+
+/// Whether Home with its blood is on the screen.
+pub fn pool_shown(s: App) -> bool { s.page == .Home && !s.prefs.still }
+
+/// Which heights of tubes are on the screen.
+pub fn tubes_shown(s: App) -> [bool; 3] {
+    let goals = s.threads.any(|t| t.goal_share >= 0.0)
+    let here = s.page == .Thread && thread_of(s, s.open) is .Some(t) && t.is_lead != 0
+    [s.pick.open, s.page == .Usage || s.menu.page == "meter", goals || here]
+}
+
+pub fn liquid_moves(s: App) -> bool {
+    let t = tubes_shown(s)
+    s.focused && !s.prefs.still && (pool_shown(s) || t[0] || t[1] || t[2])
+}
+
+priv fn mixed(rgb: u32, to: f32, by: f32) -> [u8; 3] {
+    [mix_one((rgb >> 16) & 255, to, by), mix_one((rgb >> 8) & 255, to, by), mix_one(rgb & 255, to, by)]
+}
+
+priv fn mix_one(c: u32, to: f32, by: f32) -> u8 { let x = c.to_f32(); (x + (to - x) * by + 0.5).to_u8() }
+
+/// The blood in tubes: slow currents, darker towards the bottom, and light on the glass.
+pub fn flow_dots(tall: u64, t: f32, rgb: u32, mut out: Vec<u8>) {
+    let w = FLOW_W / 2
+    let h = tall / 2
+    if out.len() != FLOW_W * tall * 4 { out = Vec.filled<u8>(FLOW_W * tall * 4, 255u8) }
+    let shades: [[u8; 3]; 5] = [mixed(rgb, 0.0, 0.34), mixed(rgb, 0.0, 0.17), mixed(rgb, 0.0, 0.0), mixed(rgb, 255.0, 0.16), mixed(rgb, 255.0, 0.42)]
+    for y in 0..h {
+        let yf = y.to_f32()
+        let bend = std.f32.sin(yf / 2.4 + t * 0.7) * 1.1
+        let deep = yf / (h - 1).to_f32() * 0.75 - 0.1
+        for x in 0..w {
+            let xf = x.to_f32()
+            let current = std.f32.sin(xf / 12.0 - t * 0.9 + bend) + std.f32.sin(xf / 5.1 + yf / 1.9 - t * 1.5) * 0.45
+            let v = current * 0.42 + deep
+            let g = GRAIN[(x & 3) + (y & 3) * 4]
+            let shine = y == 1 && std.f32.sin(xf / 9.0 - t * 0.55) + std.f32.sin(xf / 23.0 + t * 0.3) > 0.75
+            let c = shades[if shine { 4 } else if v > 0.62 + g * 0.5 { 0 } else if v > 0.12 + g * 0.5 { 1 } else if v < -0.12 - g * 0.4 { 3 } else { 2 }]
+            for dy in 0..2u64 {
+                let at = ((y * 2 + dy) * FLOW_W + x * 2) * 4
+                for dx in 0..2u64 {
+                    let k = at + dx * 4
+                    out[k] = c[0]
+                    out[k + 1] = c[1]
+                    out[k + 2] = c[2]
+                }
+            }
+        }
+    }
+}
+
+/// How much of the colour makes it look as strong as `share` of it does in a browser. The window mixes light and not
+/// numbers, which makes red on black much brighter, and red on white paler.
+priv fn seen_as(share: f32, light: bool) -> u8 {
+    let x = if light { (1.0 - std.f32.pow(1.0 - share * 0.77, 2.2)) / 0.96 } else { std.f32.pow(0.055 + share * 0.835, 2.2) / 0.775 }
+    (x * 255.0 + 0.5).to_u8()
+}
+
+/// Blood behind a page of `w` by `h` points, in dots of `px`: it hangs from the top, gathers at the bottom, and leaves the
+/// middle clear.
+pub fn pool_dots(w: u64, h: u64, px: u64, t: f32, rgb: u32, light: bool, mut out: Vec<u8>, mut was: Vec<u8>) {
+    let (across, down) = ((w + px - 1) / px, (h + px - 1) / px)
+    let stride = across * px
+    let ink: [u8; 3] = mixed(rgb, 0.0, 0.0)
+    let size = stride * down * px * 4
+    if out.len() != size || was.len() != across * down || out[0] != ink[0] || out[1] != ink[1] || out[2] != ink[2] {
+        out = Vec.with_capacity<u8>(size)
+        for _ in 0..size / 4 {
+            out.push(ink[0])
+            out.push(ink[1])
+            out.push(ink[2])
+            out.push(0u8)
+        }
+        was = Vec.filled<u8>(across * down, 0u8)
+    }
+    // How far it hangs down in each column, and how high it stands.
+    let hang: Vec<f32> = []
+    let stand: Vec<f32> = []
+    for x in 0..across {
+        let xf = x.to_f32()
+        let a = 0.24 + 0.13 * std.f32.sin(xf / 47.0 + t * 0.11) + 0.08 * std.f32.sin(xf / 19.0 - t * 0.17) + 0.05 * std.f32.sin(xf / 8.0 + t * 0.23)
+        hang.push(if a < 0.04 { 0.04 } else { a })
+        stand.push(0.13 + 0.05 * std.f32.sin(xf / 39.0 - t * 0.2) + 0.025 * std.f32.sin(xf / 13.0 + t * 0.35))
+    }
+    for y in 0..down {
+        let yf = y.to_f32()
+        let at = yf / down.to_f32()
+        let bend = std.f32.sin(yf / 17.0 + t * 0.3) * 1.4 + yf / 11.0 - t * 0.5
+        let row = y * px * stride * 4
+        for x in 0..across {
+            let top = 1.0 - at / hang[x]
+            let low = 1.0 - (1.0 - at) / stand[x]
+            let most = if top > low { top } else { low }
+            let alpha: u8 = 0u8
+            if most > -0.05 {
+                let flow = std.f32.sin(x.to_f32() / 15.0 + bend) * 0.16
+                let v = most * 0.72 + flow * (if most * 3.0 > 1.0 { 1.0 } else { most * 3.0 })
+                if v > GRAIN[(x & 3) + (y & 3) * 4] { alpha = seen_as(0.07 + (if most < 0.0 { 0.0 } else if most > 1.0 { 1.0 } else { most }) * 0.27, light) }
+            }
+            let n = y * across + x
+            if was[n] == alpha { continue }
+            was[n] = alpha
+            for dy in 0..px {
+                let k = row + (dy * stride + x * px) * 4 + 3
+                for dx in 0..px { out[k + dx * 4] = alpha }
+            }
+        }
+    }
+}
+
+pub fn dot_of(w: f32) -> u64 { let px = std.f32.ceil(w / 400.0).to_u64(); if px < 4 { 4 } else { px } }
+
+/// Makes new pictures of what is on the screen, if it is time. Returns whether there is something to draw.
+pub fn Liquid.turn(mut q: Liquid, s: App, w: f32, h: f32, now_ms: i64, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost } {
+    let drawn = false
+    let t = theme_of(s.prefs.theme)
+    let rgb = in_theme(t, BLOOD)
+    let moves = s.focused && !s.prefs.still
+    if pool_shown(s) && w > 50.0 && h > 50.0 {
+        let as_is = "$w $h ${s.prefs.theme}"
+        if as_is != q.pool_for || (moves && now_ms - q.last_pool >= 62) {
+            let busy: f32 = 0.0
+            for x in s.threads { if works(s, x) && busy < 4.0 { busy += 1.0 } }
+            q.speed += (1.0 + busy * 0.9 - q.speed) * 0.05
+            let gone = now_ms - q.last_pool
+            q.pool_t += (if gone > 200 { 200.0 } else { gone.to_f32() }) / 1000.0 * q.speed
+            q.last_pool = now_ms
+            q.pool_for = as_is
+            let px = dot_of(w)
+            pool_dots(w.to_u64(), h.to_u64(), px, q.pool_t, rgb, t.light, mut q.dots, mut q.was)
+            let (pw, ph) = ((w.to_u64() + px - 1) / px * px, (h.to_u64() + px - 1) / px * px)
+            let old = q.pool
+            let new = ui.ImageId.none()
+            let _ = r.with_window(ui.app.MAIN) { mut win => new = win.replace_image(old, q.dots.view_of(), pw, ph) }
+            q.pool = new
+            drawn = true
+        }
+    }
+    let shown = tubes_shown(s)
+    if shown[0] || shown[1] || shown[2] {
+        let as_is = "${shown[0]} ${shown[1]} ${shown[2]} ${s.prefs.theme}"
+        if as_is != q.tubes_for || (moves && now_ms - q.last_tubes >= 33) {
+            let gone = now_ms - q.last_tubes
+            q.tube_t += (if gone > 100 { 100.0 } else { gone.to_f32() }) / 1000.0
+            q.last_tubes = now_ms
+            q.tubes_for = as_is
+            for i in 0..7u64 {
+                if !shown[FLOWS[i]] { continue }
+                let tall = TUBES[FLOWS[i]].to_u64()
+                flow_dots(tall, q.tube_t + i.to_f32() * 31.0, rgb, mut q.flow)
+                let old = q.tubes[i]
+                let new = ui.ImageId.none()
+                let _ = r.with_window(ui.app.MAIN) { mut win => new = win.replace_image(old, q.flow.view_of(), FLOW_W, tall) }
+                q.tubes[i] = new
+            }
+            drawn = true
+        }
+    }
+    drawn
+}
+
+/// The picture behind Home.
+pub fn pool(s: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    if !pool_shown(s) || s.liquid.pool.is_none() { return }
+    let px = dot_of(w).to_f32()
+    v.image("pool", ui.Size { w: std.f32.ceil(w / px) * px, h: std.f32.ceil(h / px) * px }, s.liquid.pool)
+}
+
+/// Blood in a box of `w` points and one of the heights in `TUBES`, from the left up to `front` points. `goal` is where it
+/// is going: it ripples more on the way. The box it is in gives it its shape; `behind` is the colour of that.
+pub fn blood(s: App, mut v: ui.View<Msg>, key: str, w: f32, size: u64, front: f32, goal: f32, behind: u32) {
+    let h = TUBES[size]
+    if front < 1.0 { return }
+    let n = hash_of(key)
+    let picture = s.liquid.tubes[if size == 0 { 0 } else if size == 1 { 1 + n % 4 } else { 5 + n % 2 }]
+    let apart = (n % 260).to_f32()
+    let away = std.f32.abs(goal - front) * 0.06
+    let swell = 1.4 + (if away > 5.0 { 5.0 } else { away })
+    let whole = front >= w - 1.0
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        if picture.is_none() {
+            v.rect("plain", ui.Box { style: v.style(ui.Style { bg: .Some(ink(BLOOD)) }), w: .Fixed { pt: w }, h: .Fixed { pt: h } })
+        } else {
+            let hide = v.style(ui.Style { clip_children: true })
+            v.row("flow", ui.Box { style: hide, w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+                v.image("i", ui.Size { w: FLOW_W.to_f32(), h }, picture)
+            }
+        }
+        if whole { return }
+        let still = s.prefs.still
+        v.canvas("front", ui.Size { w, h }) { mut c, time =>
+            let t = if still { 3.0 } else { time.cycle_ms(628318u64) * 628.318 + apart }
+            for row in 0..(h / 2.0).to_u64() {
+                let y = row.to_f32()
+                let at = y * 2.0 + 1.0
+                let end = std.f32.round((front + std.f32.sin(y / 1.5 + t * 2.6) * swell + std.f32.sin(y / 0.9 - t * 1.7) * swell * 0.4) / 2.0) * 2.0
+                let end = if end < 0.0 { 0.0 } else { end }
+                // What is past the front is empty, and the front itself shines.
+                if end < w { c.line(ui.canvas.Pt.new(end, at), ui.canvas.Pt.new(w, at), ui.canvas.StrokeStyle { width: 2.6, ink: ink(behind) }) }
+                if end >= 2.0 { c.line(ui.canvas.Pt.new(end - 2.0, at), ui.canvas.Pt.new(end, at), ui.canvas.StrokeStyle { width: 2.0, ink: ink(BLOOD_HI) }) }
+            }
+        }
+    }
+}
+
+/// A glass tube with `left` percent of its blood in it. `even` marks where it would be with even use, or is -1. What is
+/// `old` is seen only faintly.
+pub fn tube(s: App, mut v: ui.View<Msg>, key: str, w: f32, size: u64, left: i64, even: i64 = -1, old: bool = false) {
+    let h = TUBES[size]
+    let share = if left <= 0 { 0.0 } else if left >= 100 { 1.0 } else { left.to_f32() / 100.0 }
+    let glass = v.style(ui.Style { bg: .Some(ink(BG)), corners: .Capsule, clip_children: true, opacity: if old { 0.4 } else { 1.0 } })
+    let rim = v.style(ui.Style { border: .Some(ink(if left <= 10 { BLOOD_DEEP } else { EDGE })), border_w: 1.0, corners: .Capsule })
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        v.stack("in", ui.Box { style: glass, w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+            let now = v.spring("s", share, motion.REFLOW) * w
+            blood(s, mut v, "b$key", w, size, now, share * w, BG)
+        }
+        v.rect("rim", ui.Box { style: rim, w: .Fixed { pt: w }, h: .Fixed { pt: h } })
+        if even > 0 && even < 100 {
+            v.canvas_static("even", ui.Size { w, h }) { mut c =>
+                let x = w * even.to_f32() / 100.0
+                c.line(ui.canvas.Pt.new(x, 2.0), ui.canvas.Pt.new(x, h - 2.0), ui.canvas.StrokeStyle { width: 2.0, ink: ink_a(0xffffff, 0.9), caps: 3u32 })
+            }
+        }
+    }
+}
+
+test "blood hangs from the top, gathers at the bottom, and leaves the middle clear" {
+    let dots: Vec<u8> = []
+    let was: Vec<u8> = []
+    pool_dots(803, 600, 4, 40.0, BLOOD, false, mut dots, mut was)
+    // Whole dots only: 201 across.
+    assert dots.len() == 804 * 600 * 4
+    // Going on from the last picture gives the same as making it anew.
+    pool_dots(803, 600, 4, 41.0, BLOOD, false, mut dots, mut was)
+    let fresh: Vec<u8> = []
+    let none: Vec<u8> = []
+    pool_dots(803, 600, 4, 41.0, BLOOD, false, mut fresh, mut none)
+    assert dots == fresh
+    let filled = [0u64, 0, 0]
+    for y in 0..600u64 { for x in 0..804u64 { if dots[(y * 804 + x) * 4 + 3] > 0u8 { filled[y / 200] += 1 } } }
+    assert filled[0] > 20000 && filled[2] > 5000 && filled[1] < filled[0] / 4
+    // A dot is one colour all over.
+    for y in 0..4u64 { for x in 0..4u64 { assert dots[(y * 804 + x) * 4 + 3] == dots[3] } }
+    flow_dots(16, 3.0, BLOOD, mut dots)
+    assert dots.len() == 740 * 16 * 4 && dots[3] == 255u8 && dot_of(1000.0) == 4 && dot_of(2000.0) == 5
+}

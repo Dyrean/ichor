@@ -108,13 +108,13 @@ pub fn meter(s: App, mut v: ui.View<Msg>, tight: bool) {
 }
 
 /// One thing that fills or empties: its name, how much, a bar, and a word under it.
-fn gauge(mut v: ui.View<Msg>, key: str, w: f32, name: str, says: str, share: i64, color: u32, under: str) {
+fn gauge(s: App, mut v: ui.View<Msg>, key: str, w: f32, name: str, says: str, share: i64, color: u32, under: str) {
     v.col(key, ui.Box { gap: 6.0 }) { mut v =>
         v.row("t", ui.Box { justify: .SpaceBetween, align: .Center }) { mut v =>
             v.text("n", name, v.style(words(FG, font(13.0))))
             v.text("s", says, v.style(words(color, font(13.0))))
         }
-        flat_bar(mut v, "b", w, share, color)
+        tube(s, mut v, "b$key", w, 1, share)
         if !under.is_empty() { v.text("u", under, v.style(words(MUTED, font(12.0)))) }
     }
 }
@@ -142,7 +142,7 @@ pub fn meter_card(s: App, mut v: ui.View<Msg>) {
             let here = s.page == .Thread && (full >= 0 || u.total > 0)
             if here {
                 v.text("h1", "This thread", head)
-                if full >= 0 { gauge(mut v, "context", in_w, "Context", "${short_count(u.used)} of ${short_count(u.size)}", full, left_color(100 - full), if full >= 75 { "Nearly full. A new thread starts fresh." } else { "" }) }
+                if full >= 0 { gauge(s, mut v, "context", in_w, "Context", "${short_count(u.used)} of ${short_count(u.size)}", full, left_color(100 - full), if full >= 75 { "Nearly full. A new thread starts fresh." } else { "" }) }
                 if u.total > 0 {
                     v.row("total", ui.Box { justify: .SpaceBetween }) { mut v =>
                         v.text("n", "Used so far", quiet)
@@ -162,7 +162,7 @@ pub fn meter_card(s: App, mut v: ui.View<Msg>) {
                     let left = if l.used >= 100 { 0 } else { 100 - l.used }
                     let wait = time_left(l.resets, s.now)
                     let under = if !wait.is_empty() && left < 100 { "Full again in $wait" } else if !l.resets.is_empty() && wait.is_empty() && s.now > 0 { "Has reset since it was last read" } else { "" }
-                    gauge(mut v, "l$i", in_w, if several { "${short(l.group, 20)} · ${l.name}" } else { l.name.clone() }, "$left% left", left, left_color(left), under)
+                    gauge(s, mut v, "l$i", in_w, if several { "${short(l.group, 20)} · ${l.name}" } else { l.name.clone() }, "$left% left", left, left_color(left), under)
                     i += 1
                 }
             }

@@ -2,30 +2,6 @@ namespace native
 
 // Home: a large message box, and under it what needs a person, what works, and where to go on.
 
-/// Blood that hangs from the top of Home in big dots, and slowly moves.
-priv fn curtain(mut v: ui.View<Msg>, w: f32, busy: u64) {
-    let h: f32 = 132.0
-    v.canvas("curtain", ui.Size { w, h }) { mut c, time =>
-        let t = time.cycle_ms(628318u64) * 628.318 * (if busy > 0 { 1.6 } else { 0.8 })
-        let step = if w / 120.0 > 8.0 { std.f32.ceil(w / 480.0) * 4.0 } else { 8.0 }
-        let n = (w / step).to_u64() + 1
-        for i in 0..n {
-            if i >= 126 { break }
-            let x = i.to_f32()
-            let hang = 0.34 + 0.2 * std.f32.sin(x / 9.0 + t * 0.21) + 0.14 * std.f32.sin(x / 3.7 - t * 0.33) + 0.08 * std.f32.sin(x / 1.6 + t * 0.47)
-            let long = std.f32.round(h * hang / step) * step
-            let at = x * step + step * 0.5
-            if long >= step {
-                c.line(ui.canvas.Pt.new(at, 0.0), ui.canvas.Pt.new(at, long), ui.canvas.StrokeStyle { width: step, ink: ink_a(BLOOD, 0.02) })
-            }
-            let near = std.f32.round(h * (hang - 0.24) / step) * step
-            if near >= step {
-                c.line(ui.canvas.Pt.new(at, 0.0), ui.canvas.Pt.new(at, near), ui.canvas.StrokeStyle { width: step, ink: ink_a(BLOOD, 0.03) })
-            }
-        }
-    }
-}
-
 priv fn part(s: App, mut v: ui.View<Msg>, key: str, name: str, list: Vec<Thread>, hot: bool) {
     if list.is_empty() { return }
     let head = v.style(words(if hot { BLOOD_HI } else { MUTED }, font(12.5, ui.FACE_MEDIUM)))
@@ -80,7 +56,7 @@ priv fn captain_cards(s: App, mut v: ui.View<Msg>) {
                             v.text("n", short(title_of(t), 30), name)
                             v.text("d", if busy > 0 { "$busy of ${crew.len()} in its crew at work" } else { short(said_of(s, t), 40) }, muted)
                         }
-                        if t.goal_share >= 0.0 { liquid_bar(mut v, "g", 52.0, 10.0, (t.goal_share * 100.0).to_i64()) }
+                        if t.goal_share >= 0.0 { tube(s, mut v, "g${t.id}", 52.0, 2, (t.goal_share * 100.0).to_i64()) }
                     }
                     menu_on(mut v, t.id)
                 }
@@ -102,9 +78,9 @@ pub fn home_view(s: App, mut v: ui.View<Msg>) {
         else if failed(t) { asks.push(t.clone()) }
         else if t.is_lead == 0 && t.parent_id.is_empty() && rest.len() < 6 { rest.push(t.clone()) }
     }
-    let wide = v.width() - side_w(s)
+    let (wide, tall) = (v.width() - side_w(s), v.height())
     v.stack("home", ui.Box { h: .Fill }) { mut v =>
-        curtain(mut v, wide, busy.len())
+        pool(s, mut v, wide, tall)
         v.scroll("page", ui.Box { h: .Fill }) { mut v =>
             v.row("center", ui.Box { justify: .Center, pad: ui.Insets { left: 24.0, top: if v.height() > 760.0 { 96.0 } else { 56.0 }, right: 24.0, bottom: 40.0 } }) { mut v =>
                 v.col("inner", ui.Box { max_w: 720.0, gap: 26.0 }) { mut v =>

@@ -57,7 +57,7 @@ pub fn captain_panel(s: App, mut v: ui.View<Msg>) {
                 }
                 if metric && g.status != "proposed" {
                     let share = (g.value - g.baseline) / (g.target - g.baseline) * 100.0
-                    liquid_bar(mut v, "b", bar_w, 12.0, if share < 1.0 { 1 } else if share > 100.0 { 100 } else { share.to_i64() })
+                    tube(s, mut v, "b${g.id}", bar_w, 2, if share < 1.0 { 1 } else if share > 100.0 { 100 } else { share.to_i64() })
                 }
                 let about = if g.status == "proposed" { "Reached when: ${g.proof}" } else { g.progress.clone() }
                 if !about.is_empty() { v.text_box("p", short(about, 200), .Fill, .Hug, muted) }
@@ -88,7 +88,7 @@ pub fn captain_panel(s: App, mut v: ui.View<Msg>) {
             if i > 3 { v.text("more", "+${i - 3}", muted) }
             v.spacer("grow", .Fill, .Fixed { pt: 1.0 })
             let used = used_share(l)
-            if used >= 0 { liquid_bar(mut v, "vial", 46.0, 10.0, if used > 100 { 0 } else { 100 - used }) }
+            if used >= 0 { tube(s, mut v, "vial", 46.0, 2, if used > 100 { 0 } else { 100 - used }) }
             let spent = if l.budget_micros > 0 { "${money(l.spent_micros)} of ${money(l.budget_micros)}" } else if l.spent_micros > 0 { money(l.spent_micros) } else if l.token_limit > 0 { "${short_count(l.tokens)} of ${short_count(l.token_limit)}" } else { "${short_count(l.tokens)} tokens" }
             v.text("u", if used >= 100 { "Used up: $spent" } else { spent }, if used >= 100 { hot } else { muted })
             small_button(mut v, "limits", s.icons.tune_m, "Limits", .OpenSheet { kind: .Limits, id: t.id.clone() })

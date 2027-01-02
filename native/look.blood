@@ -125,58 +125,6 @@ pub fn drop(mut v: ui.View<Msg>, key: str, px: f32, color: u32) {
     }
 }
 
-/// Blood that fills its box from the left up to `front`, in big pixels like Ichor's drops. Slow currents move in it
-/// and its front ripples. The box it is in gives it its shape.
-pub fn blood(mut v: ui.View<Msg>, key: str, w: f32, h: f32, front: f32) {
-    v.canvas(key, ui.Size { w, h }) { mut c, time =>
-        if front <= 0.5 { return }
-        let t = time.cycle_ms(628318u64) * 628.318
-        let whole = front >= w - 0.5
-        let rows = (h / 2.0).to_u64()
-        let shades: [u32; 5] = [0xffb3b0, 0xf0686f, BLOOD, 0xbd3d48, 0x962f39]
-        for row in 0..rows {
-            let y = row.to_f32()
-            let at = y * 2.0 + 1.0
-            let deep = y / rows.to_f32() * 0.8 - 0.1
-            let ripple = std.f32.sin(y / 1.5 + t * 2.6) * 2.0 + std.f32.sin(y / 0.9 - t * 1.7) * 0.9
-            let end = if whole { w } else { std.f32.round((front + ripple) / 2.0) * 2.0 }
-            let end = if end > w { w } else { end }
-            let from: f32 = 0.0
-            let now: u64 = 9
-            let x: f32 = 0.0
-            while x < end {
-                let p = x / 2.0
-                let current = std.f32.sin(p / 12.0 - t * 0.9 + std.f32.sin(y / 2.4 + t * 0.7) * 1.1) + std.f32.sin(p / 5.1 + y / 1.9 - t * 1.5) * 0.45
-                let dark = current * 0.42 + deep
-                let shade: u64 = if row == 1 && std.f32.sin(p / 9.0 - t * 0.55) + std.f32.sin(p / 23.0 + t * 0.3) > 1.0 { 0 } else if dark > 0.78 { 4 } else if dark > 0.34 { 3 } else if dark < -0.3 { 1 } else { 2 }
-                if shade != now {
-                    if now < 5 { c.line(pt(from, at), pt(x, at), ui.canvas.StrokeStyle { width: 2.6, ink: ink(shades[now]) }) }
-                    from = x
-                    now = shade
-                }
-                x += 4.0
-            }
-            if now < 5 { c.line(pt(from, at), pt(end, at), ui.canvas.StrokeStyle { width: 2.6, ink: ink(shades[now]) }) }
-            if !whole && end > 3.0 { c.line(pt(end - 2.0, at), pt(end, at), ui.canvas.StrokeStyle { width: 2.6, ink: ink(shades[0]) }) }
-        }
-    }
-}
-
-/// A glass tube with `left` percent of its blood in it. `even_pct` marks where it would be if it ran out just in time.
-pub fn liquid_bar(mut v: ui.View<Msg>, key: str, w: f32, h: f32, left: i64, even_pct: i64 = -1) {
-    let share = if left <= 0 { 0.0 } else if left >= 100 { 1.0 } else { left.to_f32() / 100.0 }
-    let tube = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(if left <= 15 { BLOOD_DEEP } else { EDGE })), border_w: 1.0, corners: .Capsule, clip_children: true })
-    v.stack(key, ui.Box { style: tube, w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
-        blood(mut v, "b", w, h, v.spring("s", share, motion.REFLOW) * w)
-        if even_pct > 0 && even_pct < 100 {
-            v.canvas_static("even", ui.Size { w, h }) { mut c =>
-                let x = w * even_pct.to_f32() / 100.0
-                c.line(pt(x, 0.0), pt(x, h), ui.canvas.StrokeStyle { width: 1.5, ink: ink_a(0xffffff, 0.8) })
-            }
-        }
-    }
-}
-
 /// A plain bar for a share of something, 0 to 100.
 pub fn flat_bar(mut v: ui.View<Msg>, key: str, w: f32, share: i64, color: u32) {
     let track = v.style(ui.Style { bg: .Some(ink(CHOSEN)), corners: .Capsule, clip_children: true })
@@ -347,22 +295,6 @@ pub fn kinds_bar(mut v: ui.View<Msg>, key: str, w: f32, parts: [i64; 4]) {
             if parts[i] <= 0 { continue }
             let st = v.style(ui.Style { bg: .Some(ink(KIND_COLORS[i])) })
             v.rect("p$i", ui.Box { style: st, w: .Fixed { pt: parts[i].to_f32() / total.to_f32() * room }, h: .Fill })
-        }
-    }
-}
-
-/// How much is left, 0 to 100, as a slim round bar. `even` marks how much would be left with even use, or is -1.
-pub fn left_bar(mut v: ui.View<Msg>, key: str, w: f32, left: i64, color: u32, even: i64 = -1) {
-    let at = v.spring("s$key", left.to_f32() / 100.0, motion.REFLOW)
-    v.canvas_static(key, ui.Size { w, h: 14.0 }) { mut c =>
-        let long = w - 6.0
-        c.line(pt(3.0, 7.0), pt(3.0 + long, 7.0), stroke(CHOSEN, 6.0))
-        if at > 0.005 { c.line(pt(3.0, 7.0), pt(3.0 + long * at, 7.0), stroke(color, 6.0)) }
-        if even > 0 && even < 100 {
-            let x = 3.0 + long * even.to_f32() / 100.0
-            // A dark rim keeps the mark apart from the bar.
-            c.line(pt(x, 2.0), pt(x, 12.0), ui.canvas.StrokeStyle { width: 6.0, ink: ink(PANEL) })
-            c.line(pt(x, 2.0), pt(x, 12.0), stroke(FG, 2.0))
         }
     }
 }

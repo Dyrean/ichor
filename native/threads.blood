@@ -152,7 +152,7 @@ pub fn thread_line(s: App, t: Thread, mut v: ui.View<Msg>) {
                 }
             }
         }
-        if t.goal_share >= 0.0 { liquid_bar(mut v, "goal", 60.0, 10.0, (t.goal_share * 100.0).to_i64()) }
+        if t.goal_share >= 0.0 { tube(s, mut v, "goal${t.id}", 60.0, 2, (t.goal_share * 100.0).to_i64()) }
         v.text("where", short(place_of(t), 20), muted)
         v.row("when", ui.Box { w: .Fixed { pt: 30.0 }, justify: .End }) { mut v => v.text("t", ago(t.active_at, s.now), muted) }
     }

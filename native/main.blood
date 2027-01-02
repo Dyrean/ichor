@@ -220,6 +220,8 @@ pub enum Msg {
     Resize { side: bool, to: i64 }
     SetTheme { id: str }
     SetNotes { on: bool }
+    SetStill { on: bool }
+    LiquidTick
     RunChecks
     /// Opens a check's output, or closes it.
     ShowCheck { name: str }
@@ -315,6 +317,7 @@ pub struct App {
     pub looked: bool = false
     /// Whether the window has the keyboard.
     pub focused: bool = false
+    pub liquid: Liquid = Liquid {}
     /// The check whose output is open.
     pub check: str = ""
     /// The address of an automation that was just made. It can't be shown again.
@@ -788,7 +791,7 @@ priv fn place_of_app(s: App) -> Place { Place { page: s.page, open: if s.page ==
 
 fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
     // Words stay marked until something else is done.
-    if s.sel.on && !(msg is .Tick | .StageTick | .PickTick | .AskTick | .SelDown { .. } | .SelMove { .. } | .SelUp | .HintAt { .. } | .HintOpen { .. } | .RailAt { .. } | .FocusField | .ChartAt { .. } | .Nothing) { s.sel = Sel {} }
+    if s.sel.on && !(msg is .Tick | .StageTick | .PickTick | .AskTick | .LiquidTick | .SelDown { .. } | .SelMove { .. } | .SelUp | .HintAt { .. } | .HintOpen { .. } | .RailAt { .. } | .FocusField | .ChartAt { .. } | .Nothing) { s.sel = Sel {} }
     match move msg {
         .Tick => tick(mut s)?
         .Nav { page } => {
@@ -1553,6 +1556,8 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             s.hook = if on && !secret.is_empty() { "${s.base}/api/hooks/$secret" } else { "" }
             s.automations = automations(s.base, s.key)?
         }
+        .LiquidTick => ()
+        .SetStill { on } => s.prefs.still = on
         .SetNotes { on } => s.prefs.quiet = !on
         .LinkDevice => {
             s.copy = "${s.base}/#join=${device_link(s.base, s.key)?}"
@@ -2467,6 +2472,7 @@ pub fn main() -> u8 {
                     { s, mut sh =>
                         sh.window(ui.app.MAIN, "Ichor", 1280.0, 820.0)
                         sh.every("tick", std.time.millis(if s.view.busy { 120 } else { 400 }), .Tick)
+                        if liquid_moves(s) { sh.every("liquid", std.time.millis(if s.page == .Home && !s.pick.open { 66 } else { 33 }), .LiquidTick) }
                         if !s.asked.is_empty() { sh.every("ask", std.time.millis(250), .AskTick) }
                         if !s.pick_dir.is_empty() { sh.every("pick", std.time.millis(150), .PickTick) }
                         if stage_busy(s) { sh.every("stage", std.time.millis(33), .StageTick) }
@@ -2482,7 +2488,7 @@ pub fn main() -> u8 {
                         // A hint opens after a moment, and goes as soon as anything else is done.
                         if msg is .HintAt { text, .. } {
                             if !text.is_empty() { cmds.after(std.time.millis(420), .HintOpen { text: text.clone() }) }
-                        } else if !(msg is .Tick | .StageTick | .PickTick | .AskTick | .HintOpen { .. } | .FocusField | .ChartAt { .. } | .RailAt { .. }) { s.hint = Hint {} }
+                        } else if !(msg is .Tick | .StageTick | .PickTick | .AskTick | .LiquidTick | .HintOpen { .. } | .FocusField | .ChartAt { .. } | .RailAt { .. }) { s.hint = Hint {} }
                         if msg is .New | .NewScratch | .NewIn { .. } | .Open { .. } | .Dismiss | .SelUp | .Cite { .. } | .AskAside { .. } | .TakeOption { .. } | .EditQueued { .. } | .MentionFile | .AskPull | .SetMode { .. } | .TogglePlan { cmds.after(std.time.millis(30), .FocusField) }
                         match try act(mut s, move msg) {
                             .Ok(_) => ()
@@ -2546,6 +2552,10 @@ pub fn main() -> u8 {
                     }
                     if load_pics(mut s, mut r) { r.invalidate(ui.app.MAIN) }
                     let (wide, tall) = window_size(mut r)
+                    let flow = std.mem.replace(mut s.liquid, Liquid {})
+                    let moved_blood = flow.turn(s, wide - side_w(s), tall, std.time.wall_ns() / 1000000, mut r)
+                    s.liquid = move flow
+                    if moved_blood { r.invalidate(ui.app.MAIN) }
                     let want = wanted(s, wide, tall)
                     let keys: Vec<str> = []
                     for p in want { keys.push(p.key.clone()) }

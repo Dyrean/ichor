@@ -71,7 +71,13 @@ priv fn general(s: App, mut v: ui.View<Msg>) {
             switch(mut v, "tog", !s.prefs.quiet, .SetNotes { on: s.prefs.quiet })
         }
     }
-    block_of(mut v, "look", "Theme", "") { mut v => theme_choice(s, mut v) }
+    block_of(mut v, "look", "Theme", "") { mut v =>
+        theme_choice(s, mut v)
+        setting(mut v, "flow", false) { mut v =>
+            names(mut v, "Moving blood", "", "Behind Home and in the tubes. On Home it flows faster while agents work.")
+            switch(mut v, "tog", !s.prefs.still, .SetStill { on: !s.prefs.still })
+        }
+    }
     block_of(mut v, "version", "Ichor", "") { mut v =>
         setting(mut v, "v", true) { mut v =>
             let says = update_says(s)

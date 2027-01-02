@@ -575,7 +575,7 @@ pub fn usage_view(s: App, mut v: ui.View<Msg>) {
                                             // What was read before a reset says little about now.
                                             let old = !l.resets.is_empty() && s.now > 0 && time_left(l.resets, s.now).is_empty()
                                             let color = if old { 0x4a4a58 } else { left_color(left) }
-                                            left_bar(mut v, "lb_${p.id}_$li", 260.0, left, color, if left == 0 || left >= 100 { -1 } else { even_left(l.name, l.resets, s.now) })
+                                            tube(s, mut v, "lb_${p.id}_$li", 260.0, 1, left, if left == 0 || left >= 100 { -1 } else { even_left(l.name, l.resets, s.now) }, old)
                                             v.col("pctw", ui.Box { w: .Fixed { pt: 68.0 }, align: .End }) { mut v =>
                                                 v.text("pct", "$left% left", v.style(words(if old { MUTED } else { color }, font(13.0))))
                                             }
