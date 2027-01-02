@@ -250,6 +250,7 @@ pub fn menu_overlay(s: App, mut v: ui.View<Msg>) {
                 gap_line(mut v, "g1")
                 if t.is_lead != 0 {
                     item(mut v, "edit", s.icons.crown_a, "Captain's rules and plan…", .OpenSheet { kind: .CaptainEdit, id: id.clone() })
+                    item(mut v, "share", s.icons.open, "Share this Captain…", .OpenSheet { kind: .Share, id: id.clone() })
                     item(mut v, "limits", s.icons.target, "Limits…", .OpenSheet { kind: .Limits, id: id.clone() })
                     item(mut v, "unlead", s.icons.restore, "Turn back into a thread", .Do { id: id.clone(), act: .Unlead })
                 } else if !t.parent_id.is_empty() {

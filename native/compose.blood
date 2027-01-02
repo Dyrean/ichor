@@ -489,6 +489,15 @@ d=$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/ichor-pick.XXXXXX") || exit 1
       fi
       printf '%s\n' "$p" >"$d/got"
     fi
+  elif [ "$1" = theme ]; then
+    if command -v kdialog >/dev/null 2>&1; then f=$(kdialog --title "Choose a theme" --getopenfilename "$HOME" "*.json *.jsonc *.vsix" 2>/dev/null)
+    elif command -v zenity >/dev/null 2>&1; then f=$(zenity --file-selection --file-filter="*.json *.jsonc *.vsix" 2>/dev/null)
+    elif command -v osascript >/dev/null 2>&1; then f=$(osascript -e 'POSIX path of (choose file)' 2>/dev/null)
+    else echo none >"$d/missing"; fi
+    case "$f" in
+      *.vsix) mkdir "$d/x" && unzip -q "$f" 'extension/*.json' 'extension/*.jsonc' -d "$d/x" 2>/dev/null; printf '%s\n' "$d/x/extension" >"$d/got";;
+      ?*) printf '%s\n' "$f" >"$d/got";;
+    esac
   elif command -v kdialog >/dev/null 2>&1; then kdialog --title "Attach files" --multiple --separate-output --getopenfilename "$HOME" >"$d/got" 2>/dev/null
   elif command -v zenity >/dev/null 2>&1; then zenity --file-selection --multiple --separator="
 " >"$d/got" 2>/dev/null
@@ -510,8 +519,13 @@ printf %s "$d"
 pub fn take_picked(mut s: App) needs { std.sys.Fs } {
     let dir = s.pick_dir.clone()
     let .Some(got) = picked_files(dir) else { return }
-    if (try std.sys.Fs.exists(std.path.join(dir, "missing"))).ok() ?? false { tell(mut s, match s.picking { "clip" => "Install wl-clipboard or xclip to paste pictures.", "files" => "Install kdialog or zenity to choose files.", _ => "Install Spectacle, or grim and slurp, to take screenshots." }) } else if s.picking == "clip" && got.is_empty() { tell(mut s, "There is no picture on the clipboard.") }
-    if s.picking != "copy" { carry(mut s, got) } else if !got.is_empty() { tell(mut s, "Copied the screenshot. Paste it on GitHub with Ctrl+V.") }
+    if (try std.sys.Fs.exists(std.path.join(dir, "missing"))).ok() ?? false { tell(mut s, match s.picking { "clip" => "Install wl-clipboard or xclip to paste pictures.", "files" | "theme" => "Install kdialog or zenity to choose files.", _ => "Install Spectacle, or grim and slurp, to take screenshots." }) } else if s.picking == "clip" && got.is_empty() { tell(mut s, "There is no picture on the clipboard.") }
+    if s.picking == "theme" {
+        for path in got {
+            let found = if path.ends_with("/extension") { themes_of_extension(path) } else { theme_file(path) }
+            if found.is_empty() { tell(mut s, "There is no colour theme in that file.") } else if found.len() == 1 { use_theme(mut s, found[0]) } else { s.found_themes = found }
+        }
+    } else if s.picking != "copy" { carry(mut s, got) } else if !got.is_empty() { tell(mut s, "Copied the screenshot. Paste it on GitHub with Ctrl+V.") }
     if dir.contains("/ichor-pick.") { let _: Option<()> = try std.sys.Fs.remove_tree(dir) }
     s.pick_dir = ""
 }

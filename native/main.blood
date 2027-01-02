@@ -28,6 +28,7 @@ pub enum Overlay {
 @derive(Eq, Copy)
 pub enum SettingsTab {
     General
+    Shortcuts
     Agents
     Instructions
     Mcp
@@ -233,6 +234,17 @@ pub enum Msg {
     OpenHub { number: i64 }
     Resize { side: bool, to: i64 }
     SetTheme { id: str }
+    /// Looks for themes of VS Code, and offers them.
+    FindThemes
+    AddTheme { line: str }
+    DropTheme
+    PickTheme
+    SetOrder { by_time: bool }
+    SetUpdates { on: bool }
+    /// Waits for the keys of an action, or stops waiting.
+    RecordKeys { id: str }
+    SetKeys { id: str, keys: str }
+    ResetKeys { id: str }
     SetNotes { on: bool }
     /// Goes on with what the dialog asked about.
     Yes
@@ -381,6 +393,10 @@ pub struct App {
     pub file_lines: FileLines = FileLines {}
     pub file_blocks: Vec<Block> = []
     pub file_plain: bool = false
+    pub found_themes: Vec<str> = []
+    pub want_themes: bool = false
+    /// The action whose keys are being chosen.
+    pub recording: str = ""
     pub file_find: ui.TextField = ui.TextField {}
     pub left_out: Vec<str> = []
     /// Projects that show all their threads.
@@ -824,6 +840,13 @@ fn choose(mut s: App, key: str) {
     }
     s.choice = Choice { harness: e.harness.clone(), level: usual_level(s.prefs, e), model: e.model }
     s.prefs.last = key.clone()
+}
+
+/// Takes a theme over, and puts it on.
+pub fn use_theme(mut s: App, line: str) {
+    if !has(s.prefs.themes, line) { s.prefs.themes.push(line.clone()) }
+    s.prefs.theme = line.clone()
+    s.icons.ready = false
 }
 
 fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
@@ -1623,6 +1646,24 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         .HubWords { change } => s.hub.words.edit(move change)
         .OpenHub { number } => open_hub(mut s, number)?
         .Resize { side, to } => if side { s.prefs.side_w = to } else if s.show_changes { s.prefs.changes_w = to } else if s.show_sidechat { s.prefs.chat_w = to } else { s.prefs.panel_w = to }
+        .FindThemes => s.want_themes = true
+        .AddTheme { line } => use_theme(mut s, line)
+        .DropTheme => {
+            let kept: Vec<str> = []
+            for t in s.prefs.themes { if t != s.prefs.theme { kept.push(t.clone()) } }
+            s.prefs.themes = kept
+            s.prefs.theme = ""
+            s.icons.ready = false
+        }
+        .PickTheme => {
+            s.want_pick = true
+            s.picking = "theme"
+        }
+        .SetOrder { by_time } => s.prefs.by_time = by_time
+        .SetUpdates { on } => s.update = look_for_updates(s.base, s.key, on)?
+        .RecordKeys { id } => s.recording = id
+        .SetKeys { id, keys } => set_keys(mut s, id, keys)
+        .ResetKeys { id } => for b in binds() { if b.id == id { set_keys(mut s, id, b.keys) } }
         .SetTheme { id } => {
             s.prefs.theme = id
             // Signs are pictures, which have to be made again in the new colours.
@@ -1692,6 +1733,10 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         .HintAt { text, x, y } => s.hint = Hint { text, x, y }
         .HintOpen { text } => s.hint.open = s.hint.text == text
         .Dismiss => {
+            if !s.recording.is_empty() {
+                s.recording = ""
+                return
+            }
             // Only the question goes, and not what it was asked from.
             if s.sure is .Some(_) {
                 s.sure = .None
@@ -1843,7 +1888,7 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
             v.row("find", ui.Box { style: srch, w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                 v.on_click(.OpenSearch)
                 draw_ui_icon(mut v, "ic", if s.overlay == .Search { s.icons.search_a } else { s.icons.search_m }, 14.0)
-                v.text("t", "Ctrl+K", nav_muted)
+                v.text("t", if keys_of(s.prefs, "search").is_empty() { "Search" } else { keys_of(s.prefs, "search") }, nav_muted)
             }
         }
         v.row("new_primary", ui.Box { style: new_btn, align: .Center, justify: .SpaceBetween }) { mut v =>
@@ -1852,7 +1897,7 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
                 draw_ui_icon(mut v, "ic", s.icons.plus_a, 14.0)
                 v.text("t", "New thread", nav_fg)
             }
-            v.text("k", "Ctrl+N", nav_muted)
+            v.text("k", keys_of(s.prefs, "new"), nav_muted)
         }
         v.scroll("list", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
             let pinned: Vec<Thread> = []
@@ -1884,7 +1929,24 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
                 shown += 1
             }
 
-            let groups = project_groups(s.threads)
+            if s.prefs.by_time {
+                side_head(s, mut v, "sec_recent", "Recent threads", .None)
+                let all = s.older.contains("*")
+                let shown: u64 = 0
+                for t in s.threads {
+                    if !current(s, t) || t.pinned != 0 || t.scratch != 0 || t.is_lead != 0 || !t.parent_id.is_empty() { continue }
+                    if all || shown < 15 || t.id == s.open || works(s, t) { with_crew(s, t, true, mut v) }
+                    shown += 1
+                }
+                if shown > 15 {
+                    v.row("older_all", ui.Box { style: button_style(mut v, false), align: .Center, gap: 8.0 }) { mut v =>
+                        v.on_click(.ToggleOlder { cwd: "*" })
+                        draw_ui_icon(mut v, "i", if all { s.icons.restore } else { s.icons.chevron }, 11.0)
+                        v.text("t", if all { "Show fewer" } else { "Show ${shown - 15} older" }, nav_muted)
+                    }
+                }
+            }
+            let groups = if s.prefs.by_time { [] } else { project_groups(s.threads) }
             if !groups.is_empty() { side_head(s, mut v, "sec_proj", "Projects", .None) }
             let gi: u64 = 0
             for cwd in groups {
@@ -1898,7 +1960,10 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
                     let tog = button_style(mut v, false)
                     v.row("tog", ui.Box { style: tog, align: .Center, gap: 8.0 }) { mut v =>
                         v.on_click(.ToggleProject { cwd: cwd.clone() })
-                        tag(mut v, proj_label)
+                        let sign = pic_of(s, "icon:$cwd") ?? Pic { key: "" }
+                        if sign.image.is_none() { tag(mut v, proj_label) } else {
+                            v.row("sign", ui.Box { style: v.style(ui.Style { radius: 4.0, clip_children: true }), w: .Fixed { pt: 17.0 }, h: .Fixed { pt: 17.0 }, align: .Center, justify: .Center }) { mut v => v.image("i", ui.Size { w: 17.0, h: 17.0 }, if sign.small.is_none() { sign.image } else { sign.small }) }
+                        }
                         v.text("nm", short(proj_label, 20), proj_fg)
                         v.text("cnt", "${items.len()}", nav_muted)
                         v.spacer("grow", .Fill, .Fixed { pt: 1.0 })
@@ -1930,6 +1995,17 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
                 }
                 gi += 1
             }
+            if s.plugins.any(|p| p.app && p.enabled && p.removable) {
+                side_head(s, mut v, "sec_apps", "Apps", .None)
+                for p in s.plugins {
+                    if !p.app || !p.enabled || !p.removable { continue }
+                    v.row("app_${p.id}", ui.Box { style: button_style(mut v, s.page == .Plugin && s.app_open == p.id), align: .Center, gap: 9.0 }) { mut v =>
+                        v.on_click(.OpenApp { id: p.id.clone() })
+                        draw_ui_icon(mut v, "i", s.icons.grid_m, 14.0)
+                        v.text("t", short(p.title, 26), nav_fg)
+                    }
+                }
+            }
         }
         history_lists(s, mut v)
         update_card(s, mut v)
@@ -1946,7 +2022,7 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
             nav_button(s, mut v, "nplug", "Plugins", plug, if plug { s.icons.mcp_a } else { s.icons.mcp_m }, .Nav { page: .Plugins })
             nav_button(s, mut v, "nusage", "Usage", s.page == .Usage, if s.page == .Usage { s.icons.usage_a } else { s.icons.usage_m }, .Nav { page: .Usage })
             nav_button(s, mut v, "nreport", "Report a problem or an idea", s.sheet.kind == .Report, s.icons.report, .OpenSheet { kind: .Report, id: "" })
-            nav_button(s, mut v, "nsettings", "Settings  Ctrl+,", s.page == .Settings, if s.page == .Settings { s.icons.settings_a } else { s.icons.settings_m }, .Nav { page: .Settings })
+            nav_button(s, mut v, "nsettings", "Settings${keys_hint(s, "settings")}", s.page == .Settings, if s.page == .Settings { s.icons.settings_a } else { s.icons.settings_m }, .Nav { page: .Settings })
         }
     }
 }
@@ -2215,7 +2291,7 @@ fn draw(s: App, mut v: ui.View<Msg>) {
                                         draw_ui_icon(mut v, "ic", if s.show_sidechat { s.icons.sidechat_a } else { s.icons.sidechat_m }, 13.5)
                                         if !tight { v.text("t", "Side chat", fg) }
                                     }
-                                    hint_on(s, mut v, "Side chat  Ctrl+Shift+S")
+                                    hint_on(s, mut v, "Side chat${keys_hint(s, "side")}")
                                     let ch_btn = pill_style(mut v, s.show_changes)
                                     v.row("changes_btn", ui.Box { style: ch_btn, w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                                         v.on_click(.ToggleChanges)
@@ -2224,13 +2300,13 @@ fn draw(s: App, mut v: ui.View<Msg>) {
                                         if !tight { v.text("t", "Changes", fg) }
                                         if n > 0 { v.text("n", "$n", fg) }
                                     }
-                                    hint_on(s, mut v, "Changes  Ctrl+Shift+G")
+                                    hint_on(s, mut v, "Changes${keys_hint(s, "changes")}")
                                     v.row("files_btn", ui.Box { style: pill_style(mut v, s.panel == "files"), w: .Hug, align: .Center }) { mut v =>
                                         v.on_click(.OpenFiles)
                                         v.describe_click_label("Files")
                                         draw_ui_icon(mut v, "ic", s.icons.file, 13.5)
                                     }
-                                    hint_on(s, mut v, "Files  Ctrl+Shift+E")
+                                    hint_on(s, mut v, "Files${keys_hint(s, "files")}")
                                     let x = side_w(s) + room - 250.0
                                     if s.plugins.any(|p| p.enabled && p.panel) || s.artifacts.any(|a| a.session_id == s.open) {
                                         v.row("tools", ui.Box { style: pill_style(mut v, (!s.panel.is_empty() && s.panel != "files")), w: .Hug, align: .Center }) { mut v =>
@@ -2287,19 +2363,12 @@ fn draw(s: App, mut v: ui.View<Msg>) {
     }
     v.key(.Escape, ui.Mods {}, .Dismiss)
     if !picked.is_empty() { v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .CopyText { text: picked }) }
-    v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .New)
     v.key(.Left, ui.Mods { opt: true }, .GoBack { by: -1 })
     v.key(.Right, ui.Mods { opt: true }, .GoBack { by: 1 })
     v.key(.Char { ch: 'v' }, ui.Mods { cmd: true, shift: true }, .PastePicture)
     // Other text boxes take this themselves. The message box leaves it to the app, which also knows pictures.
     v.key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .Paste)
-    if s.page == .Thread && !s.open.is_empty() { v.key(.Char { ch: 'e' }, ui.Mods { cmd: true, shift: true }, .OpenFiles) }
-    v.key(.Char { ch: 'n' }, ui.Mods { cmd: true, shift: true }, .NewScratch)
-    v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .OpenSearch)
-    v.key(.Char { ch: 'b' }, ui.Mods { cmd: true }, .ToggleSidebar)
-    v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .Nav { page: .Settings })
-    v.key(.Char { ch: 'g' }, ui.Mods { cmd: true, shift: true }, .ToggleChanges)
-    v.key(.Char { ch: 's' }, ui.Mods { cmd: true, shift: true }, .ToggleSideChat)
+    listen(s, mut v)
     repaint(mut v, s.prefs.theme)
 }
 
@@ -2738,6 +2807,12 @@ pub fn main() -> u8 {
                             s.picking = "clip"
                             s.pick_dir = start_pick("clip")
                         }
+                        r.invalidate(ui.app.MAIN)
+                    }
+                    if s.want_themes {
+                        s.want_themes = false
+                        s.found_themes = themes_here(home)
+                        let _ = try open_sheet(mut s, .Themes, "")
                         r.invalidate(ui.app.MAIN)
                     }
                     if load_pics(mut s, mut r) { r.invalidate(ui.app.MAIN) }

@@ -1,0 +1,281 @@
+namespace native
+
+// Themes of VS Code. Only the colours of an extension are read; nothing of it ever runs. A theme that was taken over is
+// kept as one line, so that it can stand wherever the name of a theme does.
+
+/// JSON as VS Code writes it, with comments and with commas at the end.
+pub fn plain_json(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let quoted = false
+    while i < b.len() {
+        let c = b[i]
+        if quoted {
+            out.push(c)
+            if c == 92u8 && i + 1 < b.len() {
+                i += 1
+                out.push(b[i])
+            } else if c == 34u8 { quoted = false }
+        } else if c == 34u8 {
+            quoted = true
+            out.push(c)
+        } else if c == 47u8 && i + 1 < b.len() && b[i + 1] == 47u8 {
+            while i < b.len() && b[i] != 10u8 { i += 1 }
+        } else if c == 47u8 && i + 1 < b.len() && b[i + 1] == 42u8 {
+            i += 2
+            while i + 1 < b.len() && !(b[i] == 42u8 && b[i + 1] == 47u8) { i += 1 }
+            i += 1
+        } else {
+            if c == 125u8 || c == 93u8 {
+                // A comma before the end of a list is taken out again.
+                let at = out.len()
+                while at > 0 && (out[at - 1] == 32u8 || out[at - 1] == 9u8 || out[at - 1] == 10u8 || out[at - 1] == 13u8) { at -= 1 }
+                if at > 0 && out[at - 1] == 44u8 { out.truncate(at - 1) }
+            }
+            out.push(c)
+        }
+        i += 1
+    }
+    let text = std.text.from_utf8(out) catch { _ => "" }
+    if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text }
+}
+
+@derive(Copy)
+priv struct Ink_ { r: f64, g: f64, b: f64, a: f64 = 1.0 }
+
+priv fn hex_ink(text: str) -> Option<Ink_> {
+    if !text.starts_with("#") { return .None }
+    let d: Vec<i64> = []
+    for c in std.bytes.of_str(text[1..text.len()]) {
+        let n = hex_val(c)
+        if n < 0 { return .None }
+        d.push(n)
+    }
+    let n = d.len()
+    if n == 3 || n == 4 {
+        let a: f64 = if n == 4 { (d[3] * 17).to_f64() / 255.0 } else { 1.0 }
+        return .Some(Ink_ { r: (d[0] * 17).to_f64(), g: (d[1] * 17).to_f64(), b: (d[2] * 17).to_f64(), a })
+    }
+    if n != 6 && n != 8 { return .None }
+    let a: f64 = if n == 8 { (d[6] * 16 + d[7]).to_f64() / 255.0 } else { 1.0 }
+    .Some(Ink_ { r: (d[0] * 16 + d[1]).to_f64(), g: (d[2] * 16 + d[3]).to_f64(), b: (d[4] * 16 + d[5]).to_f64(), a })
+}
+
+priv fn blend(a: Ink_, b: Ink_, share: f64) -> Ink_ { Ink_ { r: a.r * (1.0 - share) + b.r * share, g: a.g * (1.0 - share) + b.g * share, b: a.b * (1.0 - share) + b.b * share } }
+
+priv fn shine(c: Ink_) -> f64 {
+    let one = [c.r, c.g, c.b]
+    let out: f64 = 0.0
+    let share = [0.2126f64, 0.7152, 0.0722]
+    for i in 0..3u64 {
+        let x = one[i] / 255.0
+        out += share[i] * (if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) })
+    }
+    out
+}
+
+priv fn apart(a: Ink_, b: Ink_) -> f64 {
+    let (x, y) = (shine(a), shine(b))
+    if x > y { (x + 0.05) / (y + 0.05) } else { (y + 0.05) / (x + 0.05) }
+}
+
+/// The colour, moved to black or white until it can be read on each of `grounds`.
+priv fn readable(color: Ink_, grounds: Vec<Ink_>, least: f64) -> Ink_ {
+    let (black, white) = (Ink_ { r: 0.0, g: 0.0, b: 0.0 }, Ink_ { r: 255.0, g: 255.0, b: 255.0 })
+    let end = if poorest(black, grounds) > poorest(white, grounds) { black } else { white }
+    let c = Ink_ { r: color.r, g: color.g, b: color.b }
+    for step in 1..21u64 {
+        if poorest(c, grounds) >= least { break }
+        c = blend(color, end, step.to_f64() / 20.0)
+    }
+    c
+}
+
+priv fn poorest(c: Ink_, grounds: Vec<Ink_>) -> f64 {
+    let out: f64 = 100.0
+    for g in grounds {
+        let x = apart(c, g)
+        if x < out { out = x }
+    }
+    out
+}
+
+priv fn hex6(c: Ink_) -> str {
+    let out = ""
+    for x in [c.r, c.g, c.b] {
+        let n = (x + 0.5).to_i64()
+        let n = if n < 0 { 0 } else if n > 255 { 255 } else { n }
+        out.push("0123456789abcdef"[(n / 16).to_u64()..(n / 16 + 1).to_u64()])
+        out.push("0123456789abcdef"[(n % 16).to_u64()..(n % 16 + 1).to_u64()])
+    }
+    out
+}
+
+/// A theme of VS Code as one of Ichor's, in one line. `colors` are the files' colours, those that count most first.
+pub fn taken_over(name: str, colors: Vec<str>, light: Option<bool>) -> str {
+    let bg = first_of(colors, ["editor.background"])
+    let bright = light ?? (if bg is .Some(c) { shine(c) > 0.4 } else { false })
+    let ground = match bg { .Some(c) => Ink_ { r: c.r, g: c.g, b: c.b }, .None => if bright { Ink_ { r: 255.0, g: 255.0, b: 255.0 } } else { Ink_ { r: 30.0, g: 30.0, b: 30.0 } } }
+    let far = if bright { Ink_ { r: 0.0, g: 0.0, b: 0.0 } } else { Ink_ { r: 255.0, g: 255.0, b: 255.0 } }
+    let panel = seen(ground, first_of(colors, ["sideBar.background", "activityBar.background", "panel.background"])) ?? blend(ground, far, 0.04)
+    let raised = seen(ground, first_of(colors, ["input.background", "editorWidget.background", "dropdown.background"])) ?? blend(ground, far, 0.05)
+    // What is raised has to stand out from the page.
+    if apart(raised, panel) < 1.04 { raised = blend(panel, far, 0.05) }
+    let grounds: Vec<Ink_> = [ground, panel, raised]
+    let text = readable(seen(ground, first_of(colors, ["editor.foreground", "foreground"])) ?? blend(ground, far, 0.88), grounds, 7.0)
+    let accent = blend(ground, far, 0.6)
+    let found = false
+    for key in ["button.background", "activityBarBadge.background", "focusBorder", "textLink.foreground", "progressBar.background", "badge.background"] {
+        let .Some(c) = seen(ground, first_of(colors, [key.clone()])) else { continue }
+        let most = if c.r > c.g { if c.r > c.b { c.r } else { c.b } } else if c.g > c.b { c.g } else { c.b }
+        let least = if c.r < c.g { if c.r < c.b { c.r } else { c.b } } else if c.g < c.b { c.g } else { c.b }
+        // Some have grey buttons, and their colour elsewhere.
+        if !found || most - least > 60.0 { accent = c }
+        found = true
+        if most - least > 60.0 { break }
+    }
+    let strong = readable(accent, [ground, panel], 3.0)
+    let muted = readable(seen(ground, first_of(colors, ["descriptionForeground", "tab.inactiveForeground", "editorLineNumber.activeForeground"])) ?? blend(ground, text, 0.62), grounds, 4.5)
+    let edge = seen(ground, first_of(colors, ["panel.border", "sideBar.border", "editorGroup.border", "input.border", "widget.border"])) ?? blend(ground, far, 0.14)
+    if apart(edge, ground) < 1.12 { edge = blend(ground, far, 0.14) }
+    for _ in 0..12u64 { if apart(edge, ground) > 2.0 { edge = blend(edge, ground, 0.2) } }
+    let all: Vec<str> = []
+    for c in [ground, panel, raised, blend(raised, far, 0.06), blend(raised, far, 0.11), edge, blend(edge, far, 0.12), text, blend(text, muted, 0.45), muted, strong, blend(strong, far, 0.25), blend(strong, ground, 0.4)] { all.push(hex6(c)) }
+    "own|${short(name.replace("|", " ").trim(), 60)}|${if bright { "light" } else { "dark" }}|${std.text.join(all, ",")}"
+}
+
+priv fn seen(ground: Ink_, c: Option<Ink_>) -> Option<Ink_> {
+    let .Some(x) = c else { return .None }
+    .Some(blend(ground, x, x.a))
+}
+
+priv fn first_of(colors: Vec<str>, names: Vec<str>) -> Option<Ink_> {
+    for n in names {
+        for raw in colors {
+            if hex_ink(str_of(std.json.Cursor.new(std.bytes.of_str(raw)), n)) is .Some(c) { if c.a > 0.0 { return .Some(c) } }
+        }
+    }
+    .None
+}
+
+/// The theme that such a line says.
+pub fn theme_in(line: str) -> Option<Theme> {
+    if !line.starts_with("own|") { return .None }
+    let p = line.split("|")
+    if p.len() != 4 { return .None }
+    let c = p[3].split(",")
+    if c.len() != 13 { return .None }
+    let colors: [u32; 13] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    for i in 0..13u64 {
+        let .Some(x) = hex_ink("#${c[i]}") else { return .None }
+        colors[i] = (x.r.to_u32() << 16) | (x.g.to_u32() << 8) | x.b.to_u32()
+    }
+    .Some(Theme { id: line.clone(), name: p[1].clone(), colors, light: p[2] == "light" })
+}
+
+/// A theme file's colours, with those of the files that it includes after them.
+priv fn colors_in(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let at = path.clone()
+    for _ in 0..5u64 {
+        let text = plain_json(std.sys.Fs.read_text(at) catch { _ => "" })
+        if text.trim().is_empty() { break }
+        let cur = std.json.Cursor.new(std.bytes.of_str(text))
+        out.push(raw_of(cur, "colors", "{}"))
+        let more = str_of(cur, "include")
+        if more.is_empty() { break }
+        at = std.path.join(std.path.parent(at) ?? "/", more)
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct ThemeEntry { label: str = "", path: str = "", uiTheme: str = "" }
+
+/// The themes of an extension in a folder.
+pub fn themes_of_extension(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let text = plain_json(std.sys.Fs.read_text(std.path.join(dir, "package.json")) catch { _ => return out })
+    if !text.contains("\"themes\"") { return out }
+    let cur = std.json.Cursor.new(std.bytes.of_str(text))
+    let gives = raw_of(cur, "contributes", "{}")
+    let list = raw_of(std.json.Cursor.new(std.bytes.of_str(gives)), "themes", "[]")
+    let words_ = plain_json(std.sys.Fs.read_text(std.path.join(dir, "package.nls.json")) catch { _ => "{}" })
+    for t in std.json.decode<Vec<ThemeEntry>>(list) catch { std.json.Bad { .. } => return out } {
+        // Very old themes are XML.
+        if !t.path.lower().ends_with(".json") && !t.path.lower().ends_with(".jsonc") { continue }
+        let name = t.label.clone()
+        if name.starts_with("%") && name.ends_with("%") && name.len() > 2 {
+            let said = str_of(std.json.Cursor.new(std.bytes.of_str(words_)), name[1..name.len() - 1])
+            name = if said.is_empty() { name[1..name.len() - 1].clone() } else { said }
+        }
+        let colors = colors_in(std.path.join(dir, if t.path.starts_with("./") { t.path[2..t.path.len()].clone() } else { t.path.clone() }))
+        if colors.is_empty() || name.is_empty() { continue }
+        let light: Option<bool> = if t.uiTheme.is_empty() { .None } else { .Some(t.uiTheme == "vs" || t.uiTheme == "hc-light") }
+        out.push(taken_over(name, colors, light))
+    }
+    out
+}
+
+/// The themes of every extension that is installed here for VS Code, or an editor made from it.
+pub fn themes_here(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let names: Vec<str> = []
+    for dir in ["$home/.vscode/extensions", "$home/.vscode-insiders/extensions", "$home/.vscode-oss/extensions", "$home/.cursor/extensions", "$home/.windsurf/extensions", "/usr/lib/code/extensions", "/usr/share/code/resources/app/extensions", "/opt/visual-studio-code/resources/app/extensions", "/Applications/Visual Studio Code.app/Contents/Resources/app/extensions"] {
+        for f in std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] } {
+            for t in themes_of_extension(std.path.join(dir, f.name)) {
+                let name = t.split("|")[1].clone()
+                if out.len() < 120 && !names.contains(name) {
+                    names.push(name)
+                    out.push(t.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The theme in a single file.
+pub fn theme_file(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let text = plain_json(std.sys.Fs.read_text(path) catch { _ => "" })
+    let colors = colors_in(path)
+    if colors.is_empty() || colors[0] == "{}" { return [] }
+    let cur = std.json.Cursor.new(std.bytes.of_str(text))
+    let name = str_of(cur, "name")
+    let kind = str_of(cur, "type")
+    [taken_over(if name.is_empty() { folder_name(path).replace("-color-theme", "").replace(".json", "") } else { name }, colors, if kind.is_empty() { .None } else { .Some(kind == "light") })]
+}
+
+/// The dialog that offers them.
+pub fn themes_body(s: App, mut v: ui.View<Msg>) {
+    let muted = v.style(words(MUTED, font(13.0, ui.FACE_REGULAR, 19.0)))
+    if s.found_themes.is_empty() { v.text_box("none", "There are no colour themes of VS Code on this computer. Choose a theme file, or an extension (.vsix), instead.", .Fill, .Hug, muted) }
+    v.col("list", ui.Box { gap: 2.0 }) { mut v =>
+        let i: u64 = 0
+        for line in s.found_themes {
+            let .Some(t) = theme_in(line) else { continue }
+            let on = s.prefs.theme == line
+            v.row("t$i", ui.Box { style: button_style(mut v, on), h: .Fixed { pt: 34.0 }, align: .Center, gap: 11.0 }) { mut v =>
+                v.on_click(.AddTheme { line: line.clone() })
+                v.row("c", ui.Box { style: v.style(ui.Style { border: .Some(ink_a(t.colors[6], 0.995)), border_w: 1.0, radius: 6.0, clip_children: true }), w: .Hug }) { mut v =>
+                    for n in [0u64, 2, 7, 10] { v.rect("c$n", ui.Box { style: v.style(ui.Style { bg: .Some(ink_a(t.colors[n], 0.995)) }), w: .Fixed { pt: 15.0 }, h: .Fixed { pt: 18.0 } }) }
+                }
+                v.text_box("n", t.name, .Fill, .Hug, v.style(words(FG, font(13.0))))
+                if on { draw_ui_icon(mut v, "on", s.icons.check, 14.0) } else if t.light { v.text("l", "Light", v.style(words(MUTED, font(12.0)))) }
+            }
+            i += 1
+        }
+    }
+}
+
+test "themes of VS Code become themes of Ichor" {
+    assert plain_json("{ // a\n \"a\": \"//x\", /* b */ \"b\": [1, 2,], }") == "{  \"a\": \"//x\",  \"b\": [1, 2]}"
+    let line = taken_over("Night | Owl", ["{\"editor.background\":\"#011627\",\"editor.foreground\":\"#d6deeb\",\"button.background\":\"#7e57c2cc\"}"], .None)
+    let t = theme_in(line) ?? theme_of("")
+    assert t.name == "Night   Owl" && !t.light && t.colors[0] == 0x011627 && theme_of(line).name == t.name
+    assert theme_in("own|x|dark|123456") is .None && theme_in("paper") is .None
+    let day = theme_in(taken_over("Day", ["{\"editor.background\":\"#fff\",\"foreground\":\"#eee\"}"], .None)) ?? theme_of("")
+    // Words that could not be read are made darker.
+    assert day.light && day.colors[7] < 0x666666
+}

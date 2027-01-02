@@ -41,11 +41,11 @@ pub fn found(s: App) -> Vec<Hit> {
         recent += 1
     }
     let todo: Vec<Hit> = [
-        Hit { group: "Actions", title: "New thread", more: "Ctrl+N", what: .New }
-        Hit { group: "Actions", title: "New thread without a project", more: "Ctrl+Shift+N", what: .Scratch }
+        Hit { group: "Actions", title: "New thread", more: keys_of(s.prefs, "new"), what: .New }
+        Hit { group: "Actions", title: "New thread without a project", more: keys_of(s.prefs, "scratch"), what: .Scratch }
         Hit { group: "Actions", title: "New Captain", what: .Captain }
         Hit { group: "Actions", title: "New automation", what: .Automation }
-        Hit { group: "Actions", title: "Show or hide the sidebar", more: "Ctrl+B", what: .Side }
+        Hit { group: "Actions", title: "Show or hide the sidebar", more: keys_of(s.prefs, "sidebar"), what: .Side }
         Hit { group: "Go to", title: "Home and new thread", what: .Page { page: .Home } }
         Hit { group: "Go to", title: "Automations", what: .Page { page: .Automations } }
         Hit { group: "Go to", title: "Artifacts", what: .Page { page: .Artifacts } }
@@ -54,7 +54,7 @@ pub fn found(s: App) -> Vec<Hit> {
         Hit { group: "Go to", title: "Old sessions", what: .Page { page: .Past } }
         Hit { group: "Actions", title: "Report a problem or an idea", what: .Report }
         Hit { group: "Go to", title: "Usage and limits", what: .Page { page: .Usage } }
-        Hit { group: "Go to", title: "Settings", more: "Ctrl+,", what: .Page { page: .Settings } }
+        Hit { group: "Go to", title: "Settings", more: keys_of(s.prefs, "settings"), what: .Page { page: .Settings } }
     ]
     for h in todo {
         let hay = "${h.group} ${h.title}".lower()

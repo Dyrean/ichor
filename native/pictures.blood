@@ -34,9 +34,32 @@ pub fn pics_wanted(s: App) -> Vec<str> {
     out
 }
 
+/// The signs of the projects in the sidebar.
+fn icons_wanted(s: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for cwd in project_groups(s.threads) { if out.len() < 16 { out.push("icon:$cwd") } }
+    out
+}
+
+/// A sign as a picture that can be read here. Drawings and icon files go through a program for that, if there is one.
+fn as_png(raw: Vec<u8>) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if raw.len() < 8 { return .None }
+    if raw[0] == 137u8 && raw[1] == 80u8 { return .Some(raw.clone()) }
+    let at = std.path.join(std.sys.temp_dir(), "ichor-icon-${std.time.wall_ns()}")
+    std.sys.Fs.write_atomic(at, raw.view_of()) catch { _ => return .None }
+    let cmd = std.sys.command("sh")
+    let how = r#"if command -v rsvg-convert >/dev/null 2>&1 && rsvg-convert -w 40 -h 40 --keep-aspect-ratio "$1" -o "$1.png" 2>/dev/null; then :; elif command -v magick >/dev/null 2>&1; then magick "$1[0]" -resize 40x40 "$1.png" 2>/dev/null || magick "ico:$1[0]" -resize 40x40 "$1.png" 2>/dev/null; fi; rm -f "$1""#
+    for a in ["-c", how, "sh", at.clone()] { cmd.args.push(a.clone()) }
+    let _ = try std.sys.Process.run_status(cmd)
+    let out = (try std.sys.Fs.read("$at.png")).ok()
+    let _ = try std.sys.Fs.remove("$at.png")
+    out
+}
+
 /// Reads one picture that is missing, and lets go of those of other threads. Returns whether there is something to draw.
-pub fn load_pics(mut s: App, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { http.Client, ui.WindowHost } {
+pub fn load_pics(mut s: App, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { http.Client, ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let want = pics_wanted(s)
+    for k in icons_wanted(s) { want.push(k.clone()) }
     if want.is_empty() && s.pics.is_empty() { return false }
     let stay: Vec<Pic> = []
     for p in s.pics {
@@ -56,6 +79,15 @@ pub fn load_pics(mut s: App, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool nee
             "/api/sessions/${key[5..at]}/file?image=1&path=${url_encode(key[at + 1..key.len()])}"
         } else { "/api/sessions/${key.replace("/", "/images/")}" }
         let mine: Option<Vec<u8>> = .None
+        if key.starts_with("icon:") {
+            path = ""
+            for t in s.threads { if t.cwd == key[5..key.len()] { path = "/api/sessions/${t.id}/icon" } }
+            if (try raw_bytes(s.base, s.key, path)).ok() is .Some(raw) { mine = as_png(raw) }
+            if mine is .None {
+                s.pics.push(made)
+                return true
+            }
+        }
         for a in s.attached { if key == "mine:${a.path}" { mine = .Some(a.bytes.clone()) } }
         let got = if mine is .Some(_) { mine } else { (try raw_bytes(s.base, s.key, path)).ok() }
         if got is .Some(bytes) {
@@ -64,7 +96,7 @@ pub fn load_pics(mut s: App, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool nee
                 let _ = r.with_window(ui.app.MAIN) { mut win => new = win.replace_image(ui.ImageId.none(), pic.pixels.view_of(), pic.w.to_u64(), pic.h.to_u64()) }
                 made.image = new
                 // Twice as large as it is drawn, for screens with fine pixels.
-                let most: (u64, u64) = if mine is .Some(_) { (220, 108) } else { (480, 340) }
+                let most: (u64, u64) = if key.starts_with("icon:") { (40, 40) } else if mine is .Some(_) { (220, 108) } else { (480, 340) }
                 let (most_w, most_h) = most
                 let by = less_by(pic.w.to_u64(), pic.h.to_u64(), most_w, most_h)
                 if by > 1 {

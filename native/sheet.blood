@@ -23,6 +23,12 @@ pub enum SheetKind {
     Watch
     /// A problem or an idea, for the makers of Ichor.
     Report
+    /// An artifact that gets a place of its own.
+    KeepApp
+    /// A Captain as a plugin for others.
+    Share
+    /// Themes of VS Code.
+    Themes
 }
 
 @derive(Eq, Copy)
@@ -270,7 +276,22 @@ pub fn open_sheet(mut s: App, kind: SheetKind, id: str) needs { http.Client } fa
             k.crew.set(a.notes)
             k.body = std.text.join(a.command, " ")
         } }
-        .SaveFile | .AddPlugin | .Branch | .Undo | .None => ()
+        .SaveFile | .AddPlugin | .Branch | .Undo | .Themes | .None => ()
+        .KeepApp => k.name.set(short(s.art.title, 60))
+        .Share => {
+            if t is .Some(x) {
+                k.name.set(short(title_of(x), 60))
+                k.time.set(slug(title_of(x)))
+                k.about.set(x.about)
+            }
+            for n in notes(s.base, s.key, id)? {
+                if n.name == "AGENTS.md" { k.rules.set(n.text) }
+                if n.name == "CREW.md" { k.crew.set(n.text) }
+            }
+            let now = goals(s.base, s.key, id)?.limits
+            if now.budget_micros >= 1000000 { k.money.set("${now.budget_micros / 1000000}") }
+            if now.crew > 0 { k.most.set("${now.crew}") }
+        }
         .Report => {
             k.single = true
             k.when = "bug"
@@ -372,6 +393,28 @@ pub fn save_sheet(mut s: App) needs { http.Client } fails { Trouble } {
         .Report => {
             if name.is_empty() { fail Trouble { say: "Say in a few words what it is." } }
             s.url = report_url(s)
+        }
+        .Themes => ()
+        .KeepApp => {
+            if name.is_empty() { fail Trouble { say: "Give it a name." } }
+            let first = slug(name)
+            let app = first.clone()
+            let n: u64 = 2
+            while s.plugins.any(|p| p.id == app) {
+                app = "$first-$n"
+                n += 1
+            }
+            let _ = raw_post(base, key, "/api/plugins", "{\"id\":${std.json.encode(app)},\"title\":${std.json.encode(name)},\"description\":${std.json.encode("Made in “${thread_title(s, s.art.session_id)}”")},\"html_view\":${std.json.encode(s.art.content)}}")?
+            s.plugins = plugins(base, key)?
+            tell(mut s, "Kept. It is under Apps in the sidebar.")
+        }
+        .Share => {
+            let dollars = count_in(s.sheet.money.value)
+            let most = count_in(s.sheet.most.value)
+            if dollars < 0 || most < 0 { fail Trouble { say: "Write the limits as whole numbers, or leave them empty." } }
+            let raw = raw_post(base, key, "/api/captains", "{\"id\":${std.json.encode(s.sheet.time.value.trim())},\"title\":${std.json.encode(name)},\"about\":${std.json.encode(s.sheet.about.text())},\"rules\":${std.json.encode(s.sheet.rules.text())},\"crew_rules\":${std.json.encode(s.sheet.crew.text())},\"budget\":$dollars,\"crew\":$most}")?
+            s.copy = std.json.decode<str>(raw) catch { std.json.Bad { .. } => "" }
+            tell(mut s, "Saved as a plugin, and copied its folder's path. Put it in a git repository to share it.")
         }
         .Watch => {
             watch_pull(base, key, id, name)?
@@ -663,10 +706,13 @@ pub fn sheet_overlay(s: App, mut v: ui.View<Msg>) {
         .Watch => ("Watch a pull request", "The thread goes on when its checks fail or pass, when someone reviews or comments, and when it no longer merges. Leave it empty to stop.", "Save")
         .Project => ("Project settings", "For every agent that works in this folder. They are kept in Ichor, not in the project.", "Save")
         .Agent => (if k.id.is_empty() { "Add an agent" } else { "Set up ${harness_name(s, k.id)}" }, if k.id.is_empty() { "Any agent that speaks ACP." } else { "Leave things empty to start it as usual." }, "Save")
+        .KeepApp => ("Keep it as an app", "It gets a place in the sidebar. The artifact stays in its thread, and later changes to it don't change the app.", "Keep")
+        .Share => ("Share this Captain", "This is all that others get. Take out names, addresses and anything private. Its plan, goals and chat are left out.", "Save as a plugin")
+        .Themes => ("Themes of VS Code", "Press one to use it.", "Done")
         .Branch => ("New branch", "Starts from where the project is now, and switches the folder to it for every thread that uses it.", "Create and switch")
         .None => return
     }
-    let small = k.kind == .Rename || k.kind == .Promote || k.kind == .Limits || k.kind == .SaveFile || k.kind == .Branch || k.kind == .Undo || k.kind == .Watch
+    let small = k.kind == .Rename || k.kind == .Promote || k.kind == .Limits || k.kind == .SaveFile || k.kind == .Branch || k.kind == .KeepApp || k.kind == .Undo || k.kind == .Watch
     v.col("sheet", ui.Box { style: back, w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
         // A press beside it does nothing: what was written would be lost.
         v.on_click(.Nothing)
@@ -719,6 +765,17 @@ pub fn sheet_overlay(s: App, mut v: ui.View<Msg>) {
                         label(mut v, "env", "Environment", "As NAME=value, one on a line. Values are never shown again") { mut v => words_box(mut v, "b", "API_KEY=…", k.rules, .Rules, 3) }
                         label(mut v, "notes", "Notes for it", "It reads these in every thread") { mut v => words_box(mut v, "b", "", k.crew, .Crew, 2) }
                     }
+                    .KeepApp => label(mut v, "name", "Name", "") { mut v => line(mut v, "f", "My app", k.name, .Name) }
+                    .Share => {
+                        label(mut v, "name", "Name", "") { mut v => line(mut v, "f", "Code keeper", k.name, .Name) }
+                        label(mut v, "slug", "Its ID", "Small letters, digits and dashes") { mut v => line(mut v, "f", "code-keeper", k.time, .Time) }
+                        label(mut v, "about", "What it is for", "") { mut v => words_box(mut v, "b", "", k.about, .About, 2) }
+                        label(mut v, "rules", "Its rules", "") { mut v => words_box(mut v, "b", "", k.rules, .Rules, 3) }
+                        label(mut v, "crew", "Rules for its crew", "") { mut v => words_box(mut v, "b", "", k.crew, .Crew, 3) }
+                        label(mut v, "money", "Dollars to propose", "Whoever uses it decides") { mut v => line(mut v, "f", "None", k.money, .Money) }
+                        label(mut v, "most", "Threads at once to propose", "") { mut v => line(mut v, "f", "None", k.most, .Most) }
+                    }
+                    .Themes => themes_body(s, mut v)
                     .Branch => label(mut v, "name", "Name", "") { mut v => line(mut v, "f", "feat/sidebar", k.name, .Name) }
                     .None => ()
                 }
@@ -727,12 +784,24 @@ pub fn sheet_overlay(s: App, mut v: ui.View<Msg>) {
             v.row("foot", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
                 if (k.kind == .Automation && !k.id.is_empty()) || (k.kind == .Agent && k.when == "own") { quiet(mut v, "del", "Delete…", .DeleteSheet) }
                 if k.kind == .Report { quiet(mut v, "copy", "Copy the report", .CopyReport) }
+                if k.kind == .Themes { quiet(mut v, "file", "Choose a file…", .PickTheme) }
                 v.spacer("grow", .Fill, .Fixed { pt: 1.0 })
-                quiet(mut v, "no", "Cancel", .Dismiss)
+                if k.kind != .Themes { quiet(mut v, "no", "Cancel", .Dismiss) }
                 primary(mut v, "yes", go, .SaveSheet)
             }
         }
     }
+}
+
+/// A name as an ID: small letters, digits and dashes.
+pub fn slug(name: str) -> str {
+    let out = ""
+    for c in name.lower().chars() {
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { out.push_char(c) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+        if out.len() >= 36 { break }
+    }
+    while out.ends_with("-") { out = out[0..out.len() - 1].clone() }
+    if out.is_empty() { "app" } else { out }
 }
 
 /// What new threads in this project start with.

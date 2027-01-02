@@ -25,6 +25,7 @@ pub fn themes() -> Vec<Theme> {
 }
 
 pub fn theme_of(id: str) -> Theme {
+    if theme_in(id) is .Some(t) { return t }
     for t in themes() { if t.id == id { return t.clone() } }
     Theme { id: "", name: "Blood", colors: BASE }
 }
@@ -100,11 +101,16 @@ pub fn repaint(mut v: ui.View<Msg>, id: str) {
 /// Small pictures of the themes, to choose from.
 pub fn theme_choice(s: App, mut v: ui.View<Msg>) {
     let name = v.style(words(SOFT, font(12.5, ui.FACE_MEDIUM)))
-    v.row("themes", ui.Box { gap: 10.0, pad: ui.Insets.xy(0.0, 12.0) }) { mut v =>
-        for t in themes() {
+    let all = themes()
+    for line in s.prefs.themes { if theme_in(line) is .Some(t) { all.push(t) } }
+    v.col("themes", ui.Box { gap: 4.0, pad: ui.Insets.xy(0.0, 12.0) }) { mut v => for row in 0..(all.len() + 5) / 6 {
+    v.row("r$row", ui.Box { gap: 10.0 }) { mut v =>
+        for at in (row * 6)..(row * 6 + 6) {
+            if at >= all.len() { break }
+            let t = all[at].clone()
             let on = s.prefs.theme == t.id
             let st = v.style(ui.Style { radius: 10.0, pad: ui.Insets.all(7.0), bg: if on { .Some(ink(CHOSEN)) } else { .None }, hover_bg: .Some(ink(HOVER)) })
-            v.col("t${t.name}", ui.Box { style: st, w: .Hug, gap: 7.0, align: .Center }) { mut v =>
+            v.col("t$at", ui.Box { style: st, w: .Hug, gap: 7.0, align: .Center }) { mut v =>
                 v.on_click(.SetTheme { id: t.id.clone() })
                 v.describe_click_label("Theme ${t.name}")
                 let c = t.colors
@@ -117,10 +123,11 @@ pub fn theme_choice(s: App, mut v: ui.View<Msg>) {
                         }
                     }
                 }
-                v.text("n", t.name, name)
+                v.text("n", short(t.name, 13), name)
             }
         }
     }
+    } }
 }
 
 test "themes change every colour once, and light ones turn the rest around" {

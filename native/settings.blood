@@ -16,7 +16,7 @@ priv fn tab(s: App, mut v: ui.View<Msg>, key: str, name: str, at: SettingsTab, o
 }
 
 /// A titled part of a page, with its lines in one box.
-priv fn block_of(mut v: ui.View<Msg>, key: str, name: str, text: str, body: |mut ui.View<Msg>| -> ()) {
+pub fn block_of(mut v: ui.View<Msg>, key: str, name: str, text: str, body: |mut ui.View<Msg>| -> ()) {
     let head = v.style(words(FG, font(14.0, ui.FACE_MEDIUM)))
     let muted = v.style(words(MUTED, font(12.5, ui.FACE_REGULAR, 18.0)))
     let box = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(16.0, 5.0) })
@@ -73,9 +73,21 @@ priv fn general(s: App, mut v: ui.View<Msg>) {
     }
     block_of(mut v, "look", "Theme", "") { mut v =>
         theme_choice(s, mut v)
+        setting(mut v, "more", false) { mut v =>
+            let own = theme_in(s.prefs.theme) is .Some(_)
+            names(mut v, "Themes of VS Code", "", "From the extensions on this computer, or a theme file.")
+            if own { quiet(mut v, "gone", "Remove this one", .DropTheme) }
+            quiet(mut v, "add", "Add…", .FindThemes)
+        }
         setting(mut v, "flow", false) { mut v =>
             names(mut v, "Moving blood", "", "Behind Home and in the tubes. On Home it flows faster while agents work.")
             switch(mut v, "tog", !s.prefs.still, .SetStill { on: !s.prefs.still })
+        }
+    }
+    block_of(mut v, "side", "Sidebar", "") { mut v =>
+        setting(mut v, "o", true) { mut v =>
+            names(mut v, "Order of threads", "", if s.prefs.by_time { "All of them in one list, the newest first." } else { "Under the project they belong to." })
+            segments(mut v, "order", [("project", "By project"), ("time", "Newest first")], if s.prefs.by_time { "time" } else { "project" }) { id => .SetOrder { by_time: id == "time" } }
         }
     }
     block_of(mut v, "version", "Ichor", "") { mut v =>
@@ -84,27 +96,15 @@ priv fn general(s: App, mut v: ui.View<Msg>) {
             names(mut v, "Version ${if s.update.version.is_empty() { "unknown" } else { s.update.version }}", "", if says.is_empty() { "This is the newest version." } else { says })
             if !s.update.latest.is_empty() && (s.update.state.is_empty() || s.update.state == "failed") { primary(mut v, "go", "Update", .UpdateIchor) }
         }
+        setting(mut v, "look", false) { mut v =>
+            names(mut v, "Look for new versions", "", "Once in a while, at GitHub. Nothing is installed until you say so.")
+            switch(mut v, "tog", s.update.on, .SetUpdates { on: !s.update.on })
+        }
     }
     block_of(mut v, "help", "Help", "") { mut v =>
         setting(mut v, "r", true) { mut v =>
             names(mut v, "Something is wrong, or missing?", "", "Tell the people who make Ichor. You see everything before it is sent.")
             quiet(mut v, "go", "Report it…", .OpenSheet { kind: .Report, id: "" })
-        }
-    }
-    block_of(mut v, "keys", "Keyboard", "") { mut v =>
-        let first = true
-        for (name, keys) in [
-            ("New thread", "Ctrl+N"), ("New thread without a project", "Ctrl+Shift+N"), ("Search and commands", "Ctrl+K")
-            ("Show or hide the sidebar", "Ctrl+B"), ("Changes", "Ctrl+Shift+G"), ("Side chat", "Ctrl+Shift+S")
-            ("Files", "Ctrl+Shift+E"), ("Settings", "Ctrl+,"), ("New line in a message", "Shift+Enter"), ("Use the suggestion", "Tab")
-            ("Send once the agent is done", "Alt+Enter"), ("Attach the picture on the clipboard", "Ctrl+Shift+V"), ("Back and forward", "Alt+← →")
-        ] {
-            if !first { divider(mut v, "d$keys") }
-            first = false
-            v.row("k$keys", ui.Box { align: .Center, h: .Fixed { pt: 36.0 } }) { mut v =>
-                v.text_box("n", name, .Fill, .Hug, v.style(words(SOFT, font(13.0))))
-                cap(mut v, "c", keys)
-            }
         }
     }
 }
@@ -255,6 +255,7 @@ pub fn settings_view(s: App, mut v: ui.View<Msg>) {
         .Instructions => ("Instructions", "Every agent reads these in every project. Leave them empty to keep prompts clean.")
         .Mcp => ("MCP servers", "Tools for all agents: connect one once, and use it everywhere.")
         .Skills => ("Skills", "What agents can look up when a task calls for it.")
+        .Shortcuts => ("Shortcuts", "")
         .Devices => ("Devices", "Use Ichor from your phone or another computer.")
     }
     let room = main_width(s, mut v) - 56.0
@@ -264,6 +265,7 @@ pub fn settings_view(s: App, mut v: ui.View<Msg>) {
             v.row("layout", ui.Box { max_w: 980.0, gap: 36.0, align: .Start }) { mut v =>
                 v.col("rail", ui.Box { w: .Fixed { pt: 190.0 }, gap: 2.0 }) { mut v =>
                     tab(s, mut v, "tab_general", "General", .General, s.icons.tune_a, s.icons.tune_m)
+                    tab(s, mut v, "tab_keys", "Shortcuts", .Shortcuts, s.icons.key_a, s.icons.key_m)
                     tab(s, mut v, "tab_agents", "Agents", .Agents, s.icons.agents_a, s.icons.agents_m)
                     tab(s, mut v, "tab_instr", "Instructions", .Instructions, s.icons.instructions_a, s.icons.instructions_m)
                     tab(s, mut v, "tab_mcp", "MCP servers", .Mcp, s.icons.mcp_a, s.icons.mcp_m, s.mcp_servers.len())
@@ -274,6 +276,7 @@ pub fn settings_view(s: App, mut v: ui.View<Msg>) {
                     page_head(mut v, title, text) { mut _v => }
                     match s.settings_tab {
                         .General => general(s, mut v)
+                        .Shortcuts => keys_page(s, mut v)
                         .Agents => {
                             agents_page(s, mut v)
                             add_agent(mut v)

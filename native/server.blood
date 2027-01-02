@@ -220,6 +220,8 @@ pub struct PlanLimits {
 @derive(std.Json, Eq, Show)
 pub struct UpdateView {
     pub version: str = ""
+    /// Whether Ichor looks for new versions.
+    pub on: bool = true
     pub latest: str = ""
     pub state: str = ""
 }
@@ -877,6 +879,11 @@ pub fn markdown(base: str, key: str, text: str) -> Vec<Block> needs { http.Clien
 
 pub fn update_news(base: str, key: str) -> UpdateView needs { http.Client } fails { Trouble } {
     read<UpdateView>(base, "/api/update", key)?
+}
+
+pub fn look_for_updates(base: str, key: str, on: bool) -> UpdateView needs { http.Client } fails { Trouble } {
+    let raw = raw_post(base, key, "/api/update", "{\"on\":$on}")?
+    std.json.decode<UpdateView>(raw) catch { std.json.Bad { .. } => fail Trouble { say: "That could not be saved." } }
 }
 
 pub fn start_update(base: str, key: str) needs { http.Client } fails { Trouble } {

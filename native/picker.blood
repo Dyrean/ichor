@@ -113,6 +113,11 @@ pub struct Prefs {
     pub projects: Vec<ProjectModel> = []
     /// Models that an agent doesn't list itself.
     pub own: Vec<OwnModel> = []
+    pub keys: Vec<KeyPref> = []
+    /// Themes that were taken over from VS Code, as `theme_in` reads them.
+    pub themes: Vec<str> = []
+    /// The sidebar lists threads by when something happened, and not by project.
+    pub by_time: bool = false
 }
 
 pub fn prefs_path(home: str) -> str { std.path.join(home, ".ichor/native.json") }

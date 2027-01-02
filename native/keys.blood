@@ -1,0 +1,194 @@
+namespace native
+
+// Keyboard shortcuts that can be changed: what there is, which keys each has, and the page that sets them.
+
+@derive(std.Json, Eq, Show)
+pub struct KeyPref {
+    pub id: str = ""
+    /// Such as `Ctrl+Shift+N`, or empty for none.
+    pub keys: str = ""
+}
+
+pub struct Bind {
+    pub id: str
+    pub label: str
+    pub keys: str = ""
+}
+
+pub fn binds() -> Vec<Bind> {
+    [
+        Bind { id: "new", label: "New thread", keys: "Ctrl+N" }
+        Bind { id: "scratch", label: "New thread without a project", keys: "Ctrl+Shift+N" }
+        Bind { id: "search", label: "Search and commands", keys: "Ctrl+K" }
+        Bind { id: "sidebar", label: "Show or hide the sidebar", keys: "Ctrl+B" }
+        Bind { id: "settings", label: "Settings", keys: "Ctrl+," }
+        Bind { id: "captain", label: "New Captain" }
+        Bind { id: "usage", label: "Usage" }
+        Bind { id: "hub", label: "Issues and pull requests" }
+        Bind { id: "changes", label: "Changes", keys: "Ctrl+Shift+G" }
+        Bind { id: "side", label: "Side chat", keys: "Ctrl+Shift+S" }
+        Bind { id: "files", label: "Files", keys: "Ctrl+Shift+E" }
+        Bind { id: "model", label: "Choose a model" }
+        Bind { id: "shot", label: "Take a screenshot" }
+        Bind { id: "stop", label: "Stop the agent" }
+    ]
+}
+
+priv fn does(id: str) -> Msg {
+    match id {
+        "new" => .New
+        "scratch" => .NewScratch
+        "search" => .OpenSearch
+        "sidebar" => .ToggleSidebar
+        "settings" => .Nav { page: .Settings }
+        "captain" => .OpenSheet { kind: .Captain, id: "" }
+        "usage" => .Nav { page: .Usage }
+        "hub" => .Nav { page: .Hub }
+        "changes" => .ToggleChanges
+        "side" => .ToggleSideChat
+        "files" => .OpenFiles
+        "model" => .Picking
+        "shot" => .Screenshot { copy: false }
+        "stop" => .Stop
+        _ => .Nothing
+    }
+}
+
+/// The keys of an action now.
+pub fn keys_of(p: Prefs, id: str) -> str {
+    for k in p.keys { if k.id == id { return k.keys.clone() } }
+    for b in binds() {
+        if b.id != id { continue }
+        // What someone gave to another action stays there.
+        if p.keys.any(|k| k.keys == b.keys) { return "" }
+        return b.keys.clone()
+    }
+    ""
+}
+
+/// The same after two spaces, for the end of a hint.
+pub fn keys_hint(s: App, id: str) -> str {
+    let k = keys_of(s.prefs, id)
+    if k.is_empty() { k } else { "  $k" }
+}
+
+/// A chord as the toolkit wants it.
+pub fn chord_in(keys: str) -> Option<(ui.KeyIn, ui.Mods)> {
+    if keys.is_empty() { return .None }
+    let m = ui.Mods { cmd: keys.contains("Ctrl+"), shift: keys.contains("Shift+"), opt: keys.contains("Alt+") }
+    let parts = keys.split("+")
+    let last = parts[parts.len() - 1].lower()
+    for c in last.chars() { return .Some((.Char { ch: c }, m)) }
+    .None
+}
+
+/// Keys that have a fixed meaning.
+priv const FIXED: [str; 8] = ["Ctrl+A", "Ctrl+C", "Ctrl+V", "Ctrl+X", "Ctrl+Y", "Ctrl+Z", "Ctrl+Shift+V", "Ctrl+Shift+Z"]
+
+priv const LETTERS: str = "abcdefghijklmnopqrstuvwxyz0123456789"
+priv const SIGNS: str = ",./;[]-="
+
+/// Listens for what is set, or for any chord while one is being chosen.
+pub fn listen(s: App, mut v: ui.View<Msg>) {
+    if s.recording.is_empty() {
+        for b in binds() {
+            if (b.id == "changes" || b.id == "side" || b.id == "files" || b.id == "stop") && (s.page != .Thread || s.open.is_empty()) { continue }
+            if (b.id == "shot" || b.id == "model") && s.page != .Thread && s.page != .Home { continue }
+            if chord_in(keys_of(s.prefs, b.id)) is .Some((key, mods)) { v.key(key, mods, does(b.id)) }
+        }
+        return
+    }
+    for c in "$LETTERS$SIGNS".chars() {
+        let sign = SIGNS.contains(std.text.from_scalar(c))
+        let name = std.text.from_scalar(c).upper()
+        for (before, mods) in [("Ctrl+", ui.Mods { cmd: true }), ("Alt+", ui.Mods { opt: true }), ("Ctrl+Alt+", ui.Mods { cmd: true, opt: true }), ("Ctrl+Shift+", ui.Mods { cmd: true, shift: true }), ("Alt+Shift+", ui.Mods { opt: true, shift: true })] {
+            // Shift turns a sign into another one.
+            if sign && mods.shift { continue }
+            v.key(.Char { ch: c }, mods, .SetKeys { id: s.recording.clone(), keys: "$before$name" })
+        }
+    }
+    v.key(.Backspace, ui.Mods {}, .SetKeys { id: s.recording.clone(), keys: "" })
+}
+
+/// Gives an action its keys, unless something else has them.
+pub fn set_keys(mut s: App, id: str, keys: str) {
+    if !keys.is_empty() {
+        if has(FIXED.to_vec(), keys) {
+            tell(mut s, "$keys always does the same in text. Try others.")
+            return
+        }
+        for b in binds() {
+            if b.id != id && keys_of(s.prefs, b.id) == keys {
+                tell(mut s, "$keys already does \"${b.label}\". Try others.")
+                return
+            }
+        }
+    }
+    let kept: Vec<KeyPref> = []
+    for k in s.prefs.keys { if k.id != id { kept.push(k.clone()) } }
+    let usual = ""
+    for b in binds() { if b.id == id { usual = b.keys.clone() } }
+    s.prefs.keys = kept
+    if keys != usual { s.prefs.keys.push(KeyPref { id: id.clone(), keys: keys.clone() }) }
+    s.recording = ""
+}
+
+pub fn keys_page(s: App, mut v: ui.View<Msg>) {
+    let soft = v.style(words(SOFT, font(13.0)))
+    let muted = v.style(words(MUTED, font(12.5)))
+    block_of(mut v, "own", "Yours to change", "Press one, then the keys you want. Backspace leaves it without keys, and Escape keeps it as it was.") { mut v =>
+        let first = true
+        for b in binds() {
+            if !first { divider(mut v, "d${b.id}") }
+            first = false
+            let now = keys_of(s.prefs, b.id)
+            let on = s.recording == b.id
+            v.row("k${b.id}", ui.Box { align: .Center, h: .Fixed { pt: 38.0 }, gap: 8.0 }) { mut v =>
+                v.text_box("n", b.label, .Fill, .Hug, soft)
+                if s.prefs.keys.any(|k| k.id == b.id) && !on { quiet_text(mut v, "reset", "Reset", .ResetKeys { id: b.id.clone() }) }
+                v.row("set", ui.Box { style: pill_style(mut v, on), w: .Hug, align: .Center }) { mut v =>
+                    v.on_click(.RecordKeys { id: if on { "" } else { b.id.clone() } })
+                    v.describe_click_label("Change the keys of ${b.label}")
+                    v.text("t", if on { "Press the keys…" } else if now.is_empty() { "Add keys" } else { now }, if now.is_empty() && !on { muted } else { soft })
+                }
+            }
+        }
+    }
+    block_of(mut v, "fixed", "Always the same", "") { mut v =>
+        let first = true
+        for (name, keys) in [
+            ("Send", "Enter"), ("New line in a message", "Shift+Enter"), ("Send once the agent is done", "Alt+Enter"), ("Use the suggestion", "Tab")
+            ("Paste words, a screenshot or files", "Ctrl+V"), ("Back and forward", "Alt+← →"), ("Close what is open", "Escape")
+        ] {
+            if !first { divider(mut v, "d$keys") }
+            first = false
+            v.row("k$keys", ui.Box { align: .Center, h: .Fixed { pt: 36.0 } }) { mut v =>
+                v.text_box("n", name, .Fill, .Hug, soft)
+                cap(mut v, "c", keys)
+            }
+        }
+    }
+}
+
+priv fn quiet_text(mut v: ui.View<Msg>, key: str, text: str, move msg: Msg) {
+    v.row(key, ui.Box { style: button_style(mut v, false), w: .Hug }) { mut v =>
+        v.on_click(move msg)
+        v.text("t", text, v.style(words(MUTED, font(12.5))))
+    }
+}
+
+test "shortcuts can be changed, and never do two things" {
+    let s = App { base: "", key: "", folder: "" }
+    assert keys_of(s.prefs, "new") == "Ctrl+N" && keys_of(s.prefs, "captain").is_empty()
+    set_keys(mut s, "new", "Ctrl+K")
+    assert keys_of(s.prefs, "new") == "Ctrl+N" && s.notice.contains("Search")
+    set_keys(mut s, "new", "Ctrl+V")
+    assert keys_of(s.prefs, "new") == "Ctrl+N"
+    set_keys(mut s, "search", "")
+    set_keys(mut s, "new", "Ctrl+K")
+    assert keys_of(s.prefs, "new") == "Ctrl+K" && keys_of(s.prefs, "search").is_empty()
+    set_keys(mut s, "new", "Ctrl+N")
+    assert s.prefs.keys.len() == 1
+    let (key, mods) = chord_in("Ctrl+Shift+G") ?? (ui.KeyIn.Escape, ui.Mods {})
+    assert key == .Char { ch: 'g' } && mods.cmd && mods.shift && !mods.opt && chord_in("") is .None
+}
