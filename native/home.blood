@@ -1,0 +1,123 @@
+namespace native
+
+// Home: a large message box, and under it what needs a person, what works, and where to go on.
+
+/// Blood that hangs from the top of Home in big dots, and slowly moves.
+priv fn curtain(mut v: ui.View<Msg>, w: f32, busy: u64) {
+    let h: f32 = 132.0
+    v.canvas("curtain", ui.Size { w, h }) { mut c, time =>
+        let t = time.cycle_ms(628318u64) * 628.318 * (if busy > 0 { 1.6 } else { 0.8 })
+        let step = if w / 120.0 > 8.0 { std.f32.ceil(w / 480.0) * 4.0 } else { 8.0 }
+        let n = (w / step).to_u64() + 1
+        for i in 0..n {
+            if i >= 126 { break }
+            let x = i.to_f32()
+            let hang = 0.34 + 0.2 * std.f32.sin(x / 9.0 + t * 0.21) + 0.14 * std.f32.sin(x / 3.7 - t * 0.33) + 0.08 * std.f32.sin(x / 1.6 + t * 0.47)
+            let long = std.f32.round(h * hang / step) * step
+            let at = x * step + step * 0.5
+            if long >= step {
+                c.line(ui.canvas.Pt.new(at, 0.0), ui.canvas.Pt.new(at, long), ui.canvas.StrokeStyle { width: step, ink: ink_a(BLOOD, 0.02) })
+            }
+            let near = std.f32.round(h * (hang - 0.24) / step) * step
+            if near >= step {
+                c.line(ui.canvas.Pt.new(at, 0.0), ui.canvas.Pt.new(at, near), ui.canvas.StrokeStyle { width: step, ink: ink_a(BLOOD, 0.03) })
+            }
+        }
+    }
+}
+
+priv fn part(s: App, mut v: ui.View<Msg>, key: str, name: str, list: Vec<Thread>, hot: bool) {
+    if list.is_empty() { return }
+    let head = v.style(words(if hot { BLOOD_HI } else { MUTED }, font(12.5, ui.FACE_MEDIUM)))
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        v.row("h", ui.Box { pad: ui.Insets.xy(12.0, 4.0) }) { mut v => v.text("t", name, head) }
+        for t in list { thread_line(s, t, mut v) }
+    }
+}
+
+priv fn captain_cards(s: App, mut v: ui.View<Msg>) {
+    let head = v.style(words(MUTED, font(12.5, ui.FACE_MEDIUM)))
+    let name = v.style(words(FG, font(13.5, ui.FACE_MEDIUM)))
+    let muted = v.style(words(MUTED, font(12.0, ui.FACE_REGULAR, 16.0)))
+    let all = captains_of(s)
+    v.col("captains", ui.Box { gap: 6.0 }) { mut v =>
+        v.row("h", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 12.0, top: 0.0, right: 2.0, bottom: 0.0 } }) { mut v =>
+            v.text("t", "Captains", head)
+            v.row("new", ui.Box { style: button_style(mut v, false), w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.on_click(.OpenSheet { kind: .Captain, id: "" })
+                draw_ui_icon(mut v, "i", s.icons.plus_m, 12.0)
+                v.text("t", "New Captain", head)
+            }
+        }
+        let card = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(RAISE)), border: .Some(ink(LINE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(13.0, 11.0), animate: true })
+        if all.is_empty() {
+            v.row("none", ui.Box { style: card, align: .Center, gap: 13.0 }) { mut v =>
+                v.on_click(.OpenSheet { kind: .Captain, id: "" })
+                face(mut v, "f", "own", 32.0)
+                v.col("t", ui.Box { gap: 1.0 }) { mut v =>
+                    v.text("n", "Give a job to a Captain", name)
+                    v.text_box("d", "It splits the work among other threads, checks what they report, and brings decisions back to you.", .Fill, .Hug, muted)
+                }
+            }
+            return
+        }
+        let at: u64 = 0
+        while at < all.len() && at < 6 {
+            v.row("r$at", ui.Box { gap: 8.0 }) { mut v =>
+                for i in at..(at + 2) {
+                    if i >= all.len() {
+                        v.spacer("x", .Fill, .Fixed { pt: 1.0 })
+                        continue
+                    }
+                    let t = all[i]
+                    let busy: u64 = 0
+                    let crew = crew_of(s, t.id)
+                    for c in crew { if works(s, c) { busy += 1 } }
+                    v.row("c${t.id}", ui.Box { style: card, h: .Fixed { pt: 62.0 }, align: .Center, gap: 12.0 }) { mut v =>
+                        v.on_click(.Open { id: t.id.clone() })
+                        face(mut v, "f", t.id, 32.0, works(s, t))
+                        v.col("t", ui.Box { gap: 1.0 }) { mut v =>
+                            v.text("n", short(title_of(t), 30), name)
+                            v.text("d", if busy > 0 { "$busy of ${crew.len()} in its crew at work" } else { short(said_of(s, t), 40) }, muted)
+                        }
+                        if t.goal_share >= 0.0 { liquid_bar(mut v, "g", 52.0, 10.0, (t.goal_share * 100.0).to_i64()) }
+                    }
+                    menu_on(mut v, t.id)
+                }
+            }
+            at += 2
+        }
+    }
+}
+
+pub fn home_view(s: App, mut v: ui.View<Msg>) {
+    let big = v.style(words(FG, font(25.0, ui.FACE_LIGHT)))
+    let asks: Vec<Thread> = []
+    let busy: Vec<Thread> = []
+    let rest: Vec<Thread> = []
+    for t in s.threads {
+        if !current(s, t) { continue }
+        if works(s, t) { busy.push(t.clone()) }
+        else if failed(t) { asks.push(t.clone()) }
+        else if t.is_lead == 0 && t.parent_id.is_empty() && rest.len() < 6 { rest.push(t.clone()) }
+    }
+    let wide = v.width() - (if s.sidebar_open { 269.0 } else { 0.0 })
+    v.stack("home", ui.Box { h: .Fill }) { mut v =>
+        curtain(mut v, wide, busy.len())
+        v.scroll("page", ui.Box { h: .Fill }) { mut v =>
+            v.row("center", ui.Box { justify: .Center, pad: ui.Insets { left: 24.0, top: if v.height() > 760.0 { 96.0 } else { 56.0 }, right: 24.0, bottom: 40.0 } }) { mut v =>
+                v.col("inner", ui.Box { max_w: 720.0, gap: 26.0 }) { mut v =>
+                    v.col("hero", ui.Box { align: .Center, gap: 14.0 }) { mut v =>
+                        draw_ichor_logo(s, mut v, "logo", 46.0)
+                        v.text("ask", if s.scratch || s.folder.is_empty() { "What should we do?" } else { "What should we do in ${short(folder_name(s.folder), 24)}?" }, big)
+                    }
+                    message_box(s, true, mut v)
+                    part(s, mut v, "asks", "Needs you", asks, true)
+                    part(s, mut v, "busy", "Working now", busy, false)
+                    captain_cards(s, mut v)
+                    part(s, mut v, "rest", "Continue", rest, false)
+                }
+            }
+        }
+    }
+}

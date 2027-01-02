@@ -1,0 +1,287 @@
+namespace native
+
+// What can be done with a thread, from the menu that a right click opens, and how threads are listed.
+
+pub enum Act {
+    Pin
+    Unpin
+    Archive
+    Restore
+    Settle
+    Reopen
+    Fork
+    Snooze { minutes: i64 }
+    Join { captain: str }
+    Leave
+    Unlead
+    CopyId
+    CopyFolder
+    NewHere
+}
+
+/// The menu of a thread, where it was opened.
+pub struct Menu {
+    pub id: str = ""
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    /// "", "snooze" or "crew".
+    pub page: str = ""
+}
+
+pub fn thread_of(s: App, id: str) -> Option<Thread> {
+    for t in s.threads {
+        if t.id == id { return .Some(t.clone()) }
+    }
+    .None
+}
+
+pub fn title_of(t: Thread) -> str { if t.title.is_empty() { "New thread" } else { t.title.clone() } }
+
+pub fn place_of(t: Thread) -> str {
+    if t.scratch != 0 { "No project" } else if !t.project_name.is_empty() { t.project_name.clone() } else { folder_name(t.cwd) }
+}
+
+pub fn works(s: App, t: Thread) -> bool { t.run_status == "running" || (t.id == s.open && s.view.busy) }
+
+pub fn failed(t: Thread) -> bool { t.run_status == "failed" || t.run_status == "interrupted" }
+
+pub fn asleep(s: App, t: Thread) -> bool { t.snoozed_until > s.now * 1000 && t.run_status != "running" }
+
+/// Whether it belongs in the lists of what goes on.
+pub fn current(s: App, t: Thread) -> bool { t.archived == 0 && t.settled == 0 && !asleep(s, t) }
+
+/// The threads that work for one, those at work first.
+pub fn crew_of(s: App, id: str) -> Vec<Thread> {
+    let out: Vec<Thread> = []
+    for busy in [true, false] {
+        for t in s.threads {
+            if t.parent_id == id && t.archived == 0 && works(s, t) == busy { out.push(t.clone()) }
+        }
+    }
+    out
+}
+
+pub fn captains_of(s: App) -> Vec<Thread> {
+    let out: Vec<Thread> = []
+    for t in s.threads {
+        if t.is_lead != 0 && t.archived == 0 { out.push(t.clone()) }
+    }
+    out
+}
+
+/// What to say about a thread in a few words, or empty.
+pub fn said_of(s: App, t: Thread) -> str {
+    if works(s, t) { return if t.id == s.open && !s.view.doing.is_empty() { s.view.doing.clone() } else { "Working" } }
+    if t.run_status == "failed" { return "Stopped early" }
+    if t.run_status == "interrupted" { return "Interrupted" }
+    if t.pull_number > 0 && t.pull_status != "merged" && t.pull_status != "closed" { return "Pull request #${t.pull_number}" }
+    if !t.goal.is_empty() { return t.goal.clone() }
+    let wake = time_left(t.timer_at, s.now)
+    if !wake.is_empty() { return "Wakes in $wake" }
+    if t.is_lead != 0 { t.about.clone() } else { "" }
+}
+
+/// How long ago something was, in few letters.
+pub fn ago(iso: str, now: i64) -> str {
+    let at = epoch(iso)
+    if at == 0 || now == 0 { return "" }
+    let mins = (now - at) / 60
+    if mins < 1 { return "now" }
+    if mins < 60 { return "${mins}m" }
+    if mins < 1440 { return "${mins / 60}h" }
+    if mins < 43200 { return "${mins / 1440}d" }
+    "${mins / 43200}mo"
+}
+
+/// Opens the thread's menu where the thing just drawn is right-clicked.
+pub fn menu_on(mut v: ui.View<Msg>, id: str) {
+    v.on_input { move ev =>
+        if ev.kind is .Down { button, .. } {
+            if button == .Right { return .Send(.OpenMenu { id: id.clone(), x: ev.x, y: ev.y }) }
+        }
+        .Pass
+    }
+}
+
+/// A thread's own mark: a Captain's face, or that of its agent.
+pub fn mark_of(s: App, t: Thread, mut v: ui.View<Msg>, size: f32) {
+    if t.is_lead != 0 { face(mut v, "mark", t.id, size, works(s, t)) } else { draw_brand(s, mut v, "mark", t.harness, size) }
+}
+
+/// One line in the sidebar.
+pub fn thread_row(s: App, t: Thread, show_project: bool, mut v: ui.View<Msg>) {
+    let on = s.page == .Thread && t.id == s.open
+    let here = on || s.menu.id == t.id
+    let box = v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0), radius: 8.0, bg: if here { .Some(ink(CHOSEN)) } else { .None }, hover_bg: .Some(ink(if here { CHOSEN } else { HOVER })), animate: true })
+    let title = v.style(words(if on || works(s, t) { FG } else { SOFT }, font(13.0)))
+    let small = v.style(words(MUTED, font(11.5)))
+    v.row("t${t.id}", ui.Box { style: box, h: .Fixed { pt: 31.0 }, gap: 9.0, align: .Center }) { mut v =>
+        v.on_click(.Open { id: t.id.clone() })
+        mark_of(s, t, mut v, if t.is_lead != 0 { 16.0 } else { 14.0 })
+        v.text_box("title", short(title_of(t), if show_project { 20 } else { 25 }), .Fill, .Fixed { pt: 18.0 }, title)
+        if works(s, t) {
+            spinner(mut v, "live", 12.0)
+        } else if failed(t) {
+            v.rect("bad", ui.Box { style: v.style(ui.Style { bg: .Some(ink(BLOOD)), corners: .Circle }), w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 } })
+        } else {
+            v.text("when", if show_project { short(place_of(t), 9) } else { ago(t.active_at, s.now) }, small)
+        }
+    }
+    menu_on(mut v, t.id)
+}
+
+/// A wider line for a page: what it is, what it does, where it is, and since when.
+pub fn thread_line(s: App, t: Thread, mut v: ui.View<Msg>) {
+    let box = v.style(ui.Style { pad: ui.Insets.xy(12.0, 9.0), radius: 10.0, bg: if s.menu.id == t.id { .Some(ink(HOVER)) } else { .None }, hover_bg: .Some(ink(RAISE)), animate: true })
+    let title = v.style(words(FG, font(14.0, ui.FACE_MEDIUM)))
+    let muted = v.style(words(MUTED, font(12.5)))
+    let hot = v.style(words(BLOOD_HI, font(12.5)))
+    let said = said_of(s, t)
+    v.row("l${t.id}", ui.Box { style: box, align: .Center, gap: 12.0 }) { mut v =>
+        v.on_click(.Open { id: t.id.clone() })
+        mark_of(s, t, mut v, 16.0)
+        v.col("what", ui.Box { gap: 1.0 }) { mut v =>
+            v.text("t", short(title_of(t), 64), title)
+            if !said.is_empty() {
+                v.row("s", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+                    if works(s, t) { spinner(mut v, "sp", 11.0) }
+                    v.text("x", short(said, 74), if failed(t) { hot } else { muted })
+                }
+            }
+        }
+        if t.goal_share >= 0.0 { liquid_bar(mut v, "goal", 60.0, 10.0, (t.goal_share * 100.0).to_i64()) }
+        v.text("where", short(place_of(t), 20), muted)
+        v.row("when", ui.Box { w: .Fixed { pt: 30.0 }, justify: .End }) { mut v => v.text("t", ago(t.active_at, s.now), muted) }
+    }
+    menu_on(mut v, t.id)
+}
+
+// ---- The menu ----
+
+priv fn item(mut v: ui.View<Msg>, key: str, icon: ui.ImageId, label: str, move msg: Msg, danger: bool = false, more: ui.ImageId = ui.ImageId.none()) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0), radius: 7.0, hover_bg: .Some(if danger { ink_a(BLOOD, 0.2) } else { ink(CHOSEN) }) })
+    let text = v.style(words(if danger { BLOOD_HI } else { FG }, font(13.0)))
+    v.row(key, ui.Box { style: st, h: .Fixed { pt: 30.0 }, align: .Center, gap: 10.0 }) { mut v =>
+        v.on_click(move msg)
+        draw_ui_icon(mut v, "i", icon, 14.0)
+        v.text_box("t", label, .Fill, .Hug, text)
+        draw_ui_icon(mut v, "m", more, 12.0)
+    }
+}
+
+priv fn gap_line(mut v: ui.View<Msg>, key: str) {
+    v.col(key, ui.Box { pad: ui.Insets.xy(4.0, 4.0) }) { mut v => divider(mut v, "l") }
+}
+
+pub fn menu_overlay(s: App, mut v: ui.View<Msg>) {
+    if thread_of(s, s.menu.id) is .Some(t) {
+        let back = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()) })
+        let pane = v.style(ui.Style { bg: .Some(ink(RAISE)), hover_bg: .Some(ink(RAISE)), pressed_bg: .Some(ink(RAISE)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 11.0, pad: ui.Insets.all(5.0), shadow_blur: 26.0, shadow_dy: 8.0, shadow_alpha: 0.4 })
+        let w: f32 = 232.0
+        let x = if s.menu.x > v.width() - w - 8.0 { v.width() - w - 8.0 } else { s.menu.x }
+        // In the lower half it grows upwards, so that all of it is seen.
+        let low = s.menu.y > v.height() * 0.5
+        let pad = if low { ui.Insets { left: x, top: 0.0, right: 0.0, bottom: v.height() - s.menu.y } } else { ui.Insets { left: x, top: s.menu.y, right: 0.0, bottom: 0.0 } }
+        let id = t.id
+        v.col("menu", ui.Box { style: back, w: .Fill, h: .Fill, justify: if low { .End } else { .Start }, pad }) { mut v =>
+            v.on_click(.Dismiss)
+            v.col("pane", ui.Box { style: pane, w: .Fixed { pt: w } }) { mut v =>
+                v.on_click(.Nothing)
+                let head = v.style(words(MUTED, font(12.0, ui.FACE_MEDIUM)))
+                if s.menu.page == "snooze" {
+                    v.row("h", ui.Box { pad: ui.Insets.xy(9.0, 6.0) }) { mut v => v.text("t", "Snooze until something happens, or for", head) }
+                    for (name, minutes) in [("1 hour", 60i64), ("4 hours", 240), ("A day", 1440), ("A week", 10080)] {
+                        item(mut v, "z$minutes", s.icons.clock, name, .Do { id: id.clone(), act: .Snooze { minutes } })
+                    }
+                    return
+                }
+                if s.menu.page == "crew" {
+                    v.row("h", ui.Box { pad: ui.Insets.xy(9.0, 6.0) }) { mut v => v.text("t", "Join the crew of", head) }
+                    for c in captains_of(s) {
+                        if c.id != id { item(mut v, "c${c.id}", s.icons.crown, short(title_of(c), 24), .Do { id: id.clone(), act: .Join { captain: c.id.clone() } }) }
+                    }
+                    return
+                }
+                // Alone: not a Captain, and for nobody else.
+                let alone = t.is_lead == 0 && t.parent_id.is_empty()
+                item(mut v, "pin", s.icons.pin, if t.pinned != 0 { "Unpin" } else { "Pin" }, .Do { id: id.clone(), act: if t.pinned != 0 { .Unpin } else { .Pin } })
+                item(mut v, "rename", s.icons.pen, "Rename…", .OpenSheet { kind: .Rename, id: id.clone() })
+                item(mut v, "fork", s.icons.fork, "Fork", .Do { id: id.clone(), act: .Fork })
+                item(mut v, "new", s.icons.plus_m, "New thread here", .Do { id: id.clone(), act: .NewHere })
+                if alone && !works(s, t) {
+                    if t.settled != 0 || asleep(s, t) {
+                        item(mut v, "reopen", s.icons.restore, "Reopen", .Do { id: id.clone(), act: .Reopen })
+                    } else {
+                        item(mut v, "settle", s.icons.settle, "Settle", .Do { id: id.clone(), act: .Settle })
+                        item(mut v, "snooze", s.icons.clock, "Snooze", .MenuPage { page: "snooze" }, false, s.icons.next)
+                    }
+                }
+                gap_line(mut v, "g1")
+                if t.is_lead != 0 {
+                    item(mut v, "edit", s.icons.crown_a, "Captain's rules and plan…", .OpenSheet { kind: .CaptainEdit, id: id.clone() })
+                    item(mut v, "limits", s.icons.target, "Limits…", .OpenSheet { kind: .Limits, id: id.clone() })
+                    item(mut v, "unlead", s.icons.restore, "Turn back into a thread", .Do { id: id.clone(), act: .Unlead })
+                } else if !t.parent_id.is_empty() {
+                    item(mut v, "leave", s.icons.crown, "Remove from the crew", .Do { id: id.clone(), act: .Leave })
+                } else {
+                    item(mut v, "lead", s.icons.crown_a, "Make it a Captain…", .OpenSheet { kind: .Captain, id: id.clone() })
+                    if !captains_of(s).is_empty() { item(mut v, "join", s.icons.crown, "Add to a crew", .MenuPage { page: "crew" }, false, s.icons.next) }
+                }
+                if t.scratch != 0 { item(mut v, "promote", s.icons.folder, "Turn into a project…", .OpenSheet { kind: .Promote, id: id.clone() }) }
+                gap_line(mut v, "g2")
+                item(mut v, "copyid", s.icons.copy, "Copy ID", .Do { id: id.clone(), act: .CopyId })
+                item(mut v, "copydir", s.icons.copy, "Copy folder path", .Do { id: id.clone(), act: .CopyFolder })
+                gap_line(mut v, "g3")
+                item(mut v, "archive", if t.archived != 0 { s.icons.restore } else { s.icons.archive }, if t.archived != 0 { "Restore" } else { "Archive" }, .Do { id: id.clone(), act: if t.archived != 0 { .Restore } else { .Archive } })
+                item(mut v, "delete", s.icons.trash_a, if s.confirm_delete { "Press again to delete" } else { "Delete…" }, .DeleteThread { id: id.clone() }, true)
+            }
+        }
+    }
+}
+
+/// Does what was chosen in the menu, and says so when it can't be seen.
+pub fn do_act(mut s: App, id: str, act: Act) needs { http.Client } fails { Trouble } {
+    s.menu = Menu {}
+    let (base, key) = (s.base.clone(), s.key.clone())
+    let said = ""
+    match act {
+        .Pin => mark_thread(base, key, id, "pin", true)?
+        .Unpin => mark_thread(base, key, id, "pin", false)?
+        .Archive => {
+            mark_thread(base, key, id, "archive", true)?
+            said = "Archived. It is under Archive at the end of the sidebar."
+        }
+        .Restore => mark_thread(base, key, id, "archive", false)?
+        .Settle => {
+            organize_thread(base, key, id, "settle")?
+            said = "Settled. It is under Settled at the end of the sidebar."
+        }
+        .Reopen => organize_thread(base, key, id, "reopen")?
+        .Snooze { minutes } => {
+            organize_thread(base, key, id, "snooze", minutes)?
+            said = "Snoozed. It is under Snoozed until then."
+        }
+        .Fork => {
+            let made = fork_thread(base, key, id)?
+            s.threads = threads(base, key)?
+            open_thread(mut s, made.id)?
+            said = "This is the copy. The first thread stays as it was."
+        }
+        .Join { captain } => set_crew(base, key, id, captain)?
+        .Leave => set_crew(base, key, id, "")?
+        .Unlead => set_lead(base, key, id, false, "")?
+        .CopyId => {
+            s.copy = id.clone()
+            said = "Copied the ID."
+        }
+        .CopyFolder => {
+            if thread_of(s, id) is .Some(t) { s.copy = t.cwd }
+            said = "Copied the folder path."
+        }
+        .NewHere => {
+            if thread_of(s, id) is .Some(t) { act_new(mut s, if t.scratch != 0 { "" } else { t.cwd }, t.scratch != 0) }
+        }
+    }
+    s.threads = threads(base, key)?
+    if !said.is_empty() { tell(mut s, said) }
+}

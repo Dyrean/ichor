@@ -30,6 +30,18 @@ pub struct Thread {
     pub scratch: i64 = 0
     pub project_name: str = ""
     pub parent_id: str = ""
+    /// 1 for a Captain, and what it is for.
+    pub is_lead: i64 = 0
+    pub about: str = ""
+    /// Its goal, and how far it is: 0 to 1, or below 0 for a goal that no number measures.
+    pub goal: str = ""
+    pub goal_share: f64 = -1.0
+    pub timer_at: str = ""
+    pub pull_number: i64 = 0
+    pub pull_status: str = ""
+    pub settled: i64 = 0
+    /// In milliseconds since 1970.
+    pub snoozed_until: i64 = 0
 }
 
 @derive(std.Json, Eq, Show)
@@ -68,6 +80,15 @@ pub struct Automation {
 pub struct AutomationView {
     pub automation: Automation = Automation {}
     pub next_at: str = ""
+    pub runs: Vec<AutomationRun> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AutomationRun {
+    pub at: str = ""
+    pub session_id: str = ""
+    /// Why nothing was started, or empty.
+    pub problem: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -82,7 +103,7 @@ pub struct AutomationPreset {
 }
 
 @derive(std.Json)
-struct AutomationSave {
+pub struct AutomationSave {
     id: str = ""
     name: str
     prompt: str
@@ -498,6 +519,14 @@ pub fn toggle_automation(base: str, key: str, a: Automation, enabled: bool) need
     })?
 }
 
+pub fn save_automation(base: str, key: str, a: AutomationSave) needs { http.Client } fails { Trouble } {
+    let _ = send<AutomationSave>(base, "/api/automations", key, a)?
+}
+
+pub fn delete_automation(base: str, key: str, id: str) needs { http.Client } fails { Trouble } {
+    let _ = call(http.ClientRequest.delete("$base/api/automations/$id"), key)?
+}
+
 pub fn add_preset_automation(base: str, key: str, p: AutomationPreset, cwd: str, harness: str) needs { http.Client } fails { Trouble } {
     let _ = send<AutomationSave>(base, "/api/automations", key, AutomationSave {
         id: "", name: p.name.clone(), prompt: p.prompt.clone(), cwd: cwd.clone(),
@@ -534,6 +563,147 @@ pub fn default_mode(base: str, key: str) -> str needs { http.Client } fails { Tr
 
 pub fn set_default_mode(base: str, key: str, mode: str) needs { http.Client } fails { Trouble } {
     let _ = send<ModeBody>(base, "/api/default-mode", key, ModeBody { mode: mode.clone() })?
+}
+
+// ---- What can be done with a thread ----
+
+@derive(std.Json)
+struct OnBody { on: bool }
+@derive(std.Json)
+struct TitleBody { title: str }
+@derive(std.Json)
+struct ForkBody { message_id: i64 }
+@derive(std.Json)
+struct OrganizeBody { action: str, minutes: i64 }
+@derive(std.Json)
+struct LeadBody { on: bool, about: str }
+@derive(std.Json)
+struct CrewBody { captain: str }
+@derive(std.Json)
+struct NoteBody { name: str, text: str }
+
+/// `what` is `pin` or `archive`.
+pub fn mark_thread(base: str, key: str, id: str, what: str, on: bool) needs { http.Client } fails { Trouble } {
+    let _ = send<OnBody>(base, "/api/sessions/$id/$what", key, OnBody { on })?
+}
+
+pub fn rename_thread(base: str, key: str, id: str, title: str) needs { http.Client } fails { Trouble } {
+    let _ = send<TitleBody>(base, "/api/sessions/$id/title", key, TitleBody { title: title.clone() })?
+}
+
+/// Makes a project of a thread without one. Its files stay where they are.
+pub fn promote_thread(base: str, key: str, id: str, title: str) needs { http.Client } fails { Trouble } {
+    let _ = send<TitleBody>(base, "/api/sessions/$id/promote", key, TitleBody { title: title.clone() })?
+}
+
+pub fn fork_thread(base: str, key: str, id: str) -> Thread needs { http.Client } fails { Trouble } {
+    let made = send<ForkBody>(base, "/api/sessions/$id/fork", key, ForkBody { message_id: 0 })?
+    std.json.decode<Thread>(made) catch { std.json.Bad { .. } => fail Trouble { say: "Could not read the new thread." } }
+}
+
+/// `action` is `settle`, `reopen` or `snooze`.
+pub fn organize_thread(base: str, key: str, id: str, action: str, minutes: i64 = 0) needs { http.Client } fails { Trouble } {
+    let _ = send<OrganizeBody>(base, "/api/sessions/$id/organize", key, OrganizeBody { action: action.clone(), minutes })?
+}
+
+// ---- Captains ----
+
+/// A Captain to start from.
+@derive(std.Json, Eq, Show)
+pub struct CaptainKit {
+    pub name: str = ""
+    pub title: str = ""
+    pub description: str = ""
+    pub about: str = ""
+    pub rules: str = ""
+    pub crew_rules: str = ""
+    pub budget_micros: i64 = 0
+    pub crew: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Note {
+    pub name: str = ""
+    pub text: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Goal {
+    pub id: i64 = 0
+    pub title: str = ""
+    pub kind: str = ""
+    pub proof: str = ""
+    pub unit: str = ""
+    pub baseline: f64 = 0.0
+    pub target: f64 = 0.0
+    pub value: f64 = 0.0
+    pub progress: str = ""
+    /// `proposed`, `active`, `paused`, `done` or `ended`.
+    pub status: str = ""
+    pub ask_micros: i64 = 0
+    pub ask_tokens: i64 = 0
+    pub ask_crew: i64 = 0
+}
+
+/// What a Captain and its crew may use, and did use. 0 is no limit.
+@derive(std.Json, Eq, Show)
+pub struct CaptainLimits {
+    pub budget_micros: i64 = 0
+    pub spent_micros: i64 = 0
+    pub token_limit: i64 = 0
+    pub tokens: i64 = 0
+    pub crew: i64 = 8
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GoalsView {
+    pub goals: Vec<Goal> = []
+    pub limits: CaptainLimits = CaptainLimits {}
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LimitsBody {
+    pub budget_micros: i64 = 0
+    pub token_limit: i64 = 0
+    pub crew: i64 = 8
+}
+
+@derive(std.Json)
+struct GoalBody { action: str, limits: Option<LimitsBody> = .None }
+
+pub fn captain_kits(base: str, key: str) -> Vec<CaptainKit> needs { http.Client } fails { Trouble } {
+    read<Vec<CaptainKit>>(base, "/api/captains", key)?
+}
+
+/// Makes a thread a Captain and says what it is for, or turns it back into a thread.
+pub fn set_lead(base: str, key: str, id: str, on: bool, about: str) needs { http.Client } fails { Trouble } {
+    let _ = send<LeadBody>(base, "/api/sessions/$id/lead", key, LeadBody { on, about: about.clone() })?
+}
+
+/// Puts a thread in a Captain's crew, or takes it out when `captain` is empty.
+pub fn set_crew(base: str, key: str, id: str, captain: str) needs { http.Client } fails { Trouble } {
+    let _ = send<CrewBody>(base, "/api/sessions/$id/crew", key, CrewBody { captain: captain.clone() })?
+}
+
+pub fn notes(base: str, key: str, id: str) -> Vec<Note> needs { http.Client } fails { Trouble } {
+    read<Vec<Note>>(base, "/api/sessions/$id/notes", key)?
+}
+
+pub fn save_note(base: str, key: str, id: str, name: str, text: str) needs { http.Client } fails { Trouble } {
+    let _ = send<NoteBody>(base, "/api/sessions/$id/notes", key, NoteBody { name: name.clone(), text: text.clone() })?
+}
+
+pub fn goals(base: str, key: str, id: str) -> GoalsView needs { http.Client } fails { Trouble } {
+    read<GoalsView>(base, "/api/sessions/$id/goals", key)?
+}
+
+/// `action` is `launch`, `pause`, `resume`, `end` or `delete`.
+pub fn act_on_goal(base: str, key: str, id: str, goal: i64, action: str, limits: Option<LimitsBody>) needs { http.Client } fails { Trouble } {
+    let _ = send<GoalBody>(base, "/api/sessions/$id/goals/$goal", key, GoalBody { action: action.clone(), limits: limits.clone() })?
+}
+
+pub fn set_limits(base: str, key: str, id: str, limits: LimitsBody) needs { http.Client } fails { Trouble } {
+    let _ = send<LimitsBody>(base, "/api/sessions/$id/limits", key, limits)?
 }
 
 /// `model` is `provider/id`; empty keeps what the thread has.

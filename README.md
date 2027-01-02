@@ -31,9 +31,10 @@ Run `ichor .` in a project folder (or launch `ichor-native` from your app menu) 
 
 - **Switch agents mid-thread.** Move a live conversation between Codex, Claude Code, Antigravity, Pi, or ACP agents while keeping history, diffs, and usage tracking intact.
 - **Project & scratch threads.** Organize threads by project folder or start a one-off **No project** scratch thread (`Ctrl+Shift+N`) under `~/.ichor/scratch/` and promote it to a project later.
-- **Side chat & diffs.** Open a side chat (`Ctrl+Shift+G` for git changes) alongside the main thread without losing your place, and toggle right panels fullscreen when reviewing diffs.
+- **Side chat & diffs.** Open a side chat (`Ctrl+Shift+S`) or the git changes (`Ctrl+Shift+G`) alongside the main thread without losing your place, and toggle right panels fullscreen when reviewing diffs.
 - **Ghost-text suggestions.** When a thread is idle, Ichor surfaces next-step prompt suggestions from the agent's reply — press `Tab` to accept without extra AI calls.
-- **Automations & Captains.** Run scheduled or webhook automations from built-in presets, or use a Captain to coordinate crew threads within token and budget limits.
+- **Automations & Captains.** Run scheduled or webhook automations from built-in presets, or give a job to a Captain: a thread that coordinates a crew of others, with goals, within token and budget limits.
+- **Everything on a thread.** Right-click one to pin, rename, fork, settle, snooze, archive or delete it, or to make it a Captain. `Ctrl+K` finds threads, messages and commands.
 - **Optional instructions.** Threads send your prompt cleanly by default; add optional global or per-project instructions in **Settings** whenever you want extra guidance.
 - **Local-first data.** Everything lives under `~/.ichor/` (`ichor.db`, `native.key`, `scratch/`, `images/`, `files/`, `durable/`, `undo/`), and deleting a thread cleans up its scratch folder and attachments.
 

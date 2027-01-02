@@ -1,0 +1,99 @@
+namespace native
+
+// Automations: what starts by itself, and presets to begin with.
+
+pub fn page_head(mut v: ui.View<Msg>, title: str, text: str, actions: |mut ui.View<Msg>| -> ()) {
+    let big = v.style(words(FG, font(22.0, ui.FACE_SEMIBOLD)))
+    let muted = v.style(words(MUTED, font(13.0)))
+    v.row("top", ui.Box { align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+        v.col("t", ui.Box { gap: 4.0 }) { mut v =>
+            v.text("n", title, big)
+            if !text.is_empty() { v.text("d", text, muted) }
+        }
+        v.row("a", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v => actions(mut v) }
+    }
+}
+
+pub fn automations_view(s: App, mut v: ui.View<Msg>) {
+    let head = v.style(words(MUTED, font(12.5, ui.FACE_MEDIUM)))
+    let name = v.style(words(FG, font(14.0, ui.FACE_MEDIUM)))
+    let muted = v.style(words(MUTED, font(12.5)))
+    let text = v.style(words(MUTED, font(12.5, ui.FACE_REGULAR, 18.0)))
+    let bad = v.style(words(BLOOD_HI, font(12.5)))
+    let wide = v.width() - (if s.sidebar_open { 269.0 } else { 0.0 })
+    let across: u64 = if wide > 900.0 { 3 } else { 2 }
+    v.scroll("automations", ui.Box { h: .Fill }) { mut v =>
+        v.row("center", ui.Box { justify: .Center, pad: ui.Insets.xy(28.0, 34.0) }) { mut v =>
+            v.col("inner", ui.Box { max_w: 860.0, gap: 24.0 }) { mut v =>
+                page_head(mut v, "Automations", "Prompts that run on a schedule, by webhook, or when you say so, while Ichor runs.") { mut v =>
+                    primary(mut v, "new", "New automation", .OpenSheet { kind: .Automation, id: "" })
+                }
+                if !s.automations.is_empty() {
+                    v.col("yours", ui.Box { gap: 2.0 }) { mut v =>
+                        for item in s.automations {
+                            let a = item.automation
+                            let on = a.enabled == 1
+                            let row = v.style(ui.Style { pad: ui.Insets.xy(12.0, 11.0), radius: 10.0, hover_bg: .Some(ink(RAISE)), opacity: if on { 1.0 } else { 0.6 }, animate: true })
+                            v.row("a_${a.id}", ui.Box { style: row, align: .Center, gap: 13.0 }) { mut v =>
+                                v.on_click(.OpenSheet { kind: .Automation, id: a.id.clone() })
+                                switch(mut v, "tog", on, .ToggleAutomation { id: a.id.clone() })
+                                v.col("info", ui.Box { gap: 2.0 }) { mut v =>
+                                    v.text("n", short(a.name, 60), name)
+                                    let where_ = if a.cwd.is_empty() { "" } else { "  ·  ${folder_name(a.cwd)}" }
+                                    v.text("m", "${schedule_text(a.cron)}  ·  ${harness_name(s, a.harness)}${if a.model_name.is_empty() { "" } else { " ${a.model_name}" }}$where_", muted)
+                                }
+                                let next = time_left(item.next_at, s.now)
+                                if on && !next.is_empty() { v.text("next", "next in $next", muted) }
+                                if !item.runs.is_empty() {
+                                    let last = item.runs[0]
+                                    if last.session_id.is_empty() {
+                                        v.text("last", "Didn't start: ${short(last.problem, 30)}", bad)
+                                    } else {
+                                        v.row("last", ui.Box { style: button_style(mut v, false), w: .Hug }) { mut v =>
+                                            v.on_click(.Open { id: last.session_id.clone() })
+                                            let at = ago(last.at, s.now)
+                                            v.text("t", if at == "now" { "ran just now" } else { "ran $at ago" }, muted)
+                                        }
+                                    }
+                                }
+                                v.row("run", ui.Box { style: button_style(mut v, false), w: .Hug }) { mut v =>
+                                    v.on_click(.RunAutomation { id: a.id.clone() })
+                                    v.describe_click_label("Run now")
+                                    draw_ui_icon(mut v, "i", s.icons.play, 14.0)
+                                }
+                            }
+                        }
+                    }
+                }
+                if !s.presets.is_empty() {
+                    v.col("presets", ui.Box { gap: 10.0 }) { mut v =>
+                        v.text("h", if s.automations.is_empty() { "Start from one of these. You can change everything before it runs." } else { "Presets" }, head)
+                        let card = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(RAISE)), border: .Some(ink(LINE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(15.0, 13.0), animate: true })
+                        let at: u64 = 0
+                        while at < s.presets.len() {
+                            v.row("r$at", ui.Box { gap: 10.0 }) { mut v =>
+                                for i in at..(at + across) {
+                                    if i >= s.presets.len() {
+                                        v.spacer("x$i", .Fill, .Fixed { pt: 1.0 })
+                                        continue
+                                    }
+                                    let p = s.presets[i]
+                                    v.col("p_${p.id}", ui.Box { style: card, h: .Fixed { pt: 132.0 }, gap: 6.0 }) { mut v =>
+                                        v.on_click(.AddPreset { id: p.id.clone() })
+                                        v.text("n", p.name, name)
+                                        v.text_box("d", p.summary, .Fill, .Fill, text)
+                                        v.row("w", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                                            draw_ui_icon(mut v, "i", s.icons.clock, 12.0)
+                                            v.text("t", schedule_text(p.cron), muted)
+                                        }
+                                    }
+                                }
+                            }
+                            at += across
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

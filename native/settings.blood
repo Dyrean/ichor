@@ -1,0 +1,265 @@
+namespace native
+
+// Settings: a list of pages on the left, and one of them beside it.
+
+priv fn tab(s: App, mut v: ui.View<Msg>, key: str, name: str, at: SettingsTab, on: ui.ImageId, off: ui.ImageId, n: u64 = 0) {
+    let here = s.settings_tab == at
+    let text = v.style(words(if here { FG } else { SOFT }, font(13.5, if here { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })))
+    let muted = v.style(words(MUTED, font(12.0)))
+    let st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0), radius: 8.0, bg: if here { .Some(ink(RAISE)) } else { .None }, hover_bg: .Some(ink(RAISE)), animate: true })
+    v.row(key, ui.Box { style: st, h: .Fixed { pt: 34.0 }, align: .Center, gap: 10.0 }) { mut v =>
+        v.on_click(.SetSettingsTab { tab: at })
+        draw_ui_icon(mut v, "ic", if here { on } else { off }, 15.0)
+        v.text_box("t", name, .Fill, .Hug, text)
+        if n > 0 { v.text("n", "$n", muted) }
+    }
+}
+
+/// A titled part of a page, with its lines in one box.
+priv fn block_of(mut v: ui.View<Msg>, key: str, name: str, text: str, body: |mut ui.View<Msg>| -> ()) {
+    let head = v.style(words(FG, font(14.0, ui.FACE_MEDIUM)))
+    let muted = v.style(words(MUTED, font(12.5, ui.FACE_REGULAR, 18.0)))
+    let box = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(16.0, 5.0) })
+    v.col(key, ui.Box { gap: 10.0 }) { mut v =>
+        if !name.is_empty() {
+            v.col("h", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("n", name, head)
+                if !text.is_empty() { v.text_box("t", text, .Fill, .Hug, muted) }
+            }
+        }
+        v.col("b", ui.Box { style: box }) { mut v => body(mut v) }
+    }
+}
+
+/// One line of a block: what it is on the left, and what can be done on the right.
+priv fn setting(mut v: ui.View<Msg>, key: str, first: bool, body: |mut ui.View<Msg>| -> ()) {
+    if !first { divider(mut v, "d$key") }
+    v.row(key, ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(0.0, 11.0) }) { mut v => body(mut v) }
+}
+
+priv fn names(mut v: ui.View<Msg>, name: str, more: str, text: str) {
+    let fg = v.style(words(FG, font(13.5, ui.FACE_MEDIUM)))
+    let muted = v.style(words(MUTED, font(12.5)))
+    v.col("names", ui.Box { gap: 2.0 }) { mut v =>
+        v.row("t", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text("n", name, fg)
+            if !more.is_empty() { v.text("m", more, muted) }
+        }
+        if !text.is_empty() { v.text("d", text, muted) }
+    }
+}
+
+priv fn note_line(mut v: ui.View<Msg>, key: str, text: str) {
+    if !text.is_empty() { v.text(key, text, v.style(words(GOOD, font(12.5, ui.FACE_MEDIUM)))) }
+}
+
+priv fn general(s: App, mut v: ui.View<Msg>) {
+    block_of(mut v, "access", "What agents may do", "For new threads.") { mut v =>
+        setting(mut v, "mode", true) { mut v =>
+            let (name, text) = match s.default_mode {
+                "ask" => ("Ask first", "Agents look around freely, and ask before they change or run anything.")
+                "full" => ("Full access", "Agents edit files and run commands without asking.")
+                _ => ("Allow edits", "Agents edit the project and run routine commands. Other things may need your word.")
+            }
+            names(mut v, name, "", text)
+            v.row("modes", ui.Box { style: segments_style(mut v), w: .Hug }) { mut v =>
+                for (mode, label) in [("ask", "Ask"), ("edit", "Edit"), ("full", "Full")] {
+                    segment(mut v, mode, label, mode == s.default_mode, .SetDefaultMode { mode: mode.clone() })
+                }
+            }
+        }
+    }
+    block_of(mut v, "version", "Ichor", "") { mut v =>
+        setting(mut v, "v", true) { mut v =>
+            let says = update_says(s)
+            names(mut v, "Version ${if s.update.version.is_empty() { "unknown" } else { s.update.version }}", "", if says.is_empty() { "This is the newest version." } else { says })
+            if !s.update.latest.is_empty() && (s.update.state.is_empty() || s.update.state == "failed") { primary(mut v, "go", "Update", .UpdateIchor) }
+        }
+    }
+    block_of(mut v, "keys", "Keyboard", "") { mut v =>
+        let first = true
+        for (name, keys) in [
+            ("New thread", "Ctrl+N"), ("New thread without a project", "Ctrl+Shift+N"), ("Search and commands", "Ctrl+K")
+            ("Show or hide the sidebar", "Ctrl+B"), ("Changes", "Ctrl+Shift+G"), ("Side chat", "Ctrl+Shift+S")
+            ("Settings", "Ctrl+,"), ("New line in a message", "Shift+Enter"), ("Use the suggestion", "Tab")
+        ] {
+            if !first { divider(mut v, "d$keys") }
+            first = false
+            v.row("k$keys", ui.Box { align: .Center, h: .Fixed { pt: 36.0 } }) { mut v =>
+                v.text_box("n", name, .Fill, .Hug, v.style(words(SOFT, font(13.0))))
+                cap(mut v, "c", keys)
+            }
+        }
+    }
+}
+
+priv fn agents_page(s: App, mut v: ui.View<Msg>) {
+    for have in [true, false] {
+        let list: Vec<HarnessInfo> = []
+        for h in s.harnesses { if h.installed == have { list.push(h.clone()) } }
+        if list.is_empty() { continue }
+        block_of(mut v, if have { "on" } else { "off" }, if have { "On this computer" } else { "Not installed" }, if have { "An agent that is off can't be chosen for threads." } else { "" }) { mut v =>
+            let first = true
+            for h in list {
+                setting(mut v, "a${h.id}", first) { mut v =>
+                    draw_brand(s, mut v, "ic", h.id, 20.0)
+                    names(mut v, h.name, if h.version.is_empty() { "" } else { h.version }, short(if have || h.install_hint.is_empty() { h.description } else { h.install_hint }, 88))
+                    if have { switch(mut v, "tog", h.enabled, .ToggleAgent { id: h.id.clone(), enabled: !h.enabled }) }
+                }
+                first = false
+            }
+        }
+    }
+}
+
+priv fn instructions_page(s: App, mut v: ui.View<Msg>, wide: f32) {
+    let box = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(8.0, 6.0) })
+    v.col("box", ui.Box { style: box }) { mut v =>
+        area_field(s.global_instr, mut v, "text", "Such as: be brief, and run the tests before you say that something works.", wide - 18.0, 10, 24, { move change => .GlobalInstrDraft { change: move change } }) { mut v =>
+            v.on_key(.Enter, ui.Mods { cmd: true }, .SaveGlobalInstr)
+        }
+    }
+    v.row("foot", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        primary(mut v, "save", "Save", .SaveGlobalInstr)
+        note_line(mut v, "note", s.instr_note)
+    }
+}
+
+priv fn mcp_page(s: App, mut v: ui.View<Msg>) {
+    let st = field_style(mut v)
+    v.row("add", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.col("n", ui.Box { w: .Fixed { pt: 150.0 } }) { mut v =>
+            v.text_field("f", "Name", s.mcp_name, ui.FieldSpec { style: st }) { move change => .McpNameDraft { change: move change } }
+        }
+        v.text_field("c", "A command, or https://…", s.mcp_cmd, ui.FieldSpec { style: st }) { move change => .McpCmdDraft { change: move change } }
+        v.on_key(.Enter, ui.Mods {}, .AddMcp)
+        primary(mut v, "go", "Add", .AddMcp)
+    }
+    note_line(mut v, "note", s.mcp_note)
+    if s.mcp_servers.is_empty() {
+        nothing(s, mut v, s.icons.mcp_m, "No shared servers yet", "One that you add here works in every agent.")
+        return
+    }
+    block_of(mut v, "list", "", "") { mut v =>
+        let first = true
+        for m in s.mcp_servers {
+            setting(mut v, "m${m.id}", first) { mut v =>
+                names(mut v, m.name, m.transport, short(if m.transport == "http" { m.url.clone() } else { "${m.command} ${std.text.join(m.args, " ")}" }, 80))
+                switch(mut v, "tog", m.enabled, .ToggleMcp { id: m.id.clone(), enabled: !m.enabled })
+                v.row("del", ui.Box { style: button_style(mut v, false), w: .Hug }) { mut v =>
+                    v.on_click(.DeleteMcp { id: m.id.clone() })
+                    v.describe_click_label("Remove")
+                    draw_ui_icon(mut v, "t", s.icons.trash_m, 14.0)
+                }
+            }
+            first = false
+        }
+    }
+}
+
+priv fn nothing(s: App, mut v: ui.View<Msg>, icon: ui.ImageId, title: str, text: str) {
+    let _ = s
+    let fg = v.style(words(FG, font(13.5, ui.FACE_MEDIUM)))
+    let muted = v.style(words(MUTED, font(12.5)))
+    let box = v.style(ui.Style { border: .Some(ink(LINE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(16.0, 34.0) })
+    v.col("nothing", ui.Box { style: box, align: .Center, gap: 5.0 }) { mut v =>
+        draw_ui_icon(mut v, "i", icon, 20.0)
+        v.text("t", title, fg)
+        v.text("d", text, muted)
+    }
+}
+
+priv fn skills_page(s: App, mut v: ui.View<Msg>) {
+    let st = field_style(mut v)
+    v.row("add", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.col("n", ui.Box { w: .Fixed { pt: 150.0 } }) { mut v =>
+            v.text_field("f", "Name of a new skill", s.skill_name, ui.FieldSpec { style: st }) { move change => .SkillNameDraft { change: move change } }
+        }
+        v.text_field("c", "When to use it", s.skill_desc, ui.FieldSpec { style: st }) { move change => .SkillDescDraft { change: move change } }
+        v.on_key(.Enter, ui.Mods {}, .AddSkill)
+        primary(mut v, "go", "Add", .AddSkill)
+    }
+    note_line(mut v, "note", s.skill_note)
+    let q = s.skill_filter.value.trim().lower()
+    let list: Vec<SkillItem> = []
+    for k in s.skills {
+        if q.is_empty() || "${k.name} ${k.description} ${k.source}".lower().contains(q) { list.push(k.clone()) }
+    }
+    v.text_field("filter", "Filter ${s.skills.len()} skills", s.skill_filter, ui.FieldSpec { style: st }) { move change => .SkillFilterDraft { change: move change } }
+    if list.is_empty() {
+        nothing(s, mut v, s.icons.skills_m, if s.skills.is_empty() { "No skills yet" } else { "Nothing found" }, if s.skills.is_empty() { "Ichor looks in ~/.agents, ~/.claude, ~/.codex and the project." } else { "Try another word." })
+        return
+    }
+    block_of(mut v, "list", "", "") { mut v =>
+        let first = true
+        for k in list {
+            setting(mut v, "s${k.name}_${k.source}", first) { mut v =>
+                names(mut v, k.reference, k.source, short(k.description, 92))
+                v.text("tok", "${k.tokens} tokens", v.style(words(MUTED, font(12.0))))
+            }
+            first = false
+        }
+    }
+}
+
+priv fn devices_page(s: App, mut v: ui.View<Msg>) {
+    let st = field_style(mut v)
+    let muted = v.style(words(MUTED, font(12.5)))
+    let ok = v.style(words(GOOD, font(12.5, ui.FACE_MEDIUM)))
+    v.row("pair", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.text_field("code", "The 8 digits that the new device shows", s.pair_code, ui.FieldSpec { style: st }) { move change => .PairDraft { change: move change } }
+        v.on_key(.Enter, ui.Mods {}, .ApproveDevice)
+        primary(mut v, "ok", "Approve", .ApproveDevice)
+    }
+    note_line(mut v, "note", s.pair_note)
+    block_of(mut v, "list", "Devices that may sign in", "") { mut v =>
+        let first = true
+        for d in s.access.devices {
+            setting(mut v, "d${d.id}", first) { mut v =>
+                draw_ui_icon(mut v, "i", s.icons.devices_m, 16.0)
+                names(mut v, d.name, if d.here == 1 { "this app" } else { "" }, "")
+                let at = ago(d.seen_at, s.now)
+                v.text("st", if d.online == 1 { "Online" } else if at.is_empty() { "Paired" } else if at == "now" { "Seen just now" } else { "Seen $at ago" }, if d.online == 1 { ok } else { muted })
+            }
+            first = false
+        }
+    }
+}
+
+pub fn settings_view(s: App, mut v: ui.View<Msg>) {
+    let (title, text) = match s.settings_tab {
+        .General => ("General", "")
+        .Agents => ("Agents", "The coding agents that Ichor can run.")
+        .Instructions => ("Instructions", "Every agent reads these in every project. Leave them empty to keep prompts clean.")
+        .Mcp => ("MCP servers", "Tools for all agents: connect one once, and use it everywhere.")
+        .Skills => ("Skills", "What agents can look up when a task calls for it.")
+        .Devices => ("Devices", "Use Ichor from your phone or another computer.")
+    }
+    let room = main_width(s, mut v) - 56.0
+    let whole = if room > 980.0 { 980.0 } else { room }
+    v.scroll("settings", ui.Box { h: .Fill }) { mut v =>
+        v.row("center", ui.Box { justify: .Center, pad: ui.Insets.xy(28.0, 34.0) }) { mut v =>
+            v.row("layout", ui.Box { max_w: 980.0, gap: 36.0, align: .Start }) { mut v =>
+                v.col("rail", ui.Box { w: .Fixed { pt: 190.0 }, gap: 2.0 }) { mut v =>
+                    tab(s, mut v, "tab_general", "General", .General, s.icons.tune_a, s.icons.tune_m)
+                    tab(s, mut v, "tab_agents", "Agents", .Agents, s.icons.agents_a, s.icons.agents_m)
+                    tab(s, mut v, "tab_instr", "Instructions", .Instructions, s.icons.instructions_a, s.icons.instructions_m)
+                    tab(s, mut v, "tab_mcp", "MCP servers", .Mcp, s.icons.mcp_a, s.icons.mcp_m, s.mcp_servers.len())
+                    tab(s, mut v, "tab_skills", "Skills", .Skills, s.icons.skills_a, s.icons.skills_m, s.skills.len())
+                    tab(s, mut v, "tab_devices", "Devices", .Devices, s.icons.devices_a, s.icons.devices_m, s.access.devices.len())
+                }
+                v.col("page", ui.Box { gap: 24.0 }) { mut v =>
+                    page_head(mut v, title, text) { mut _v => }
+                    match s.settings_tab {
+                        .General => general(s, mut v)
+                        .Agents => agents_page(s, mut v)
+                        .Instructions => instructions_page(s, mut v, whole - 226.0)
+                        .Mcp => mcp_page(s, mut v)
+                        .Skills => skills_page(s, mut v)
+                        .Devices => devices_page(s, mut v)
+                    }
+                }
+            }
+        }
+    }
+}

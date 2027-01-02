@@ -1,0 +1,65 @@
+namespace native
+
+// A box for more than one line of text: it wraps, selects, pastes and undoes. `ui.TextField` is for a single line.
+
+pub struct Area {
+    priv name: str = ""
+    priv doc: Option<ui.SharedDocument> = .None
+    priv pane: Option<ui.authority.Owner> = .None
+    priv made: u64 = 0
+}
+
+/// The app has one window.
+priv const WINDOW: u64 = 1
+
+/// Each box needs a name of its own, or an edit meant for one could reach another.
+pub fn Area.new(name: str, text: str = "", made: u64 = 0) -> Area {
+    let .Some(doc) = ui.SharedDocument.new(ui.key("area").child(name).index(made), text.clone(), ui.doc.HistoryLimit {}, 1) else { return Area { name: name.clone(), made } }
+    let pane = doc.mount(ui.key("pane").child(name).index(made), WINDOW)
+    Area { name: name.clone(), doc: .Some(move doc), pane, made }
+}
+
+pub fn Area.text(a: Area) -> str {
+    if a.doc is .Some(d) { return "${d.text()}" }
+    ""
+}
+
+pub fn Area.is_empty(a: Area) -> bool { a.text().trim().is_empty() }
+
+pub fn Area.set(mut a: Area, text: str) { a = Area.new(a.name, text, a.made + 1) }
+
+pub fn Area.edit(mut a: Area, move change: ui.EditorChange) {
+    let doc = std.mem.replace(mut a.doc, .None)
+    if move doc is .Some(d) {
+        let _ = d.apply_change(change)
+        a.doc = .Some(move d)
+    }
+}
+
+/// Lines it takes at this width, from `least` to `most`.
+priv fn lines_of(text: str, mut v: ui.View<Msg>, f: ui.Font, w: f32, least: u64, most: u64) -> u64 {
+    let n: u64 = 0
+    for line in text.split("\n") {
+        n += 1 + (v.measure_text(line, f) / w).to_u64()
+        if n >= most { return most }
+    }
+    if n < least { least } else { n }
+}
+
+/// Draws it as tall as its words, from `least` to `most` lines. `w` is the room for a line.
+pub fn area_field(a: Area, mut v: ui.View<Msg>, key: str, hint: str, w: f32, least: u64, most: u64, send: (move ui.EditorChange) -> Msg, keys: |mut ui.View<Msg>| -> ()) {
+    let f = font(14.5, ui.FACE_REGULAR, 21.0)
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), color: .Some(ink(FG)), caret_ink: .Some(ink(BLOOD)), font: f })
+    let text = a.text()
+    let h = lines_of(text, mut v, f, w - 20.0, least, most).to_f32() * 21.0 + 16.0
+    v.stack(key, ui.Box { h: .Fixed { pt: h } }) { mut v =>
+        if text.is_empty() {
+            // The editor shows its own label in the colour of text, so it gets none.
+            v.row("hint", ui.Box { pad: ui.Insets.xy(8.0, 8.0) }) { mut v => v.text("t", hint, v.style(words(MUTED, f))) }
+        }
+        if a.doc is .Some(d) {
+            if a.pane is .Some(p) { v.editor("edit", " ", d, p, ui.EditorSpec { h: .Fixed { pt: h }, style: st }, send) }
+        }
+        keys(mut v)
+    }
+}

@@ -2,6 +2,7 @@ namespace native
 
 fn sample() -> App {
     App {
+        draft: Area.new("draft")
         base: "http://here"
         key: "k"
         folder: "/x/site"
@@ -32,7 +33,7 @@ test "threads, nav, picker and permission answers can be pressed" {
     let side = root.child("side")
     assert pressed(s, side.child("list").child("grp_items_0").child("ts2"))[0] is .Open { id: "s2" }
     assert pressed(s, side.child("new_primary"))[0] is .New
-    assert pressed(s, side.child("list").child("sec_scratch").child("new_sc"))[0] is .NewScratch
+    assert pressed(s, side.child("list").child("sec_scratch").child("add"))[0] is .NewScratch
     assert pressed(s, side.child("list").child("grp_0").child("add"))[0] is .NewIn { folder: "/x/site" }
     assert pressed(s, side.child("nav").child("nusage"))[0] is .Nav { page: .Usage }
     assert pressed(s, side.child("nav").child("nsettings"))[0] is .Nav { page: .Settings }
@@ -43,7 +44,7 @@ test "threads, nav, picker and permission answers can be pressed" {
     s.view = ThreadView { rev: "1", busy: true, asks: [Ask { id: 7, text: "bash rm x" }] }
     let foot = root.child("main").child("foot").child("composer")
     assert pressed(s, foot.child("ask7").child("no"))[0] is .Answer { id: 7, allow: false }
-    assert pressed(s, foot.child("box").child("stop"))[0] is .Stop
+    assert pressed(s, foot.child("box").child("bar").child("stop"))[0] is .Stop
     // The picker lies over the rest and keeps presses to itself.
     s.pick.open = true
     let panes = ui.key("frame").child("pick").child("panes")
@@ -67,7 +68,7 @@ test "picking another agent's model moves the thread there before the message" {
         act(mut s, .Level { key: "codex:codex/astra", level: "high" })?
         s.draft.set("  hi ")
         act(mut s, .Send)?
-        assert s.draft.value.is_empty() && s.view.busy && s.to_end
+        assert s.draft.is_empty() && s.view.busy && s.to_end
         let sent = http.ClientStubCtrl.requests()
         assert sent[0].url.ends_with("/api/sessions/s1/harness")
         let said = if sent[1].body is .Json { data } { data.clone() } else { "" }
@@ -82,7 +83,7 @@ test "a message that doesn't arrive stays in the field" {
         s.page = .Thread
         s.draft.set("hi")
         let sent = try act(mut s, .Send)
-        assert sent.is_err() && s.draft.value == "hi"
+        assert sent.is_err() && s.draft.text() == "hi"
     }
 }
 
@@ -115,7 +116,7 @@ test "search, folders, changes, usage, and settings actions talk to the server" 
 
         let s = sample()
         s.search_query.set("codex")
-        act(mut s, .RunSearch)?
+        s.search_hits = search(s.base, s.key, "codex")?
         assert s.search_hits.len() == 1 && s.search_hits[0].session_id == "s2"
 
         act(mut s, .OpenFolders)?
@@ -198,12 +199,12 @@ test "ghost suggestions accept on Tab and tool step groups toggle open" {
     }
     s.suggestion = "Commit and push these changes"
     let foot = ui.key("frame").child("root").child("main").child("foot").child("composer")
-    assert pressed(s, foot.child("box").child("tab_hint"))[0] is .AcceptSuggestion
+    assert pressed(s, foot.child("box").child("bar").child("tab_hint"))[0] is .AcceptSuggestion
     let step_head = ui.key("frame").child("root").child("main").child("log").child("middle").child("lines").child("b0").child("head")
     assert pressed(s, step_head)[0] is .ToggleStep { index: 0 }
     provide { http.Client.Stub(.empty()) } {
         act(mut s, .AcceptSuggestion)?
-        assert s.draft.value == "Commit and push these changes" && s.suggestion.is_empty()
+        assert s.draft.text() == "Commit and push these changes" && s.suggestion.is_empty()
         act(mut s, .ToggleStep { index: 0 })?
         assert is_step_open(s.open_steps, 0)
         act(mut s, .ToggleStep { index: 0 })?
@@ -219,13 +220,16 @@ test "automations presets and global instructions work in native" {
         act(mut s, .Nav { page: .Automations })?
         assert s.page == .Automations && s.presets.len() == 1
         http.ClientStubCtrl.on_post("/api/automations", 200, r#""auto_1""#)
+        http.ClientStubCtrl.on_get("/api/sessions", 200, "[]")
         act(mut s, .AddPreset { id: "nightly" })?
-        assert s.auto_note.contains("Nightly test")
+        assert s.sheet.kind == .Automation && s.sheet.name.value == "Nightly test" && s.sheet.when == "work"
+        act(mut s, .SaveSheet)?
+        assert s.sheet.kind == .None
 
         http.ClientStubCtrl.on_post("/api/instructions", 200, r#"{"workspace":"Be brief."}"#)
         s.global_instr.set("Be brief.")
         act(mut s, .SaveGlobalInstr)?
-        assert s.instr_note == "Saved" && s.global_instr.value == "Be brief."
+        assert s.instr_note == "Saved" && s.global_instr.text() == "Be brief."
     }
 }
 
@@ -294,5 +298,150 @@ test "the picker searches, moves, keeps favorites and remembers efforts" {
         s.pick.filter = "all"
         s.pick.query.set("anthropic hai")
         assert shown(s).len() == 1 && shown(s)[0].model.id == "claude-haiku-5-5"
+    }
+}
+
+test "a thread's menu pins, makes Captains and crews, and deletes after a second press" {
+    let s = sample()
+    s.threads.push(Thread { id: "c1", title: "Mobile", cwd: "/x/site", is_lead: 1, about: "The app" })
+    s.threads.push(Thread { id: "h1", title: "Helper", cwd: "/x/site", parent_id: "c1" })
+    let side = ui.key("frame").child("root").child("side").child("list")
+    assert pressed(s, side.child("crewc1").child("th1"))[0] is .Open { id: "h1" }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/sessions/s1/pin", 200, "\"ok\"")
+        http.ClientStubCtrl.on_post("/api/sessions/s1/crew", 200, "\"ok\"")
+        http.ClientStubCtrl.on_get("/api/sessions", 200, r#"[{"id":"s1","title":"One","parent_id":"c1"},{"id":"c1","title":"Mobile","is_lead":1}]"#)
+        act(mut s, .OpenMenu { id: "s1", x: 90.0, y: 200.0 })?
+        let pane = ui.key("frame").child("menu").child("pane")
+        assert pressed(s, pane.child("pin"))[0] is .Do { id: "s1", act: .Pin }
+        assert pressed(s, pane.child("lead"))[0] is .OpenSheet { kind: .Captain, id: "s1" }
+        act(mut s, .MenuPage { page: "crew" })?
+        assert pressed(s, pane.child("cc1"))[0] is .Do { id: "s1", act: .Join { captain: "c1" } }
+        act(mut s, .Do { id: "s1", act: .Join { captain: "c1" } })?
+        assert s.menu.id.is_empty() && crew_of(s, "c1").len() == 1
+        act(mut s, .OpenMenu { id: "s1", x: 90.0, y: 200.0 })?
+        act(mut s, .DeleteThread { id: "s1" })?
+        assert s.confirm_delete && s.threads.len() == 2
+    }
+}
+
+test "a Captain starts from a kit or writes its own rules" {
+    let s = sample()
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/api/captains", 200, r#"[{"name":"bug-hunter","title":"Bug hunter","about":"Find causes.","rules":"Prove it.","crew_rules":"Report."}]"#)
+        http.ClientStubCtrl.on_post("/api/sessions", 201, r#"{"id":"n1","title":""}"#)
+        http.ClientStubCtrl.on_post("/api/sessions/n1/title", 200, "\"ok\"")
+        http.ClientStubCtrl.on_post("/api/sessions/n1/lead", 200, "\"ok\"")
+        http.ClientStubCtrl.on_post("/api/sessions/n1/notes", 200, "\"ok\"")
+        http.ClientStubCtrl.on_get("/api/sessions", 200, r#"[{"id":"n1","title":"Bug hunter","is_lead":1}]"#)
+        http.ClientStubCtrl.on_get("/api/sessions/n1/view", 200, r#"{"rev":"1","blocks":[]}"#)
+        http.ClientStubCtrl.on_get("/api/sessions/n1/goals", 200, r#"{"goals":[{"id":4,"title":"Faster","kind":"metric","proof":"bench","unit":"s","baseline":9,"target":3,"value":6,"status":"proposed","ask_micros":2000000}],"limits":{"crew":8}}"#)
+        act(mut s, .OpenSheet { kind: .Captain, id: "" })?
+        act(mut s, .SaveSheet) catch { t => assert t.say.contains("name") }
+        act(mut s, .SetSheet { what: "kit", value: "bug-hunter" })?
+        assert s.sheet.name.value == "Bug hunter" && s.sheet.about.text() == "Find causes."
+        act(mut s, .SaveSheet)?
+        assert s.open == "n1" && s.sheet.kind == .None && s.goals.goals.len() == 1
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.any(|r| r.url.ends_with("/n1/notes")) && !sent.any(|r| r.url.ends_with("/n1/messages"))
+        act(mut s, .LaunchGoal { goal: 4 })?
+        assert s.sheet.kind == .Limits && s.sheet.money.value == "2" && s.sheet.goal == 4
+    }
+}
+
+test "search finds commands and threads, and Enter goes there" {
+    let s = sample()
+    s.overlay = .Search
+    assert found(s)[0].what is .Thread { .. }
+    s.search_query.set("new capt")
+    assert found(s).len() == 1 && found(s)[0].what is .Captain
+    s.search_query.set("sett")
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/api/harnesses", 200, "[]")
+        act(mut s, .SearchMove { by: 1 })?
+        assert s.search_at == 0
+        act(mut s, .SearchEnter)?
+        assert s.page == .Settings && s.overlay == .None
+    }
+}
+
+/// Sends input to the window as a mouse and a keyboard would, and does what it asks for.
+fn feed(mut w: ui.Scene<Msg>, mut s: App, events: Vec<ui.Input>) needs { http.Client } {
+    let sh = ui.FakeShell {}
+    for ev in events {
+        let heard: Vec<Msg> = []
+        w.input_with(mut heard, ev.clone(), { _, mut v => draw(s, mut v) }, { mut heard, move m, move c =>
+            heard.push(move m)
+            move c
+        })
+        while !heard.is_empty() {
+            let m = heard.pop() catch { std.NotFound { .. } => break }
+            let _ = try act(mut s, move m)
+        }
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+}
+
+/// The middle of a control.
+fn middle(w: ui.Scene<Msg>, id: ui.Id) -> (f32, f32) {
+    let .Some(ix) = w.slab.shown.find(id) else { return (-1.0, -1.0) }
+    let r = w.slab.shown.presented[ix]
+    (r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+test "typing goes into the message box, Shift and Enter make a line, and Enter sends" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/sessions/s1/messages", 202, "null")
+        http.ClientStubCtrl.on_get("/api/sessions", 200, r#"[{"id":"s1","title":"One"}]"#)
+        http.ClientStubCtrl.on_get("/api/sessions/s1/view", 200, r#"{"rev":"2","blocks":[]}"#)
+        let s = sample()
+        s.open = "s1"
+        s.page = .Thread
+        s.view = ThreadView { rev: "1" }
+        let w = ui.Scene.open<Msg>(2048, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        feed(mut w, mut s, [.Focus { id: field_id(s) }, .Commit { text: "one" }, .Key { key: .Enter, mods: ui.Mods { shift: true } }, .Commit { text: "two" }])
+        assert s.draft.text() == "one\ntwo"
+        feed(mut w, mut s, [.Key { key: .Enter }])
+        assert s.draft.is_empty()
+        assert http.ClientStubCtrl.requests().any(|r| r.url.ends_with("/api/sessions/s1/messages"))
+    }
+}
+
+test "the mouse opens threads, and the picker where its button is" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/api/sessions/s2/view", 200, r#"{"rev":"2","blocks":[]}"#)
+        let s = sample()
+        let w = ui.Scene.open<Msg>(2048, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let chip = ui.key("frame").child("root").child("main").child("home").child("page").child("center").child("inner").child("box").child("bar").child("model")
+        let (x, y) = middle(w, chip)
+        feed(mut w, mut s, [.Move { x, y }, .Down { x, y }, .Up { x, y }])
+        assert s.pick.open && s.pick.x > 269.0 && s.pick.top < y && s.pick.bottom > y
+        // A press beside it closes it and nothing else.
+        feed(mut w, mut s, [.Down { x: 20.0, y: 400.0 }, .Up { x: 20.0, y: 400.0 }])
+        assert !s.pick.open && s.open.is_empty()
+        let (x, y) = middle(w, ui.key("frame").child("root").child("side").child("list").child("grp_items_0").child("ts2"))
+        feed(mut w, mut s, [.Down { x, y }, .Up { x, y }])
+        assert s.open == "s2" && s.menu.id.is_empty()
+    }
+}
+
+test "the effort slider follows the mouse" {
+    provide { http.Client.Stub(.empty()) } {
+        let s = sample()
+        s.pick.open = true
+        act(mut s, .Choose { key: "codex:codex/astra" })?
+        let w = ui.Scene.open<Msg>(2048, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let (x, y) = middle(w, ui.key("frame").child("pick").child("panes").child("about").child("effort").child("bar").child("hold"))
+        feed(mut w, mut s, [.Down { x: x + 100.0, y }, .Up { x: x + 100.0, y }])
+        assert s.choice.level == "high"
+        feed(mut w, mut s, [.Down { x: x + 100.0, y }, .Move { x: x - 100.0, y }, .Up { x: x - 100.0, y }])
+        assert s.choice.level == "low"
     }
 }

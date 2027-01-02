@@ -1,0 +1,163 @@
+namespace native
+
+// Ctrl+K: pages, things to do, threads, and what was said in them. The arrow keys move, and Enter opens.
+
+@derive(Eq)
+pub enum Found {
+    Page { page: Page }
+    New
+    Scratch
+    Captain
+    Automation
+    Side
+    Thread { id: str }
+    Said { id: str, text: str }
+}
+
+@derive(Eq)
+pub struct Hit {
+    pub group: str
+    pub title: str
+    pub more: str = ""
+    pub what: Found
+}
+
+/// Everything that fits what was typed, in the order it is shown.
+pub fn found(s: App) -> Vec<Hit> {
+    let words: Vec<str> = []
+    for w in s.search_query.value.lower().split(" ") {
+        if !w.trim().is_empty() { words.push(w.trim().clone()) }
+    }
+    let out: Vec<Hit> = []
+    let recent: u64 = 0
+    // With nothing typed: the last threads first, as that is what most come for.
+    for t in s.threads {
+        if words.is_empty() && (!current(s, t) || !t.parent_id.is_empty()) { continue }
+        let hay = "${title_of(t)} ${place_of(t)} ${harness_name(s, t.harness)} ${if t.is_lead != 0 { "captain" } else { "" }}".lower()
+        if !words.all(|w| hay.contains(w)) { continue }
+        if recent >= (if words.is_empty() { 6 } else { 8 }) { break }
+        out.push(Hit { group: if words.is_empty() { "Recent" } else { "Threads" }, title: title_of(t), more: place_of(t), what: .Thread { id: t.id.clone() } })
+        recent += 1
+    }
+    let todo: Vec<Hit> = [
+        Hit { group: "Actions", title: "New thread", more: "Ctrl+N", what: .New }
+        Hit { group: "Actions", title: "New thread without a project", more: "Ctrl+Shift+N", what: .Scratch }
+        Hit { group: "Actions", title: "New Captain", what: .Captain }
+        Hit { group: "Actions", title: "New automation", what: .Automation }
+        Hit { group: "Actions", title: "Show or hide the sidebar", more: "Ctrl+B", what: .Side }
+        Hit { group: "Go to", title: "Home", what: .Page { page: .Home } }
+        Hit { group: "Go to", title: "Automations", what: .Page { page: .Automations } }
+        Hit { group: "Go to", title: "Usage and limits", what: .Page { page: .Usage } }
+        Hit { group: "Go to", title: "Settings", more: "Ctrl+,", what: .Page { page: .Settings } }
+    ]
+    for h in todo {
+        let hay = "${h.group} ${h.title}".lower()
+        if words.all(|w| hay.contains(w)) { out.push(h.clone()) }
+    }
+    if !words.is_empty() {
+        for h in s.search_hits { out.push(Hit { group: "In messages", title: thread_title(s, h.session_id), what: .Said { id: h.session_id.clone(), text: h.text.clone() } }) }
+    }
+    out
+}
+
+/// What pressing it does.
+pub fn go_to(what: Found) -> Msg {
+    match what {
+        .Page { page } => .Nav { page }
+        .New => .New
+        .Scratch => .NewScratch
+        .Captain => .OpenSheet { kind: .Captain, id: "" }
+        .Automation => .OpenSheet { kind: .Automation, id: "" }
+        .Side => .ToggleSidebar
+        .Thread { id } | .Said { id, .. } => .Open { id: id.clone() }
+    }
+}
+
+priv fn icon_of(s: App, what: Found, mut v: ui.View<Msg>) {
+    match what {
+        .Thread { id } | .Said { id, .. } => {
+            if thread_of(s, id) is .Some(t) { mark_of(s, t, mut v, if t.is_lead != 0 { 16.0 } else { 15.0 }) } else { draw_ui_icon(mut v, "mark", s.icons.sidechat_m, 15.0) }
+        }
+        .Page { page } => draw_ui_icon(mut v, "mark", match page { .Home => s.icons.home_m, .Automations => s.icons.auto_m, .Usage => s.icons.usage_m, _ => s.icons.settings_m }, 15.0)
+        .New => draw_ui_icon(mut v, "mark", s.icons.plus_a, 15.0)
+        .Scratch => draw_ui_icon(mut v, "mark", s.icons.scratch, 15.0)
+        .Captain => draw_ui_icon(mut v, "mark", s.icons.crown_a, 15.0)
+        .Automation => draw_ui_icon(mut v, "mark", s.icons.auto_m, 15.0)
+        .Side => draw_ui_icon(mut v, "mark", s.icons.layers, 15.0)
+    }
+}
+
+/// A key on a cap.
+pub fn cap(mut v: ui.View<Msg>, key: str, text: str) {
+    let st = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(6.0, 1.5) })
+    let muted = v.style(words(SOFT, font(11.0, ui.FACE_MEDIUM)))
+    v.row(key, ui.Box { style: st, w: .Hug }) { mut v => v.text("t", text, muted) }
+}
+
+pub fn search_overlay(s: App, mut v: ui.View<Msg>) {
+    let dim = ui.Color.from_rgb(0x000000, 0.55)
+    let back = v.style(ui.Style { overlay: true, bg: .Some(dim), hover_bg: .Some(dim), pressed_bg: .Some(dim) })
+    let pane = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(PANEL)), pressed_bg: .Some(ink(PANEL)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 14.0, shadow_blur: 34.0, shadow_dy: 14.0, shadow_alpha: 0.45 })
+    let field = v.style(ui.Style { bg: .Some(ink(PANEL)), font: font(16.0), pad: ui.Insets.xy(4.0, 6.0) })
+    let head = v.style(words(MUTED, font(12.0, ui.FACE_MEDIUM)))
+    let fg = v.style(words(FG, font(13.5)))
+    let muted = v.style(words(MUTED, font(12.0)))
+    let hits = found(s)
+    v.col("search", ui.Box { style: back, w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 20.0, top: if v.height() > 700.0 { 110.0 } else { 40.0 }, right: 20.0, bottom: 20.0 } }) { mut v =>
+        v.on_click(.Dismiss)
+        v.col("pane", ui.Box { style: pane, w: .Fixed { pt: 620.0 } }) { mut v =>
+            v.on_click(.Nothing)
+            v.row("bar", ui.Box { align: .Center, gap: 10.0, pad: ui.Insets.xy(16.0, 9.0) }) { mut v =>
+                draw_ui_icon(mut v, "i", s.icons.search_m, 17.0)
+                v.text_field("q", "Search threads and messages, or type a command", s.search_query, ui.FieldSpec { style: field }) { move change => .SearchDraft { change: move change } }
+                v.on_key(.Enter, ui.Mods {}, .SearchEnter)
+                v.on_key(.Down, ui.Mods {}, .SearchMove { by: 1 })
+                v.on_key(.Up, ui.Mods {}, .SearchMove { by: -1 })
+            }
+            divider(mut v, "l1")
+            // The list moves along with the arrow keys by leaving out what is far above.
+            let from: u64 = if s.search_at > 8 { s.search_at - 8 } else { 0 }
+            v.scroll("list", ui.Box { h: .Fixed { pt: if v.height() > 700.0 { 404.0 } else { 300.0 } }, gap: 1.0, pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
+                if hits.is_empty() {
+                    v.col("none", ui.Box { align: .Center, gap: 4.0, pad: ui.Insets.xy(0.0, 60.0) }) { mut v =>
+                        v.text("a", "Nothing found", fg)
+                        v.text("b", "Try fewer or other words.", muted)
+                    }
+                }
+                let last = ""
+                for i in from..hits.len() {
+                    let h = hits[i]
+                    if h.group != last {
+                        v.row("g${h.group}", ui.Box { pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 4.0 } }) { mut v => v.text("t", h.group, head) }
+                        last = h.group.clone()
+                    }
+                    let on = i == s.search_at
+                    let st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0), radius: 8.0, bg: if on { .Some(ink(CHOSEN)) } else { .None }, hover_bg: .Some(ink(if on { CHOSEN } else { RAISE })) })
+                    let said = if h.what is .Said { text, .. } { text.clone() } else { "" }
+                    v.row("h$i", ui.Box { style: st, h: .Fixed { pt: if said.is_empty() { 36.0 } else { 50.0 } }, align: .Center, gap: 11.0 }) { mut v =>
+                        v.on_click(go_to(h.what))
+                        icon_of(s, h.what, mut v)
+                        v.col("t", ui.Box { gap: 1.0 }) { mut v =>
+                            v.text("n", short(h.title, 62), fg)
+                            if !said.is_empty() { v.text("s", short(said, 84), muted) }
+                        }
+                        if !h.more.is_empty() {
+                            if h.more.starts_with("Ctrl") { cap(mut v, "k", h.more) } else { v.text("m", short(h.more, 20), muted) }
+                        }
+                    }
+                }
+            }
+            divider(mut v, "l2")
+            v.row("keys", ui.Box { align: .Center, gap: 7.0, pad: ui.Insets.xy(16.0, 9.0) }) { mut v =>
+                cap(mut v, "a", "↑ ↓")
+                v.text("at", "move", muted)
+                v.spacer("s1", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+                cap(mut v, "b", "Enter")
+                v.text("bt", "open", muted)
+                v.spacer("s2", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+                cap(mut v, "c", "Esc")
+                v.text("ct", "close", muted)
+            }
+        }
+    }
+}

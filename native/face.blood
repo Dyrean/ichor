@@ -1,0 +1,110 @@
+namespace native
+
+// A pixel drop of blood for every Captain. The same ID always gives the same face.
+
+priv const BODY: [str; 16] = [
+    "................"
+    ".......oo......."
+    "......obbo......"
+    "......obbo......"
+    ".....obbbbo....."
+    "....obhbbbbo...."
+    "...obhbbbbbbo..."
+    "...obhbbbbbbo..."
+    "..obhbbbbbbbbo.."
+    "..obbbbbbbbbbo.."
+    "..obbbbbbbbbbo.."
+    "..obbbbbbbbbso.."
+    "..obbbbbbbbsso.."
+    "...obbbbbbsso..."
+    "....obbsssso...."
+    ".....oooooo....."
+]
+
+/// Body, light, shade and rim of a drop, and the grounds it stands out on.
+priv fn bloods(i: u64) -> [u32; 8] {
+    match i {
+        0 => [0xcf3340, 0xf0838a, 0x9c1f2c, 0x2a0a0e, 0xeadfca, 0x4d6b5a, 0x3f526e, 0xd9a441]
+        1 => [0x8e2430, 0xbd5560, 0x641621, 0x21070b, 0xeadfca, 0xc9b6a0, 0xa9bcae, 0xd9a441]
+        2 => [0x3f63bd, 0x8ba6ea, 0x294489, 0x0c1530, 0xeadfca, 0xd9a441, 0x7a2631, 0xc7cfdf]
+        3 => [0xdca638, 0xf7dc90, 0xa87719, 0x2e2006, 0x7a2631, 0x3f526e, 0x4d6b5a, 0x4a3a52]
+        _ => [0x58a35f, 0xa3dba4, 0x3a7543, 0x0d2411, 0x4a3a52, 0xeadfca, 0x7a2631, 0x33415a]
+    }
+}
+
+/// What a face wears: rows of pixels from `x`, `y` on.
+priv fn extras(i: u64) -> Vec<(u64, u64, Vec<str>)> {
+    match i {
+        0 => []
+        1 => [(6, 12, ["kkkk", "w..w"])]
+        2 => [(4, 5, [".wwwwww.", "wwwrrwww"]), (3, 6, ["wwwwrrwwww"])]
+        3 => [(3, 7, ["...kkkkkkk", "kkkkk....."]), (4, 9, ["kkkk", ".kk."])]
+        4 => [(5, 5, ["..k.k.", "kkkkkk", ".k.k.."])]
+        5 => [(2, 2, ["w..........w", "ww........ww", ".rr......rr."])]
+        6 => [(4, 1, [".gg..gg.", "g......g", ".gggggg."])]
+        7 => [(4, 2, ["g..gg..g", "gggggggg", "grggggrg"])]
+        8 => [(3, 8, ["kkkkkkkkkk"]), (6, 11, ["wwww", "wwww", ".www", "..ww"])]
+        9 => [(8, 8, ["gggg", "g..g", "g..g", "gggg", "...g", "...g"])]
+        10 => [(6, 0, [".ff.", ".gg."])]
+        11 => [(3, 6, ["mmmmmmmmmm"]), (6, 4, [".ww.", "wmmw", ".ww."])]
+        12 => [(2, 3, ["k..........k", "kk........kk", "kpk......kpk", ".kk......kk."])]
+        13 => [(6, 5, ["wwww", "wkkw"])]
+        _ => [(3, 11, ["wwwwwwwwww", ".wmmmmmmw.", "..wwwwww.."])]
+    }
+}
+
+priv fn hash(text: str) -> u64 {
+    let h: u64 = 2166136261
+    for b in std.bytes.of_str(text) { h = ((h ^ b.to_u64()) * 16777619) & 0xffffffff }
+    h = ((h ^ (h >> 15)) * 2246822507) & 0xffffffff
+    h ^ (h >> 13)
+}
+
+pub fn face(mut v: ui.View<Msg>, key: str, id: str, size: f32, working: bool = false) {
+    let h = hash(id)
+    let order: [u64; 8] = [0, 0, 0, 1, 1, 2, 3, 4]
+    let c = bloods(order[h % 8])
+    let wears = (h >> 4) % 15
+    let back = c[4 + (h >> 12) % 4]
+    let layers: Vec<(u64, u64, Vec<str>)> = []
+    let body: Vec<str> = []
+    for row in BODY { body.push(row.clone()) }
+    layers.push((0, 0, body))
+    // Some things cover the mouth.
+    if wears != 1 && wears != 8 && wears != 14 { layers.push(if working { (7, 12, ["kk"]) } else { (6, 12, ["k..k", ".kk."]) }) }
+    layers.push((5, 9, ["ww..ww", "wk..wk"]))
+    for l in extras(wears) { layers.push(l.clone()) }
+    let box = v.style(ui.Style { bg: .Some(ink(back)), radius: size * 0.24, clip_children: true })
+    let px = size / 16.0
+    v.row(key, ui.Box { style: box, w: .Fixed { pt: size }, h: .Fixed { pt: size } }) { mut v =>
+        v.canvas_static("f", ui.Size { w: size, h: size }) { mut g =>
+            for l in layers {
+                let (x0, y0, rows) = l
+                for y in 0..rows.len() {
+                    let b = std.bytes.of_str(rows[y])
+                    let at = (y0 + y).to_f32() * px + px * 0.5
+                    let x: u64 = 0
+                    while x < b.len() {
+                        let from = x
+                        while x < b.len() && b[x] == b[from] { x += 1 }
+                        let color: u32 = match b[from] {
+                            98u8 => c[0]
+                            104u8 => c[1]
+                            115u8 => c[2]
+                            111u8 => c[3]
+                            107u8 => 0x1b0d10
+                            119u8 => 0xf7f1e6
+                            114u8 => 0xb3202c
+                            103u8 => 0xe3b13f
+                            109u8 => 0xaab4bf
+                            102u8 => 0xf08a2e
+                            112u8 => 0x5b2a63
+                            _ => continue
+                        }
+                        g.line(ui.canvas.Pt.new((x0 + from).to_f32() * px, at), ui.canvas.Pt.new((x0 + x).to_f32() * px, at), ui.canvas.StrokeStyle { width: px, ink: ink(color) })
+                    }
+                }
+            }
+        }
+    }
+}

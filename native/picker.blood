@@ -24,6 +24,10 @@ pub struct Pick {
     pub at: str = ""
     /// The agent whose models come first. It stays the same while the picker is open, so that nothing jumps.
     pub first: str = ""
+    /// Its button: where it starts, and its upper and lower edge.
+    pub x: f32 = 0.0
+    pub top: f32 = 0.0
+    pub bottom: f32 = 0.0
 }
 
 @derive(std.Json, Eq, Show)
@@ -266,16 +270,20 @@ priv fn pane_style(mut v: ui.View<Msg>, pad: f32) -> ui.StyleId {
 /// The panes over the message box, and under them a layer that closes them.
 pub fn picker_overlay(s: App, mut v: ui.View<Msg>) {
     let back = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()) })
-    // It stands on the button it belongs to, which is at the left end of the message box.
-    let left = if s.sidebar_open { 269.0 } else { 0.0 }
-    let right = if s.page != .Thread { 0.0 } else if s.show_changes { 421.0 } else if s.show_sidechat { 401.0 } else { 0.0 }
-    let room = v.width() - left - right - 48.0
     let whole = 46.0 + 6.0 + PICK_LIST_W + 6.0 + PICK_SIDE_W
-    let at = left + 24.0 + (if room > 740.0 { (room - 740.0) * 0.5 } else { 0.0 })
     let most = v.width() - whole - 8.0
-    let x = if at < most { at } else if most > 8.0 { most } else { 8.0 }
-    let tall = if v.height() - 120.0 < 430.0 { v.height() - 120.0 } else { 430.0 }
-    v.col("pick", ui.Box { style: back, w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 52.0 } }) { mut v =>
+    let from = if s.pick.x > 0.0 { s.pick.x - 2.0 } else { (v.width() - whole) * 0.5 }
+    let x = if from < most { from } else if most > 8.0 { most } else { 8.0 }
+    // Above its button when there is room, else on the larger side.
+    let above = s.pick.bottom <= 0.0 || s.pick.top - 16.0 >= 430.0 || s.pick.top > v.height() - s.pick.bottom
+    let room = if s.pick.bottom <= 0.0 { v.height() - 80.0 } else if above { s.pick.top - 16.0 } else { v.height() - s.pick.bottom - 16.0 }
+    let tall = if room < 430.0 { room } else { 430.0 }
+    let pad = if above {
+        ui.Insets { left: x, top: 0.0, right: 0.0, bottom: if s.pick.bottom > 0.0 { v.height() - s.pick.top + 8.0 } else { 60.0 } }
+    } else {
+        ui.Insets { left: x, top: s.pick.bottom + 8.0, right: 0.0, bottom: 0.0 }
+    }
+    v.col("pick", ui.Box { style: back, w: .Fill, h: .Fill, justify: if above { .End } else { .Start }, pad }) { mut v =>
         v.on_click(.Dismiss)
         v.row("panes", ui.Box { w: .Hug, h: .Fixed { pt: tall }, gap: 6.0 }) { mut v =>
             rail(s, mut v)

@@ -1,0 +1,103 @@
+namespace native
+
+// A Captain's thread: its crew, its goals, and what it used of its limits, above the message box.
+
+priv fn amount(n: f64, unit: str) -> str {
+    let hundredths = (n * 100.0 + 0.5).to_i64()
+    let rest = hundredths % 100
+    "${hundredths / 100}${if rest == 0 { "" } else if rest % 10 == 0 { ".${rest / 10}" } else if rest < 10 { ".0$rest" } else { ".$rest" }}$unit"
+}
+
+/// How much of its limits a Captain used, 0 to 100, or -1 without limits.
+pub fn used_share(l: CaptainLimits) -> i64 {
+    let a = if l.budget_micros > 0 { l.spent_micros * 100 / l.budget_micros } else { -1 }
+    let b = if l.token_limit > 0 { l.tokens * 100 / l.token_limit } else { -1 }
+    if a > b { a } else { b }
+}
+
+priv fn small_button(mut v: ui.View<Msg>, key: str, icon: ui.ImageId, text: str, move msg: Msg) {
+    let st = button_style(mut v, false)
+    let muted = v.style(words(SOFT, font(12.5)))
+    v.row(key, ui.Box { style: st, w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+        v.on_click(move msg)
+        draw_ui_icon(mut v, "i", icon, 13.0)
+        if !text.is_empty() { v.text("t", text, muted) }
+    }
+}
+
+pub fn captain_panel(s: App, mut v: ui.View<Msg>) {
+    let .Some(t) = thread_of(s, s.open) else { return }
+    if t.is_lead == 0 { return }
+    let box = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(13.0, 10.0) })
+    let fg = v.style(words(FG, font(13.5, ui.FACE_MEDIUM)))
+    let muted = v.style(words(MUTED, font(12.5)))
+    let soft = v.style(words(SOFT, font(12.5)))
+    let hot = v.style(words(BLOOD_HI, font(12.5, ui.FACE_MEDIUM)))
+    let crew = crew_of(s, t.id)
+    let l = s.goals.limits
+    let room = main_width(s, mut v) - 48.0
+    let bar_w = (if room > 740.0 { 740.0 } else { room }) - 28.0
+    v.col("captain", ui.Box { style: box, gap: 9.0 }) { mut v =>
+        for g in s.goals.goals {
+            if g.status == "ended" { continue }
+            let metric = g.kind == "metric" && g.target != g.baseline
+            v.col("g${g.id}", ui.Box { gap: 6.0 }) { mut v =>
+                v.row("h", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+                    draw_ui_icon(mut v, "i", s.icons.target, 14.0)
+                    v.text_box("t", short(g.title, 54), .Fill, .Hug, fg)
+                    if metric { v.text("n", "${amount(if g.status == "proposed" { g.baseline } else { g.value }, g.unit)} → ${amount(g.target, g.unit)}", muted) }
+                    match g.status {
+                        "proposed" => primary(mut v, "go", "Launch…", .LaunchGoal { goal: g.id })
+                        "paused" => quiet(mut v, "on", "Go on", .GoalAct { goal: g.id, action: "resume" })
+                        "done" => v.text("s", "Reached", v.style(words(GOOD, font(12.5, ui.FACE_MEDIUM))))
+                        _ => small_button(mut v, "pause", s.icons.clock, "Pause", .GoalAct { goal: g.id, action: "pause" })
+                    }
+                    if g.status == "active" || g.status == "paused" { small_button(mut v, "end", s.icons.check, "End", .GoalAct { goal: g.id, action: "end" }) }
+                    small_button(mut v, "x", s.icons.close, "", .GoalAct { goal: g.id, action: "delete" })
+                }
+                if metric && g.status != "proposed" {
+                    let share = (g.value - g.baseline) / (g.target - g.baseline) * 100.0
+                    liquid_bar(mut v, "b", bar_w, 12.0, if share < 1.0 { 1 } else if share > 100.0 { 100 } else { share.to_i64() })
+                }
+                let about = if g.status == "proposed" { "Reached when: ${g.proof}" } else { g.progress.clone() }
+                if !about.is_empty() { v.text_box("p", short(about, 200), .Fill, .Hug, muted) }
+            }
+        }
+        if !s.goals.goals.any(|g| g.status != "ended") {
+            v.row("none", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+                draw_ui_icon(mut v, "i", s.icons.target, 14.0)
+                v.text("t", "No goal yet. Ask for one in words, or write /goal.", muted)
+            }
+        }
+        divider(mut v, "l")
+        v.row("crew", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.text("n", if crew.is_empty() { "No crew yet" } else { "Crew" }, muted)
+            let i: u64 = 0
+            for c in crew {
+                if i < 3 {
+                    let st = pill_style(mut v, false)
+                    v.row("c${c.id}", ui.Box { style: st, w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                        v.on_click(.Open { id: c.id.clone() })
+                        if works(s, c) { spinner(mut v, "i", 11.0) } else { draw_brand(s, mut v, "i", c.harness, 12.0) }
+                        v.text("t", short(title_of(c), 18), soft)
+                    }
+                    menu_on(mut v, c.id)
+                }
+                i += 1
+            }
+            if i > 3 { v.text("more", "+${i - 3}", muted) }
+            v.spacer("grow", .Fill, .Fixed { pt: 1.0 })
+            let used = used_share(l)
+            if used >= 0 { liquid_bar(mut v, "vial", 46.0, 10.0, if used > 100 { 0 } else { 100 - used }) }
+            let spent = if l.budget_micros > 0 { "${money(l.spent_micros)} of ${money(l.budget_micros)}" } else if l.spent_micros > 0 { money(l.spent_micros) } else if l.token_limit > 0 { "${short_count(l.tokens)} of ${short_count(l.token_limit)}" } else { "${short_count(l.tokens)} tokens" }
+            v.text("u", if used >= 100 { "Used up: $spent" } else { spent }, if used >= 100 { hot } else { muted })
+            small_button(mut v, "limits", s.icons.tune_m, "Limits", .OpenSheet { kind: .Limits, id: t.id.clone() })
+        }
+    }
+}
+
+test "numbers of goals and limits" {
+    assert amount(12.0, "%") == "12%" && amount(1.5, "s") == "1.5s" && amount(0.25, "") == "0.25"
+    assert used_share(CaptainLimits {}) == -1
+    assert used_share(CaptainLimits { budget_micros: 100, spent_micros: 50, token_limit: 10, tokens: 9 }) == 90
+}
