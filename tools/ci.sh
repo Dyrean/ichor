@@ -58,26 +58,15 @@ case "${1:-}" in
     blood test
     blood build -o ../target/ichor-native-ci
     ;;
-  desktop)
-    get_tools libwebkit2gtk-4.1-dev libnotify-dev pkg-config
-    get_blood
-    mkdir -p target
-    cd app
-    blood pkg fetch
-    blood check
-    blood build -o ../target/ichor-app-ci
-    ;;
   scripts)
-    for file in install.sh app/*.sh tools/ichor tools/*.sh; do sh -n "$file"; done
-    for file in web/*.js; do node --check "$file"; done
-    node --test tests/*.test.mjs
+    for file in install.sh native/*.sh tools/ichor tools/*.sh; do sh -n "$file"; done
     ./tools/ci.sh version
     ;;
   # That every part says the same version, and that it is that of the tag when there is one.
   version)
     version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' src/cli.blood)
     blood=$(grep '^    toolchain: ' package.blood) || stop "package.blood doesn't say which Blood it needs."
-    for file in package.blood app/package.blood native/package.blood; do
+    for file in package.blood native/package.blood; do
       grep -qxF "    version: \"$version\"" "$file" || stop "$file isn't version $version, as src/cli.blood is."
       grep -qxF "$blood" "$file" || stop "$file needs another Blood than package.blood."
     done

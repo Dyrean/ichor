@@ -183,3 +183,62 @@ test "sidebar groups projects, toggles collapse, and keeps scratch one-off" {
         assert !s.scratch && s.folder == "/work/site"
     }
 }
+
+test "ghost suggestions accept on Tab and tool step groups toggle open" {
+    let s = sample()
+    s.open = "s1"
+    s.page = .Thread
+    s.view = ThreadView {
+        rev: "2"
+        blocks: [Block { kind: "steps", level: 2, text: "edit b", items: ["read a", "edit b"] }]
+    }
+    s.suggestion = "Commit and push these changes"
+    let foot = ui.key("frame").child("root").child("main").child("foot").child("composer")
+    assert pressed(s, foot.child("box").child("tab_hint"))[0] is .AcceptSuggestion
+    let step_head = ui.key("frame").child("root").child("main").child("log").child("middle").child("lines").child("b0").child("head")
+    assert pressed(s, step_head)[0] is .ToggleStep { index: 0 }
+    provide { http.Client.Stub(.empty()) } {
+        act(mut s, .AcceptSuggestion)?
+        assert s.draft.value == "Commit and push these changes" && s.suggestion.is_empty()
+        act(mut s, .ToggleStep { index: 0 })?
+        assert is_step_open(s.open_steps, 0)
+        act(mut s, .ToggleStep { index: 0 })?
+        assert !is_step_open(s.open_steps, 0)
+    }
+}
+
+test "automations presets and global instructions work in native" {
+    let s = sample()
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/api/automations", 200, "[]")
+        http.ClientStubCtrl.on_get("/api/automations/presets", 200, r#"[{"id":"nightly","name":"Nightly test","summary":"Run tests","prompt":"Run tests","cron":"0 9 * * 1-5","mode":"edit","single":false}]"#)
+        act(mut s, .Nav { page: .Automations })?
+        assert s.page == .Automations && s.presets.len() == 1
+        http.ClientStubCtrl.on_post("/api/automations", 200, r#""auto_1""#)
+        act(mut s, .AddPreset { id: "nightly" })?
+        assert s.auto_note.contains("Nightly test")
+
+        http.ClientStubCtrl.on_post("/api/instructions", 200, r#"{"workspace":"Be brief."}"#)
+        s.global_instr.set("Be brief.")
+        act(mut s, .SaveGlobalInstr)?
+        assert s.instr_note == "Saved" && s.global_instr.value == "Be brief."
+    }
+}
+
+test "ichor:// deeplinks and side chat fullscreen toggles work" {
+    let start = Started {}
+    apply_deeplink(mut start, "ichor://open?url=https%3A%2F%2Fichor.ts.net&thread=sess_42&key=tok_1&folder=%2Fwork%2Fichor")
+    assert start.base == "https://ichor.ts.net" && start.open == "sess_42" && start.key == "tok_1" && start.folder == "/work/ichor"
+
+    let s = sample()
+    s.open = "s1"
+    s.page = .Thread
+    provide { http.Client.Stub(.empty()) } {
+        act(mut s, .ToggleSideChat)?
+        assert s.show_sidechat && !s.show_changes
+        act(mut s, .ToggleWide)?
+        assert s.panel_wide
+        act(mut s, .ToggleSideChat)?
+        assert !s.show_sidechat && !s.panel_wide
+    }
+}

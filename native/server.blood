@@ -39,6 +39,79 @@ pub struct Block {
     pub mark: str = ""
     pub level: i64 = 0
     pub lines: Vec<Vec<Piece>> = []
+    pub items: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Suggestion {
+    pub text: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Automation {
+    pub id: str = ""
+    pub name: str = ""
+    pub prompt: str = ""
+    pub cwd: str = ""
+    pub harness: str = "codex"
+    pub model: str = ""
+    pub model_name: str = ""
+    pub effort: str = ""
+    pub mode: str = "edit"
+    pub cron: str = ""
+    pub enabled: i64 = 1
+    pub single: i64 = 0
+    pub max_per_day: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AutomationView {
+    pub automation: Automation = Automation {}
+    pub next_at: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AutomationPreset {
+    pub id: str = ""
+    pub name: str = ""
+    pub summary: str = ""
+    pub prompt: str = ""
+    pub cron: str = ""
+    pub mode: str = "edit"
+    pub single: bool = false
+}
+
+@derive(std.Json)
+struct AutomationSave {
+    id: str = ""
+    name: str
+    prompt: str
+    cwd: str = ""
+    harness: str = "codex"
+    model: str = ""
+    model_name: str = ""
+    effort: str = ""
+    mode: str = "edit"
+    cron: str = ""
+    enabled: bool = true
+    single: bool = false
+    max_per_day: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct InstructionView {
+    pub workspace: str = ""
+    pub folder: str = ""
+    pub project: str = ""
+    pub effective: str = ""
+    pub pending: str = ""
+}
+
+@derive(std.Json)
+struct InstructionSave {
+    session: str = ""
+    scope: str
+    text: str
 }
 
 /// Letters of a line of code that have the same colour. See `src/highlight.blood`.
@@ -360,6 +433,49 @@ pub fn catalog(base: str, key: str) -> Catalog needs { http.Client } fails { Tro
 
 pub fn thread_view(base: str, key: str, id: str, rev: str) -> ThreadView needs { http.Client } fails { Trouble } {
     read<ThreadView>(base, "/api/sessions/$id/view?rev=$rev", key)?
+}
+
+pub fn suggestion(base: str, key: str, id: str) -> Suggestion needs { http.Client } fails { Trouble } {
+    read<Suggestion>(base, "/api/sessions/$id/suggestion", key)?
+}
+
+pub fn automations(base: str, key: str) -> Vec<AutomationView> needs { http.Client } fails { Trouble } {
+    read<Vec<AutomationView>>(base, "/api/automations", key)?
+}
+
+pub fn automation_presets(base: str, key: str) -> Vec<AutomationPreset> needs { http.Client } fails { Trouble } {
+    read<Vec<AutomationPreset>>(base, "/api/automations/presets", key)?
+}
+
+pub fn run_automation_now(base: str, key: str, id: str) -> str needs { http.Client } fails { Trouble } {
+    let raw = call(http.ClientRequest.post("$base/api/automations/$id/run"), key)?
+    std.json.decode<str>(raw) catch { std.json.Bad { .. } => raw.replace("\"", "").trim().clone() }
+}
+
+pub fn toggle_automation(base: str, key: str, a: Automation, enabled: bool) needs { http.Client } fails { Trouble } {
+    let _ = send<AutomationSave>(base, "/api/automations", key, AutomationSave {
+        id: a.id.clone(), name: a.name.clone(), prompt: a.prompt.clone(), cwd: a.cwd.clone(),
+        harness: a.harness.clone(), model: a.model.clone(), model_name: a.model_name.clone(),
+        effort: a.effort.clone(), mode: a.mode.clone(), cron: a.cron.clone(),
+        enabled, single: a.single == 1, max_per_day: a.max_per_day,
+    })?
+}
+
+pub fn add_preset_automation(base: str, key: str, p: AutomationPreset, cwd: str, harness: str) needs { http.Client } fails { Trouble } {
+    let _ = send<AutomationSave>(base, "/api/automations", key, AutomationSave {
+        id: "", name: p.name.clone(), prompt: p.prompt.clone(), cwd: cwd.clone(),
+        harness: harness.clone(), mode: p.mode.clone(), cron: p.cron.clone(),
+        enabled: true, single: p.single, max_per_day: 0,
+    })?
+}
+
+pub fn instructions(base: str, key: str) -> InstructionView needs { http.Client } fails { Trouble } {
+    read<InstructionView>(base, "/api/instructions", key)?
+}
+
+pub fn save_global_instructions(base: str, key: str, text: str) -> InstructionView needs { http.Client } fails { Trouble } {
+    let raw = send<InstructionSave>(base, "/api/instructions", key, InstructionSave { session: "", scope: "global", text: text.clone() })?
+    std.json.decode<InstructionView>(raw) catch { std.json.Bad { .. } => InstructionView { workspace: text.clone() } }
 }
 
 pub fn create(base: str, key: str, cwd: str, harness: str, scratch: bool = false) -> Thread needs { http.Client } fails { Trouble } {

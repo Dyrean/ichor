@@ -16,7 +16,7 @@ git merge-base --is-ancestor origin/main HEAD || stop "origin/main has commits t
 ! git rev-parse --quiet --verify "refs/tags/v$version" >/dev/null || stop "There is a v$version already."
 
 ./tools/ci.sh version >/dev/null
-files="src/cli.blood package.blood app/package.blood native/package.blood"
+files="src/cli.blood package.blood native/package.blood"
 # shellcheck disable=SC2086 # several files
 trap 'git checkout --quiet HEAD -- $files; echo "No release was made." >&2' EXIT
 trap 'exit 130' INT TERM
@@ -29,7 +29,6 @@ done
 blood check
 blood test
 (cd native && blood check && blood test)
-(cd app && blood check)
 # shellcheck disable=SC2086 # several files
 git add $files
 git commit --quiet -m "Release $version"

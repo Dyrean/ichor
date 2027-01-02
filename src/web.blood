@@ -1,45 +1,48 @@
 namespace ichor
 
-/// The page's files, by name. Nothing else in `web/` can be asked for.
-priv const PAGE_FILES: [str; 14] = ["index.html", "models.js", "pricing.js", "style.css", "app.js", "markdown.js", "faces.js", "picker.js", "usage.js", "github.js", "snooze.js", "activity.js", "timeline.js", "vscode-theme.js"]
+/// Minimal browser fallback page that hands off to the native Blood app via `ichor://`.
+priv const LANDING_HTML: str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ichor</title>
+<style>
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:#111;color:#eee;font:15px/1.5 system-ui,-apple-system,sans-serif}
+main{max-width:420px;padding:28px;border:1px solid #2a2a2a;border-radius:14px;background:#181818;text-align:center}
+h1{margin:0 0 8px;font-size:20px}
+p{margin:0 0 18px;color:#999;font-size:14px}
+a{display:inline-block;padding:9px 16px;border-radius:8px;background:#e04b56;color:#190506;font-weight:600;text-decoration:none}
+</style>
+</head>
+<body>
+<main>
+<h1>Ichor</h1>
+<p>Ichor is a native Blood desktop application.</p>
+<a href="ichor://open">Open Ichor</a>
+</main>
+</body>
+</html>"#
 
-/// The web page this server gives to browsers.
+/// The landing page this server gives to browsers.
 pub shareable service Page {
     fn file(name: str) -> str fails { RoamError }
 }
 
-/// Reads the page once, when the server starts. An update of this folder must not reach browsers before the server that
-/// goes with it runs.
-pub layer Page.Loaded: Page needs { std.sys.Fs } fails { std.sys.IoError } {
-    let files: std.Map<str, str> = read_page_files()?
-
+pub layer Page.Loaded: Page {
     fn file(name: str) -> str fails { RoamError } {
-        files.get(name) catch { std.NotFound { .. } => fail .NotFound { message: "there is no $name" } }
+        if name == "index.html" { return LANDING_HTML.clone() }
+        fail .NotFound { message: "there is no $name" }
     }
 }
 
-priv fn read_page_files() -> std.Map<str, str> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let out: std.Map<str, str> = std.Map.new()
-    for name in PAGE_FILES {
-        let text = std.text.from_utf8_lossy(std.sys.Fs.read("web/$name")?)
-        out.insert(name.clone(), text)
-    }
-    out
-}
-
-/// Reads the page anew each time, for working on it: `serve --live-page`.
-pub layer Page.Live: Page needs { std.sys.Fs } {
+pub layer Page.Live: Page {
     fn file(name: str) -> str fails { RoamError } {
-        for known in PAGE_FILES {
-            if known == name {
-                return std.sys.Fs.read_text("web/$name") catch { std.sys.IoError { .. } | std.Malformed { .. } => fail .NotFound { message: "web/$name can't be read" } }
-            }
-        }
+        if name == "index.html" { return LANDING_HTML.clone() }
         fail .NotFound { message: "there is no $name" }
     }
 }
 
 pub fn page_file(name: str) -> http.Response needs { Page } fails { RoamError } {
-    let kind = if name.ends_with(".css") { "text/css" } else if name.ends_with(".html") { "text/html" } else { "text/javascript" }
-    http.Response.text(200, Page.file(name)?).with_content_type("$kind; charset=utf-8").with_header("Cache-Control", "no-cache")
+    http.Response.text(200, Page.file(name)?).with_content_type("text/html; charset=utf-8").with_header("Cache-Control", "no-cache")
 }

@@ -52,16 +52,9 @@ fi
 [ "${1:-}" = --pulled ] || printf '\n'
 kept() { printf '\n  The update stopped here. The Ichor you have is unchanged.\n\n'; exit 1; }
 state building
-plan Server
-if [ "$OS" = Linux ] && [ -x "$HOME/.local/bin/ichor-app" ]; then plan 'Desktop app'; fi
-if [ -x target/ichor-native ]; then plan 'Native app'; fi
+plan Server 'Native app'
 step Server built sh -c 'blood pkg fetch && blood build -o target/ichor-next' || kept
-if [ "$OS" = Linux ] && [ -x "$HOME/.local/bin/ichor-app" ]; then
-  step 'Desktop app' built ./app/install.sh || line "$yellow!$off" 'Desktop app' 'kept as it was'
-fi
-if [ -x target/ichor-native ]; then
-  step 'Native app' built sh -c 'cd native && blood pkg fetch && blood build -o ../target/ichor-native-next && mv ../target/ichor-native-next ../target/ichor-native' || line "$yellow!$off" 'Native app' 'kept as it was'
-fi
+step 'Native app' built ./native/install.sh || line "$yellow!$off" 'Native app' 'kept as it was'
 mkdir -p "$HOME/.local/bin"
 install -m 755 tools/ichor "$HOME/.local/bin/ichor"
 

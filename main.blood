@@ -295,20 +295,9 @@ pub fn main() -> u8 {
             model
         }
 
-        try {
-            if live_page {
-                provide { Page.Live } {
-                    return serve_with_page(port, db_path, owner_token, url, pi_config)
-                }
-            }
-            provide { Page.Loaded } {
-                serve_with_page(port, db_path, owner_token, url, pi_config)
-            }
-        } catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("cannot read web/ files; start ichor from its own folder")
-                1
-            }
+        let _ = live_page
+        provide { Page.Loaded } {
+            serve_with_page(port, db_path, owner_token, url, pi_config)
         }
     }
 }

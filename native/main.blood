@@ -7,6 +7,7 @@ namespace native
 pub enum Page {
     Home
     Thread
+    Automations
     Usage
     Settings
 }
@@ -27,6 +28,8 @@ pub enum Msg {
     NewIn { folder: str }
     ToggleSidebar
     ToggleProject { cwd: str }
+    ToggleStep { index: u64 }
+    AcceptSuggestion
     Draft { change: ui.FieldChange }
     Send
     Stop
@@ -36,6 +39,12 @@ pub enum Msg {
     Level { level: str }
     SetDefaultMode { mode: str }
     ToggleChanges
+    ToggleSideChat
+    ToggleWide
+    SideChatDraft { change: ui.FieldChange }
+    SendSideChat
+    NewSideChat
+    PromoteSideChat
     OpenDiff { path: str }
     CommitDraft { change: ui.FieldChange }
     CommitAll
@@ -50,6 +59,11 @@ pub enum Msg {
     ToggleAgent { id: str, enabled: bool }
     PairDraft { change: ui.FieldChange }
     ApproveDevice
+    RunAutomation { id: str }
+    ToggleAutomation { id: str }
+    AddPreset { id: str }
+    GlobalInstrDraft { change: ui.FieldChange }
+    SaveGlobalInstr
     Dismiss
 }
 
@@ -69,6 +83,9 @@ pub struct App {
     pub scratch: bool = false
     pub sidebar_open: bool = true
     pub collapsed_projects: Vec<str> = []
+    pub open_steps: Vec<u64> = []
+    pub suggestion: str = ""
+    pub suggestion_rev: str = ""
     pub page: Page = .Home
     pub overlay: Overlay = .None
     pub threads: Vec<Thread> = []
@@ -80,6 +97,11 @@ pub struct App {
     pub choice: Choice = Choice {}
     pub picking: bool = false
     pub show_changes: bool = false
+    pub show_sidechat: bool = false
+    pub panel_wide: bool = false
+    pub sidechat_id: str = ""
+    pub sidechat_view: ThreadView = ThreadView { rev: "" }
+    pub sidechat_draft: ui.TextField = ui.TextField {}
     pub changes: GitChanges = GitChanges {}
     pub diff: GitDiff = GitDiff {}
     pub commit_msg: ui.TextField = ui.TextField {}
@@ -94,6 +116,11 @@ pub struct App {
     pub access: AccessView = AccessView {}
     pub pair_code: ui.TextField = ui.TextField {}
     pub pair_note: str = ""
+    pub automations: Vec<AutomationView> = []
+    pub presets: Vec<AutomationPreset> = []
+    pub auto_note: str = ""
+    pub global_instr: ui.TextField = ui.TextField {}
+    pub instr_note: str = ""
     pub search_query: ui.TextField = ui.TextField {}
     pub search_hits: Vec<SearchHit> = []
     pub folders: FolderListing = FolderListing {}
@@ -136,6 +163,15 @@ fn load_view(mut s: App) needs { http.Client } fails { Trouble } {
         s.to_end = s.to_end || s.view.rev.is_empty()
         s.view = got
     }
+    if s.view.busy {
+        s.suggestion = ""
+    } else if s.suggestion_rev != s.view.rev {
+        s.suggestion_rev = s.view.rev.clone()
+        s.suggestion = match (try suggestion(s.base, s.key, s.open)).ok() {
+            .Some(got_s) => got_s.text
+            .None => ""
+        }
+    }
 }
 
 fn load_changes(mut s: App) needs { http.Client } fails { Trouble } {
@@ -166,6 +202,12 @@ fn open_thread(mut s: App, id: str) needs { http.Client } fails { Trouble } {
     s.view = ThreadView { rev: "" }
     s.choice = Choice {}
     s.picking = false
+    s.open_steps.clear()
+    s.suggestion = ""
+    s.suggestion_rev = ""
+    s.sidechat_id = ""
+    s.sidechat_view = ThreadView { rev: "" }
+    s.sidechat_draft.set("")
     s.diff = GitDiff {}
     s.commit_note = ""
     load_view(mut s)?
@@ -197,6 +239,7 @@ fn send_draft(mut s: App) needs { http.Client } fails { Trouble } {
     say(s.base, s.key, s.open, text, model, c.level)?
     // Only now: a message that didn't arrive stays in the field.
     s.draft.set("")
+    s.suggestion = ""
     s.to_end = true
     s.threads = threads(s.base, s.key)?
     load_view(mut s)?
@@ -211,10 +254,19 @@ fn load_page_data(mut s: App, page: Page) needs { http.Client } fails { Trouble 
             s.limits = limits(s.base, s.key)?
             s.history = (try history(s.base, s.key)).ok() ?? HistoryView {}
         }
+        .Automations => {
+            s.automations = (try automations(s.base, s.key)).ok() ?? s.automations
+            if s.presets.is_empty() {
+                s.presets = (try automation_presets(s.base, s.key)).ok() ?? s.presets
+            }
+        }
         .Settings => {
             s.harnesses = harnesses(s.base, s.key)?
             s.default_mode = (try default_mode(s.base, s.key)).ok() ?? ""
             s.access = (try access(s.base, s.key)).ok() ?? AccessView {}
+            if (try instructions(s.base, s.key)).ok() is .Some(iv) {
+                s.global_instr.set(iv.workspace)
+            }
         }
         .Thread => ()
     }
@@ -231,6 +283,11 @@ fn tick(mut s: App) needs { http.Client } fails { Trouble } {
     // Often while an agent works, and now and then for what others do.
     if s.page == .Thread && (s.view.busy || s.ticks % 5 == 0) {
         load_view(mut s)?
+    }
+    if s.page == .Thread && s.show_sidechat && !s.sidechat_id.is_empty() && (s.sidechat_view.busy || s.ticks % 5 == 0) {
+        if (try thread_view(s.base, s.key, s.sidechat_id, s.sidechat_view.rev)).ok() is .Some(got) {
+            if !got.same { s.sidechat_view = got }
+        }
     }
     if s.ticks % 20 == 0 {
         s.threads = threads(s.base, s.key)?
@@ -302,6 +359,15 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         .ToggleProject { cwd } => {
             toggle_collapsed(mut s.collapsed_projects, cwd)
         }
+        .ToggleStep { index } => {
+            toggle_open_step(mut s.open_steps, index)
+        }
+        .AcceptSuggestion => {
+            if s.page == .Thread && !s.view.busy && s.draft.value.is_empty() && !s.suggestion.is_empty() {
+                let text = std.mem.replace(mut s.suggestion, "")
+                s.draft.set(text)
+            }
+        }
         .Draft { change } => {
             let _ = s.draft.apply_change(change)
         }
@@ -338,8 +404,63 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         }
         .ToggleChanges => {
             s.show_changes = !s.show_changes
-            if s.show_changes && !s.open.is_empty() {
-                load_changes(mut s)?
+            if s.show_changes {
+                s.show_sidechat = false
+                if !s.open.is_empty() { load_changes(mut s)? }
+            } else {
+                s.panel_wide = false
+            }
+        }
+        .ToggleSideChat => {
+            s.show_sidechat = !s.show_sidechat
+            if s.show_sidechat {
+                s.show_changes = false
+            } else {
+                s.panel_wide = false
+            }
+        }
+        .ToggleWide => {
+            if s.show_changes || s.show_sidechat {
+                s.panel_wide = !s.panel_wide
+            }
+        }
+        .SideChatDraft { change } => {
+            let _ = s.sidechat_draft.apply_change(change)
+        }
+        .NewSideChat => {
+            s.sidechat_id = ""
+            s.sidechat_view = ThreadView { rev: "" }
+            s.sidechat_draft.set("")
+        }
+        .PromoteSideChat => {
+            if !s.sidechat_id.is_empty() {
+                let target = s.sidechat_id.clone()
+                s.show_sidechat = false
+                s.panel_wide = false
+                open_thread(mut s, target)?
+            }
+        }
+        .SendSideChat => {
+            let text = s.sidechat_draft.value.trim().clone()
+            if !text.is_empty() && !s.open.is_empty() {
+                let h = if s.view.harness.is_empty() { s.choice.harness.clone() } else { s.view.harness.clone() }
+                if s.sidechat_id.is_empty() {
+                    let made = create(s.base, s.key, s.view.folder, h, false)?
+                    s.sidechat_id = made.id
+                    s.sidechat_view = ThreadView { rev: "", harness: h.clone() }
+                }
+                let prefix = if s.sidechat_view.blocks.is_empty() && !s.view.title.is_empty() {
+                    "Regarding thread “${s.view.title}”:\n\n$text"
+                } else {
+                    text.clone()
+                }
+                say(s.base, s.key, s.sidechat_id, prefix, "", "")?
+                s.sidechat_draft.set("")
+                s.sidechat_view.busy = true
+                if (try thread_view(s.base, s.key, s.sidechat_id, "")).ok() is .Some(got) {
+                    s.sidechat_view = got
+                }
+                s.threads = threads(s.base, s.key)?
             }
         }
         .OpenDiff { path } => {
@@ -417,9 +538,44 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
                 s.access = access(s.base, s.key)?
             }
         }
+        .RunAutomation { id } => {
+            let sid = run_automation_now(s.base, s.key, id)?
+            s.threads = threads(s.base, s.key)?
+            if !sid.is_empty() { open_thread(mut s, sid)? }
+        }
+        .ToggleAutomation { id } => {
+            for item in s.automations {
+                if item.automation.id == id {
+                    toggle_automation(s.base, s.key, item.automation, item.automation.enabled == 0)?
+                    break
+                }
+            }
+            s.automations = automations(s.base, s.key)?
+        }
+        .AddPreset { id } => {
+            for p in s.presets {
+                if p.id == id {
+                    let h = if s.choice.harness.is_empty() { "codex" } else { s.choice.harness.clone() }
+                    add_preset_automation(s.base, s.key, p, s.folder, h)?
+                    s.auto_note = "Added “${p.name}”"
+                    break
+                }
+            }
+            s.automations = automations(s.base, s.key)?
+        }
+        .GlobalInstrDraft { change } => {
+            let _ = s.global_instr.apply_change(change)
+            s.instr_note = ""
+        }
+        .SaveGlobalInstr => {
+            let iv = save_global_instructions(s.base, s.key, s.global_instr.value)?
+            s.global_instr.set(iv.workspace)
+            s.instr_note = "Saved"
+        }
         .Dismiss => {
             s.picking = false
             s.overlay = .None
+            if s.draft.value.is_empty() { s.suggestion = "" }
         }
     }
 }
@@ -628,12 +784,17 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
             }
         }
         update_card(s, mut v)
-        // Bottom navigation: Home / Usage / Settings
+        // Bottom navigation: Home / Auto / Usage / Settings
         v.row("nav", ui.Box { gap: 4.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
             let b_home = button_style(mut v, s.page == .Home)
             v.row("nhome", ui.Box { style: b_home, w: .Hug }) { mut v =>
                 v.on_click(.Nav { page: .Home })
                 v.text("t", "Home", nav_fg)
+            }
+            let b_auto = button_style(mut v, s.page == .Automations)
+            v.row("nauto", ui.Box { style: b_auto, w: .Hug }) { mut v =>
+                v.on_click(.Nav { page: .Automations })
+                v.text("t", "Auto", nav_fg)
             }
             let b_use = button_style(mut v, s.page == .Usage)
             v.row("nusage", ui.Box { style: b_use, w: .Hug }) { mut v =>
@@ -710,7 +871,30 @@ test "long lines of code go on below" {
     assert wrapped(lines, 5) == [[Piece { k: "kw", t: "abc" }, Piece { t: "de" }], [Piece { t: "fg" }], []]
 }
 
-fn block(b: Block, i: u64, mut v: ui.View<Msg>) {
+pub fn toggle_open_step(mut list: Vec<u64>, index: u64) {
+    let found: Option<u64> = .None
+    for i in 0..list.len() {
+        if list[i] == index { found = .Some(i); break }
+    }
+    if found is .Some(ix) {
+        let next: Vec<u64> = []
+        for i in 0..list.len() {
+            if i != ix { next.push(list[i]) }
+        }
+        list = next
+    } else {
+        list.push(index)
+    }
+}
+
+pub fn is_step_open(list: Vec<u64>, index: u64) -> bool {
+    for item in list {
+        if item == index { return true }
+    }
+    false
+}
+
+fn block(s: App, b: Block, i: u64, mut v: ui.View<Msg>) {
     let key = "b$i"
     if b.kind == "you" {
         let bubble = v.style(ui.Style { bg: .Some(ink(CHOSEN)), radius: 11.0, pad: ui.Insets.xy(13.0, 9.0) })
@@ -746,8 +930,28 @@ fn block(b: Block, i: u64, mut v: ui.View<Msg>) {
         let line = v.style(ui.Style { bg: .Some(ink(LINE)) })
         v.rect(key, ui.Box { style: line, h: .Fixed { pt: 1.0 } })
     } else if b.kind == "steps" {
-        let style = v.style(words(MUTED, font(13.0)))
-        v.text_box(key, if b.level > 1 { "${b.level} steps  ·  ${short(b.text, 84)}" } else { short(b.text, 96) }, .Fill, .Fixed { pt: 20.0 }, style)
+        let expanded = is_step_open(s.open_steps, i)
+        let style = v.style(words(if expanded { FG } else { MUTED }, font(13.0)))
+        let item_st = v.style(words(MUTED, font(12.5, ui.FACE_MONO, 19.0)))
+        let head_box = button_style(mut v, false)
+        let body_box = v.style(ui.Style { pad: ui.Insets { left: 14.0, top: 4.0, right: 0.0, bottom: 4.0 }, border: .Some(ink(LINE)), border_w: 1.0, radius: 8.0, bg: .Some(ink(PANEL)) })
+        let chevron = if expanded { "▾" } else { "▸" }
+        let label = if b.level > 1 { "$chevron  ${b.level} steps  ·  ${short(b.text, 78)}" } else { "$chevron  ${short(b.text, 90)}" }
+        v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+            v.row("head", ui.Box { style: head_box, align: .Center }) { mut v =>
+                v.on_click(.ToggleStep { index: i })
+                v.text_box("t", label, .Fill, .Fixed { pt: 20.0 }, style)
+            }
+            if expanded && !b.items.is_empty() {
+                v.col("items", ui.Box { style: body_box, gap: 3.0 }) { mut v =>
+                    let j: u64 = 0
+                    for step_txt in b.items {
+                        v.text_box("s$j", short(step_txt, 92), .Fill, .Fixed { pt: 19.0 }, item_st)
+                        j += 1
+                    }
+                }
+            }
+        }
     } else {
         let color = if b.kind == "error" { BLOOD } else if b.kind == "note" { MUTED } else if b.kind == "quote" { SOFT } else { FG }
         let style = v.style(words(color, font(14.5, ui.FACE_REGULAR, 22.0)))
@@ -764,7 +968,7 @@ fn transcript(s: App, mut v: ui.View<Msg>) {
                     v.text("cut", "Older messages are in the browser version.", old)
                 }
                 for i in 0..s.view.blocks.len() {
-                    block(s.view.blocks[i], i, mut v)
+                    block(s, s.view.blocks[i], i, mut v)
                 }
                 if s.view.busy {
                     working(s, mut v)
@@ -864,8 +1068,18 @@ fn composer(s: App, mut v: ui.View<Msg>) {
             }
             asks(s, mut v)
             v.row("box", ui.Box { style: box, align: .Center, gap: 6.0 }) { mut v =>
-                v.text_field("draft", if s.view.busy { "Steer $agent while it works" } else { "Ask $agent anything" }, s.draft, ui.FieldSpec { style: field }) { move change => .Draft { change: move change } }
+                let ghost_on = s.page == .Thread && !s.view.busy && s.draft.value.is_empty() && !s.suggestion.is_empty()
+                let hint = if s.view.busy { "Steer $agent while it works" } else if ghost_on { s.suggestion.clone() } else { "Ask $agent anything" }
+                v.text_field("draft", hint, s.draft, ui.FieldSpec { style: field }) { move change => .Draft { change: move change } }
                 v.on_key(.Enter, ui.Mods {}, .Send)
+                if ghost_on {
+                    v.on_key(.Tab, ui.Mods {}, .AcceptSuggestion)
+                    let tab_pill = pill_style(mut v, false)
+                    v.row("tab_hint", ui.Box { style: tab_pill, w: .Hug }) { mut v =>
+                        v.on_click(.AcceptSuggestion)
+                        v.text("t", "Tab", quiet)
+                    }
+                }
                 if s.view.busy {
                     v.row("stop", ui.Box { style: button_style(mut v, true), w: .Hug }) { mut v =>
                         v.on_click(.Stop)
@@ -917,34 +1131,47 @@ fn draw(s: App, mut v: ui.View<Msg>) {
     v.stack("frame", ui.Box { style: page_st, h: .Fill }) { mut v =>
         v.row("root", ui.Box { h: .Fill }) { mut v =>
             sidebar(s, mut v)
-            v.col("main", ui.Box { h: .Fill }) { mut v =>
-                match s.page {
-                    .Home => {
-                        home_view(s, mut v)
-                        composer(s, mut v)
-                    }
-                    .Usage => usage_view(s, mut v)
-                    .Settings => settings_view(s, mut v)
-                    .Thread => {
-                        v.row("bar", ui.Box { style: bar, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
-                            v.row("left", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                                v.text("title", if s.view.title.is_empty() { "New thread" } else { s.view.title }, title)
-                                v.text("where", folder_name(s.view.folder), where_)
-                            }
-                            let ch_btn = pill_style(mut v, s.show_changes)
-                            v.row("changes_btn", ui.Box { style: ch_btn, w: .Hug }) { mut v =>
-                                v.on_click(.ToggleChanges)
-                                let n = s.changes.files.len()
-                                v.text("t", if n > 0 { "Changes ($n)" } else { "Changes" }, fg)
-                            }
+            let hide_main = s.page == .Thread && s.panel_wide && (s.show_changes || s.show_sidechat)
+            if !hide_main {
+                v.col("main", ui.Box { h: .Fill }) { mut v =>
+                    match s.page {
+                        .Home => {
+                            home_view(s, mut v)
+                            composer(s, mut v)
                         }
-                        transcript(s, mut v)
-                        composer(s, mut v)
+                        .Automations => automations_view(s, mut v)
+                        .Usage => usage_view(s, mut v)
+                        .Settings => settings_view(s, mut v)
+                        .Thread => {
+                            v.row("bar", ui.Box { style: bar, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                                v.row("left", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                                    v.text("title", if s.view.title.is_empty() { "New thread" } else { s.view.title }, title)
+                                    v.text("where", folder_name(s.view.folder), where_)
+                                }
+                                v.row("right_btns", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                    let sc_btn = pill_style(mut v, s.show_sidechat)
+                                    v.row("sidechat_btn", ui.Box { style: sc_btn, w: .Hug }) { mut v =>
+                                        v.on_click(.ToggleSideChat)
+                                        v.text("t", "Side chat", fg)
+                                    }
+                                    let ch_btn = pill_style(mut v, s.show_changes)
+                                    v.row("changes_btn", ui.Box { style: ch_btn, w: .Hug }) { mut v =>
+                                        v.on_click(.ToggleChanges)
+                                        let n = s.changes.files.len()
+                                        v.text("t", if n > 0 { "Changes ($n)" } else { "Changes" }, fg)
+                                    }
+                                }
+                            }
+                            transcript(s, mut v)
+                            composer(s, mut v)
+                        }
                     }
                 }
             }
             if s.page == .Thread && s.show_changes {
                 changes_panel(s, mut v)
+            } else if s.page == .Thread && s.show_sidechat {
+                sidechat_panel(s, mut v)
             }
         }
         if s.overlay == .Search {
@@ -960,15 +1187,65 @@ fn draw(s: App, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'b' }, ui.Mods { cmd: true }, .ToggleSidebar)
     v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .Nav { page: .Settings })
     v.key(.Char { ch: 'g' }, ui.Mods { cmd: true, shift: true }, .ToggleChanges)
+    v.key(.Char { ch: 's' }, ui.Mods { cmd: true, shift: true }, .ToggleSideChat)
 }
 
 // ---- Starting ----
 
-struct Started {
-    base: str = HERE
-    key: str = ""
-    folder: str = ""
-    open: str = ""
+pub struct Started {
+    pub base: str = HERE
+    pub key: str = ""
+    pub folder: str = ""
+    pub open: str = ""
+}
+
+priv fn hex_val(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i64() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i64() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i64() }
+    -1
+}
+
+pub fn url_decode(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == 43u8 {
+            out.push(32u8)
+            i += 1
+        } else if bytes[i] == 37u8 && i + 2 < bytes.len() {
+            let hi = hex_val(bytes[i + 1])
+            let lo = hex_val(bytes[i + 2])
+            if hi >= 0 && lo >= 0 {
+                out.push(((hi * 16 + lo) & 255).to_u8())
+                i += 3
+                continue
+            }
+            out.push(bytes[i])
+            i += 1
+        } else {
+            out.push(bytes[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Parses `ichor://open?url=...&thread=...&key=...&folder=...` deep links.
+pub fn apply_deeplink(mut start: Started, raw: str) {
+    if !raw.starts_with("ichor://") { return }
+    let q = std.text.find(raw, "?") catch { std.NotFound { .. } => return }
+    let query = raw[q + 1..raw.len()].clone()
+    for pair in std.text.split(query, "&") {
+        let eq = std.text.find(pair, "=") catch { std.NotFound { .. } => continue }
+        let k = pair[0..eq]
+        let v = url_decode(pair[eq + 1..pair.len()])
+        if k == "url" && !v.is_empty() { start.base = v }
+        else if k == "thread" || k == "open" { start.open = v }
+        else if k == "key" || k == "token" { start.key = v }
+        else if k == "folder" { start.folder = v }
+    }
 }
 
 /// How far down the thread is scrolled.
@@ -1003,12 +1280,19 @@ pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
         let start = Started { key: std.sys.Env.var("ICHOR_KEY") ?? "" }
         let args = std.os.args()
-        let i: u64 = 0
-        while i + 1 < args.len() {
-            if args[i] == "--url" { start.base = args[i + 1].clone() }
-            if args[i] == "--folder" { start.folder = args[i + 1].clone() }
-            if args[i] == "--open" { start.open = args[i + 1].clone() }
-            i += 2
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i].starts_with("ichor://") {
+                apply_deeplink(mut start, args[i])
+                i += 1
+            } else if i + 1 < args.len() {
+                if args[i] == "--url" { start.base = args[i + 1].clone() }
+                if args[i] == "--folder" { start.folder = args[i + 1].clone() }
+                if args[i] == "--open" { start.open = args[i + 1].clone() }
+                i += 2
+            } else {
+                i += 1
+            }
         }
         let here = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "." }
         let home = std.sys.Env.var("HOME") ?? "."

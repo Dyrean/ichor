@@ -99,7 +99,7 @@ mkdir -p "$BIN_DIR" "$CONFIG_DIR"
 install -m 755 tools/ichor "$BIN_DIR/ichor"
 printf '%s\n' "$HOME_DIR" > "$CONFIG_DIR/home"
 if [ $desktop = 1 ]; then
-  step 'Desktop app' built ./app/install.sh || { desktop=0; line "$yellow!$off" 'Desktop app' 'not installed. Ichor works in your browser'; }
+  step 'Native app' built ./native/install.sh || { desktop=0; line "$yellow!$off" 'Native app' 'not installed'; }
 elif [ "$OS" = Linux ]; then
   line "$dim·$off" 'Desktop app' 'left out: it needs WebKitGTK 4.1 and libnotify. To add it:'
   if command -v pacman >/dev/null 2>&1; then
@@ -118,7 +118,7 @@ elif [ "$OS" = Linux ]; then
     get=
   fi
   [ -z "$get" ] || printf '      %s\n' "$get"
-  printf '      "%s/app/install.sh"\n' "$HOME_DIR"
+  printf '      "%s/native/install.sh"\n' "$HOME_DIR"
 fi
 pour
 

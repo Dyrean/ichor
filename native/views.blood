@@ -109,14 +109,33 @@ pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
     let commit_btn = v.style(ui.Style { bg: .Some(ink(BLOOD)), hover_bg: .Some(ink(0xf0666f)), radius: 7.0, pad: ui.Insets.xy(10.0, 6.0) })
     let dark = v.style(words(0x190506, font(12.5, ui.FACE_SEMIBOLD)))
 
-    v.col("changes", ui.Box { style: pane, w: .Fixed { pt: 380.0 }, h: .Fill, gap: 10.0 }) { mut v =>
+    let line_cap: u64 = if s.panel_wide { 140 } else { 58 }
+    let total_add: i64 = 0
+    let total_del: i64 = 0
+    for f in s.changes.files {
+        if f.add is .Some(a) { total_add += a }
+        if f.del is .Some(d) { total_del += d }
+    }
+
+    v.col("changes", ui.Box { style: pane, w: if s.panel_wide { .Fill } else { .Fixed { pt: 400.0 } }, h: .Fill, gap: 10.0 }) { mut v =>
         v.row("ch_head", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
-            let title = if s.changes.branch.is_empty() { "Changes" } else { "Changes · ${s.changes.branch}" }
-            v.text("t", title, head)
-            let close = button_style(mut v, false)
-            v.row("x", ui.Box { style: close, w: .Hug }) { mut v =>
-                v.on_click(.ToggleChanges)
-                v.text("t", "×", muted)
+            v.row("left", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                let title = if s.changes.branch.is_empty() { "Changes" } else { "Changes · ${s.changes.branch}" }
+                v.text("t", title, head)
+                if total_add > 0 { v.text("ta", "+$total_add", add_st) }
+                if total_del > 0 { v.text("td", "-$total_del", del_st) }
+            }
+            v.row("acts", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                let wide_btn = button_style(mut v, s.panel_wide)
+                v.row("wide", ui.Box { style: wide_btn, w: .Hug }) { mut v =>
+                    v.on_click(.ToggleWide)
+                    v.text("t", if s.panel_wide { "↙" } else { "⤢" }, muted)
+                }
+                let close = button_style(mut v, false)
+                v.row("x", ui.Box { style: close, w: .Hug }) { mut v =>
+                    v.on_click(.ToggleChanges)
+                    v.text("t", "×", muted)
+                }
             }
         }
 
@@ -163,7 +182,7 @@ pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
                         } else {
                             ctx_st
                         }
-                        v.text_box("dl$n", short(line, 54), .Fill, .Fixed { pt: 16.5 }, st)
+                        v.text_box("dl$n", short(line, line_cap), .Fill, .Fixed { pt: 16.5 }, st)
                         n += 1
                     }
                 }
@@ -180,6 +199,79 @@ pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
             }
             if !s.commit_note.is_empty() {
                 v.text("cnote", s.commit_note, muted)
+            }
+        }
+    }
+}
+
+/// Side Chat right panel for asking quick follow-up tangents without leaving the main thread.
+pub fn sidechat_panel(s: App, mut v: ui.View<Msg>) {
+    let pane = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, pad: ui.Insets.xy(12.0, 12.0) })
+    let head = v.style(words(FG, font(13.5, ui.FACE_SEMIBOLD)))
+    let muted = v.style(words(MUTED, font(12.0)))
+    let fg = v.style(words(FG, font(13.0, ui.FACE_REGULAR, 19.5)))
+    let you_box = v.style(ui.Style { bg: .Some(ink(CHOSEN)), radius: 9.0, pad: ui.Insets.xy(10.0, 7.0) })
+    let field_st = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(LINE)), border_w: 1.0, radius: 7.0, pad: ui.Insets.xy(8.0, 6.0), font: font(13.0) })
+    let send_btn = v.style(ui.Style { bg: .Some(ink(BLOOD)), hover_bg: .Some(ink(0xf0666f)), radius: 7.0, pad: ui.Insets.xy(10.0, 6.0) })
+    let dark = v.style(words(0x190506, font(12.5, ui.FACE_SEMIBOLD)))
+
+    v.col("sidechat", ui.Box { style: pane, w: if s.panel_wide { .Fill } else { .Fixed { pt: 400.0 } }, h: .Fill, gap: 10.0 }) { mut v =>
+        v.row("sc_head", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("t", "Side chat", head)
+            v.row("acts", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                let new_b = button_style(mut v, false)
+                v.row("new", ui.Box { style: new_b, w: .Hug }) { mut v =>
+                    v.on_click(.NewSideChat)
+                    v.text("t", "New", muted)
+                }
+                if !s.sidechat_id.is_empty() {
+                    let open_b = button_style(mut v, false)
+                    v.row("open", ui.Box { style: open_b, w: .Hug }) { mut v =>
+                        v.on_click(.PromoteSideChat)
+                        v.text("t", "Open", muted)
+                    }
+                }
+                let wide_btn = button_style(mut v, s.panel_wide)
+                v.row("wide", ui.Box { style: wide_btn, w: .Hug }) { mut v =>
+                    v.on_click(.ToggleWide)
+                    v.text("t", if s.panel_wide { "↙" } else { "⤢" }, muted)
+                }
+                let close = button_style(mut v, false)
+                v.row("x", ui.Box { style: close, w: .Hug }) { mut v =>
+                    v.on_click(.ToggleSideChat)
+                    v.text("t", "×", muted)
+                }
+            }
+        }
+        v.text("ctx", "Context from ${if s.view.title.is_empty() { "this thread" } else { short(s.view.title, 44) }}", muted)
+        v.scroll("sc_log", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+            if s.sidechat_view.blocks.is_empty() && !s.sidechat_view.busy {
+                v.text("empty", "Ask a quick side question without derailing the main thread.", muted)
+            } else {
+                let i: u64 = 0
+                for b in s.sidechat_view.blocks {
+                    if b.kind == "you" {
+                        v.row("sb$i", ui.Box { justify: .End }) { mut v =>
+                            v.col("b", ui.Box { style: you_box, w: .Hug, max_w: 320.0 }) { mut v =>
+                                v.text("t", b.text, fg)
+                            }
+                        }
+                    } else if !b.text.is_empty() {
+                        v.text_box("sb$i", b.text, .Fill, .Hug, fg)
+                    }
+                    i += 1
+                }
+                if s.sidechat_view.busy {
+                    v.text("busy", if s.sidechat_view.doing.is_empty() { "Thinking…" } else { short(s.sidechat_view.doing, 54) }, muted)
+                }
+            }
+        }
+        v.row("sc_send", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.text_field("scin", "Ask a side question…", s.sidechat_draft, ui.FieldSpec { style: field_st }) { move change => .SideChatDraft { change: move change } }
+            v.on_key(.Enter, ui.Mods {}, .SendSideChat)
+            v.row("go", ui.Box { style: send_btn, w: .Hug }) { mut v =>
+                v.on_click(.SendSideChat)
+                v.text("t", "Send", dark)
             }
         }
     }
@@ -289,7 +381,78 @@ pub fn usage_view(s: App, mut v: ui.View<Msg>) {
     }
 }
 
-/// Settings page: Agents (enable/disable) and Paired Devices (approve 8-digit code).
+/// Automations page: active schedules and one-click starter presets.
+pub fn automations_view(s: App, mut v: ui.View<Msg>) {
+    let title = v.style(words(FG, font(20.0, ui.FACE_SEMIBOLD)))
+    let head = v.style(words(MUTED, font(12.0, ui.FACE_SEMIBOLD)))
+    let fg = v.style(words(FG, font(13.5)))
+    let bold = v.style(words(FG, font(13.5, ui.FACE_SEMIBOLD)))
+    let muted = v.style(words(MUTED, font(12.0)))
+    let ok = v.style(words(0x9ccc8f, font(12.0, ui.FACE_MEDIUM)))
+    let card = card_style(mut v)
+
+    v.scroll("automations", ui.Box { h: .Fill }) { mut v =>
+        v.row("center", ui.Box { justify: .Center, pad: ui.Insets.xy(24.0, 24.0) }) { mut v =>
+            v.col("inner", ui.Box { max_w: 760.0, gap: 16.0 }) { mut v =>
+                v.text("t", "Automations", title)
+                v.text("sub", "Prompts that run on a schedule or on demand while Ichor is running.", muted)
+                if !s.auto_note.is_empty() {
+                    v.text("note", s.auto_note, ok)
+                }
+
+                if !s.automations.is_empty() {
+                    v.col("active", ui.Box { style: card, gap: 10.0 }) { mut v =>
+                        v.text("h", "YOUR AUTOMATIONS (${s.automations.len()})", head)
+                        for item in s.automations {
+                            let a = item.automation
+                            let tog = pill_style(mut v, a.enabled == 1)
+                            let run_btn = pill_style(mut v, false)
+                            v.row("a_${a.id}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                                v.col("info", ui.Box { gap: 2.0 }) { mut v =>
+                                    v.text("n", a.name, bold)
+                                    let where_ = if a.cwd.is_empty() { "" } else { " · ${folder_name(a.cwd)}" }
+                                    let sched = if a.cron.is_empty() { "Manual / webhook" } else { a.cron.clone() }
+                                    v.text("m", "$sched · ${harness_name(s, a.harness)}$where_", muted)
+                                }
+                                v.row("acts", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                                    v.row("tog", ui.Box { style: tog, w: .Hug }) { mut v =>
+                                        v.on_click(.ToggleAutomation { id: a.id.clone() })
+                                        v.text("t", if a.enabled == 1 { "On" } else { "Off" }, fg)
+                                    }
+                                    v.row("run", ui.Box { style: run_btn, w: .Hug }) { mut v =>
+                                        v.on_click(.RunAutomation { id: a.id.clone() })
+                                        v.text("t", "Run", fg)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !s.presets.is_empty() {
+                    v.col("presets", ui.Box { style: card, gap: 10.0 }) { mut v =>
+                        v.text("h", "START FROM A PRESET", head)
+                        for p in s.presets {
+                            let add_btn = pill_style(mut v, false)
+                            v.row("p_${p.id}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                                v.col("info", ui.Box { gap: 2.0 }) { mut v =>
+                                    v.text("n", p.name, bold)
+                                    v.text("d", short(p.summary, 84), muted)
+                                }
+                                v.row("add", ui.Box { style: add_btn, w: .Hug }) { mut v =>
+                                    v.on_click(.AddPreset { id: p.id.clone() })
+                                    v.text("t", "+ Add", fg)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Settings page: Agents (enable/disable), Global Instructions, and Paired Devices.
 pub fn settings_view(s: App, mut v: ui.View<Msg>) {
     let title = v.style(words(FG, font(20.0, ui.FACE_SEMIBOLD)))
     let head = v.style(words(MUTED, font(12.0, ui.FACE_SEMIBOLD)))
@@ -339,6 +502,23 @@ pub fn settings_view(s: App, mut v: ui.View<Msg>) {
                                 v.text("t", if h.enabled { "Enabled" } else { "Off" }, fg)
                             }
                         }
+                    }
+                }
+
+                // Global instructions
+                v.col("instructions", ui.Box { style: card, gap: 10.0 }) { mut v =>
+                    v.text("h", "GLOBAL INSTRUCTIONS", head)
+                    v.text("ihint", "Optional rules added to new turns across projects. Leave empty to use each agent's defaults.", muted)
+                    v.row("irow", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        v.text_field("ginst", "No custom instructions…", s.global_instr, ui.FieldSpec { style: field_st }) { move change => .GlobalInstrDraft { change: move change } }
+                        v.on_key(.Enter, ui.Mods {}, .SaveGlobalInstr)
+                        v.row("save", ui.Box { style: approve_btn, w: .Hug }) { mut v =>
+                            v.on_click(.SaveGlobalInstr)
+                            v.text("t", "Save", dark)
+                        }
+                    }
+                    if !s.instr_note.is_empty() {
+                        v.text("inote", s.instr_note, ok)
                     }
                 }
 

@@ -54,37 +54,12 @@ jobs:
             ~/.cache/blood
           key: blood-${{ matrix.os }}-${{ matrix.part }}-${{ hashFiles('package.blood') }}-${{ github.sha }}
 
-  # Installing WebKitGTK takes longer than all else, and this app uses nothing outside of its folder. So when just these
-  # files passed on main before, that is the answer. A release always looks again.
-  desktop:
-    name: Desktop app
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/cache/restore@v6
-        id: passed
-        if: ${{ !inputs.clean }}
-        with:
-          path: desktop-passed
-          key: desktop-passed-${{ hashFiles('app/**', 'tools/ci.sh', '.github/workflows/checks.yml') }}
-      - if: ${{ steps.passed.outputs.cache-hit != 'true' }}
-        run: ./tools/ci.sh desktop && date >desktop-passed
-      - uses: actions/cache/save@v6
-        if: ${{ steps.passed.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-        with:
-          path: desktop-passed
-          key: desktop-passed-${{ hashFiles('app/**', 'tools/ci.sh', '.github/workflows/checks.yml') }}
-
   scripts:
-    name: Page and scripts
+    name: Scripts and version
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
       - run: ./tools/ci.sh scripts
       - name: PowerShell scripts parse
         shell: pwsh

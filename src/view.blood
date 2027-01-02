@@ -14,6 +14,8 @@ pub struct Block {
     pub level: i64 = 0
     /// The lines of `code` in pieces to colour, when its language is known.
     pub lines: Vec<Vec<Piece>> = []
+    /// Individual tool steps inside a `steps` block.
+    pub items: Vec<str> = []
 }
 
 /// Something the agent may only do once a person allows it.
@@ -300,8 +302,9 @@ priv fn add_step(mut out: Vec<Block>, text: str) {
     if n > 0 && out[n - 1].kind == "steps" {
         out[n - 1].level += 1
         out[n - 1].text = text.clone()
+        out[n - 1].items.push(text.clone())
     } else {
-        out.push(Block { kind: "steps", level: 1, text: text.clone() })
+        out.push(Block { kind: "steps", level: 1, text: text.clone(), items: [text.clone()] })
     }
 }
 
@@ -439,5 +442,5 @@ test "live records add up to what the agent is saying" {
 test "tool calls in a row are one block" {
     let record = r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","name":"read","arguments":{"path":"a"}},{"type":"toolCall","name":"edit","arguments":{"path":"b"}},{"type":"text","text":"Done"}]}}"#
     let blocks = message_blocks([Message { id: 1, session_id: "s", author: "Pi", author_kind: "pi", body: record, created_at: "", run_id: "", images: "" }])
-    assert blocks == [Block { kind: "steps", level: 2, text: "edit b" }, Block { kind: "text", text: "Done" }]
+    assert blocks == [Block { kind: "steps", level: 2, text: "edit b", items: ["read a", "edit b"] }, Block { kind: "text", text: "Done" }]
 }

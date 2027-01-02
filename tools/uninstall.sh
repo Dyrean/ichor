@@ -28,10 +28,7 @@ done
 if [ -x "$here/target/ichor" ]; then
   (cd "$here" && ./target/ichor stop) >/dev/null 2>&1 || true
 fi
-if [ "$OS" = Linux ] && [ -x "$here/app/uninstall.sh" ]; then
-  if [ "$all" -eq 1 ]; then "$here/app/uninstall.sh" --purge; else "$here/app/uninstall.sh"; fi
-fi
-rm -f "$BIN_DIR/ichor" "$BIN_DIR/ichor-app"
+rm -f "$BIN_DIR/ichor" "$BIN_DIR/ichor-app" "$BIN_DIR/ichor-native"
 rm -rf "$DATA_DIR/ichor-app"
 rm -f "$DATA_DIR/applications/dev.ichor.app.desktop" "$DATA_DIR/applications/ichor.desktop"
 rm -f "$DATA_DIR/icons/hicolor/512x512/apps/dev.ichor.app.png" "$DATA_DIR/icons/hicolor/512x512/apps/ichor.png"
