@@ -101,7 +101,7 @@ pub fn home_view(s: App, mut v: ui.View<Msg>) {
         else if failed(t) { asks.push(t.clone()) }
         else if t.is_lead == 0 && t.parent_id.is_empty() && rest.len() < 6 { rest.push(t.clone()) }
     }
-    let wide = v.width() - (if s.sidebar_open { 269.0 } else { 0.0 })
+    let wide = v.width() - side_w(s)
     v.stack("home", ui.Box { h: .Fill }) { mut v =>
         curtain(mut v, wide, busy.len())
         v.scroll("page", ui.Box { h: .Fill }) { mut v =>

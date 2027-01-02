@@ -1,0 +1,133 @@
+namespace native
+
+// Themes. Everything is drawn in the colours of `look.blood`; once a frame is declared, a theme puts its own in their
+// place. So no part of the app has to know which one is on.
+
+pub struct Theme {
+    pub id: str
+    pub name: str
+    /// For the thirteen of `BASE`, in their order.
+    pub colors: [u32; 13]
+    pub light: bool = false
+}
+
+priv const BASE: [u32; 13] = [BG, PANEL, RAISE, HOVER, CHOSEN, LINE, EDGE, FG, SOFT, MUTED, BLOOD, BLOOD_HI, BLOOD_DEEP]
+
+pub fn themes() -> Vec<Theme> {
+    [
+        Theme { id: "", name: "Blood", colors: BASE }
+        Theme { id: "graphite", name: "Graphite", colors: [0x000000, 0x0a0a0a, 0x141414, 0x1e1e1e, 0x262626, 0x202020, 0x333333, 0xf2f2f2, 0xb8b8b8, 0x808080, 0xe4505a, 0xf57c84, 0x9e2630] }
+        Theme { id: "midnight", name: "Midnight", colors: [0x0b1020, 0x10162a, 0x161e36, 0x1e2845, 0x243052, 0x1f2945, 0x33416a, 0xe8edfb, 0xaeb9d8, 0x7685ad, 0x6b9bff, 0x93b6ff, 0x2f539e] }
+        Theme { id: "forest", name: "Forest", colors: [0x0c1210, 0x111a16, 0x17231e, 0x1f2e27, 0x25382f, 0x202e28, 0x344a40, 0xe7f2ec, 0xadc4b8, 0x738f81, 0x4fb286, 0x7fd0ab, 0x246548] }
+        Theme { id: "dusk", name: "Dusk", colors: [0x14101c, 0x1a1525, 0x221b30, 0x2c243e, 0x352b4a, 0x2b233c, 0x463a60, 0xf0eafa, 0xc0b3d8, 0x8b7da8, 0xb388f5, 0xcbaafa, 0x5f3f9c] }
+        Theme { id: "paper", name: "Paper", light: true, colors: [0xfaf9f7, 0xf3f1ee, 0xffffff, 0xeae7e2, 0xe2deda, 0xe3e0db, 0xcfcac3, 0x1d1b1a, 0x4b4744, 0x827c76, 0xd33a46, 0xb92c38, 0xe59aa0] }
+    ]
+}
+
+pub fn theme_of(id: str) -> Theme {
+    for t in themes() { if t.id == id { return t.clone() } }
+    Theme { id: "", name: "Blood", colors: BASE }
+}
+
+/// A colour of the theme for one that is written in the code. What isn't among the thirteen keeps its hue; on a light
+/// theme dark and light change places.
+pub fn in_theme(t: Theme, rgb: u32) -> u32 {
+    for i in 0..13u64 { if BASE[i] == rgb { return t.colors[i] } }
+    // Shadows, and things that are white on purpose.
+    if !t.light || rgb == 0 || rgb == 0xffffff { return rgb }
+    let (r, g, b) = (((rgb >> 16) & 255).to_i64(), ((rgb >> 8) & 255).to_i64(), (rgb & 255).to_i64())
+    let most = if r > g { if r > b { r } else { b } } else if g > b { g } else { b }
+    let least = if r < g { if r < b { r } else { b } } else if g < b { g } else { b }
+    let by = 255 - most - least
+    (byte(r + by) << 16) | (byte(g + by) << 8) | byte(b + by)
+}
+
+priv fn byte(x: i64) -> u32 { (if x < 0 { 0 } else if x > 255 { 255 } else { x }).to_u32() }
+
+/// How a colour is written, from how it is drawn.
+priv fn rgb_of(r: f32, g: f32, b: f32) -> u32 { (byte_of(r) << 16) | (byte_of(g) << 8) | byte_of(b) }
+
+priv fn byte_of(x: f32) -> u32 {
+    let v = if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 }
+    byte((v * 255.0 + 0.5).to_i64())
+}
+
+/// What is drawn this little see-through stays as it is, such as the small pictures of other themes.
+priv const AS_IS: f32 = 0.995
+
+priv fn swap(t: Theme, c: Option<ui.Color>, mut known: Vec<(u32, u32)>) -> Option<ui.Color> {
+    let .Some(x) = c else { return .None }
+    if x.a <= 0.0 || x.a == AS_IS { return c }
+    let was = rgb_of(x.r, x.g, x.b)
+    for k in known {
+        let (from, to) = k
+        if from == was { return .Some(ink_a(to, x.a)) }
+    }
+    let now = in_theme(t, was)
+    known.push((was, now))
+    .Some(ink_a(now, x.a))
+}
+
+/// Puts the theme's colours into everything that was declared. To be called last.
+pub fn repaint(mut v: ui.View<Msg>, id: str) {
+    if id.is_empty() { return }
+    let t = theme_of(id)
+    let known: Vec<(u32, u32)> = []
+    for i in 0..v.decl.styles.len() {
+        let st = v.decl.styles[i]
+        st.bg = swap(t, st.bg, mut known)
+        st.hover_bg = swap(t, st.hover_bg, mut known)
+        st.pressed_bg = swap(t, st.pressed_bg, mut known)
+        st.border = swap(t, st.border, mut known)
+        st.hover_border = swap(t, st.hover_border, mut known)
+        st.pressed_border = swap(t, st.pressed_border, mut known)
+        st.color = swap(t, st.color, mut known)
+        st.hover_color = swap(t, st.hover_color, mut known)
+        st.pressed_color = swap(t, st.pressed_color, mut known)
+        st.caret_ink = swap(t, st.caret_ink, mut known)
+        v.decl.styles[i] = st
+    }
+    for i in 0..v.decl.strokes.len() {
+        let k = std.simd.f16x4.to_array(v.decl.strokes[i].ink)
+        let a = k[3].to_f32()
+        if a <= 0.0 { continue }
+        if swap(t, .Some(ui.Color { r: k[0].to_f32() / a, g: k[1].to_f32() / a, b: k[2].to_f32() / a, a }), mut known) is .Some(c) {
+            v.decl.strokes[i].ink = std.simd.f16x4.from_array([(c.r * a).to_f16(), (c.g * a).to_f16(), (c.b * a).to_f16(), a.to_f16()])
+        }
+    }
+}
+
+/// Small pictures of the themes, to choose from.
+pub fn theme_choice(s: App, mut v: ui.View<Msg>) {
+    let name = v.style(words(SOFT, font(12.5, ui.FACE_MEDIUM)))
+    v.row("themes", ui.Box { gap: 10.0, pad: ui.Insets.xy(0.0, 12.0) }) { mut v =>
+        for t in themes() {
+            let on = s.prefs.theme == t.id
+            let st = v.style(ui.Style { radius: 10.0, pad: ui.Insets.all(7.0), bg: if on { .Some(ink(CHOSEN)) } else { .None }, hover_bg: .Some(ink(HOVER)) })
+            v.col("t${t.name}", ui.Box { style: st, w: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                v.on_click(.SetTheme { id: t.id.clone() })
+                v.describe_click_label("Theme ${t.name}")
+                let c = t.colors
+                let all = v.style(ui.Style { bg: .Some(ink_a(c[0], AS_IS)), border: .Some(ink_a(c[6], AS_IS)), border_w: 1.0, radius: 8.0, clip_children: true })
+                v.row("p", ui.Box { style: all, w: .Fixed { pt: 88.0 }, h: .Fixed { pt: 54.0 } }) { mut v =>
+                    v.rect("s", ui.Box { style: v.style(ui.Style { bg: .Some(ink_a(c[2], AS_IS)) }), w: .Fixed { pt: 24.0 }, h: .Fill })
+                    v.col("m", ui.Box { gap: 6.0, pad: ui.Insets.xy(9.0, 11.0) }) { mut v =>
+                        for (key, color, w) in [("a", c[7], 38.0f32), ("b", c[9], 28.0), ("c", c[10], 18.0)] {
+                            v.rect(key, ui.Box { style: v.style(ui.Style { bg: .Some(ink_a(color, AS_IS)), corners: .Capsule }), w: .Fixed { pt: w }, h: .Fixed { pt: 5.0 } })
+                        }
+                    }
+                }
+                v.text("n", t.name, name)
+            }
+        }
+    }
+}
+
+test "themes change every colour once, and light ones turn the rest around" {
+    let all = themes()
+    for t in all { for i in 0..13u64 { assert in_theme(t, BASE[i]) == t.colors[i] } }
+    let paper = theme_of("paper")
+    assert in_theme(paper, 0xc3e6c8) == 0x19 << 16 | 0x3c << 8 | 0x1e && in_theme(paper, 0xffffff) == 0xffffff && in_theme(theme_of("dusk"), 0x9ccc8f) == 0x9ccc8f
+    assert theme_of("gone").id.is_empty()
+    for c in [BG, FG, BLOOD, 0x9ccc8f] { assert rgb_of(ink(c).r, ink(c).g, ink(c).b) == c }
+}

@@ -64,6 +64,10 @@ pub struct ThreadView {
     /// The last run when it ended early: its ID, and what became of it.
     pub again: str = ""
     pub ended: str = ""
+    /// What the agent needs from the person and may not see.
+    pub secret: Option<SecretAsk> = .None
+    /// Whether the last undo can be put back.
+    pub redo: bool = false
 }
 
 /// What an agent has said and done since its last finished message.
@@ -473,11 +477,13 @@ priv fn add_step(mut out: Vec<Block>, text: str, call: ToolCall = ToolCall { too
 /// What messages have before the paths of files that came with them.
 priv const FILES_MARK: str = "\n\nAttached files:\n"
 
+priv const SKILLS_MARK: str = "\n\nSkills to use:\n"
+
 /// A message of a person. `items` are the names of what came with it.
 priv fn said_by_person(m: Message) -> Block {
     let text = without_mentions(m.body)
     let items: Vec<str> = []
-    for p in m.images.split(",") { if !p.trim().is_empty() { items.push("Picture") } }
+    for p in m.images.split(",") { if !p.trim().is_empty() { items.push("picture:${p.trim()}") } }
     if (try text.find(FILES_MARK)).ok() is .Some(at) {
         let names: Vec<str> = []
         let paths = true
@@ -491,7 +497,10 @@ priv fn said_by_person(m: Message) -> Block {
             text = text[0..at].clone()
         }
     }
-    Block { kind: "you", text, items }
+    // The skills that it names, which the agent got the paths of.
+    if (try text.find(SKILLS_MARK)).ok() is .Some(at) { text = text[0..at].clone() }
+    // By its run it can be taken back.
+    Block { kind: "you", text, items, mark: m.run_id.clone() }
 }
 
 @derive(sql.Row)
@@ -504,6 +513,52 @@ priv fn last_ended(session_id: str) -> (str, str) needs { sql.Db } fails { RoamE
         .Some(r) => if r.status == "interrupted" || r.status == "failed" || r.status == "aborted" { (r.id.clone(), r.status.clone()) } else { ("", "") }
         .None => ("", "")
     }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TextsBody { pub texts: Vec<str> }
+
+/// Markdown as people write it on GitHub, without comments nobody is meant to see and without HTML tags.
+pub fn without_tags(text: str) -> str {
+    let out = ""
+    let rest = text.replace("\r", "")
+    let code = false
+    while !rest.is_empty() {
+        if rest.starts_with("```") { code = !code }
+        if !code && rest.starts_with("<!--") {
+            let end = (try rest.find("-->")).ok() ?? rest.len()
+            rest = rest[(if end + 3 > rest.len() { rest.len() } else { end + 3 })..rest.len()].clone()
+            continue
+        }
+        if !code && rest.starts_with("<") && rest.len() > 2 {
+            let b = std.bytes.of_str(rest)[1]
+            if b == 47u8 || (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) {
+                let end = (try rest.find(">")).ok() ?? rest.len()
+                let tag = rest[0..end].lower()
+                if end < rest.len() && !tag.contains("\n\n") && !tag.starts_with("<http") {
+                    if tag.starts_with("<br") || tag.starts_with("</p") || tag.starts_with("</summary") || tag.starts_with("</div") || tag.starts_with("</li") { out.push("\n") }
+                    if tag.starts_with("<li") { out.push("- ") }
+                    rest = rest[end + 1..rest.len()].clone()
+                    continue
+                }
+            }
+        }
+        let next = rest.floor_char_boundary(1)
+        let step = if rest.starts_with("```") { 3 } else if next > 0 { 1 } else { first_len(rest) }
+        out.push(rest[0..step])
+        rest = rest[step..rest.len()].clone()
+    }
+    out
+}
+
+/// How long the first letter is.
+priv fn first_len(text: str) -> u64 {
+    for c in text.chars() {
+        let one = ""
+        one.push_char(c)
+        return one.len()
+    }
+    1
 }
 
 /// A file of the project in coloured lines.
@@ -630,11 +685,14 @@ pub fn thread_view(actor: Participant, session_id: str, have: str) -> str needs 
     let queue = sql.query_as<QueuedMessage>("SELECT id, session_id, author, body, images FROM queued WHERE session_id = ? ORDER BY id", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     let planned = get_session_plan(session_id)?
     let (again, ended) = if live.busy { ("", "") } else { last_ended(session_id)? }
+    let secret: Option<SecretAsk> = if participant_role(actor).can_decide() { secret_ask(session_id)? } else { .None }
+    let secret_id: i64 = match secret { .Some(a) => a.id, .None => 0 }
+    let redo = !live.busy && last_undone(session_id)?.is_some()
     let waiting: i64 = 0
     for q in queue { waiting = (waiting * 31 + q.id) % 1000003 }
     let plan_rev: i64 = if planned.mode { 1 } else { 0 }
     if planned.plan is .Some(p) { for b in std.bytes.of_str(std.json.encode(p)) { plan_rev = (plan_rev * 31 + b.to_i64()) % 1000003 } }
-    let rev = "$waiting.$plan_rev.$again.$left.${usage.total}.${usage.used}.$newest.${msgs.len()}.${live.seq}.${live.busy}.${session.harness}.${session.mode}.${session.run_status}"
+    let rev = "$secret_id.$redo.$waiting.$plan_rev.$again.$left.${usage.total}.${usage.used}.$newest.${msgs.len()}.${live.seq}.${live.busy}.${session.harness}.${session.mode}.${session.run_status}"
     if rev == have {
         return "{\"rev\":${std.json.encode(rev)},\"same\":true}"
     }
@@ -682,6 +740,8 @@ pub fn thread_view(actor: Participant, session_id: str, have: str) -> str needs 
         plan: planned.plan
         again
         ended
+        secret
+        redo
     })
 }
 
@@ -741,7 +801,8 @@ test "results find their calls, and cards and artifacts stand for themselves" {
 
 test "files that came with a message are named apart from its words" {
     let m = Message { id: 1, session_id: "s", author: "Me", author_kind: "human", body: "Look\n\nAttached files:\n- /x/a b.txt\n- /y/c.pdf", created_at: "", run_id: "", images: "a.png" }
-    assert said_by_person(m) == Block { kind: "you", text: "Look", items: ["Picture", "a b.txt", "c.pdf"] }
+    assert said_by_person(m) == Block { kind: "you", text: "Look", items: ["picture:a.png", "a b.txt", "c.pdf"] }
+    assert without_tags("a <!-- x\n--> <b>b</b><br>c é\n```\n<i>\n```\n1 < 2 <https://x.y>") == "a  b\nc é\n```\n<i>\n```\n1 < 2 <https://x.y>"
     m.body = "Look\n\nAttached files:\nnone"
     assert said_by_person(m).items.len() == 1 && said_by_person(m).text == m.body
     assert file_lines("fn x() {}\n", "a.blood").lines[0][0].k == "kw" && file_lines("a\nb", "x.unknown").lines.len() == 2

@@ -339,6 +339,28 @@ pub struct ThreadView {
     /// The last run when it ended early, and how: `interrupted`, `failed` or `aborted`.
     pub again: str = ""
     pub ended: str = ""
+    /// What the agent needs and may not see.
+    pub secret: Option<SecretAsk> = .None
+    /// Whether the message that was taken back last can come back.
+    pub redo: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SecretField {
+    pub name: str = ""
+    pub label: str = ""
+    pub placeholder: str = ""
+    pub optional: bool = false
+    /// Shown while it is typed.
+    pub show: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SecretAsk {
+    pub id: i64
+    pub reason: str = ""
+    pub url: str = ""
+    pub fields: Vec<SecretField> = []
 }
 
 /// A message that waits until the agent is done.
@@ -1143,4 +1165,59 @@ struct IdsBody { ids: Vec<str> }
 pub fn archive_settled(base: str, key: str, ids: Vec<str>) -> u64 needs { http.Client } fails { Trouble } {
     let raw = send<IdsBody>(base, "/api/archive-settled", key, IdsBody { ids: ids.clone() })?
     (std.json.decode<Vec<str>>(raw) catch { std.json.Bad { .. } => [] }).len()
+}
+
+pub fn raw_bytes(base: str, key: str, path: str) -> Vec<u8> needs { http.Client } fails { Trouble } {
+    let req = http.ClientRequest.get("$base$path").with_max_response_bytes(33554432).with_bearer(key) catch { _ => fail Trouble { say: "The saved key is damaged.", sign_in: true } }
+    let answer = http.Client.execute(req.with_timeout(http.ClientTimeout { connect_ms: 500, headers_ms: 4000, total_ms: 8000, idle_ms: 4000 })) catch { _ => fail Trouble { say: "Ichor isn't running. Start it with `ichor web`." } }
+    if answer.status >= 300 { fail Trouble { say: "That picture is gone." } }
+    answer.body.view_of().to_vec()
+}
+
+// ---- Settings of a project and of agents, and links for devices ----
+
+@derive(std.Json, Eq, Show)
+pub struct Check { pub name: str = "", pub command: str = "" }
+@derive(std.Json, Eq, Show)
+pub struct Shortcut { pub name: str = "", pub prompt: str = "" }
+@derive(std.Json, Eq, Show)
+pub struct Project {
+    pub checks: Vec<Check> = []
+    pub memory: str = ""
+    pub shortcuts: Vec<Shortcut> = []
+    pub budgetUsd: f64 = 0.0
+    pub suggestedChecks: Vec<Check> = []
+}
+@derive(std.Json)
+struct ProjectSave { checks: Vec<Check>, memory: str, shortcuts: Vec<Shortcut>, budgetUsd: f64 }
+
+pub fn project(base: str, key: str, id: str) -> Project needs { http.Client } fails { Trouble } { read<Project>(base, "/api/sessions/$id/project", key)? }
+
+pub fn save_project(base: str, key: str, id: str, p: Project) needs { http.Client } fails { Trouble } {
+    let _ = send<ProjectSave>(base, "/api/sessions/$id/project", key, ProjectSave { checks: p.checks.clone(), memory: p.memory.clone(), shortcuts: p.shortcuts.clone(), budgetUsd: p.budgetUsd })?
+}
+
+/// How an agent is started. Values of its environment come as dots, and stay when they are sent back like that.
+@derive(std.Json, Eq, Show)
+pub struct AgentSetup {
+    pub id: str = ""
+    pub name: str = ""
+    pub bin: str = ""
+    pub args: Vec<str> = []
+    pub env: Vec<str> = []
+    pub notes: str = ""
+    pub command: Vec<str> = []
+}
+@derive(std.Json)
+struct AgentSave { id: str, name: Option<str>, bin: str, args: Vec<str>, env: Vec<str>, notes: str }
+
+pub fn agent_setups(base: str, key: str) -> Vec<AgentSetup> needs { http.Client } fails { Trouble } { read<Vec<AgentSetup>>(base, "/api/providers", key)? }
+
+pub fn save_agent(base: str, key: str, a: AgentSetup) needs { http.Client } fails { Trouble } {
+    let _ = send<AgentSave>(base, "/api/providers", key, AgentSave { id: a.id.clone(), name: if a.name.is_empty() { .None } else { .Some(a.name.clone()) }, bin: a.bin.clone(), args: a.args.clone(), env: a.env.clone(), notes: a.notes.clone() })?
+}
+
+pub fn device_link(base: str, key: str) -> str needs { http.Client } fails { Trouble } {
+    let raw = raw_post(base, key, "/api/devices/link", "{}")?
+    std.json.decode<str>(raw) catch { std.json.Bad { .. } => fail Trouble { say: "No link could be made." } }
 }

@@ -13,10 +13,33 @@ pub fn icon_button(s: App, mut v: ui.View<Msg>, key: str, icon: ui.ImageId, name
     hint_on(s, mut v, name)
 }
 
+/// The line between two parts of the window, by which they get wider or narrower.
+pub const GRIP: f32 = 5.0
+
+/// The sidebar with that line.
+pub fn side_w(s: App) -> f32 { if s.sidebar_open { s.prefs.side_w.to_f32() + GRIP } else { 0.0 } }
+
+/// The open panel without it.
+pub fn panel_size(s: App) -> f32 { (if s.show_changes { s.prefs.changes_w } else if s.show_sidechat { s.prefs.chat_w } else { s.prefs.panel_w }).to_f32() }
+
+/// `side` is for the sidebar, whose line is at its right; a panel's is at its left.
+pub fn grip(s: App, mut v: ui.View<Msg>, key: str, side: bool) {
+    let (wide, least) = (v.width(), side_w(s) + 380.0)
+    v.row(key, ui.Box { w: .Fixed { pt: GRIP }, h: .Fill, justify: if side { .Start } else { .End } }) { mut v => vdivider(mut v, "l") }
+    v.cursor(.ResizeEW)
+    v.on_drag { ev =>
+        if ev.kind is .Cancel { return .None }
+        if side { return .Some(.Resize { side, to: if ev.x < 200.0 { 200 } else if ev.x > 440.0 { 440 } else { ev.x.to_i64() } }) }
+        let to = wide - ev.x
+        let most = if wide - least < 320.0 { 320.0 } else { wide - least }
+        .Some(.Resize { side, to: if to < 320.0 { 320 } else if to > most { most.to_i64() } else { to.to_i64() } })
+    }
+}
+
 /// How wide the panel beside a thread is, with its rim.
 pub fn panel_width(s: App) -> f32 {
     if s.page != .Thread { return 0.0 }
-    if s.show_changes { 421.0 } else if s.show_sidechat { 401.0 } else if !s.panel.is_empty() { 561.0 } else { 0.0 }
+    if s.show_changes || s.show_sidechat || !s.panel.is_empty() { panel_size(s) + GRIP } else { 0.0 }
 }
 
 pub const PAGE_HEAD: f32 = 55.0
@@ -33,7 +56,7 @@ priv fn cards_in(s: App, blocks: Vec<Block>, w: f32, mut out: Vec<Page_>) {
     while i > 0 {
         i -= 1
         if blocks[i].kind != "widget" { continue }
-        if card_page(blocks[i].text, w) is .Some(p) {
+        if card_page(blocks[i].text, w, s.prefs.theme) is .Some(p) {
             if n < CARDS_LIVE || s.awake.contains(p.key) {
                 if !out.any(|o| o.key == p.key) { out.push(p.clone()) }
             }
@@ -45,32 +68,36 @@ priv fn cards_in(s: App, blocks: Vec<Block>, w: f32, mut out: Vec<Page_>) {
 /// The pages that belong on stage now. `w` and `h` are the size of the window.
 pub fn wanted(s: App, w: f32, h: f32) -> Vec<Page_> {
     let out: Vec<Page_> = []
-    let side = if s.sidebar_open { 269.0 } else { 0.0 }
+    let side = side_w(s)
     let main = w - side - panel_width(s)
     if s.page == .Thread {
         let room = main - 48.0
         cards_in(s, s.view.blocks, (if room > 740.0 { 740.0 } else { room }) - 2.0, mut out)
         if s.show_sidechat {
-            let whole = (if s.panel_wide { w - side } else { 400.0 }) - 32.0
+            let whole = (if s.panel_wide { w - side } else { panel_size(s) }) - 32.0
             cards_in(s, s.sidechat_view.blocks, (if whole > 740.0 { 740.0 } else { whole }) - 2.0, mut out)
         }
         if !s.panel.is_empty() {
             let html = page_of(s, s.panel)
-            let whole = if s.panel_wide { w - side } else { 560.0 }
-            if !html.is_empty() { out.push(Page_ { key: "panel:${s.panel}:${s.open}", html: sealed(html, "html", true, harness_name(s, s.view.harness)), w: whole, h: h - PAGE_HEAD, fit: false, plugin: s.panel.clone(), session: s.open.clone() }) }
+            let whole = if s.panel_wide { w - side } else { panel_size(s) }
+            if !html.is_empty() { out.push(Page_ { key: panel_key(s), html: sealed(html, "html", true, harness_name(s, s.view.harness), s.prefs.theme), w: whole, h: h - PAGE_HEAD, fit: false, plugin: s.panel.clone(), session: s.open.clone() }) }
         }
     }
     if s.page == .Plugin && !s.app_open.is_empty() {
         let html = page_of(s, s.app_open)
-        if !html.is_empty() { out.push(Page_ { key: "app:${s.app_open}", html: sealed(html, "html", true, ""), w: main, h: h - PAGE_HEAD, fit: false, plugin: s.app_open.clone() }) }
+        if !html.is_empty() { out.push(Page_ { key: app_key(s), html: sealed(html, "html", true, "", s.prefs.theme), w: main, h: h - PAGE_HEAD, fit: false, plugin: s.app_open.clone() }) }
     }
     if s.page == .Artifacts && !s.art.id.is_empty() && s.art.kind != "markdown" {
-        out.push(Page_ { key: art_key(s), html: sealed(s.art.content, s.art.kind, false, ""), w: main, h: h - PAGE_HEAD, fit: false })
+        out.push(Page_ { key: art_key(s), html: sealed(s.art.content, s.art.kind, false, "", s.prefs.theme), w: main, h: h - PAGE_HEAD, fit: false })
     }
     out
 }
 
-pub fn art_key(s: App) -> str { "art:${s.art.session_id}:${s.art.id}:${hash_of(s.art.content)}" }
+pub fn art_key(s: App) -> str { "art:${s.art.session_id}:${s.art.id}:${hash_of(s.art.content)}:${s.prefs.theme}" }
+
+priv fn panel_key(s: App) -> str { "panel:${s.panel}:${s.open}:${s.prefs.theme}" }
+
+priv fn app_key(s: App) -> str { "app:${s.app_open}:${s.prefs.theme}" }
 
 pub fn on_stage(s: App, key: str) -> bool { s.on_stage.contains(key) }
 
@@ -185,14 +212,14 @@ pub fn plugin_page(s: App, mut v: ui.View<Msg>) {
     }
     divider(mut v, "l")
     let w = main_width(s, mut v)
-    stage_view(s, mut v, "page", "app:${s.app_open}", w, 420.0, true)
+    stage_view(s, mut v, "page", app_key(s), w, 420.0, true)
 }
 
 /// A plugin's panel beside the thread, such as its notes.
 pub fn plugin_panel(s: App, mut v: ui.View<Msg>) {
     let pane = v.style(ui.Style { bg: .Some(ink(BG)) })
     let title = v.style(words(FG, font(14.0, ui.FACE_SEMIBOLD)))
-    let whole = if s.panel_wide { v.width() - (if s.sidebar_open { 269.0 } else { 0.0 }) } else { 560.0 }
+    let whole = if s.panel_wide { v.width() - side_w(s) } else { panel_size(s) }
     v.col("panel", ui.Box { style: pane, w: .Fixed { pt: whole }, h: .Fill }) { mut v =>
         v.row("head", ui.Box { align: .Center, gap: 2.0, h: .Fixed { pt: PAGE_HEAD - 1.0 }, pad: ui.Insets { left: 16.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
             draw_ui_icon(mut v, "i", plugin_icon(s, s.panel), 15.0)
@@ -203,7 +230,7 @@ pub fn plugin_panel(s: App, mut v: ui.View<Msg>) {
             icon_button(s, mut v, "x", s.icons.close, "Close", .OpenPanel { id: "" })
         }
         divider(mut v, "l")
-        stage_view(s, mut v, "page", "panel:${s.panel}:${s.open}", whole, 420.0, true)
+        stage_view(s, mut v, "page", panel_key(s), whole, 420.0, true)
     }
 }
 

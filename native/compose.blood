@@ -38,13 +38,20 @@ priv fn after_mark(before: str, mark: str, spaces: bool) -> Option<(u64, str)> {
     .Some((at, word))
 }
 
-/// Threads to mention, files of the project, or commands, as the words before the caret ask for.
+/// Threads to mention, files of the project, skills or commands, as the words before the caret ask for.
 pub fn options_for(s: App, before: str) -> Vec<Offer> {
     let out: Vec<Offer> = []
     if before.starts_with("/") && !before.contains(" ") && !before.contains("\n") {
         let q = before[1..before.len()].lower()
         for c in s.commands {
             if c.name.lower().contains(q) && out.len() < 30 { out.push(Offer { label: "/${c.name}", hint: c.description.clone(), text: "/${c.name} ", from: 0 }) }
+        }
+        return out
+    }
+    if after_mark(before, "$$", false) is .Some((at, word)) {
+        let q = word.lower()
+        for k in s.known_skills {
+            if k.name.lower().contains(q) && out.len() < 30 && !out.any(|o| o.label == "$$${k.name}") { out.push(Offer { label: "$$${k.name}", hint: k.description.clone(), text: "$$${k.name} ", from: at }) }
         }
         return out
     }
@@ -75,12 +82,18 @@ pub fn options_for(s: App, before: str) -> Vec<Offer> {
 pub fn suggest(mut s: App) needs { http.Client } {
     let before = s.draft.before_caret()
     let asks_files = after_mark(before, "@", false) is .Some(_)
+    let asks_skills = after_mark(before, "$$", false) is .Some(_)
+    let folder = if s.page == .Thread { s.view.folder.clone() } else if s.scratch { "" } else { s.folder.clone() }
+    if asks_skills && (s.known_skills.is_empty() || s.skills_of != folder) {
+        s.skills_of = folder.clone()
+        s.known_skills = (try skills_hub(s.base, s.key, folder, "")).ok() ?? []
+    }
     if s.page == .Thread && !s.open.is_empty() && (before.starts_with("/") || asks_files) && s.known_of != s.open {
         s.known_of = s.open.clone()
         s.commands = (try commands(s.base, s.key, s.open)).ok() ?? []
         s.files = (try files(s.base, s.key, s.open)).ok() ?? []
     }
-    s.options = if s.page == .Home && !before.contains("#") { [] } else { options_for(s, before) }
+    s.options = if s.page == .Home && !before.contains("#") && !asks_skills { [] } else { options_for(s, before) }
     s.option_at = 0
 }
 
@@ -90,6 +103,23 @@ pub fn choose_option(mut s: App, at: u64) {
     s.draft.replace_before(o.from, o.text)
     if !o.thread.is_empty() { s.mentioned.push((o.text.trim().clone(), o.thread.clone())) }
     s.options = []
+}
+
+/// Where the skills are that a message names with `$$`, for agents that don't know them by that.
+pub fn skills_in(s: App, text: str) -> str {
+    let out: Vec<str> = []
+    for w in text.replace("\n", " ").split(" ") {
+        if !w.starts_with("$$") || w.len() < 2 { continue }
+        let end = if w.ends_with(",") || w.ends_with(".") || w.ends_with(":") { w.len() - 1 } else { w.len() }
+        for k in s.known_skills {
+            let line = "- ${k.name}: ${k.path}"
+            if k.name == w[1..end] &&!k.path.is_empty() && !out.contains(line) {
+                out.push(line)
+                break
+            }
+        }
+    }
+    if out.is_empty() { "" } else { "\n\nSkills to use:\n${std.text.join(out, "\n")}" }
 }
 
 /// The threads that a message still mentions.
@@ -307,7 +337,7 @@ pub fn files_panel(s: App, mut v: ui.View<Msg>) {
     let title = v.style(words(FG, font(14.0, ui.FACE_SEMIBOLD)))
     let muted = v.style(words(MUTED, font(12.5)))
     let fg = v.style(words(FG, font(13.0)))
-    let whole = if s.panel_wide { v.width() - (if s.sidebar_open { 269.0 } else { 0.0 }) } else { 560.0 }
+    let whole = if s.panel_wide { v.width() - side_w(s) } else { panel_size(s) }
     let most = ((whole - 90.0) / 7.4).to_u64()
     v.col("files", ui.Box { style: pane, w: .Fixed { pt: whole }, h: .Fill }) { mut v =>
         v.row("head", ui.Box { align: .Center, gap: 2.0, h: .Fixed { pt: PAGE_HEAD - 1.0 }, pad: ui.Insets { left: if s.file.is_empty() { 16.0 } else { 8.0 }, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
@@ -331,7 +361,8 @@ pub fn files_panel(s: App, mut v: ui.View<Msg>) {
         if !s.file.is_empty() {
             let n = font(12.5, ui.FACE_MONO, 18.5)
             v.scroll("text", ui.Box { h: .Fill, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
-                if is_picture(s.file) { v.row("p", ui.Box { pad: ui.Insets.xy(16.0, 6.0) }) { mut v => v.text("t", "Pictures open in your editor.", muted) } }
+                let tall = v.height() - 120.0
+                if is_picture(s.file) { v.row("p", ui.Box { pad: ui.Insets.xy(16.0, 6.0) }) { mut v => picture(s, mut v, "i", "file:${s.open}/${s.file}", whole - 40.0, tall) } }
                 let i: u64 = 0
                 for l in s.file_lines.lines {
                     i += 1
@@ -449,5 +480,7 @@ test "lists help with what is before the caret" {
     assert options_for(s, "me@mai").is_empty() && options_for(s, "a @main.c b").is_empty() && options_for(s, "see /go").is_empty()
     s.mentioned = [("#Fix login", "b")]
     assert mentions_in(s, "as in #Fix login") == ["b"] && mentions_in(s, "no").is_empty()
+    s.known_skills = [SkillItem { name: "pdf", path: "/s/pdf/SKILL.md" }]
+    assert options_for(s, "use $$pd")[0].text == "$$pdf " && skills_in(s, "use $$pdf, now") == "\n\nSkills to use:\n- pdf: /s/pdf/SKILL.md" && skills_in(s, "costs $$5").is_empty()
     assert is_picture("/x/A.PNG") && !is_picture("/x/a.pdf")
 }

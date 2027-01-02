@@ -1,0 +1,105 @@
+namespace native
+
+// Pictures that came with messages. They are read from the server when they are needed, and drawn where they were sent.
+
+pub struct Pic {
+    /// The thread and the name, or the place of a file that is about to be sent.
+    pub key: str
+    pub image: ui.ImageId = ui.ImageId.none()
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+pub fn pic_of(s: App, key: str) -> Option<Pic> {
+    for p in s.pics { if p.key == key { return .Some(p.clone()) } }
+    .None
+}
+
+pub fn pic_key(session: str, item: str) -> str { "$session/${item[8..item.len()]}" }
+
+/// The pictures that should be there now and aren't.
+pub fn pics_wanted(s: App) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.page == .Thread {
+        for b in s.view.blocks {
+            if b.kind != "you" { continue }
+            for i in b.items { if i.starts_with("picture:") { out.push(pic_key(s.open, i)) } }
+        }
+        if s.show_sidechat { for b in s.sidechat_view.blocks { for i in b.items { if b.kind == "you" && i.starts_with("picture:") { out.push(pic_key(s.sidechat_id, i)) } } } }
+        if s.panel == "files" && is_picture(s.file) { out.push("file:${s.open}/${s.file}") }
+    }
+    out
+}
+
+/// Reads one picture that is missing, and lets go of those of other threads. Returns whether there is something to draw.
+pub fn load_pics(mut s: App, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { http.Client, ui.WindowHost } {
+    let want = pics_wanted(s)
+    if want.is_empty() && s.pics.is_empty() { return false }
+    let stay: Vec<Pic> = []
+    for p in s.pics {
+        if want.contains(p.key) { stay.push(p.clone()) } else {
+            let id = p.image
+            if !id.is_none() { let _ = r.with_window(ui.app.MAIN) { mut win => win.release_image(id) } }
+        }
+    }
+    s.pics = stay
+    for key in want {
+        if s.pics.any(|p| p.key == key) { continue }
+        let made = Pic { key: key.clone() }
+        let path = if key.starts_with("file:") {
+            let at = (try key.find("/")).ok() ?? 5
+            "/api/sessions/${key[5..at]}/file?image=1&path=${url_encode(key[at + 1..key.len()])}"
+        } else { "/api/sessions/${key.replace("/", "/images/")}" }
+        if (try raw_bytes(s.base, s.key, path)).ok() is .Some(bytes) {
+            if (try image.decode(bytes.view_of(), image.Caps {})).ok() is .Some(pic) {
+                let new = ui.ImageId.none()
+                let _ = r.with_window(ui.app.MAIN) { mut win => new = win.replace_image(ui.ImageId.none(), pic.pixels.view_of(), pic.w.to_u64(), pic.h.to_u64()) }
+                made.image = new
+                made.w = pic.w.to_f32()
+                made.h = pic.h.to_f32()
+            }
+        }
+        // One that can't be read stays as an empty one, so that it isn't asked for again and again.
+        s.pics.push(made)
+        return true
+    }
+    false
+}
+
+/// A picture in a message, no larger than `most`. A press shows all of it.
+pub fn picture(s: App, mut v: ui.View<Msg>, key: str, of: str, most_w: f32, most_h: f32) {
+    let muted = v.style(words(SOFT, font(12.0)))
+    if pic_of(s, of) is .Some(p) {
+        if !p.image.is_none() && p.w > 0.0 && p.h > 0.0 {
+            let by = if p.w / most_w > p.h / most_h { most_w / p.w } else { most_h / p.h }
+            let by = if by > 1.0 { 1.0 } else { by }
+            let (w, h) = (std.f32.round(p.w * by), std.f32.round(p.h * by))
+            let round = v.style(ui.Style { radius: 9.0, clip_children: true, bg: .Some(ink(BG)), hover_bg: .Some(ink(BG)), pressed_bg: .Some(ink(BG)) })
+            v.row(key, ui.Box { style: round, w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+                v.on_click(.ShowPicture { key: of.clone() })
+                v.describe_click_label("Show the picture")
+                v.image("i", ui.Size { w, h }, p.image)
+            }
+            return
+        }
+    }
+    v.row(key, ui.Box { style: v.style(ui.Style { bg: .Some(ink(EDGE)), radius: 7.0, pad: ui.Insets.xy(8.0, 3.0) }), w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+        draw_ui_icon(mut v, "i", s.icons.picture, 12.0)
+        v.text("t", if pic_of(s, of) is .Some(_) { "This picture can't be shown" } else { "Picture" }, muted)
+    }
+}
+
+/// One picture over everything else.
+pub fn picture_overlay(s: App, mut v: ui.View<Msg>) {
+    let .Some(p) = pic_of(s, s.picture) else { return }
+    if p.image.is_none() { return }
+    let dim = ui.Color.from_rgb(0x000000, 0.82)
+    let back = v.style(ui.Style { overlay: true, bg: .Some(dim), hover_bg: .Some(dim), pressed_bg: .Some(dim), fade_enter: true })
+    let (most_w, most_h) = (v.width() - 80.0, v.height() - 80.0)
+    let by = if p.w / most_w > p.h / most_h { most_w / p.w } else { most_h / p.h }
+    let by = if by > 1.0 { 1.0 } else { by }
+    v.col("picture", ui.Box { style: back, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(.Dismiss)
+        v.image("i", ui.Size { w: p.w * by, h: p.h * by }, p.image)
+    }
+}

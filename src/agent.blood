@@ -1056,14 +1056,34 @@ priv fn take_step(mut proc: PiProc, step: AcpStep) needs { std.sys.Process, std.
     }
 }
 
+/// Keeps an answer for an app that comes for it, as the native one does. Those of browsers arrive on their stream.
+priv fn keep_answer(workspace_id: str, qid: str, record: str) needs { sql.Db, std.sys.Clock } {
+    if !qid.starts_with("\"native-") { return }
+    let now = std.sys.Clock.wall().ns
+    let _ = try sql.exec("DELETE FROM answers WHERE made_ns < ?", [sql.int(now - 600000000000)])
+    let _ = try sql.exec("INSERT OR REPLACE INTO answers(id, workspace_id, body, made_ns) VALUES(?, ?, ?, ?)", [sql.text(qid[1..qid.len() - 1].clone()), sql.text(workspace_id), sql.text(record), sql.int(now)])
+}
+
+@derive(sql.Row)
+priv struct AnswerRow { body: str }
+
+/// Takes an answer that is there, once.
+pub fn take_answer(workspace_id: str, id: str) -> Option<str> needs { sql.Db } fails { RoamError } {
+    let row = sql.query_opt<AnswerRow>("SELECT body FROM answers WHERE id = ? AND workspace_id = ?", [sql.text(id), sql.text(workspace_id)]) catch { err => fail map_sql_err(err) }
+    let .Some(r) = row else { return .None }
+    let _ = sql.exec("DELETE FROM answers WHERE id = ?", [sql.text(id)]) catch { err => fail map_sql_err(err) }
+    .Some(r.body.clone())
+}
+
 /// Answers a browser's command.
-priv fn reply(to: Asker, command: str, answer: Result<str, str>) needs { http.SseHub } {
+priv fn reply(to: Asker, command: str, answer: Result<str, str>) needs { http.SseHub, sql.Db, std.sys.Clock } {
     let head = "{\"type\":\"response\",\"id\":${to.qid},\"command\":${std.json.encode(command)}"
     let record = match answer {
         .Ok(data) => "$head,\"success\":true,\"data\":$data}"
         .Err(why) => "$head,\"success\":false,\"error\":${std.json.encode(why)}}"
     }
     publish_to("answers:${to.workspace_id}", to.session_id, record)
+    keep_answer(to.workspace_id, to.qid, record)
 }
 
 /// Lets everyone know that a turn ended.
@@ -1123,7 +1143,7 @@ priv fn check_turn(mut pool: PiPool, config: PiConfig, session_id: str, changed:
 }
 
 /// How a project's checks are doing, or, at the end, what follows from it.
-priv fn take_checks(mut pool: PiPool, to: Asker, line: str) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Stdio, http.SseHub } {
+priv fn take_checks(mut pool: PiPool, to: Asker, line: str) needs { std.sys.Clock, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Stdio, http.SseHub } {
     let state = std.json.decode<ChecksState>(line) catch { std.json.Bad { .. } => ChecksState { status: "failed" } }
     publish_pi(to.workspace_id, to.session_id, line)
     let at = find_proc(pool, to.session_id)
@@ -1353,7 +1373,7 @@ priv fn note_review(mut proc: PiProc, review: str, running: bool) {
 }
 
 /// Passes on what Pi answered outside of the thread.
-priv fn take_quiz(mut pool: PiPool, to: Asker, what: str, line: str) needs { http.SseHub, std.sys.Clock } {
+priv fn take_quiz(mut pool: PiPool, to: Asker, what: str, line: str) needs { http.SseHub, std.sys.Clock, sql.Db } {
     let said = std.json.decode<PiSaid>(line) catch { std.json.Bad { .. } => PiSaid { error: "Pi took too long to answer." } }
     if what != "review" {
         reply(to, what, if said.error.is_empty() { .Ok(said.data) } else { .Err(said.error) })
@@ -1896,7 +1916,9 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
                 }
             }
             total += p.lines.len()
-            for line in p.lines {
+            for said in p.lines {
+                // Nothing of a secret is kept or shown, should an agent print one.
+                let line = hide_secrets(p.session_id, said)
                 let event = parse_pi_event(line)
                 let ends_run = event.event_type == "agent_settled"
                     || (event.command == "prompt" && (!event.success || event.disposition == "handled" || event.disposition == "finished"))

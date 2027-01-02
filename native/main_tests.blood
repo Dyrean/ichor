@@ -697,3 +697,42 @@ test "the list over the message box is used with the keyboard" {
         assert s.options.is_empty() && s.draft.text() == "see @src/mail.blood " && s.draft.before_caret() == s.draft.text()
     }
 }
+
+test "answers that take a while are fetched, and a message is taken back" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/sessions/s1/command", 202, "null")
+        http.ClientStubCtrl.on_get("/api/answers/native-0-1", 200, r#"{"type":"response","success":true,"data":{"known":true,"files":[{"path":"a.rs","edited":true}]}}"#)
+        http.ClientStubCtrl.on_get("/api/answers/native-0-2", 200, r#"{"type":"response","success":true,"data":{}}"#)
+        http.ClientStubCtrl.on_get("/api/answers/native-0-3", 202, "\"waiting\"")
+        http.ClientStubCtrl.on_get("/api/sessions/s1/view", 200, r#"{"rev":"2","redo":true}"#)
+        http.ClientStubCtrl.on_get("/api/sessions", 200, "[]")
+        let s = sample()
+        s.open = "s1"
+        s.page = .Thread
+        s.view = ThreadView { rev: "1", blocks: [Block { kind: "you", text: "Do it", mark: "run1" }] }
+        act(mut s, .UndoMessage { run: "run1", text: "Do it" })?
+        act(mut s, .AskTick)?
+        assert s.sheet.kind == .Undo && s.sheet.single && s.undoing.look.files[0].edited && s.asked.is_empty()
+        act(mut s, .SaveSheet)?
+        act(mut s, .AskTick)?
+        assert s.draft.text() == "Do it" && s.view.redo
+        let lines = ui.key("frame").child("root").child("main").child("view").child("log").child("middle").child("lines")
+        assert pressed(s, lines.child("redo").child("go"))[0] is .RedoMessage
+        act(mut s, .RedoMessage)?
+        act(mut s, .AskTick)?
+        assert s.asked.len() == 1
+    }
+}
+
+test "the line beside the sidebar makes it wider" {
+    provide { http.Client.Stub(.empty()) } {
+        let s = sample()
+        let w = ui.Scene.open<Msg>(4096, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        feed(mut w, mut s, [.Down { x: 270.0, y: 400.0 }, .Move { x: 330.0, y: 400.0 }, .Up { x: 330.0, y: 400.0 }])
+        assert s.prefs.side_w == 330
+        feed(mut w, mut s, [.Down { x: 332.0, y: 400.0 }, .Move { x: 20.0, y: 400.0 }, .Up { x: 20.0, y: 400.0 }])
+        assert s.prefs.side_w == 200
+    }
+}

@@ -49,6 +49,8 @@ pub fn found(s: App) -> Vec<Hit> {
         Hit { group: "Go to", title: "Automations", what: .Page { page: .Automations } }
         Hit { group: "Go to", title: "Artifacts", what: .Page { page: .Artifacts } }
         Hit { group: "Go to", title: "Plugins", what: .Page { page: .Plugins } }
+        Hit { group: "Go to", title: "Issues and pull requests", what: .Page { page: .Hub } }
+        Hit { group: "Go to", title: "Old sessions", what: .Page { page: .Past } }
         Hit { group: "Go to", title: "Usage and limits", what: .Page { page: .Usage } }
         Hit { group: "Go to", title: "Settings", more: "Ctrl+,", what: .Page { page: .Settings } }
     ]
@@ -80,7 +82,7 @@ priv fn icon_of(s: App, what: Found, mut v: ui.View<Msg>) {
         .Thread { id } | .Said { id, .. } => {
             if thread_of(s, id) is .Some(t) { mark_of(s, t, mut v, if t.is_lead != 0 { 16.0 } else { 15.0 }) } else { draw_ui_icon(mut v, "mark", s.icons.sidechat_m, 15.0) }
         }
-        .Page { page } => draw_ui_icon(mut v, "mark", match page { .Home => s.icons.home_m, .Automations => s.icons.auto_m, .Usage => s.icons.usage_m, .Artifacts => s.icons.shapes_m, .Plugins => s.icons.mcp_m, _ => s.icons.settings_m }, 15.0)
+        .Page { page } => draw_ui_icon(mut v, "mark", match page { .Home => s.icons.home_m, .Automations => s.icons.auto_m, .Usage => s.icons.usage_m, .Artifacts => s.icons.shapes_m, .Plugins => s.icons.mcp_m, .Hub => s.icons.pull, .Past => s.icons.terminal, _ => s.icons.settings_m }, 15.0)
         .New => draw_ui_icon(mut v, "mark", s.icons.plus_a, 15.0)
         .Scratch => draw_ui_icon(mut v, "mark", s.icons.scratch, 15.0)
         .Captain => draw_ui_icon(mut v, "mark", s.icons.crown_a, 15.0)

@@ -43,6 +43,11 @@ pub struct Prefs {
     pub levels: Vec<UsualLevel> = []
     pub last: str = ""
     pub by_vendor: bool = false
+    pub side_w: i64 = 268
+    pub changes_w: i64 = 420
+    pub chat_w: i64 = 400
+    pub panel_w: i64 = 560
+    pub theme: str = ""
 }
 
 pub fn prefs_path(home: str) -> str { std.path.join(home, ".ichor/native.json") }

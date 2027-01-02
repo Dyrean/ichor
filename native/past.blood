@@ -1,0 +1,95 @@
+namespace native
+
+// Sessions that were had with agents outside of Ichor, such as in a terminal. They are on this computer already; opening
+// one brings it in as a thread, where it goes on.
+
+@derive(std.Json, Eq)
+pub struct PastSession {
+    pub id: str
+    pub harness: str = ""
+    pub cwd: str = ""
+    pub title: str = ""
+    pub active_at: str = ""
+}
+
+pub fn load_past(mut s: App) needs { http.Client } fails { Trouble } {
+    let text = raw_get(s.base, s.key, "/api/imports")?
+    let list = std.json.decode<Vec<PastSession>>(text) catch { std.json.Bad { .. } => fail Trouble { say: "This app and the Ichor server don't match. Update both." } }
+    // The newest first. Times in this form sort as they are.
+    list.sort_by(|a, b| b.active_at.cmp(a.active_at))
+    s.past = list
+    s.past_read = true
+}
+
+@derive(std.Json)
+priv struct IdBody { id: str }
+
+pub fn open_past(mut s: App, id: str) needs { http.Client } fails { Trouble } {
+    let _ = raw_post(s.base, s.key, "/api/imports", std.json.encode(IdBody { id: id.clone() }))?
+    let rest: Vec<PastSession> = []
+    for p in s.past { if p.id != id { rest.push(p.clone()) } }
+    s.past = rest
+    s.threads = threads(s.base, s.key)?
+    open_thread(mut s, id)?
+}
+
+pub fn past_shown(s: App) -> Vec<PastSession> {
+    let out: Vec<PastSession> = []
+    let q = s.past_find.value.trim().lower()
+    for p in s.past {
+        if !s.past_agent.is_empty() && p.harness != s.past_agent { continue }
+        if !q.is_empty() && !"${p.title} ${p.cwd}".lower().contains(q) { continue }
+        out.push(p.clone())
+    }
+    out
+}
+
+pub fn past_view(s: App, mut v: ui.View<Msg>) {
+    let name = v.style(words(FG, font(14.0, ui.FACE_MEDIUM)))
+    let muted = v.style(words(MUTED, font(12.5)))
+    let head = v.style(words(MUTED, font(12.5, ui.FACE_MEDIUM)))
+    let list = past_shown(s)
+    let agents: Vec<(str, str)> = [("", "All")]
+    for h in ["claude", "codex", "pi"] { if s.past.any(|p| p.harness == h) { agents.push((h.clone(), harness_name(s, h))) } }
+    v.scroll("past", ui.Box { h: .Fill }) { mut v =>
+        v.row("center", ui.Box { justify: .Center, pad: ui.Insets.xy(28.0, 34.0) }) { mut v =>
+            v.col("inner", ui.Box { max_w: 860.0, gap: 18.0 }) { mut v =>
+                page_head(mut v, "Old sessions", "What you did with agents outside of Ichor, such as in a terminal. Open one to go on with it here.") { mut v => icon_button(s, mut v, "again", s.icons.refresh, "Look again", .ReadPast) }
+                v.row("find", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    v.text_field("f", "Search titles and folders", s.past_find, ui.FieldSpec { style: field_style(mut v) }) { move change => .FindPast { change: move change } }
+                    if agents.len() > 2 { segments(mut v, "who", agents, s.past_agent) { id => .PastAgent { id: id.clone() } } }
+                }
+                if !s.past_read {
+                    v.row("wait", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+                        spinner(mut v, "s", 14.0)
+                        v.text("t", "Looking…", muted)
+                    }
+                } else if list.is_empty() {
+                    nothing(s, mut v, s.icons.clock, if s.past.is_empty() { "No old sessions" } else { "Nothing fits" }, if s.past.is_empty() { "Sessions of Claude Code, Codex and Pi on this computer appear here, unless they are in Ichor already." } else { "Try other words, or another agent." })
+                }
+                let day = ""
+                let n: u64 = 0
+                v.col("list", ui.Box { gap: 1.0 }) { mut v =>
+                    for p in list {
+                        n += 1
+                        if n > s.past_most { continue }
+                        let d = day_label(epoch(p.active_at))
+                        if d != day {
+                            day = d.clone()
+                            v.row("d$n", ui.Box { pad: ui.Insets { left: 12.0, top: if n == 1 { 0.0 } else { 14.0 }, right: 0.0, bottom: 4.0 } }) { mut v => v.text("t", d, head) }
+                        }
+                        let st = v.style(ui.Style { pad: ui.Insets.xy(12.0, 9.0), radius: 10.0, hover_bg: .Some(ink(RAISE)) })
+                        v.row("p${p.id}", ui.Box { style: st, align: .Center, gap: 12.0 }) { mut v =>
+                            v.on_click(.OpenPast { id: p.id.clone() })
+                            draw_brand(s, mut v, "i", p.harness, 16.0)
+                            v.text_box("t", short(p.title, 76), .Fill, .Hug, name)
+                            v.text("f", short(folder_name(p.cwd), 22), muted)
+                            v.row("w", ui.Box { w: .Fixed { pt: 34.0 }, justify: .End }) { mut v => v.text("t", ago(p.active_at, s.now), muted) }
+                        }
+                    }
+                }
+                if n > s.past_most { v.row("more", ui.Box { justify: .Center }) { mut v => quiet(mut v, "b", "Show ${if n - s.past_most > 100 { 100 } else { n - s.past_most }} more", .MorePast) } }
+            }
+        }
+    }
+}

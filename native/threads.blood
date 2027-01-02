@@ -243,6 +243,7 @@ pub fn menu_overlay(s: App, mut v: ui.View<Msg>) {
                 if t.scratch != 0 { item(mut v, "promote", s.icons.folder, "Turn into a project…", .OpenSheet { kind: .Promote, id: id.clone() }) }
                 gap_line(mut v, "g2")
                 item(mut v, "copyid", s.icons.copy, "Copy ID", .Do { id: id.clone(), act: .CopyId })
+                item(mut v, "project", s.icons.tune_m, "Project settings…", .OpenSheet { kind: .Project, id: id.clone() })
                 item(mut v, "editor", s.icons.open, "Open in your editor", .OpenEditor { id: id.clone() })
                 item(mut v, "copydir", s.icons.copy, "Copy folder path", .Do { id: id.clone(), act: .CopyFolder })
                 gap_line(mut v, "g3")

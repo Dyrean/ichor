@@ -65,6 +65,7 @@ priv fn general(s: App, mut v: ui.View<Msg>) {
             segments(mut v, "modes", [("ask", "Ask"), ("edit", "Edit"), ("full", "Full")], s.default_mode) { id => .SetDefaultMode { mode: id.clone() } }
         }
     }
+    block_of(mut v, "look", "Theme", "") { mut v => theme_choice(s, mut v) }
     block_of(mut v, "version", "Ichor", "") { mut v =>
         setting(mut v, "v", true) { mut v =>
             let says = update_says(s)
@@ -77,7 +78,8 @@ priv fn general(s: App, mut v: ui.View<Msg>) {
         for (name, keys) in [
             ("New thread", "Ctrl+N"), ("New thread without a project", "Ctrl+Shift+N"), ("Search and commands", "Ctrl+K")
             ("Show or hide the sidebar", "Ctrl+B"), ("Changes", "Ctrl+Shift+G"), ("Side chat", "Ctrl+Shift+S")
-            ("Settings", "Ctrl+,"), ("New line in a message", "Shift+Enter"), ("Use the suggestion", "Tab")
+            ("Files", "Ctrl+Shift+E"), ("Settings", "Ctrl+,"), ("New line in a message", "Shift+Enter"), ("Use the suggestion", "Tab")
+            ("Send once the agent is done", "Alt+Enter"), ("Attach the picture on the clipboard", "Ctrl+Shift+V"), ("Back and forward", "Alt+← →")
         ] {
             if !first { divider(mut v, "d$keys") }
             first = false
@@ -100,6 +102,7 @@ priv fn agents_page(s: App, mut v: ui.View<Msg>) {
                 setting(mut v, "a${h.id}", first) { mut v =>
                     draw_brand(s, mut v, "ic", h.id, 20.0)
                     names(mut v, h.name, if h.version.is_empty() { "" } else { h.version }, short(if have || h.install_hint.is_empty() { h.description } else { h.install_hint }, 88))
+                    if have { quiet(mut v, "set", "Set up…", .OpenSheet { kind: .Agent, id: h.id.clone() }) }
                     if have { switch(mut v, "tog", h.enabled, .ToggleAgent { id: h.id.clone(), enabled: !h.enabled }) }
                 }
                 first = false
@@ -107,6 +110,8 @@ priv fn agents_page(s: App, mut v: ui.View<Msg>) {
         }
     }
 }
+
+priv fn add_agent(mut v: ui.View<Msg>) { v.row("add", ui.Box {}) { mut v => quiet(mut v, "b", "Add another agent…", .OpenSheet { kind: .Agent, id: "" }) } }
 
 priv fn instructions_page(s: App, mut v: ui.View<Msg>, wide: f32) {
     let box = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(8.0, 6.0) })
@@ -207,6 +212,7 @@ priv fn devices_page(s: App, mut v: ui.View<Msg>) {
         v.text_field("code", "The 8 digits that the new device shows", s.pair_code, ui.FieldSpec { style: st }) { move change => .PairDraft { change: move change } }
         v.on_key(.Enter, ui.Mods {}, .ApproveDevice)
         primary(mut v, "ok", "Approve", .ApproveDevice)
+        quiet(mut v, "link", "Copy a link instead", .LinkDevice)
     }
     note_line(mut v, "note", s.pair_note)
     block_of(mut v, "list", "Devices that may sign in", "") { mut v =>
@@ -217,6 +223,7 @@ priv fn devices_page(s: App, mut v: ui.View<Msg>) {
                 names(mut v, d.name, if d.here == 1 { "this app" } else { "" }, "")
                 let at = ago(d.seen_at, s.now)
                 v.text("st", if d.online == 1 { "Online" } else if at.is_empty() { "Paired" } else if at == "now" { "Seen just now" } else { "Seen $at ago" }, if d.online == 1 { ok } else { muted })
+                quiet(mut v, "rm", if s.sure_device == d.id { if d.here == 1 { "Sign out?" } else { "Press again" } } else { "Remove" }, .RemoveDevice { id: d.id.clone() })
             }
             first = false
         }
@@ -249,7 +256,10 @@ pub fn settings_view(s: App, mut v: ui.View<Msg>) {
                     page_head(mut v, title, text) { mut _v => }
                     match s.settings_tab {
                         .General => general(s, mut v)
-                        .Agents => agents_page(s, mut v)
+                        .Agents => {
+                            agents_page(s, mut v)
+                            add_agent(mut v)
+                        }
                         .Instructions => instructions_page(s, mut v, whole - 226.0)
                         .Mcp => mcp_page(s, mut v)
                         .Skills => skills_page(s, mut v)

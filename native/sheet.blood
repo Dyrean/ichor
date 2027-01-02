@@ -15,6 +15,10 @@ pub enum SheetKind {
     AddPlugin
     PluginSettings
     Branch
+    /// Taking back a message.
+    Undo
+    Project
+    Agent
 }
 
 @derive(Eq, Copy)
@@ -238,7 +242,29 @@ pub fn open_sheet(mut s: App, kind: SheetKind, id: str) needs { http.Client } fa
                 }
             }
         }
-        .SaveFile | .AddPlugin | .Branch | .None => ()
+        .Project => {
+            let p = project(s.base, s.key, id)?
+            k.plan.set(p.memory)
+            let checks: Vec<str> = []
+            for c in (if p.checks.is_empty() { p.suggestedChecks.clone() } else { p.checks.clone() }) { checks.push(if c.name.is_empty() || c.name == c.command { c.command.clone() } else { "${c.name}: ${c.command}" }) }
+            // Found ones are only offered, and run once they are saved.
+            k.rules.set(std.text.join(checks, "\n"))
+            let list: Vec<str> = []
+            for c in p.shortcuts { list.push("${c.name}: ${c.prompt.replace("\n", "\\n")}") }
+            k.crew.set(std.text.join(list, "\n"))
+            if p.budgetUsd > 0.0 { k.money.set("${p.budgetUsd}") }
+        }
+        .Agent => for a in agent_setups(s.base, s.key)? {
+            if a.id != id || id.is_empty() { continue }
+            k.name.set(a.name)
+            k.when = if a.name.is_empty() { "" } else { "own" }
+            k.time.set(a.bin)
+            k.about.set(std.text.join(a.args, "\n"))
+            k.rules.set(std.text.join(a.env, "\n"))
+            k.crew.set(a.notes)
+            k.body = std.text.join(a.command, " ")
+        }
+        .SaveFile | .AddPlugin | .Branch | .Undo | .None => ()
     }
     s.sheet = move k
 }
@@ -331,6 +357,37 @@ pub fn save_sheet(mut s: App) needs { http.Client } fails { Trouble } {
             if name.is_empty() { fail Trouble { say: "Give the project a name." } }
             promote_thread(base, key, id, name)?
             tell(mut s, "Made a project. The files stayed where they are.")
+        }
+        .Undo => {
+            let u = s.undoing
+            ask_thread(mut s, "undo", ",\"requestId\":${std.json.encode(u.run)},\"files\":${s.sheet.single}", .Undo { text: u.text.clone() })?
+        }
+        .Project => {
+            let p = Project { memory: s.sheet.plan.text() }
+            for l in s.sheet.rules.text().split("\n") {
+                if l.trim().is_empty() { continue }
+                let (n, c) = halves(l)
+                p.checks.push(if c.is_empty() { Check { name: "", command: n } } else { Check { name: n, command: c } })
+            }
+            for l in s.sheet.crew.text().split("\n") {
+                if l.trim().is_empty() { continue }
+                let (n, c) = halves(l)
+                if c.is_empty() { fail Trouble { say: "Write each shortcut as name: what it asks." } }
+                p.shortcuts.push(Shortcut { name: n, prompt: c.replace("\\n", "\n") })
+            }
+            let money = s.sheet.money.value.replace("$$", "").trim().clone()
+            if !money.is_empty() { p.budgetUsd = std.num.parse_f64(money) catch { _ => fail Trouble { say: "Write the dollars as a number." } } }
+            save_project(base, key, id, p)?
+            s.known_of = ""
+            tell(mut s, "Saved.")
+        }
+        .Agent => {
+            if id.is_empty() && name.is_empty() { fail Trouble { say: "Give it a name." } }
+            let a = AgentSetup { id: id.clone(), name, bin: s.sheet.time.value.trim().clone(), args: full_lines(s.sheet.about.text()), env: full_lines(s.sheet.rules.text()), notes: s.sheet.crew.text() }
+            save_agent(base, key, a)?
+            s.harnesses = harnesses(base, key)?
+            s.catalog = (try catalog(base, key)).ok() ?? s.catalog
+            tell(mut s, "Saved. New threads start it like this.")
         }
         .Branch => {
             if name.is_empty() { fail Trouble { say: "Give it a name." } }
@@ -581,10 +638,13 @@ pub fn sheet_overlay(s: App, mut v: ui.View<Msg>) {
         .SaveFile => ("Save to the project", "", "Save")
         .AddPlugin => if k.found.status == "ready" { (k.found.title.clone(), k.found.description.clone(), "Add") } else { ("Add a plugin", "From a Git repository or a folder on this computer. You see what is in it before anything of it is used.", "Look inside") }
         .PluginSettings => (plugin_title(s, k.id), "", "Save")
+        .Undo => ("Take this message back?", "It and everything after it leave the conversation, and your words go back into the message box. You can put it all back until you send something new.", "Take it back")
+        .Project => ("Project settings", "For every agent that works in this folder. They are kept in Ichor, not in the project.", "Save")
+        .Agent => (if k.id.is_empty() { "Add an agent" } else { "Set up ${harness_name(s, k.id)}" }, if k.id.is_empty() { "Any agent that speaks ACP." } else { "Leave things empty to start it as usual." }, "Save")
         .Branch => ("New branch", "Starts from where the project is now, and switches the folder to it for every thread that uses it.", "Create and switch")
         .None => return
     }
-    let small = k.kind == .Rename || k.kind == .Promote || k.kind == .Limits || k.kind == .SaveFile || k.kind == .Branch
+    let small = k.kind == .Rename || k.kind == .Promote || k.kind == .Limits || k.kind == .SaveFile || k.kind == .Branch || k.kind == .Undo
     v.col("sheet", ui.Box { style: back, w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
         // A press beside it does nothing: what was written would be lost.
         v.on_click(.Nothing)
@@ -619,19 +679,61 @@ pub fn sheet_overlay(s: App, mut v: ui.View<Msg>) {
                     }
                     .AddPlugin => add_plugin_body(s, mut v)
                     .PluginSettings => plugin_settings_body(s, mut v)
+                    .Undo => undo_body(s, mut v)
+                    .Project => {
+                        label(mut v, "memory", "Notes for agents", "How tests and builds run, quirks, conventions") { mut v => words_box(mut v, "b", "Run the tests with: make check", k.plan, .Plan, 5) }
+                        label(mut v, "checks", "Checks", "Run when an agent says it is done. One on a line, as name: command") { mut v => words_box(mut v, "b", "Tests: make check", k.rules, .Rules, 3) }
+                        label(mut v, "short", "Shortcuts", "One on a line, as name: what it asks. Then /name sends that") { mut v => words_box(mut v, "b", "review: Review my changes, and fix nothing yet.", k.crew, .Crew, 3) }
+                        label(mut v, "money", "Dollars for each thread", "At API prices. Empty for no limit") { mut v => line(mut v, "f", "No limit", k.money, .Money) }
+                    }
+                    .Agent => {
+                        if k.id.is_empty() || k.when == "own" { label(mut v, "name", "Name", "") { mut v => line(mut v, "f", "My agent", k.name, .Name) } }
+                        label(mut v, "bin", "Command", if k.body.is_empty() { "" } else { "Now: ${short(k.body, 60)}" }) { mut v => line(mut v, "f", "/usr/local/bin/agent", k.time, .Time) }
+                        label(mut v, "args", "Arguments", "One on a line") { mut v => words_box(mut v, "b", "--acp", k.about, .About, 2) }
+                        label(mut v, "env", "Environment", "As NAME=value, one on a line. Values are never shown again") { mut v => words_box(mut v, "b", "API_KEY=…", k.rules, .Rules, 3) }
+                        label(mut v, "notes", "Notes for it", "It reads these in every thread") { mut v => words_box(mut v, "b", "", k.crew, .Crew, 2) }
+                    }
                     .Branch => label(mut v, "name", "Name", "") { mut v => line(mut v, "f", "feat/sidebar", k.name, .Name) }
                     .None => ()
                 }
             }
             divider(mut v, "fl")
             v.row("foot", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
-                if k.kind == .Automation && !k.id.is_empty() { quiet(mut v, "del", if k.sure { "Press again to delete" } else { "Delete" }, .DeleteSheet) }
+                if (k.kind == .Automation && !k.id.is_empty()) || (k.kind == .Agent && k.when == "own") { quiet(mut v, "del", if k.sure { "Press again to delete" } else { "Delete" }, .DeleteSheet) }
                 v.spacer("grow", .Fill, .Fixed { pt: 1.0 })
                 quiet(mut v, "no", "Cancel", .Dismiss)
                 primary(mut v, "yes", go, .SaveSheet)
             }
         }
     }
+}
+
+/// `name: the rest`, cut at the first colon with a space. Without one all of it is the first.
+priv fn halves(line: str) -> (str, str) {
+    match (try line.find(": ")).ok() {
+        .Some(at) => (line[0..at].trim().clone(), line[at + 2..line.len()].trim().clone())
+        .None => (line.trim().clone(), "")
+    }
+}
+
+priv fn full_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in text.split("\n") { if !l.trim().is_empty() { out.push(l.trim().clone()) } }
+    out
+}
+
+priv fn undo_body(s: App, mut v: ui.View<Msg>) {
+    let muted = v.style(words(MUTED, font(12.5, ui.FACE_MONO, 19.0)))
+    let soft = v.style(words(SOFT, font(13.0, ui.FACE_REGULAR, 19.0)))
+    let well = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(LINE)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(12.0, 8.0) })
+    v.col("text", ui.Box { style: well }) { mut v => v.text_box("t", short(s.undoing.text, 220), .Fill, .Hug, soft) }
+    let files = s.undoing.look.files
+    if files.is_empty() {
+        v.text_box("none", if s.undoing.look.known { "No files changed that still need putting back." } else { "Files stay as they are: this folder has no git repository, or the message is from before Ichor could put files back." }, .Fill, .Hug, soft)
+        return
+    }
+    tick_line(s, mut v, "single", "Also put back ${files.len()} ${if files.len() == 1 { "file" } else { "files" }}", if files.any(|f| f.edited) { "Those marked * changed again since, and lose that too" } else { "To how they were before the message" }, s.sheet.single)
+    v.scroll("files", ui.Box { style: well, max_h: 150.0 }) { mut v => for f in files { v.text(f.path, "${f.path}${if f.edited { " *" } else { "" }}", muted) } }
 }
 
 priv fn add_plugin_body(s: App, mut v: ui.View<Msg>) {

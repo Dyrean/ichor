@@ -14,6 +14,8 @@ pub enum Page {
     Plugins
     /// The page of one plugin.
     Plugin
+    Past
+    Hub
 }
 
 @derive(Eq, Copy)
@@ -196,6 +198,29 @@ pub enum Msg {
     /// Shows all threads of a project in the sidebar, or the last ones again.
     ToggleOlder { cwd: str }
     GoBack { by: i64 }
+    AskTick
+    /// Shows what taking back a message would change.
+    UndoMessage { run: str, text: str }
+    RedoMessage
+    DraftCommit
+    SecretLine { at: u64, change: ui.FieldChange }
+    SendSecret
+    DeclineSecret
+    ShowPicture { key: str }
+    ReadPast
+    FindPast { change: ui.FieldChange }
+    PastAgent { id: str }
+    OpenPast { id: str }
+    MorePast
+    Hub { what: str, value: str }
+    HubFind { change: ui.FieldChange }
+    HubTitle { change: ui.FieldChange }
+    HubWords { change: ui.EditorChange }
+    OpenHub { number: i64 }
+    Resize { side: bool, to: i64 }
+    SetTheme { id: str }
+    LinkDevice
+    RemoveDevice { id: str }
     SheetField { at: u64, change: ui.FieldChange }
     Dismiss
 }
@@ -274,6 +299,27 @@ pub struct App {
     pub outside: str = ""
     pub hint: Hint = Hint {}
     pub attached: Vec<Carried> = []
+    /// Questions that the server still works on.
+    pub asked: Vec<Asked> = []
+    pub ask_n: i64 = 0
+    /// When this app started, to the nanosecond. Its questions carry it, so that two apps never take each other's answers.
+    pub started: i64 = 0
+    pub undoing: Undoing = Undoing {}
+    /// What is typed for an agent that may not see it, and which question it is for.
+    pub secret_lines: Vec<ui.TextField> = []
+    pub secret_of: i64 = 0
+    pub pics: Vec<Pic> = []
+    /// The picture that is shown large.
+    pub picture: str = ""
+    pub past: Vec<PastSession> = []
+    pub past_read: bool = false
+    pub past_find: ui.TextField = ui.TextField {}
+    pub past_agent: str = ""
+    pub past_most: u64 = 100
+    pub hub: Hub = Hub {}
+    pub known_skills: Vec<SkillItem> = []
+    pub skills_of: str = ""
+    pub sure_device: str = ""
     /// The folder that a file dialog writes into, while one is open.
     pub pick_dir: str = ""
     pub want_pick: bool = false
@@ -422,6 +468,7 @@ fn load_view(mut s: App) needs { http.Client } fails { Trouble } {
         s.follow = s.follow || got.blocks != s.view.blocks
         s.to_end = s.to_end || s.view.rev.is_empty()
         s.view = got
+        ready_secrets(mut s)
     }
     if s.view.busy {
         s.suggestion = ""
@@ -544,7 +591,7 @@ fn send_draft(mut s: App, later: bool) needs { http.Client } fails { Trouble } {
     }
     let model = if c.model.id.is_empty() { "" } else { "${c.model.provider}/${c.model.id}" }
     let (pictures, paths) = send_files(mut s)?
-    say(s.base, s.key, s.open, "$body$paths", model, c.level, mentions_in(s, body), pictures, later)?
+    say(s.base, s.key, s.open, "$body${skills_in(s, body)}$paths", model, c.level, mentions_in(s, body), pictures, later)?
     // Only now: a message that didn't arrive stays in the field.
     s.draft.set("")
     s.attached = []
@@ -569,6 +616,8 @@ fn load_page_data(mut s: App, page: Page) needs { http.Client } fails { Trouble 
             s.limits = limits(s.base, s.key)?
             s.history = (try history(s.base, s.key)).ok() ?? HistoryView {}
         }
+        .Past => if !s.past_read { load_past(mut s)? }
+        .Hub => if s.hub.open == 0 { load_hub(mut s)? }
         .Automations => {
             s.automations = (try automations(s.base, s.key)).ok() ?? s.automations
             if s.presets.is_empty() {
@@ -715,7 +764,7 @@ priv fn place_of_app(s: App) -> Place { Place { page: s.page, open: if s.page ==
 
 fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
     // Words stay marked until something else is done.
-    if s.sel.on && !(msg is .Tick | .StageTick | .PickTick | .SelDown { .. } | .SelMove { .. } | .SelUp | .HintAt { .. } | .HintOpen { .. } | .RailAt { .. } | .FocusField | .ChartAt { .. } | .Nothing) { s.sel = Sel {} }
+    if s.sel.on && !(msg is .Tick | .StageTick | .PickTick | .AskTick | .SelDown { .. } | .SelMove { .. } | .SelUp | .HintAt { .. } | .HintOpen { .. } | .RailAt { .. } | .FocusField | .ChartAt { .. } | .Nothing) { s.sel = Sel {} }
     match move msg {
         .Tick => tick(mut s)?
         .Nav { page } => {
@@ -1176,6 +1225,12 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
                 s.sheet.sure = true
                 return
             }
+            if s.sheet.kind == .Agent {
+                raw_delete(s.base, s.key, "/api/providers/${url_encode(s.sheet.id)}")?
+                s.sheet = Sheet {}
+                s.harnesses = harnesses(s.base, s.key)?
+                return
+            }
             delete_automation(s.base, s.key, s.sheet.id)?
             s.sheet = Sheet {}
             s.automations = automations(s.base, s.key)?
@@ -1196,7 +1251,7 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         }
         .WakeCard { key } => s.awake.push(key)
         .OpenCard { text } => {
-            if card_page(text, 900.0) is .Some(p) { s.outside = p.html }
+            if card_page(text, 900.0, s.prefs.theme) is .Some(p) { s.outside = p.html }
         }
         .OpenArtifact { session, id } => {
             s.art = artifact(s.base, s.key, session, id)?
@@ -1205,7 +1260,7 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             s.overlay = .None
             s.confirm_delete = false
         }
-        .OpenArtOutside => s.outside = sealed(s.art.content, s.art.kind, false, "")
+        .OpenArtOutside => s.outside = sealed(s.art.content, s.art.kind, false, "", s.prefs.theme)
         .SaveArtifact => {
             let end = if s.art.kind == "markdown" { "md" } else { s.art.kind.clone() }
             let name = s.art.title.lower().replace(" ", "-").replace("/", "-")
@@ -1415,6 +1470,50 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
                 _ => act_on(mut s, .Nav { page: p.page })?
             }
         }
+        .AskTick => take_answers(mut s)?
+        .UndoMessage { run, text } => ask_thread(mut s, "undo_preview", ",\"requestId\":${std.json.encode(run)}", .UndoLook { run: run.clone(), text })?
+        .RedoMessage => ask_thread(mut s, "redo", "", .Redo)?
+        .DraftCommit => {
+            let paths: Vec<str> = []
+            for f in s.changes.files { if !s.left_out.contains(f.path) { paths.push(f.path.clone()) } }
+            if paths.is_empty() { fail Trouble { say: "Tick the files to commit." } }
+            let h = s.view.harness
+            let writer = if h == "codex" || h == "claude" || h == "pi" { h.clone() } else { "codex" }
+            ask_thread(mut s, "git_commit_message", ",\"paths\":${std.json.encode(paths)},\"staged\":false,\"writer\":\"$writer\",\"model\":\"\"", .CommitWords)?
+        }
+        .SecretLine { at, change } => if at < s.secret_lines.len() { let _ = s.secret_lines[at].apply_change(change) }
+        .SendSecret => answer_secret(mut s, false)?
+        .DeclineSecret => answer_secret(mut s, true)?
+        .ShowPicture { key } => s.picture = key
+        .ReadPast => load_past(mut s)?
+        .FindPast { change } => { let _ = s.past_find.apply_change(change) }
+        .PastAgent { id } => s.past_agent = id
+        .OpenPast { id } => open_past(mut s, id)?
+        .MorePast => s.past_most += 100
+        .Hub { what, value } => act_hub(mut s, what, value)?
+        .HubFind { change } => { let _ = s.hub.find.apply_change(change) }
+        .HubTitle { change } => { let _ = s.hub.title.apply_change(change) }
+        .HubWords { change } => s.hub.words.edit(move change)
+        .OpenHub { number } => open_hub(mut s, number)?
+        .Resize { side, to } => if side { s.prefs.side_w = to } else if s.show_changes { s.prefs.changes_w = to } else if s.show_sidechat { s.prefs.chat_w = to } else { s.prefs.panel_w = to }
+        .SetTheme { id } => {
+            s.prefs.theme = id
+            // Signs are pictures, which have to be made again in the new colours.
+            s.icons.ready = false
+        }
+        .LinkDevice => {
+            s.copy = "${s.base}/#join=${device_link(s.base, s.key)?}"
+            s.pair_note = "The link is on your clipboard. It signs in one device with full access, once, in the next 10 minutes."
+        }
+        .RemoveDevice { id } => {
+            if s.sure_device != id {
+                s.sure_device = id
+                return
+            }
+            s.sure_device = ""
+            raw_delete(s.base, s.key, "/api/devices/$id")?
+            s.access = access(s.base, s.key)?
+        }
         .OpenTools => s.menu = Menu { id: s.open.clone(), x: 100000.0, y: 52.0, page: "tools" }
         .SheetField { at, change } => {
             if at < s.sheet.fields.len() { let _ = s.sheet.fields[at].apply_change(change) }
@@ -1428,6 +1527,7 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
                 return
             }
             s.sure_archive = false
+            s.picture = ""
             s.menu = Menu {}
             s.sheet = Sheet {}
             s.pick.open = false
@@ -1552,7 +1652,7 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
     let nav_muted = v.style(words(MUTED, font(12.0)))
     let new_btn = v.style(ui.Style { bg: .Some(ink(if s.page == .Home { CHOSEN } else { RAISE })), hover_bg: .Some(ink(if s.page == .Home { CHOSEN } else { HOVER })), border: .Some(ink(if s.page == .Home { 0x4a4a58 } else { LINE })), border_w: 1.0, radius: 9.0, pad: ui.Insets.xy(10.0, 7.5) })
     let plus = button_style(mut v, false)
-    v.col("side", ui.Box { style: side, w: .Fixed { pt: 268.0 }, h: .Fill, gap: 8.0 }) { mut v =>
+    v.col("side", ui.Box { style: side, w: .Fixed { pt: s.prefs.side_w.to_f32() }, h: .Fill, gap: 8.0 }) { mut v =>
         v.row("brand", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(6.0, 2.0) }) { mut v =>
             v.row("id", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
                 draw_ichor_logo(s, mut v, "drop", 20.0)
@@ -1664,6 +1764,7 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
                 nav_button(s, mut v, "ninbox", if s.unread > 0 { "Inbox, ${s.unread} new" } else { "Inbox" }, on, if on || s.unread > 0 { s.icons.inbox_a } else { s.icons.inbox }, .OpenApp { id: "inbox" })
             }
             nav_button(s, mut v, "nart", "Artifacts", s.page == .Artifacts, if s.page == .Artifacts { s.icons.shapes_a } else { s.icons.shapes_m }, .Nav { page: .Artifacts })
+            nav_button(s, mut v, "nhub", "Issues and pull requests", s.page == .Hub, if s.page == .Hub { s.icons.pull_a } else { s.icons.pull }, .Nav { page: .Hub })
             nav_button(s, mut v, "nauto", "Automations", s.page == .Automations, if s.page == .Automations { s.icons.auto_a } else { s.icons.auto_m }, .Nav { page: .Automations })
             let plug = s.page == .Plugins || (s.page == .Plugin && s.app_open != "inbox")
             nav_button(s, mut v, "nplug", "Plugins", plug, if plug { s.icons.mcp_a } else { s.icons.mcp_m }, .Nav { page: .Plugins })
@@ -1678,6 +1779,12 @@ priv fn history_lists(s: App, mut v: ui.View<Msg>) {
     let muted = v.style(words(MUTED, font(12.5)))
     let soft = v.style(words(SOFT, font(12.5)))
     v.col("history", ui.Box { gap: 1.0 }) { mut v =>
+        let past = s.page == .Past
+        v.row("old", ui.Box { style: button_style(mut v, past), align: .Center, gap: 9.0 }) { mut v =>
+            v.on_click(.Nav { page: .Past })
+            draw_ui_icon(mut v, "i", s.icons.terminal, 14.0)
+            v.text("t", "Old sessions", if past { soft } else { muted })
+        }
         for (name, title) in [("snoozed", "Snoozed"), ("settled", "Settled"), ("archive", "Archive")] {
             let list: Vec<Thread> = []
             for t in s.threads {
@@ -1721,7 +1828,7 @@ priv fn history_lists(s: App, mut v: ui.View<Msg>) {
 /// A page's sign at the lower edge of the sidebar. Its name shows when the pointer rests on it.
 priv fn nav_button(s: App, mut v: ui.View<Msg>, key: str, name: str, on: bool, icon: ui.ImageId, move msg: Msg) {
     let st = v.style(ui.Style { radius: 9.0, bg: if on { .Some(ink(CHOSEN)) } else { .None }, hover_bg: .Some(ink(if on { CHOSEN } else { HOVER })) })
-    v.row(key, ui.Box { style: st, w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center }) { mut v =>
+    v.row(key, ui.Box { style: st, w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center }) { mut v =>
         v.on_click(move msg)
         v.describe_click_label(name)
         draw_ui_icon(mut v, "ic", icon, 17.0)
@@ -1731,7 +1838,7 @@ priv fn nav_button(s: App, mut v: ui.View<Msg>, key: str, name: str, on: bool, i
 
 /// The room that the page has beside the sidebar and an open panel.
 pub fn main_width(s: App, mut v: ui.View<Msg>) -> f32 {
-    v.width() - (if s.sidebar_open { 269.0 } else { 0.0 }) - panel_width(s)
+    v.width() - side_w(s) - panel_width(s)
 }
 
 /// Where messages are written, with what they go to: on Home larger, and with the project.
@@ -1774,7 +1881,7 @@ pub fn message_box(s: App, home: bool, mut v: ui.View<Msg>) {
         v.col("in", ui.Box { pad: ui.Insets.all(1.5) }) { mut v =>
             v.col("box", ui.Box { style: box, h: .Fixed { pt: tall }, gap: 8.0 }) { mut v =>
                 let ghost_on = s.page == .Thread && !s.view.busy && s.draft.is_empty() && !s.suggestion.is_empty()
-                let hint = if s.view.busy { "Steer $agent while it works" } else if ghost_on { s.suggestion.clone() } else if home { "Describe a task, a bug or a question" } else { "Ask $agent anything.  @ files  # threads  / commands" }
+                let hint = if s.view.busy { "Steer $agent while it works" } else if ghost_on { s.suggestion.clone() } else if home { "Describe a task, a bug or a question" } else { "Ask $agent anything.   / commands   $$ skills   @ files   # threads" }
                 v.col("words", ui.Box {}) { mut v =>
                     area_field(s.draft, mut v, "draft", short(hint, 110), wide, if home { 3 } else { 1 }, 10, { move change => .Draft { change: move change } }) { mut v =>
                         // Shift and Enter start a new line.
@@ -1857,6 +1964,7 @@ fn composer(s: App, mut v: ui.View<Msg>) {
     v.row("foot", ui.Box { justify: .Center, pad: ui.Insets { left: 24.0, top: 4.0, right: 24.0, bottom: 16.0 } }) { mut v =>
         v.col("composer", ui.Box { max_w: 740.0, gap: 8.0 }) { mut v =>
             captain_panel(s, mut v)
+            secret_card(s, mut v)
             plan_card(s, mut v)
             asks(s, mut v)
             queue_list(s, mut v)
@@ -1888,7 +1996,7 @@ fn draw(s: App, mut v: ui.View<Msg>) {
     v.stack("frame", ui.Box { style: page_st, h: .Fill }) { mut v =>
         v.row("root", ui.Box { h: .Fill }) { mut v =>
             sidebar(s, mut v)
-            if s.sidebar_open { vdivider(mut v, "side_div") }
+            if s.sidebar_open { grip(s, mut v, "side_div", true) }
             let hide_main = s.page == .Thread && s.panel_wide && (s.show_changes || s.show_sidechat || !s.panel.is_empty())
             if !hide_main {
                 v.col("main", ui.Box { h: .Fill }) { mut v =>
@@ -1900,6 +2008,8 @@ fn draw(s: App, mut v: ui.View<Msg>) {
                         .Artifacts => artifacts_view(s, mut v)
                         .Plugins => plugins_view(s, mut v)
                         .Plugin => plugin_page(s, mut v)
+                        .Past => past_view(s, mut v)
+                        .Hub => hub_view(s, mut v)
                         .Thread => {
                             // With a panel beside it there is room for the buttons' icons only.
                             let room = main_width(s, mut v)
@@ -1945,7 +2055,7 @@ fn draw(s: App, mut v: ui.View<Msg>) {
                                         draw_ui_icon(mut v, "ic", s.icons.file, 13.5)
                                     }
                                     hint_on(s, mut v, "Files  Ctrl+Shift+E")
-                                    let x = (if s.sidebar_open { 269.0 } else { 0.0 }) + room - 250.0
+                                    let x = side_w(s) + room - 250.0
                                     if s.plugins.any(|p| p.enabled && p.panel) || s.artifacts.any(|a| a.session_id == s.open) {
                                         v.row("tools", ui.Box { style: pill_style(mut v, (!s.panel.is_empty() && s.panel != "files")), w: .Hug, align: .Center }) { mut v =>
                                             v.on_click(.OpenTools)
@@ -1970,13 +2080,13 @@ fn draw(s: App, mut v: ui.View<Msg>) {
                 }
             }
             if s.page == .Thread && s.show_changes {
-                if !hide_main { vdivider(mut v, "ch_div") }
+                if !hide_main { grip(s, mut v, "ch_div", false) }
                 changes_panel(s, mut v)
             } else if s.page == .Thread && s.show_sidechat {
-                if !hide_main { vdivider(mut v, "sc_div") }
+                if !hide_main { grip(s, mut v, "sc_div", false) }
                 sidechat_panel(s, mut v)
             } else if s.page == .Thread && !s.panel.is_empty() {
-                if !hide_main { vdivider(mut v, "pl_div") }
+                if !hide_main { grip(s, mut v, "pl_div", false) }
                 if s.panel == "files" { files_panel(s, mut v) } else { plugin_panel(s, mut v) }
             }
         }
@@ -1990,6 +2100,7 @@ fn draw(s: App, mut v: ui.View<Msg>) {
         }
         if s.sheet.kind != .None { sheet_overlay(s, mut v) }
         if s.menu.page == "meter" { meter_card(s, mut v) } else if s.menu.page == "mode" { mode_menu(s, mut v) } else if !s.menu.id.is_empty() { menu_overlay(s, mut v) }
+        if !s.picture.is_empty() { picture_overlay(s, mut v) }
         toast(s, mut v)
         hint_overlay(s, mut v)
         rail_card(s, mut v)
@@ -2012,6 +2123,7 @@ fn draw(s: App, mut v: ui.View<Msg>) {
     v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .Nav { page: .Settings })
     v.key(.Char { ch: 'g' }, ui.Mods { cmd: true, shift: true }, .ToggleChanges)
     v.key(.Char { ch: 's' }, ui.Mods { cmd: true, shift: true }, .ToggleSideChat)
+    repaint(mut v, s.prefs.theme)
 }
 
 // ---- Starting ----
@@ -2276,7 +2388,8 @@ pub fn main() -> u8 {
                 let kept = std.sys.Fs.read_text(prefs_path(home)) catch { _ => "" }
                 s.prefs = (try std.json.decode<Prefs>(kept)).ok() ?? Prefs {}
                 s.saved = s.prefs.clone()
-                s.now = std.time.wall_ns() / 1000000000
+                s.started = std.time.wall_ns()
+                s.now = s.started / 1000000000
                 if s.key.is_empty() {
                     s.key = (std.sys.Fs.read_text(key_path(home)) catch { _ => "" }).trim().clone()
                 }
@@ -2299,6 +2412,7 @@ pub fn main() -> u8 {
                     { s, mut sh =>
                         sh.window(ui.app.MAIN, "Ichor", 1280.0, 820.0)
                         sh.every("tick", std.time.millis(if s.view.busy { 120 } else { 400 }), .Tick)
+                        if !s.asked.is_empty() { sh.every("ask", std.time.millis(250), .AskTick) }
                         if !s.pick_dir.is_empty() { sh.every("pick", std.time.millis(150), .PickTick) }
                         if stage_busy(s) { sh.every("stage", std.time.millis(33), .StageTick) }
                     },
@@ -2313,7 +2427,7 @@ pub fn main() -> u8 {
                         // A hint opens after a moment, and goes as soon as anything else is done.
                         if msg is .HintAt { text, .. } {
                             if !text.is_empty() { cmds.after(std.time.millis(420), .HintOpen { text: text.clone() }) }
-                        } else if !(msg is .Tick | .StageTick | .PickTick | .HintOpen { .. } | .FocusField | .ChartAt { .. } | .RailAt { .. }) { s.hint = Hint {} }
+                        } else if !(msg is .Tick | .StageTick | .PickTick | .AskTick | .HintOpen { .. } | .FocusField | .ChartAt { .. } | .RailAt { .. }) { s.hint = Hint {} }
                         if msg is .New | .NewScratch | .NewIn { .. } | .Open { .. } | .Dismiss | .SelUp | .Cite { .. } | .AskAside { .. } | .TakeOption { .. } | .EditQueued { .. } | .MentionFile | .AskPull | .SetMode { .. } | .TogglePlan { cmds.after(std.time.millis(30), .FocusField) }
                         match try act(mut s, move msg) {
                             .Ok(_) => ()
@@ -2357,7 +2471,7 @@ pub fn main() -> u8 {
                 ) {
                     if !s.icons.ready {
                         let _ = r.with_window(ui.app.MAIN) { mut win =>
-                            s.icons = upload_icons(mut win)
+                            s.icons = upload_icons(mut win, theme_of(s.prefs.theme))
                         }
                         if s.icons.ready { r.invalidate(ui.app.MAIN) }
                     }
@@ -2370,6 +2484,7 @@ pub fn main() -> u8 {
                         side_pins -= 1
                         let _ = to_newest(mut r, mut s, beside)
                     }
+                    if load_pics(mut s, mut r) { r.invalidate(ui.app.MAIN) }
                     let (wide, tall) = window_size(mut r)
                     let want = wanted(s, wide, tall)
                     let keys: Vec<str> = []

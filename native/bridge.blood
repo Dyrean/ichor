@@ -17,11 +17,20 @@ files:{list:()=>call("files.list"),read:(path)=>call("files.read",path)},
 attach:(image,text)=>call("attach",image,text),draft:(text)=>call("draft",text),saveToProject:(name,text)=>call("saveToProject",name,text)};})()"#
 
 /// A whole page round someone's HTML: no network, in the colours of this app, and for a plugin with the bridge.
-pub fn sealed(html: str, kind: str, bridge: bool, agent: str) -> str {
-    let colors = "--bg:#0e0e11;--fg:#ededf2;--muted:#8a8a98;--line:#2c2c36;--panel:#19191f;--accent:#e4505a;--on-accent:#190506"
+pub fn sealed(html: str, kind: str, bridge: bool, agent: str, theme: str = "") -> str {
+    let t = theme_of(theme)
+    let c = t.colors
+    let colors = "--bg:${hex(c[0])};--fg:${hex(c[7])};--muted:${hex(c[9])};--line:${hex(c[5])};--panel:${hex(c[2])};--accent:${hex(c[10])};--on-accent:${if t.light { "#ffffff" } else { "#190506" }}"
     let inner = if kind == "svg" { "<div style=\"display:grid;place-items:center;min-height:100vh;box-sizing:border-box;padding:14px\">$html</div>" } else { html.clone() }
     let script = if bridge { "<script>${BRIDGE.replace("AGENT", std.json.encode(agent))}</script>" } else { "" }
-    "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline';img-src data: blob:;font-src data:;media-src data: blob:;form-action 'none'\"><style>:root{color-scheme:dark;$colors}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 sans-serif}button,input,select,textarea{font-family:inherit}</style>$script$inner"
+    "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline';img-src data: blob:;font-src data:;media-src data: blob:;form-action 'none'\"><style>:root{color-scheme:${if t.light { "light" } else { "dark" }};$colors}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 sans-serif}button,input,select,textarea{font-family:inherit}</style>$script$inner"
+}
+
+priv fn hex(rgb: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = "#"
+    for n in [20u32, 16, 12, 8, 4, 0] { let d = ((rgb >> n) & 15).to_u64(); out.push(digits[d..d + 1]) }
+    out
 }
 
 /// One of the arguments, as JSON.

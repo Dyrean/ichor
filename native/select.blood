@@ -142,6 +142,33 @@ priv fn code_lines(b: Block, mut v: ui.View<Msg>, most: u64, shown: u64) -> Vec<
     out
 }
 
+/// A person's words, with what they name by a sign apart: `@file`, `#thread`, `$$skill`, and a `/command` at the start.
+pub fn named(text: str) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let now = ""
+    let word = ""
+    let first = true
+    for c in "$text ".chars() {
+        if c != ' ' && c != '\n' {
+            word.push_char(c)
+            continue
+        }
+        let sign = word.len() > 1 && (word.starts_with("@") || word.starts_with("#") || (word.starts_with("$$") && !is_digit(word[1..2].clone())) || (first && word.starts_with("/") && !word[1..word.len()].contains("/")))
+        if sign {
+            if !now.is_empty() { out.push(Piece { t: std.mem.replace(mut now, "") }) }
+            out.push(Piece { k: "m", t: word.clone() })
+        } else { now.push(word) }
+        if !word.is_empty() { first = false }
+        word = ""
+        now.push_char(c)
+    }
+    // Without the space that was put at the end.
+    if now.len() > 1 { out.push(Piece { t: now[0..now.len() - 1].clone() }) }
+    if out.is_empty() { [Piece { t: text.clone() }] } else { out }
+}
+
+priv fn is_digit(c: str) -> bool { "0123456789".contains(c) }
+
 /// The words of a block that can be marked. `n` is its number and `w` the room it has, as for `block`.
 pub fn words_in(s: App, b: Block, n: u64, w: f32, size: f32, mut v: ui.View<Msg>) -> Prose {
     let runs: Vec<Piece> = if b.runs.is_empty() { [Piece { t: b.text.clone() }] } else { b.runs.clone() }
@@ -157,7 +184,7 @@ pub fn words_in(s: App, b: Block, n: u64, w: f32, size: f32, mut v: ui.View<Msg>
         "quote" => Prose { lines: lay_out(runs, mut v, size, w - 36.0), size, line }
         "you" => {
             let text = if start_of(b.text) is .Some(start) { if is_step_open(s.open_steps, n) { b.text.clone() } else { start } } else { b.text.clone() }
-            Prose { lines: lay_out([Piece { t: text }], mut v, size, w * 0.82 - 34.0), size, line: size * 1.48 }
+            Prose { lines: lay_out(named(text), mut v, size, w * 0.82 - 34.0), size, line: size * 1.48 }
         }
         "code" => {
             let rows = code_lines(b, mut v, code_width(w), 1000000)
@@ -385,6 +412,11 @@ priv fn choice(mut v: ui.View<Msg>, key: str, icon: ui.ImageId, name: str, move 
         draw_ui_icon(mut v, "i", icon, 14.0)
         v.text("t", name, v.style(words(FG, font(13.0, ui.FACE_MEDIUM))))
     }
+}
+
+test "what a message names stands out" {
+    assert named("/goal see @a.b and $$pdf for $$5") == [Piece { k: "m", t: "/goal" }, Piece { t: " see " }, Piece { k: "m", t: "@a.b" }, Piece { t: " and " }, Piece { k: "m", t: "$$pdf" }, Piece { t: " for $$5" }]
+    assert named("plain") == [Piece { t: "plain" }] && named("").len() == 1
 }
 
 test "a mark covers the lines between its ends" {

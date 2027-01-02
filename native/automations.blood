@@ -20,7 +20,7 @@ pub fn automations_view(s: App, mut v: ui.View<Msg>) {
     let muted = v.style(words(MUTED, font(12.5)))
     let text = v.style(words(MUTED, font(12.5, ui.FACE_REGULAR, 18.0)))
     let bad = v.style(words(BLOOD_HI, font(12.5)))
-    let wide = v.width() - (if s.sidebar_open { 269.0 } else { 0.0 })
+    let wide = v.width() - side_w(s)
     let across: u64 = if wide > 900.0 { 3 } else { 2 }
     v.scroll("automations", ui.Box { h: .Fill }) { mut v =>
         v.row("center", ui.Box { justify: .Center, pad: ui.Insets.xy(28.0, 34.0) }) { mut v =>

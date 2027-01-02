@@ -37,7 +37,7 @@ pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
         if f.del is .Some(d) { total_del += d }
     }
 
-    v.col("changes", ui.Box { style: pane, w: if s.panel_wide { .Fill } else { .Fixed { pt: 420.0 } }, h: .Fill, gap: 10.0 }) { mut v =>
+    v.col("changes", ui.Box { style: pane, w: if s.panel_wide { .Fill } else { .Fixed { pt: panel_size(s) } }, h: .Fill, gap: 10.0 }) { mut v =>
         v.row("ch_head", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
             v.row("left", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                 draw_ui_icon(mut v, "ic", s.icons.changes_a, 15.0)
@@ -110,7 +110,7 @@ pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
             }
 
             let diff_box = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(LINE)), border_w: 1.0, radius: 9.0 })
-            let whole = (if s.panel_wide { v.width() - (if s.sidebar_open { 269.0 } else { 0.0 }) } else { 420.0 }) - 30.0
+            let whole = (if s.panel_wide { v.width() - side_w(s) } else { panel_size(s) }) - 30.0
             v.scroll("ch_diff", ui.Box { style: diff_box, h: .Fill }) { mut v => diff_view(s, whole, mut v) }
 
             // Inline review comment bar (attaches as context chip to composer)
@@ -131,6 +131,7 @@ pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
             v.row("ch_commit", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                 v.text_field("cmsg", if s.changes.branch.is_empty() { "Commit message…" } else { "Commit to ${short(s.changes.branch, 24)}…" }, s.commit_msg, ui.FieldSpec { style: field_st }) { move change => .CommitDraft { change: move change } }
                 v.on_key(.Enter, ui.Mods {}, .CommitAll)
+                if wants(s, |w| w is .CommitWords) { spinner(mut v, "w", 14.0) } else { icon_button(s, mut v, "draft", s.icons.skills_m, "Have the agent write it", .DraftCommit) }
                 v.row("go", ui.Box { style: commit_btn, w: .Hug }) { mut v =>
                     v.on_click(.CommitAll)
                     let n: u64 = 0
@@ -385,7 +386,7 @@ pub fn usage_view(s: App, mut v: ui.View<Msg>) {
     let models = summarize_models(rows, by_cost)
 
     // A canvas needs its size in points, so the page's width is worked out here.
-    let page = v.width() - (if s.sidebar_open { 269.0 } else { 0.0 }) - 56.0
+    let page = v.width() - side_w(s) - 56.0
     let wide = if page > 940.0 { 940.0 } else if page < 560.0 { 560.0 } else { page }
     let chart_w = wide - 300.0 - 16.0 - 34.0
 

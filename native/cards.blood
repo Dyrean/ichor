@@ -35,14 +35,14 @@ priv struct Html { html: str = "", height: i64 = 260 }
 priv struct HtmlCard { data: Html = Html {} }
 
 /// The page in a card, or nothing for one that this app draws itself.
-pub fn card_page(text: str, w: f32) -> Option<Page_> {
+pub fn card_page(text: str, w: f32, theme: str = "") -> Option<Page_> {
     let head = std.json.decode<CardHead>(text) catch { std.json.Bad { .. } => return .None }
     if head.kind != "html" && head.kind != "svg" { return .None }
     let card = std.json.decode<HtmlCard>(text) catch { std.json.Bad { .. } => return .None }
-    .Some(Page_ { key: card_key(text), html: sealed(card.data.html, head.kind, false, ""), w: std.f32.floor(w), h: card.data.height.to_f32() })
+    .Some(Page_ { key: card_key(text, theme), html: sealed(card.data.html, head.kind, false, "", theme), w: std.f32.floor(w), h: card.data.height.to_f32() })
 }
 
-pub fn card_key(text: str) -> str { "card:${hash_of(text)}:${text.len()}" }
+pub fn card_key(text: str, theme: str) -> str { "card:${hash_of(text)}:${text.len()}:$theme" }
 
 /// A value without more digits than it has.
 pub fn number_text(n: f64, unit: str) -> str {
@@ -209,7 +209,7 @@ pub fn widget_block(s: App, key: str, text: str, w: f32, reply: str, mut v: ui.V
 
 priv fn page_card(s: App, key: str, text: str, title: str, kind: str, w: f32, mut v: ui.View<Msg>) {
     let box = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, radius: 12.0, clip_children: true })
-    let at = card_key(text)
+    let at = card_key(text, s.prefs.theme)
     v.col(key, ui.Box { style: box }) { mut v =>
         v.row("h", ui.Box { align: .Center, gap: 9.0, h: .Fixed { pt: 38.0 }, pad: ui.Insets { left: 14.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
             v.text_box("t", short(if title.is_empty() { "Page" } else { title }, (w / 9.0).to_u64()), .Fill, .Hug, v.style(words(FG, font(13.0, ui.FACE_MEDIUM))))

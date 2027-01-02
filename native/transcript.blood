@@ -13,6 +13,7 @@ pub fn rich(s: App, side: bool, i: u64, mut v: ui.View<Msg>, key: str, ws: Prose
     let strong = v.style(words(FG, font(size, ui.FACE_SEMIBOLD)))
     let link = v.style(ui.Style { color: .Some(ink(0x8ab8f0)), hover_color: .Some(ink(0xb9d6f8)), font: font(size) })
     let plain = v.style(words(color, font(size)))
+    let named_ = v.style(words(0x9cc2f5, font(size)))
     let bare = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()) })
     let wide: ui.Sizing = if hug { .Hug } else { .Fill }
     v.col(key, ui.Box { w: wide }) { mut v =>
@@ -34,7 +35,7 @@ pub fn rich(s: App, side: bool, i: u64, mut v: ui.View<Msg>, key: str, ws: Prose
                                 v.text("t", g.t, link)
                             }
                         } else {
-                            v.text("t$at", g.t, if g.k == "b" { strong } else { plain })
+                            v.text("t$at", g.t, if g.k == "b" { strong } else if g.k == "m" { named_ } else { plain })
                         }
                         at += 1
                     }
@@ -134,6 +135,7 @@ pub fn step_of(s: App, text: str) -> (ui.ImageId, str, str) {
         "read_document" | "list_documents" => (s.icons.instructions_m, "Looked at", about)
         "write_document" | "edit_document" => (s.icons.pen, "Changed", about)
         "notify_person" => (s.icons.inbox, "Notified you", about)
+        "request_secret" => (s.icons.key, "Asked for something private", "")
         "save_project_memory" | "write_note" => (s.icons.pen, "Noted", about)
         _ => {
             let name = line[0..at].clone().replace("mcp__", "").replace("__", " ").replace("_", " ").trim().clone()
@@ -433,18 +435,28 @@ priv fn yours(s: App, b: Block, side: bool, i: u64, n: u64, w: f32, size: f32, m
     let bubble = v.style(ui.Style { bg: .Some(ink(CHOSEN)), radii: .Some(ui.CornerRadii { tl: 15.0, tr: 15.0, br: 5.0, bl: 15.0 }), pad: ui.Insets.xy(15.0, 10.0) })
     let muted = v.style(words(SOFT, font(12.5, ui.FACE_MEDIUM)))
     let open = is_step_open(s.open_steps, n)
-    v.row("you", ui.Box { justify: .End, pad: ui.Insets { left: 0.0, top: if n % SIDE == 0 { 0.0 } else { 20.0 }, right: 0.0, bottom: 8.0 } }) { mut v =>
+    // What can be done with it shows while the pointer is there.
+    let row = v.scope_id().child("you")
+    let near = v.hover_within(row)
+    v.row("you", ui.Box { justify: .End, align: .Center, gap: 2.0, pad: ui.Insets { left: 0.0, top: if n % SIDE == 0 { 0.0 } else { 20.0 }, right: 0.0, bottom: 8.0 } }) { mut v =>
+        if near {
+            icon_button(s, mut v, "copy", s.icons.copy, "Copy", .CopyText { text: b.text.clone() })
+            if !side && !b.mark.is_empty() && !s.view.busy { icon_button(s, mut v, "undo", s.icons.restore, "Take it back", .UndoMessage { run: b.mark.clone(), text: b.text.clone() }) }
+        }
         v.col("bubble", ui.Box { style: bubble, w: .Hug, max_w: w * 0.82, gap: 6.0 }) { mut v =>
             let ws = words_in(s, b, n, w, size, mut v)
             rich(s, side, i, mut v, "t", ws, FG, true)
             if !b.items.is_empty() {
-                v.row("files", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                let of = if side { s.sidechat_id.clone() } else { s.open.clone() }
+                v.row("files", ui.Box { w: .Hug, gap: 6.0, align: .End }) { mut v =>
                     let n: u64 = 0
                     for f in b.items {
                         if n < 4 {
-                            v.row("f$n", ui.Box { style: v.style(ui.Style { bg: .Some(ink(EDGE)), radius: 7.0, pad: ui.Insets.xy(8.0, 3.0) }), w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                                draw_ui_icon(mut v, "i", if f == "Picture" || is_picture(f) { s.icons.picture } else { s.icons.file }, 12.0)
-                                v.text("t", short(f, 24), v.style(words(SOFT, font(12.0))))
+                            if f.starts_with("picture:") { picture(s, mut v, "f$n", pic_key(of, f), if b.items.len() == 1 { 340.0 } else { 150.0 }, if b.items.len() == 1 { 240.0 } else { 110.0 }) } else {
+                                v.row("f$n", ui.Box { style: v.style(ui.Style { bg: .Some(ink(EDGE)), radius: 7.0, pad: ui.Insets.xy(8.0, 3.0) }), w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                                    draw_ui_icon(mut v, "i", if is_picture(f) { s.icons.picture } else { s.icons.file }, 12.0)
+                                    v.text("t", short(f, 24), v.style(words(SOFT, font(12.0))))
+                                }
                             }
                         }
                         n += 1
@@ -622,6 +634,12 @@ pub fn transcript(s: App, mut v: ui.View<Msg>) {
                         }
                     }
                     transcript_of(s, s.view, false, w, mut v)
+                    if s.view.redo {
+                        v.row("redo", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                            v.text("t", "You took back a message and what followed.", v.style(words(MUTED, font(13.0))))
+                            quiet(mut v, "go", "Put it back", .RedoMessage)
+                        }
+                    }
                     if !s.view.again.is_empty() && !s.view.busy {
                         v.row("again", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
                             v.text("t", match s.view.ended { "interrupted" => "A restart interrupted this run.", "aborted" => "You stopped this run.", _ => "This run didn't finish." }, v.style(words(MUTED, font(13.0))))

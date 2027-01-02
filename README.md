@@ -34,6 +34,8 @@ Run `ichor .` in a project folder (or launch `ichor-native` from your app menu) 
 - **Side chat & diffs.** Open a side chat (`Ctrl+Shift+S`) or the git changes (`Ctrl+Shift+G`) alongside the main thread without losing your place, and toggle right panels fullscreen when reviewing diffs.
 - **Ghost-text suggestions.** When a thread is idle, Ichor surfaces next-step prompt suggestions from the agent's reply — press `Tab` to accept without extra AI calls.
 - **Interactive cards, artifacts & plugins.** Agents can answer with charts, choices and small live pages. Kept pages are under **Artifacts**; apps such as Inbox, Board and Notes are under **Plugins**. Pages run sealed, with no network, in a hidden Chromium-family browser (Chromium, Chrome, Brave or Edge), so one of these must be installed to see them in the app.
+- **Secrets stay secret.** An agent that needs a key or a password opens a private card. It gets a file to use inside a command, never the value; the file is deleted after 15 minutes, and a value that is printed by accident is blanked out.
+- **Old sessions, GitHub & themes.** Go on with sessions you had in a terminal, read and review issues and pull requests, and pick one of six themes.
 - **Automations & Captains.** Run scheduled or webhook automations from built-in presets, or give a job to a Captain: a thread that coordinates a crew of others, with goals, within token and budget limits.
 - **Everything on a thread.** Right-click one to pin, rename, fork, settle, snooze, archive or delete it, or to make it a Captain. `Ctrl+K` finds threads, messages and commands.
 - **Optional instructions.** Threads send your prompt cleanly by default; add optional global or per-project instructions in **Settings** whenever you want extra guidance.

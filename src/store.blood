@@ -343,6 +343,20 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
         created_at TEXT NOT NULL,
         seen_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS secret_asks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        url TEXT NOT NULL,
+        fields_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS answers (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        body TEXT NOT NULL,
+        made_ns INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS pairings (
         secret_hash TEXT PRIMARY KEY,
         code TEXT NOT NULL,
@@ -645,6 +659,7 @@ pub fn delete_session(actor: Participant, session_id: str) needs { sql.Db, std.s
     }
     PiRpc.forget(session_id)
     forget_ties(session_id)?
+    forget_secrets(session_id)
     for dir in [images_dir(), files_dir()] {
         std.sys.Fs.remove_tree(std.path.join(dir, session_id)) catch { std.sys.IoError { .. } => fail .Storage { message: "could not delete this session's files" } }
     }
@@ -657,7 +672,7 @@ pub fn delete_session(actor: Participant, session_id: str) needs { sql.Db, std.s
     ] {
         let _ = sql.exec(statement, [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     }
-    for table in ["documents", "queued", "undone_messages", "session_modes", "session_rules", "messages", "agent_runs", "session_entries", "pi_imports", "session_dirs", "archived_sessions", "thread_organization", "session_harnesses", "pi_parked", "session_artifacts", "session_plans", "mcp_tokens"] {
+    for table in ["documents", "queued", "undone_messages", "session_modes", "session_rules", "messages", "agent_runs", "session_entries", "pi_imports", "session_dirs", "archived_sessions", "thread_organization", "session_harnesses", "pi_parked", "session_artifacts", "session_plans", "mcp_tokens", "secret_asks"] {
         let _ = sql.exec("DELETE FROM $table WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     }
     // Remove an unpromoted scratch folder once no threads use it anymore.

@@ -3,6 +3,11 @@ namespace ichor
 priv const ROUTE_INDEX: u32 = 1
 priv const ROUTE_ASSET: u32 = 23
 priv const ROUTE_HIGHLIGHT: u32 = 24
+priv const ROUTE_ANSWER: u32 = 164
+priv const ROUTE_SECRET: u32 = 165
+priv const ROUTE_PROJECT: u32 = 166
+priv const ROUTE_PROJECT_SAVE: u32 = 167
+priv const ROUTE_MARKDOWN: u32 = 168
 priv const ROUTE_COMMANDS: u32 = 163
 priv const ROUTE_HEALTH: u32 = 2
 priv const ROUTE_ME: u32 = 3
@@ -743,6 +748,11 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         PiRpc.read_history()
         return .Reply(http.Response.json(202, "ok"))
     }
+    if rid == ROUTE_MARKDOWN {
+        let out: Vec<Vec<Block>> = []
+        for text in decode_json_body<TextsBody>(req)?.texts { if out.len() < 300 { out.push(markdown_blocks(without_tags(text))) } }
+        return .Reply(http.Response.json(200, out))
+    }
     if rid == ROUTE_HIGHLIGHT {
         return .Reply(http.Response.text(200, highlight_json(decode_json_body<CodeBody>(req)?.items)).with_content_type("application/json"))
     }
@@ -903,6 +913,31 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         let body = decode_json_body<CommitBody>(req)?
         return .Reply(http.Response.json(200, git_commit(root, body.message, body.paths, body.staged)?))
     }
+    if rid == ROUTE_ANSWER {
+        require_write(actor)?
+        return .Reply(match take_answer(actor.workspace_id, req.param(0) ?? "")? {
+            .Some(body) => http.Response.text(200, body).with_content_type("application/json")
+            .None => http.Response.json(202, "waiting")
+        })
+    }
+    if rid == ROUTE_SECRET {
+        require_decide(actor, "answer for the owner")?
+        let id = get_session(actor, req.param(0) ?? "")?.id
+        let ask = std.num.parse_i64(req.param(1) ?? "") catch { std.Malformed { .. } | std.Overflow { .. } => fail .BadRequest { message: "not a question" } }
+        let told = answer_secret(id, ask, decode_json_body<SecretBody>(req)?)?
+        let _ = send_message(actor, id, told, ModelChoice {}, [])?
+        publish_sync(actor.workspace_id, "message.created")
+        return .Reply(http.Response.json(200, "ok"))
+    }
+    if rid == ROUTE_PROJECT || rid == ROUTE_PROJECT_SAVE {
+        require_write(actor)?
+        let root = session_root(get_session(actor, req.param(0) ?? "")?)?
+        if rid == ROUTE_PROJECT_SAVE {
+            if !(Role.parse(actor.role) ?? .Viewer).can_admin() { fail .Forbidden { message: "Only the owner can change a project's settings." } }
+            let _ = change_project(root, decode_json_body<ProjectChange>(req)?)?
+        }
+        return .Reply(http.Response.text(200, project_json(root)).with_content_type("application/json"))
+    }
     if rid == ROUTE_COMMANDS {
         require_write(actor)?
         return .Reply(http.Response.json(200, commands_of(get_session(actor, req.param(0) ?? "")?)?))
@@ -1060,6 +1095,7 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Get, "/", ROUTE_INDEX)?
         b.add(.Get, "/{name}", ROUTE_ASSET)?
         b.add(.Post, "/api/highlight", ROUTE_HIGHLIGHT)?
+        b.add(.Post, "/api/markdown", ROUTE_MARKDOWN)?
         b.add(.Get, "/api/instructions", ROUTE_INSTRUCTIONS)?
         b.add(.Post, "/api/instructions", ROUTE_INSTRUCTIONS_SAVE)?
         b.add(.Get, "/api/mcp-hub", ROUTE_MCP_HUB_LIST)?
@@ -1190,6 +1226,10 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Post, "/api/sessions/{id}/commit", ROUTE_COMMIT)?
         b.add(.Get, "/api/sessions/{id}/files", ROUTE_FILES_LIST)?
         b.add(.Get, "/api/sessions/{id}/commands", ROUTE_COMMANDS)?
+        b.add(.Get, "/api/answers/{id}", ROUTE_ANSWER)?
+        b.add(.Post, "/api/sessions/{id}/secrets/{ask}", ROUTE_SECRET)?
+        b.add(.Get, "/api/sessions/{id}/project", ROUTE_PROJECT)?
+        b.add(.Post, "/api/sessions/{id}/project", ROUTE_PROJECT_SAVE)?
         b.add(.Get, "/api/sessions/{id}/file", ROUTE_FILE_READ)?
     }
 
@@ -1321,6 +1361,7 @@ pub layer RoamTicker: http.Ticker needs { sql.Db, std.sys.Clock, std.sys.Fs, std
         }
         if clock {
             follow_clock()
+            sweep_secrets(false)
             // Reports that waited for a larger budget go on without an agent having said something.
             mu.with { mut t => t.due = true }
         }

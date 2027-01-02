@@ -1,0 +1,211 @@
+namespace native
+
+// What takes the server a while, because an agent or GitHub has to say something first. The app asks with a name of its
+// own, and comes back for the answer.
+
+pub enum Want {
+    /// What taking back a message would change.
+    UndoLook { run: str, text: str }
+    Undo { text: str }
+    Redo
+    CommitWords
+    HubRepo
+    HubList
+    HubItem
+    HubLines
+    HubFiles
+    /// Something was changed on GitHub. It says so, and reads the item again.
+    HubDone { say: str }
+    HubMade
+}
+
+pub struct Asked {
+    pub id: str
+    pub since: i64
+    pub want: Want
+}
+
+@derive(std.Json, Eq)
+pub struct BackFile { pub path: str = "", pub edited: bool = false }
+
+@derive(std.Json, Eq)
+pub struct UndoLook { pub known: bool = false, pub files: Vec<BackFile> = [] }
+
+/// A message that someone is about to take back.
+pub struct Undoing {
+    pub run: str = ""
+    pub text: str = ""
+    pub look: UndoLook = UndoLook {}
+}
+
+@derive(std.Json)
+priv struct WordsSaid { message: str = "" }
+
+pub fn expect(mut s: App, want: Want) -> str {
+    s.ask_n += 1
+    let id = "native-${s.started}-${s.ask_n}"
+    s.asked.push(Asked { id: id.clone(), since: s.now, want: want.clone() })
+    id
+}
+
+/// Asks the thread's agent, or what is around it. `more` is the rest of the JSON object, from its comma.
+pub fn ask_thread(mut s: App, what: str, more: str, want: Want) needs { http.Client } fails { Trouble } {
+    let id = expect(mut s, want)
+    let sent = try raw_post(s.base, s.key, "/api/sessions/${s.open}/command", "{\"id\":\"$id\",\"type\":\"$what\"$more}")
+    if sent is .Err(t) {
+        let _ = s.asked.pop() catch { std.NotFound { .. } => return }
+        fail Trouble { say: t.say.clone(), sign_in: t.sign_in }
+    }
+}
+
+pub fn wants(s: App, which: Want -> bool from { which }) -> bool {
+    for a in s.asked { if which(a.want) { return true } }
+    false
+}
+
+/// Looks whether answers are there, and does what follows from them.
+pub fn take_answers(mut s: App) needs { http.Client } fails { Trouble } {
+    let open = std.mem.replace(mut s.asked, [])
+    let problem = ""
+    for a in open {
+        let got = (try raw_get(s.base, s.key, "/api/answers/${a.id}")).ok() ?? "\"waiting\""
+        if got.starts_with("\"") {
+            let most: i64 = if a.want is .CommitWords { 620 } else { 110 }
+            if s.now - a.since < most { s.asked.push(a.clone()) } else { problem = "That took too long. Try again." }
+            continue
+        }
+        let cur = std.json.Cursor.new(std.bytes.of_str(got))
+        let data = raw_of(cur, "data", "null")
+        let why = str_of(cur, "error")
+        if !why.is_empty() {
+            if a.want is .HubRepo | .HubList | .HubItem | .HubLines | .HubFiles {
+                s.hub.loading = false
+                s.hub.trouble = if why.contains("no git remotes") || why.contains("not a git repository") || why.contains("none of the git remotes") { "This project isn't connected to a repository on GitHub." } else { why }
+            } else { problem = why }
+            continue
+        }
+        match a.want {
+            .UndoLook { run, text } => {
+                s.undoing = Undoing { run: run.clone(), text: text.clone(), look: std.json.decode<UndoLook>(data) catch { std.json.Bad { .. } => UndoLook {} } }
+                open_sheet(mut s, .Undo, s.open.clone())?
+                s.sheet.single = !s.undoing.look.files.is_empty()
+            }
+            .Undo { text } => {
+                if s.draft.is_empty() { s.draft.set(text.clone()) }
+                tell(mut s, "Taken back.")
+                s.view.rev = ""
+                load_view(mut s)?
+                if s.show_changes { let _ = try load_changes(mut s) }
+            }
+            .Redo => {
+                tell(mut s, "It is back.")
+                s.view.rev = ""
+                load_view(mut s)?
+                if s.show_changes { let _ = try load_changes(mut s) }
+            }
+            .CommitWords => {
+                let said = std.json.decode<WordsSaid>(data) catch { std.json.Bad { .. } => WordsSaid {} }
+                s.commit_msg.set(said.message.split("\n")[0].trim().clone())
+            }
+            _ => hub_answer(mut s, a.want, data)?
+        }
+    }
+    if !problem.is_empty() { fail Trouble { say: problem } }
+}
+
+// ---- Secrets ----
+
+/// The boxes for what an agent asks for now.
+pub fn ready_secrets(mut s: App) {
+    let id: i64 = match s.view.secret { .Some(a) => a.id, .None => 0 }
+    if id == s.secret_of { return }
+    s.secret_of = id
+    // What was typed for something else must not stay.
+    s.secret_lines = []
+    if s.view.secret is .Some(a) { for _ in a.fields { s.secret_lines.push(ui.TextField {}) } }
+}
+
+@derive(std.Json)
+priv struct SecretValue { name: str, value: str }
+@derive(std.Json)
+priv struct SecretBody { decline: bool, values: Vec<SecretValue> }
+
+pub fn answer_secret(mut s: App, decline: bool) needs { http.Client } fails { Trouble } {
+    let .Some(a) = s.view.secret else { return }
+    let values: Vec<SecretValue> = []
+    if !decline {
+        for i in 0..a.fields.len() {
+            if i >= s.secret_lines.len() { break }
+            // A newline that came along when it was copied is never part of it.
+            let value = s.secret_lines[i].value.trim().clone()
+            if value.is_empty() && !a.fields[i].optional { fail Trouble { say: "${a.fields[i].label} is still empty." } }
+            values.push(SecretValue { name: a.fields[i].name.clone(), value })
+        }
+    }
+    let _ = raw_post(s.base, s.key, "/api/sessions/${s.open}/secrets/${a.id}", std.json.encode(SecretBody { decline, values }))?
+    s.view.secret = .None
+    ready_secrets(mut s)
+    s.to_end = true
+    load_view(mut s)?
+}
+
+pub fn secret_card(s: App, mut v: ui.View<Msg>) {
+    let .Some(a) = s.view.secret else { return }
+    let box = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(BLOOD_DEEP)), border_w: 1.0, radius: 13.0, pad: ui.Insets.xy(14.0, 12.0) })
+    let head = v.style(words(FG, font(14.0, ui.FACE_MEDIUM)))
+    let soft = v.style(words(SOFT, font(13.0, ui.FACE_REGULAR, 19.0)))
+    let muted = v.style(words(MUTED, font(12.5)))
+    let plain = field_style(mut v)
+    let hidden = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 6.0), font: font(13.5), color: .Some(ui.Color.clear()), caret_ink: .Some(ui.Color.clear()) })
+    v.col("secret", ui.Box { style: box, gap: 11.0 }) { mut v =>
+        v.row("h", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+            draw_ui_icon(mut v, "i", s.icons.key, 16.0)
+            v.text_box("t", "${harness_name(s, s.view.harness)} needs something private", .Fill, .Hug, head)
+            if !a.url.is_empty() { quiet(mut v, "url", "Get it at ${short(a.url[8..a.url.len()].clone().split("/")[0], 30)}", .OpenUrl { url: a.url.clone() }) }
+        }
+        v.text_box("why", a.reason, .Fill, .Hug, soft)
+        for i in 0..a.fields.len() {
+            if i >= s.secret_lines.len() { break }
+            let f = a.fields[i]
+            let line = s.secret_lines[i]
+            v.row("f$i", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                v.row("l", ui.Box { w: .Fixed { pt: 150.0 } }) { mut v => v.text_box("t", short(if f.optional { "${f.label} (optional)" } else { f.label }, 26), .Fill, .Hug, muted) }
+                v.stack("s", ui.Box { h: .Fixed { pt: 34.0 } }) { mut v =>
+                    v.text_field("f", if line.value.is_empty() { if f.placeholder.is_empty() { " " } else { f.placeholder } } else { " " }, line, ui.FieldSpec { style: if f.show { plain } else { hidden } }) { move change => .SecretLine { at: i, change: move change } }
+                    v.on_key(.Enter, ui.Mods {}, .SendSecret)
+                    if !f.show {
+                        // Dots in place of what is typed: how much of it there is, and nothing else.
+                        let n = line.value.len()
+                        v.row("dots", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, pad: ui.Insets.xy(11.0, 0.0) }) { mut v =>
+                            if n == 0 { v.text("d", if f.placeholder.is_empty() { "Paste or type it here" } else { f.placeholder }, muted) } else {
+                                let dots = ""
+                                for _ in 0..(if n > 40 { 40 } else { n }) { dots.push("•") }
+                                v.text("d", dots, v.style(words(FG, font(13.5))))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.row("do", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+            v.text_box("w", "The agent gets a file to use, not the value. It is deleted in 15 minutes.", .Fill, .Hug, muted)
+            quiet(mut v, "no", "Don't give it", .DeclineSecret)
+            primary(mut v, "yes", "Hand it over", .SendSecret)
+        }
+    }
+}
+
+test "what is private goes to the server and stays nowhere here" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/sessions/s1/secrets/5", 200, "\"ok\"")
+        http.ClientStubCtrl.on_get("/api/sessions/s1/view", 200, r#"{"rev":"2"}"#)
+        let s = App { base: "http://here", key: "k", folder: "" }
+        s.open = "s1"
+        s.view = ThreadView { rev: "1", secret: .Some(SecretAsk { id: 5, reason: "To publish", fields: [SecretField { name: "token", label: "Token" }] }) }
+        ready_secrets(mut s)
+        assert s.secret_lines.len() == 1 && (try answer_secret(mut s, false)).is_err()
+        s.secret_lines[0].set("abc ")
+        answer_secret(mut s, false)?
+        assert s.secret_lines.is_empty() && s.view.secret is .None && s.secret_of == 0
+    }
+}
