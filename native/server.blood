@@ -51,6 +51,8 @@ pub struct Block {
     pub mark: str = ""
     pub level: i64 = 0
     pub lines: Vec<Vec<Piece>> = []
+    /// The words of `text` in parts, when some are bold (`b`), code (`c`) or a link (`a:` and its address).
+    pub runs: Vec<Piece> = []
     pub items: Vec<str> = []
 }
 
@@ -146,6 +148,11 @@ pub struct Piece {
 pub struct Ask {
     pub id: i64
     pub text: str
+    pub tool: str = ""
+    pub detail: str = ""
+    pub why: str = ""
+    /// What "always" would allow, or empty when it is asked about every time.
+    pub always: str = ""
 }
 
 /// What a thread used. A cost of -1 means that its agent doesn't say.
@@ -369,6 +376,8 @@ struct NewMessage {
     body: str
     model: str
     thinking: str
+    /// Other threads that its agent may read.
+    threads: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -707,16 +716,16 @@ pub fn set_limits(base: str, key: str, id: str, limits: LimitsBody) needs { http
 }
 
 /// `model` is `provider/id`; empty keeps what the thread has.
-pub fn say(base: str, key: str, id: str, body: str, model: str, level: str) needs { http.Client } fails { Trouble } {
-    let _ = send<NewMessage>(base, "/api/sessions/$id/messages", key, NewMessage { body: body.clone(), model: model.clone(), thinking: level.clone() })?
+pub fn say(base: str, key: str, id: str, body: str, model: str, level: str, threads: Vec<str> = []) needs { http.Client } fails { Trouble } {
+    let _ = send<NewMessage>(base, "/api/sessions/$id/messages", key, NewMessage { body: body.clone(), model: model.clone(), thinking: level.clone(), threads: threads.clone() })?
 }
 
 pub fn stop(base: str, key: str, id: str) needs { http.Client } fails { Trouble } {
     let _ = call(http.ClientRequest.post("$base/api/sessions/$id/abort"), key)?
 }
 
-pub fn answer(base: str, key: str, id: str, ask: i64, allow: bool) needs { http.Client } fails { Trouble } {
-    let _ = send<Answer>(base, "/api/sessions/$id/command", key, Answer { id: "native-$ask", r#type: "answer_permission", permissionId: ask, allow, always: false, message: "" })?
+pub fn answer(base: str, key: str, id: str, ask: i64, allow: bool, always: bool = false) needs { http.Client } fails { Trouble } {
+    let _ = send<Answer>(base, "/api/sessions/$id/command", key, Answer { id: "native-$ask", r#type: "answer_permission", permissionId: ask, allow, always, message: "" })?
 }
 
 pub fn search(base: str, key: str, query: str) -> Vec<SearchHit> needs { http.Client } fails { Trouble } {

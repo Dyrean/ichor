@@ -1,0 +1,109 @@
+namespace native
+
+// The side chat: a second thread beside the first, for questions that shouldn't get in its way. Its agent may read
+// the first thread, but nothing said here goes there.
+
+priv const IDEAS: [str; 4] = ["Sum up this thread in a few lines", "Explain the last answer in simpler words", "What could go wrong with this?", "What is still left to do?"]
+
+priv fn tool_button(mut v: ui.View<Msg>, key: str, icon: ui.ImageId, name: str, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 7.0, hover_bg: .Some(ink(HOVER)), animate: true })
+    v.row(key, ui.Box { style: st, w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(name)
+        draw_ui_icon(mut v, "t", icon, 14.0)
+    }
+}
+
+pub fn sidechat_panel(s: App, mut v: ui.View<Msg>) {
+    let pane = v.style(ui.Style { bg: .Some(ink(PANEL)) })
+    let head = v.style(words(FG, font(14.0, ui.FACE_SEMIBOLD)))
+    let muted = v.style(words(MUTED, font(12.5)))
+    let soft = v.style(words(SOFT, font(13.0)))
+    let harness = if !s.sidechat_view.harness.is_empty() && !s.sidechat_id.is_empty() { s.sidechat_view.harness.clone() } else { agent_of(s) }
+    let whole = if s.panel_wide { v.width() - (if s.sidebar_open { 269.0 } else { 0.0 }) } else { 400.0 }
+    let w = if whole - 32.0 > 740.0 { 740.0 } else { whole - 32.0 }
+    let empty = s.sidechat_view.blocks.is_empty() && !s.sidechat_view.busy
+    v.col("sidechat", ui.Box { style: pane, w: if s.panel_wide { .Fill } else { .Fixed { pt: 400.0 } }, h: .Fill }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 2.0, h: .Fixed { pt: 54.0 }, pad: ui.Insets { left: 16.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+            v.text("t", "Side chat", head)
+            v.spacer("grow", .Fill, .Fixed { pt: 1.0 })
+            if !s.sidechat_id.is_empty() {
+                tool_button(mut v, "new", s.icons.plus_m, "Start over", .NewSideChat)
+                tool_button(mut v, "open", s.icons.open, "Open as a thread", .PromoteSideChat)
+            }
+            tool_button(mut v, "wide", if s.panel_wide { s.icons.shrink } else { s.icons.expand }, if s.panel_wide { "Narrower" } else { "Wider" }, .ToggleWide)
+            tool_button(mut v, "x", s.icons.close, "Close", .ToggleSideChat)
+        }
+        divider(mut v, "hl")
+        v.scroll("log", ui.Box { h: .Fill }) { mut v =>
+            v.row("middle", ui.Box { justify: .Center, pad: ui.Insets.xy(16.0, 18.0) }) { mut v =>
+                v.col("lines", ui.Box { max_w: 740.0, gap: 9.0 }) { mut v =>
+                    if empty {
+                        let idea = v.style(ui.Style { bg: .Some(ink(RAISE)), hover_bg: .Some(ink(HOVER)), border: .Some(ink(LINE)), border_w: 1.0, radius: 9.0, pad: ui.Insets.xy(12.0, 9.0), animate: true })
+                        v.col("none", ui.Box { gap: 6.0, pad: ui.Insets { left: 0.0, top: 34.0, right: 0.0, bottom: 16.0 }, align: .Center }) { mut v =>
+                            draw_ui_icon(mut v, "i", s.icons.sidechat_m, 22.0)
+                            v.text("a", "Ask without losing your place", v.style(words(FG, font(14.5, ui.FACE_MEDIUM))))
+                            v.text("b", "It can read this thread. Nothing you say here goes there.", muted)
+                        }
+                        for i in 0..4u64 {
+                            v.row("idea$i", ui.Box { style: idea }) { mut v =>
+                                v.on_click(.SideAsk { text: IDEAS[i].clone() })
+                                v.text("t", IDEAS[i], soft)
+                            }
+                        }
+                    } else {
+                        transcript_of(s, s.sidechat_view, true, w, mut v)
+                    }
+                }
+            }
+        }
+        let ready = !s.sidechat_draft.is_empty()
+        let box = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 13.0, pad: ui.Insets { left: 7.0, top: 3.0, right: 7.0, bottom: 7.0 } })
+        let go = v.style(ui.Style { bg: .Some(ink(if ready { BLOOD } else { CHOSEN })), hover_bg: .Some(ink(if ready { 0xf0666f } else { CHOSEN })), radius: 8.0, animate: true })
+        let halt = v.style(ui.Style { bg: .Some(ink(CHOSEN)), hover_bg: .Some(ink(EDGE)), radius: 8.0, animate: true })
+        v.row("foot", ui.Box { justify: .Center, pad: ui.Insets { left: 12.0, top: 4.0, right: 12.0, bottom: 14.0 } }) { mut v =>
+            v.col("box", ui.Box { style: box, max_w: 748.0, gap: 3.0 }) { mut v =>
+                area_field(s.sidechat_draft, mut v, "draft", "Ask on the side", w - 8.0, 1, 8, { move change => .SideChatDraft { change: move change } }) { mut v =>
+                    v.on_key(.Enter, ui.Mods {}, .SendSideChat)
+                }
+                v.row("bar", ui.Box { align: .Center, gap: 7.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    draw_brand(s, mut v, "i", harness, 13.0)
+                    v.text("n", harness_name(s, harness), muted)
+                    v.spacer("grow", .Fill, .Fixed { pt: 1.0 })
+                    if s.sidechat_view.busy {
+                        v.row("stop", ui.Box { style: halt, w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center }) { mut v =>
+                            v.on_click(.StopSide)
+                            v.describe_click_label("Stop")
+                            draw_ui_icon(mut v, "t", s.icons.stop, 13.0)
+                        }
+                    }
+                    v.row("send", ui.Box { style: go, w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center }) { mut v =>
+                        v.on_click(.SendSideChat)
+                        v.describe_click_label("Send")
+                        draw_ui_icon(mut v, "t", if ready { s.icons.send_a } else { s.icons.send_m }, 15.0)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Asks on the side. The first question also lets the agent read the thread that it is about.
+pub fn ask_side(mut s: App, text: str) needs { http.Client } fails { Trouble } {
+    if text.trim().is_empty() || s.open.is_empty() { return }
+    let first = s.sidechat_id.is_empty()
+    if first {
+        let h = if s.view.harness.is_empty() { s.choice.harness.clone() } else { s.view.harness.clone() }
+        let scratch = s.view.folder.contains("/.ichor/scratch/")
+        if thread_of(s, s.open) is .Some(t) { scratch = scratch || t.scratch != 0 }
+        let made = create(s.base, s.key, if scratch { "" } else { s.view.folder }, h, scratch)?
+        s.sidechat_id = made.id
+        s.sidechat_view = ThreadView { rev: "", harness: h }
+    }
+    say(s.base, s.key, s.sidechat_id, text.trim(), "", "", if first { [s.open.clone()] } else { [] })?
+    s.sidechat_draft.set("")
+    s.sidechat_view.busy = true
+    s.side_end = true
+    if (try thread_view(s.base, s.key, s.sidechat_id, "")).ok() is .Some(got) { s.sidechat_view = got }
+    s.threads = threads(s.base, s.key)?
+}

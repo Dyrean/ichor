@@ -14,6 +14,8 @@ pub struct Block {
     pub level: i64 = 0
     /// The lines of `code` in pieces to colour, when its language is known.
     pub lines: Vec<Vec<Piece>> = []
+    /// The words of `text` in parts, when some are bold, code or a link.
+    pub runs: Vec<Piece> = []
     /// Individual tool steps inside a `steps` block.
     pub items: Vec<str> = []
 }
@@ -23,6 +25,13 @@ pub struct Block {
 pub struct Ask {
     pub id: i64
     pub text: str
+    pub tool: str = ""
+    /// All of the command, or whatever else it is about.
+    pub detail: str = ""
+    /// Ends the sentence "It asks because this …".
+    pub why: str = ""
+    /// What would be allowed from now on, or empty when it is asked about every time.
+    pub always: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -138,7 +147,19 @@ pub fn note_live(mut live: LiveTurn, record: str) {
         let .Some(req) = field(cur, "request") else { return }
         let id = (req.opt_i64("id") catch { std.json.Bad { .. } => .None }) ?? 0
         let tool = json_str(req, "tool").replace("acp:", "")
-        live.asks.push(Ask { id, text: "$tool ${call_subject(field(req, "args"))}".trim().clone() })
+        let args = field(req, "args")
+        let subject = call_subject(args)
+        let whole = if args is .Some(a) { json_str(a, "command") } else { "" }
+        let rules: Vec<str> = []
+        if field(req, "rules") is .Some(list) {
+            let c = list
+            while true {
+                let .Some(rule) = (c.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+                rules.push(std.json.decode<str>(raw_str(rule)) catch { std.json.Bad { .. } => "" })
+            }
+        }
+        let always = std.text.join(rules, " and ").replace("tool mcp__ichor__", "").replace("tool mcp__", "").replace("tool ", "").replace("__", " ")
+        live.asks.push(Ask { id, text: "$tool $subject".trim().clone(), tool: tool.clone(), detail: if whole.is_empty() { subject } else { whole }, why: json_str(req, "why"), always })
     } else if kind == "permission_done" {
         let id = (cur.opt_i64("id") catch { std.json.Bad { .. } => .None }) ?? 0
         let left: Vec<Ask> = []
@@ -158,23 +179,99 @@ pub fn note_live(mut live: LiveTurn, record: str) {
     live.seq += 1
 }
 
-/// Takes the marks out of a line of Markdown: a client draws one style per block.
-priv fn plain(line: str) -> str {
-    let text = line.replace("**", "").replace("`", "")
-    // [words](address) becomes the words.
-    let out = ""
-    let rest = text
-    while (try rest.find("[")).ok() is .Some(open) {
-        let after = rest[open..rest.len()].clone()
-        let .Some(close) = (try after.find("](")).ok() else { break }
-        let tail = after[close + 2..after.len()].clone()
-        let .Some(end) = (try tail.find(")")).ok() else { break }
-        out.push(rest[0..open])
-        out.push(after[1..close])
-        rest = tail[end + 1..tail.len()].clone()
+/// Parts of a line of Markdown: `b` is bold, `c` is code, and `a:` with an address is a link. The rest has no kind.
+priv fn inline(line: str) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let plain = ""
+    let bold = false
+    let rest = line.clone()
+    while !rest.is_empty() {
+        if rest.starts_with("**") {
+            close_words(mut out, mut plain, bold)
+            bold = !bold
+            rest = rest[2..rest.len()].clone()
+            continue
+        }
+        if rest.starts_with("`") {
+            let after = rest[1..rest.len()].clone()
+            if (try after.find("`")).ok() is .Some(close) {
+                if close > 0 {
+                    close_words(mut out, mut plain, bold)
+                    out.push(Piece { k: "c", t: after[0..close].clone() })
+                }
+                rest = after[close + 1..after.len()].clone()
+            } else {
+                rest = after
+            }
+            continue
+        }
+        if rest.starts_with("[") {
+            if link_at(rest) is .Some((words, address, end)) {
+                close_words(mut out, mut plain, bold)
+                let said = words.replace("**", "").replace("`", "")
+                out.push(Piece { k: if address.starts_with("http://") || address.starts_with("https://") { "a:$address" } else if bold { "b" } else { "" }, t: said })
+                rest = rest[end..rest.len()].clone()
+                continue
+            }
+        }
+        if (rest.starts_with("http://") || rest.starts_with("https://")) && (plain.is_empty() || plain.ends_with(" ") || plain.ends_with("(")) {
+            let stop = rest.len()
+            for end in [" ", ")", ">", "\"", "<", "*", "`"] {
+                if (try rest.find(end)).ok() is .Some(at) { if at < stop { stop = at } }
+            }
+            let address = rest[0..stop].clone()
+            while address.ends_with(".") || address.ends_with(",") || address.ends_with(":") || address.ends_with(";") {
+                address = address[0..address.len() - 1].clone()
+            }
+            close_words(mut out, mut plain, bold)
+            out.push(Piece { k: "a:$address", t: address.clone() })
+            rest = rest[address.len()..rest.len()].clone()
+            continue
+        }
+        // Up to the next thing that could begin one of these.
+        let next = rest.len()
+        // Past the first letter, however many bytes it has.
+        let lead = std.bytes.of_str(rest)[0]
+        let from: u64 = if lead < 192u8 { 1 } else if lead < 224u8 { 2 } else if lead < 240u8 { 3 } else { 4 }
+        for mark in ["**", "`", "[", "http"] {
+            if (try rest[from..rest.len()].find(mark)).ok() is .Some(at) { if at + from < next { next = at + from } }
+        }
+        plain.push(rest[0..next])
+        rest = rest[next..rest.len()].clone()
     }
-    out.push(rest)
-    unstarred(out)
+    close_words(mut out, mut plain, bold)
+    out
+}
+
+priv fn close_words(mut out: Vec<Piece>, mut plain: str, bold: bool) {
+    if plain.is_empty() { return }
+    out.push(Piece { k: if bold { "b" } else { "" }, t: unstarred(plain) })
+    plain = ""
+}
+
+/// The words and the address of a link that `text` starts with, and where it ends.
+priv fn link_at(text: str) -> Option<(str, str, u64)> {
+    let close = (try text.find("](")).ok()?
+    let tail = text[close + 2..text.len()]
+    let end = (try tail.find(")")).ok()?
+    .Some((text[1..close].clone(), tail[0..end].clone(), close + 2 + end + 1))
+}
+
+priv fn words_of(runs: Vec<Piece>) -> str {
+    let out = ""
+    for r in runs { out.push(r.t) }
+    out
+}
+
+/// A line without its marks.
+priv fn plain(line: str) -> str { words_of(inline(line)) }
+
+/// A block of one line of Markdown. It has `runs` only when something in it stands out.
+priv fn line_block(line: str, move b: Block) -> Block {
+    let runs = inline(line)
+    b.text = words_of(runs)
+    if runs.any(|r| !r.k.is_empty()) { b.runs = runs }
+    b
 }
 
 priv fn wordy(c: std.text.Char) -> bool {
@@ -215,12 +312,23 @@ test "stars around words go, other stars stay" {
     assert plain("2 * 3 * 4, a*b*c, src/*.blood and lib/*.js") == "2 * 3 * 4, a*b*c, src/*.blood and lib/*.js"
 }
 
+test "bold, code and links keep their place in a line" {
+    let b = markdown_blocks("Run `blood test`, **then** see [the guide](https://x.y/z) or https://a.b/c.")[0]
+    assert b.text == "Run blood test, then see the guide or https://a.b/c."
+    assert b.runs[1] == Piece { k: "c", t: "blood test" } && b.runs[3] == Piece { k: "b", t: "then" }
+    assert b.runs[5] == Piece { k: "a:https://x.y/z", t: "the guide" } && b.runs[7].k == "a:https://a.b/c"
+    assert markdown_blocks("nothing special")[0].runs.is_empty()
+    assert markdown_blocks("still **being writ")[0].runs[1].k == "b"
+    let item = markdown_blocks("- one\n  and `two`")[0]
+    assert item.text == "one and two" && item.runs.len() == 3
+}
+
 /// A list line's depth, mark and words.
 priv fn list_item(line: str) -> Option<Block> {
     let body = line.trim_start()
     let depth = ((line.len() - body.len()) / 2 + 1).to_i64()
     if body.starts_with("- ") || body.starts_with("* ") || body.starts_with("+ ") {
-        return .Some(Block { kind: "item", mark: "•", level: depth, text: plain(body[2..body.len()].trim()) })
+        return .Some(line_block(body[2..body.len()].trim(), Block { kind: "item", mark: "•", level: depth }))
     }
     let .Some(dot) = (try body.find(". ")).ok() else { return .None }
     if dot == 0 || dot > 3 {
@@ -231,12 +339,12 @@ priv fn list_item(line: str) -> Option<Block> {
             return .None
         }
     }
-    .Some(Block { kind: "item", mark: "${body[0..dot]}.", level: depth, text: plain(body[dot + 2..body.len()].trim()) })
+    .Some(line_block(body[dot + 2..body.len()].trim(), Block { kind: "item", mark: "${body[0..dot]}.", level: depth }))
 }
 
 priv fn end_paragraph(mut words: Vec<str>, mut out: Vec<Block>) {
     if !words.is_empty() {
-        out.push(Block { kind: "text", text: plain(std.text.join(words, " ")) })
+        out.push(line_block(std.text.join(words, " "), Block { kind: "text" }))
         words.clear()
     }
 }
@@ -295,12 +403,12 @@ pub fn markdown_blocks(text: str) -> Vec<Block> {
         }
         if hashes > 0 && hashes < 7 && bare.len() > hashes && bare[hashes..bare.len()].starts_with(" ") {
             end_paragraph(mut words, mut out)
-            out.push(Block { kind: "heading", level: hashes.to_i64(), text: plain(bare[hashes..bare.len()].trim()) })
+            out.push(line_block(bare[hashes..bare.len()].trim(), Block { kind: "heading", level: hashes.to_i64() }))
             continue
         }
         if bare.starts_with("> ") {
             end_paragraph(mut words, mut out)
-            out.push(Block { kind: "quote", text: plain(bare[2..bare.len()].trim()) })
+            out.push(line_block(bare[2..bare.len()].trim(), Block { kind: "quote" }))
             continue
         }
         if list_item(line) is .Some(item) {
@@ -311,7 +419,10 @@ pub fn markdown_blocks(text: str) -> Vec<Block> {
         // A line right under a list item goes on with it.
         let n = out.len()
         if words.is_empty() && n > 0 && out[n - 1].kind == "item" && line.starts_with("  ") {
-            out[n - 1].text.push(" ${plain(bare)}")
+            let more = inline(" $bare")
+            if out[n - 1].runs.is_empty() && more.any(|r| !r.k.is_empty()) { out[n - 1].runs.push(Piece { k: "", t: out[n - 1].text.clone() }) }
+            if !out[n - 1].runs.is_empty() { for r in more { out[n - 1].runs.push(r.clone()) } }
+            out[n - 1].text.push(words_of(more))
             continue
         }
         words.push(bare.clone())
@@ -469,8 +580,8 @@ test "live records add up to what the agent is saying" {
     note_live(mut live, r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"Hel"}}"#)
     note_live(mut live, r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"lo"}}"#)
     assert live.parts.len() == 2 && live.parts[1].text == "Hello"
-    note_live(mut live, r#"{"type":"permission_request","request":{"id":4,"tool":"bash","args":{"command":"rm x\nls"}}}"#)
-    assert live.asks == [Ask { id: 4, text: "bash rm x" }]
+    note_live(mut live, r#"{"type":"permission_request","request":{"id":4,"tool":"bash","args":{"command":"rm x\nls"},"why":"deletes files","rules":["rm","tool mcp__x__y"]}}"#)
+    assert live.asks == [Ask { id: 4, text: "bash rm x", tool: "bash", detail: "rm x\nls", why: "deletes files", always: "rm and x y" }]
     note_live(mut live, r#"{"type":"permission_done","id":4}"#)
     note_live(mut live, r#"{"type":"message_end","entryId":3}"#)
     assert live.asks.is_empty() && live.parts.is_empty()

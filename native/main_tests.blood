@@ -43,7 +43,7 @@ test "threads, nav, picker and permission answers can be pressed" {
     s.page = .Thread
     s.view = ThreadView { rev: "1", busy: true, asks: [Ask { id: 7, text: "bash rm x" }] }
     let foot = root.child("main").child("foot").child("composer")
-    assert pressed(s, foot.child("ask7").child("no"))[0] is .Answer { id: 7, allow: false }
+    assert pressed(s, foot.child("ask7").child("do").child("no"))[0] is .Answer { id: 7, allow: false }
     assert pressed(s, foot.child("box").child("bar").child("stop"))[0] is .Stop
     // The picker lies over the rest and keeps presses to itself.
     s.pick.open = true
@@ -99,7 +99,7 @@ test "a long thread can be moved to its end" {
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     w.input_with(mut s, .Wheel { x: 700.0, y: 200.0, dy: 1000000.0 }, draw, { mut _s, move _m, move c => move c })
-    assert w.scroll_of(ui.key("frame").child("root").child("main").child("log")) > 400.0
+    assert w.scroll_of(ui.key("frame").child("root").child("main").child("view").child("log")) > 400.0
 }
 
 test "search, folders, changes, usage, and settings actions talk to the server" {
@@ -200,7 +200,7 @@ test "ghost suggestions accept on Tab and tool step groups toggle open" {
     s.suggestion = "Commit and push these changes"
     let foot = ui.key("frame").child("root").child("main").child("foot").child("composer")
     assert pressed(s, foot.child("box").child("bar").child("tab_hint"))[0] is .AcceptSuggestion
-    let step_head = ui.key("frame").child("root").child("main").child("log").child("middle").child("lines").child("b0").child("head")
+    let step_head = ui.key("frame").child("root").child("main").child("view").child("log").child("middle").child("lines").child("b0").child("steps").child("head")
     assert pressed(s, step_head)[0] is .ToggleStep { index: 0 }
     provide { http.Client.Stub(.empty()) } {
         act(mut s, .AcceptSuggestion)?
@@ -443,5 +443,28 @@ test "the effort slider follows the mouse" {
         assert s.choice.level == "high"
         feed(mut w, mut s, [.Down { x: x + 100.0, y }, .Move { x: x - 100.0, y }, .Up { x: x - 100.0, y }])
         assert s.choice.level == "low"
+    }
+}
+
+test "the side chat lets its agent read the thread, and keeps its words to itself" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/sessions", 201, r#"{"id":"q1","title":""}"#)
+        http.ClientStubCtrl.on_post("/api/sessions/q1/messages", 202, "null")
+        http.ClientStubCtrl.on_get("/api/sessions", 200, "[]")
+        http.ClientStubCtrl.on_get("/api/sessions/q1/view", 200, r#"{"rev":"1","harness":"codex","blocks":[{"kind":"you","text":"Why?"},{"kind":"text","text":"Because a b.","runs":[{"k":"","t":"Because "},{"k":"c","t":"a b"},{"k":"","t":"."}]}]}"#)
+        let s = sample()
+        s.sidechat_draft = Area.new("side")
+        s.open = "s1"
+        s.page = .Thread
+        s.view = ThreadView { rev: "1", folder: "/x/site", harness: "codex" }
+        act(mut s, .ToggleSideChat)?
+        let side = ui.key("frame").child("root").child("sidechat")
+        assert pressed(s, side.child("log").child("middle").child("lines").child("idea0"))[0] is .SideAsk { .. }
+        act(mut s, .SideAsk { text: "Why?" })?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.any(|r| r.body is .Json { data } && data.contains("\"threads\":[\"s1\"]") && data.contains("Why?"))
+        assert pressed(s, side.child("log").child("middle").child("lines").child("end1").child("copy"))[0] is .CopyAnswer { side: true, to: 1 }
+        act(mut s, .CopyAnswer { side: true, to: 1 })?
+        assert s.copy == "Because a b." && s.open == "s1"
     }
 }

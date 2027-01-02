@@ -1,0 +1,493 @@
+namespace native
+
+// What was said in a thread: words, code, steps and cards. The thread and the side chat draw it the same way.
+
+/// Steps and long messages of the side chat are told from those of the thread by this.
+pub const SIDE: u64 = 1000000
+
+/// A piece of a line, and how wide it is.
+struct Bit {
+    k: str
+    t: str
+    w: f32
+}
+
+priv fn face_of(k: str, size: f32) -> ui.Font {
+    if k == "b" { font(size, ui.FACE_SEMIBOLD) } else if k == "c" { font(size - 1.5, ui.FACE_MONO) } else { font(size) }
+}
+
+/// Breaks words of several kinds into lines that fit in `w`.
+priv fn lay_out(runs: Vec<Piece>, mut v: ui.View<Msg>, size: f32, w: f32) -> Vec<Vec<Bit>> {
+    let out: Vec<Vec<Bit>> = []
+    let line: Vec<Bit> = []
+    let x: f32 = 0.0
+    let space = v.measure_text("a b", font(size)) - v.measure_text("ab", font(size))
+    for r in runs {
+        let f = face_of(r.k, size)
+        // Code has room around it, and stays together while it fits.
+        let extra: f32 = if r.k == "c" { 9.0 } else { 0.0 }
+        let whole = v.measure_text(r.t, f) + extra
+        let words: Vec<str> = if r.k == "c" && whole <= w { [r.t.clone()] } else { r.t.split(" ") }
+        for i in 0..words.len() {
+            // Between two words there was a space.
+            if i > 0 && !line.is_empty() {
+                line.push(Bit { k: " ", t: "", w: space })
+                x += space
+            }
+            let word = words[i].clone()
+            if word.is_empty() { continue }
+            let wide = v.measure_text(word, f) + extra
+            if x + wide > w && !line.is_empty() {
+                out.push(std.mem.replace(mut line, []))
+                x = 0.0
+            }
+            // What is longer than a whole line, such as an address, is cut.
+            while wide > w && word.len() > 4 {
+                let fits = ((word.len().to_f32() * w / wide) * 0.95).to_u64()
+                let cut = word.floor_char_boundary(if fits < 1 { 1 } else { fits })
+                if cut == 0 { break }
+                out.push([Bit { k: r.k.clone(), t: word[0..cut].clone(), w }])
+                word = word[cut..word.len()].clone()
+                wide = v.measure_text(word, f) + extra
+            }
+            line.push(Bit { k: r.k.clone(), t: word, w: wide })
+            x += wide
+        }
+    }
+    if !line.is_empty() { out.push(line) }
+    out
+}
+
+/// Words with bold, code and links in them. Plain words are one text, which costs less.
+pub fn rich(mut v: ui.View<Msg>, key: str, b: Block, w: f32, size: f32, line: f32, color: u32) {
+    if b.runs.is_empty() {
+        v.text_box(key, b.text, .Fill, .Hug, v.style(words(color, font(size, ui.FACE_REGULAR, line))))
+        return
+    }
+    let rows = lay_out(b.runs, mut v, size, w)
+    let code = v.style(ui.Style { bg: .Some(ink(CHOSEN)), radius: 5.0, pad: ui.Insets.xy(4.5, 0.0) })
+    let inside = v.style(words(0xe6c9cc, font(size - 1.5, ui.FACE_MONO)))
+    let strong = v.style(words(FG, font(size, ui.FACE_SEMIBOLD)))
+    let link = v.style(ui.Style { color: .Some(ink(0x8ab8f0)), hover_color: .Some(ink(0xb9d6f8)), font: font(size) })
+    let plain = v.style(words(color, font(size)))
+    let bare = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()) })
+    v.col(key, ui.Box {}) { mut v =>
+        for n in 0..rows.len() {
+            v.row("l$n", ui.Box { h: .Fixed { pt: line }, align: .Center }) { mut v =>
+                let row = rows[n]
+                let i: u64 = 0
+                while i < row.len() {
+                    let at = i
+                    let k = row[i].k.clone()
+                    if k == " " {
+                        v.spacer("s$at", .Fixed { pt: row[i].w }, .Fixed { pt: 1.0 })
+                        i += 1
+                        continue
+                    }
+                    // Words of one kind in a row are one text.
+                    let text = row[i].t.clone()
+                    i += 1
+                    while k != "c" && i + 1 < row.len() && row[i].k == " " && row[i + 1].k == k {
+                        text.push(" ${row[i + 1].t}")
+                        i += 2
+                    }
+                    if k == "c" {
+                        v.row("c$at", ui.Box { style: code, w: .Hug, h: .Fixed { pt: line - 3.0 }, align: .Center }) { mut v => v.text("t", text, inside) }
+                    } else if k.starts_with("a:") {
+                        v.row("a$at", ui.Box { style: bare, w: .Hug }) { mut v =>
+                            v.on_click(.OpenUrl { url: k[2..k.len()].clone() })
+                            v.text("t", text, link)
+                        }
+                    } else {
+                        v.text("t$at", text, if k == "b" { strong } else { plain })
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Steps ----
+
+/// What a tool call is, for a person: its sign, what it did, and to what.
+pub fn step_of(s: App, text: str) -> (ui.ImageId, str, str) {
+    let line = text.trim()
+    let at = (try line.find(" ")).ok() ?? line.len()
+    let tool = line[0..at].lower()
+    let about = line[at..line.len()].trim().clone()
+    match tool {
+        "read" | "view" | "cat" => (s.icons.instructions_m, "Read", about)
+        "edit" | "multiedit" | "apply_patch" | "patch" | "str_replace" => (s.icons.pen, "Edited", about)
+        "write" | "create" => (s.icons.pen, "Wrote", about)
+        "bash" | "execute" | "exec" | "shell" | "run" | "command" | "terminal" => (s.icons.terminal, "Ran", about)
+        "grep" | "glob" | "search" | "find" | "ls" | "list" => (s.icons.search_m, "Searched", about)
+        "fetch" | "webfetch" | "websearch" | "web_search" | "browse" => (s.icons.globe, "Looked up", about)
+        "think" | "thinking" => (s.icons.skills_m, "Thought", about)
+        "task" | "agent" | "start_thread" => (s.icons.fork, "Asked a helper", about)
+        "todowrite" | "update_plan" | "plan" => (s.icons.settle, "Planned", about)
+        _ => {
+            let name = line[0..at].clone().replace("mcp__", "").replace("__", " ").replace("_", " ").trim().clone()
+            (s.icons.mcp_m, if name.is_empty() { "Used a tool" } else { "${name[0..1].upper()}${name[1..name.len()]}" }, about)
+        }
+    }
+}
+
+/// The same while it is still going on.
+priv fn now_of(did: str) -> str {
+    match did {
+        "Read" => "Reading"
+        "Edited" => "Editing"
+        "Wrote" => "Writing"
+        "Ran" => "Running"
+        "Searched" => "Searching"
+        "Looked up" => "Looking up"
+        "Thought" => "Thinking"
+        "Asked a helper" => "Waiting for a helper"
+        "Planned" => "Planning"
+        _ => did.clone()
+    }
+}
+
+priv fn step_line(s: App, mut v: ui.View<Msg>, text: str, most: u64) {
+    let did = v.style(words(SOFT, font(13.0, ui.FACE_MEDIUM)))
+    let what = v.style(words(MUTED, font(12.0, ui.FACE_MONO)))
+    let (icon, name, about) = step_of(s, text)
+    draw_ui_icon(mut v, "i", icon, 14.0)
+    v.text("n", name, did)
+    v.text_box("a", short(about, most), .Fill, .Hug, what)
+}
+
+priv fn steps(s: App, b: Block, n: u64, last: bool, w: f32, mut v: ui.View<Msg>) {
+    let open = is_step_open(s.open_steps, n)
+    let muted = v.style(words(MUTED, font(12.0)))
+    let head = v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0), radius: 8.0, hover_bg: .Some(ink(RAISE)), animate: true })
+    let most = ((w - 200.0) / 7.3).to_u64()
+    v.col("steps", ui.Box { gap: 2.0 }) { mut v =>
+        v.row("head", ui.Box { style: head, h: .Fixed { pt: 32.0 }, align: .Center, gap: 9.0 }) { mut v =>
+            v.on_click(.ToggleStep { index: n })
+            if open && b.level > 1 {
+                draw_ui_icon(mut v, "i", s.icons.layers, 14.0)
+                v.text_box("n", "${b.level} steps", .Fill, .Hug, v.style(words(SOFT, font(13.0, ui.FACE_MEDIUM))))
+            } else {
+                step_line(s, mut v, b.text, most)
+                if last { spinner(mut v, "sp", 12.0) }
+                if b.level > 1 { v.text("c", "${b.level} steps", muted) }
+            }
+            draw_ui_icon(mut v, "ch", if open { s.icons.chevron } else { s.icons.next }, 12.0)
+        }
+        if open {
+            let rail = v.style(ui.Style { bg: .Some(ink(EDGE)) })
+            v.row("items", ui.Box { gap: 14.0, pad: ui.Insets { left: 15.0, top: 2.0, right: 0.0, bottom: 4.0 } }) { mut v =>
+                v.rect("rail", ui.Box { style: rail, w: .Fixed { pt: 1.0 }, h: .Fixed { pt: b.items.len().to_f32() * 26.0 } })
+                v.col("list", ui.Box {}) { mut v =>
+                    for i in 0..b.items.len() {
+                        v.row("s$i", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 9.0 }) { mut v => step_line(s, mut v, b.items[i], most) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Blocks ----
+
+/// A small button that copies.
+priv fn copy_button(s: App, mut v: ui.View<Msg>, key: str, name: str, move msg: Msg) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(7.0, 4.0), radius: 6.0, hover_bg: .Some(ink(HOVER)), animate: true })
+    let muted = v.style(words(MUTED, font(12.0)))
+    v.row(key, ui.Box { style: st, w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+        v.on_click(move msg)
+        draw_ui_icon(mut v, "i", s.icons.copy, 12.0)
+        v.text("t", name, muted)
+    }
+}
+
+/// Letters that fit in a line of code; the rest goes on below, as it does in other text.
+pub fn code_width(w: f32) -> u64 {
+    if w < 200.0 { 22 } else { ((w - 28.0) / 7.7).to_u64() }
+}
+
+priv const LONG_CODE: u64 = 28
+
+priv fn code(s: App, b: Block, n: u64, w: f32, mut v: ui.View<Msg>) {
+    let box = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, radius: 10.0 })
+    let muted = v.style(words(MUTED, font(12.0)))
+    let f = font(12.5, ui.FACE_MONO, 18.5)
+    let all: Vec<Vec<Piece>> = []
+    if b.lines.is_empty() {
+        for l in b.text.split("\n") { all.push([Piece { t: l.clone() }]) }
+    } else {
+        for l in b.lines { all.push(l.clone()) }
+    }
+    let rows = wrapped(all, code_width(w))
+    let open = is_step_open(s.open_steps, n)
+    let shown = if open || rows.len() <= LONG_CODE + 6 { rows.len() } else { LONG_CODE }
+    v.col("code", ui.Box { style: box }) { mut v =>
+        v.row("bar", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 14.0, top: 5.0, right: 6.0, bottom: 3.0 } }) { mut v =>
+            v.text("lang", if b.mark.is_empty() { "text" } else { short(b.mark, 40) }, muted)
+            copy_button(s, mut v, "copy", "Copy", .CopyText { text: b.text.clone() })
+        }
+        divider(mut v, "l")
+        v.col("t", ui.Box { pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
+            for i in 0..shown {
+                v.row("l$i", ui.Box { h: .Fixed { pt: 18.5 } }) { mut v =>
+                    let j: u64 = 0
+                    for p in rows[i] {
+                        let color = if p.k.starts_with("#") { 0xd0d0d0 } else { code_color(p.k) }
+                        v.text("p$j", p.t, v.style(words(color, f)))
+                        j += 1
+                    }
+                }
+            }
+        }
+        if rows.len() > shown || (open && rows.len() > LONG_CODE + 6) {
+            divider(mut v, "l2")
+            v.row("more", ui.Box { style: v.style(ui.Style { hover_bg: .Some(ink(RAISE)), radius: 9.0 }), h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
+                v.on_click(.ToggleStep { index: n })
+                v.text("t", if open { "Show less" } else { "Show all ${rows.len()} lines" }, muted)
+            }
+        }
+    }
+}
+
+/// The start of a long message, or nothing when all of it can be shown.
+pub fn start_of(text: str) -> Option<str> {
+    let lines = text.split("\n")
+    if lines.len() <= 14 && text.len() <= 1100 { return .None }
+    let out: Vec<str> = []
+    let room: u64 = 760
+    for l in lines {
+        if out.len() == 9 { break }
+        if l.len() > room {
+            out.push("${l[0..l.floor_char_boundary(room)]}…")
+            break
+        }
+        room -= l.len()
+        out.push(l.clone())
+    }
+    .Some(std.text.join(out, "\n").trim_end().clone())
+}
+
+priv fn yours(s: App, b: Block, n: u64, w: f32, size: f32, mut v: ui.View<Msg>) {
+    let bubble = v.style(ui.Style { bg: .Some(ink(CHOSEN)), radii: .Some(ui.CornerRadii { tl: 15.0, tr: 15.0, br: 5.0, bl: 15.0 }), pad: ui.Insets.xy(15.0, 10.0) })
+    let said = v.style(words(FG, font(size, ui.FACE_REGULAR, size * 1.48)))
+    let muted = v.style(words(SOFT, font(12.5, ui.FACE_MEDIUM)))
+    let open = is_step_open(s.open_steps, n)
+    v.row("you", ui.Box { justify: .End, pad: ui.Insets { left: 0.0, top: if n % SIDE == 0 { 0.0 } else { 20.0 }, right: 0.0, bottom: 8.0 } }) { mut v =>
+        v.col("bubble", ui.Box { style: bubble, w: .Hug, max_w: w * 0.82, gap: 6.0 }) { mut v =>
+            if start_of(b.text) is .Some(start) {
+                v.text("t", if open { b.text.clone() } else { start }, said)
+                let bare = v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(0.0, 2.0), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()) })
+                v.row("more", ui.Box { style: bare, w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                    v.on_click(.ToggleStep { index: n })
+                    v.text("t", if open { "Show less" } else { "Show all" }, muted)
+                    draw_ui_icon(mut v, "i", if open { s.icons.restore } else { s.icons.chevron }, 11.0)
+                }
+            } else {
+                v.text("t", b.text, said)
+            }
+        }
+    }
+}
+
+/// One block. `w` is the room it has, and `n` its number, by which it is opened and closed.
+priv fn block(s: App, b: Block, n: u64, last: bool, w: f32, size: f32, mut v: ui.View<Msg>) {
+    let line = size * 1.55
+    match b.kind {
+        "you" => yours(s, b, n, w, size, mut v)
+        "heading" => {
+            let big = if b.level == 1 { size + 5.5 } else if b.level == 2 { size + 2.5 } else { size + 0.5 }
+            let strong: Vec<Piece> = []
+            for r in b.runs { strong.push(Piece { k: if r.k.is_empty() { "b" } else { r.k.clone() }, t: r.t.clone() }) }
+            v.col("h", ui.Box { pad: ui.Insets { left: 0.0, top: if b.level < 3 { 12.0 } else { 6.0 }, right: 0.0, bottom: 0.0 } }) { mut v =>
+                rich(mut v, "t", Block { kind: "", text: b.text.clone(), runs: if strong.is_empty() { [Piece { k: "b", t: b.text.clone() }] } else { strong } }, w, big, big * 1.4, FG)
+            }
+        }
+        "item" => {
+            let left = 4.0 + 20.0 * (b.level - 1).to_f32()
+            let number = b.mark != "•"
+            v.row("i", ui.Box { pad: ui.Insets { left, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.row("m", ui.Box { w: .Fixed { pt: if number { 25.0 } else { 18.0 } }, h: .Fixed { pt: line }, align: .Center }) { mut v =>
+                    if number { v.text("n", b.mark, v.style(words(MUTED, font(size - 1.0, ui.FACE_MEDIUM)))) } else {
+                        v.rect("d", ui.Box { style: v.style(ui.Style { bg: .Some(ink(if b.level > 1 { EDGE } else { 0x6a6a78 })), corners: .Circle }), w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 } })
+                    }
+                }
+                rich(mut v, "t", b, w - left - (if number { 25.0 } else { 18.0 }), size, line, FG)
+            }
+        }
+        "table" => table_block("table", b.text, mut v)
+        "widget" => widget_block("widget", b.text, w, mut v)
+        "code" => code(s, b, n, w, mut v)
+        "rule" => v.col("rule", ui.Box { pad: ui.Insets.xy(0.0, 8.0) }) { mut v => divider(mut v, "l") }
+        "steps" => steps(s, b, n, last, w, mut v)
+        "quote" => {
+            let bar = v.style(ui.Style { border: .Some(ink(LINE)), border_w: 1.0, radius: 10.0, bg: .Some(ink(PANEL)), pad: ui.Insets.xy(14.0, 9.0) })
+            v.col("q", ui.Box { style: bar }) { mut v => rich(mut v, "t", b, w - 28.0, size, line, SOFT) }
+        }
+        "error" => {
+            let card = v.style(ui.Style { bg: .Some(ink(0x221317)), border: .Some(ink(0x55262d)), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(13.0, 10.0) })
+            v.row("e", ui.Box { style: card, gap: 10.0 }) { mut v =>
+                v.row("i", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center }) { mut v => draw_ui_icon(mut v, "i", s.icons.alert, 15.0) }
+                v.text_box("t", b.text, .Fill, .Hug, v.style(words(0xf3c6ca, font(size - 1.0, ui.FACE_REGULAR, 20.0))))
+            }
+        }
+        "note" => {
+            v.row("n", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                divider(mut v, "a")
+                v.text("t", short(b.text, (w / 8.5).to_u64()), v.style(words(MUTED, font(12.5))))
+                divider(mut v, "b")
+            }
+        }
+        _ => rich(mut v, "t", b, w, size, line, FG)
+    }
+}
+
+/// The words of the answer that ends at block `to`, to be copied.
+pub fn answer_text(blocks: Vec<Block>, to: u64) -> str {
+    let from: u64 = 0
+    for i in 0..(to + 1) {
+        if blocks[i].kind == "you" { from = i + 1 }
+    }
+    let out = ""
+    let was = ""
+    for i in from..(to + 1) {
+        let b = blocks[i]
+        if b.kind == "steps" || b.kind == "note" || b.kind == "widget" { continue }
+        if !out.is_empty() { out.push(if b.kind == "item" && was == "item" { "\n" } else { "\n\n" }) }
+        was = b.kind.clone()
+        match b.kind {
+            "heading" => {
+                for _ in 0..b.level { out.push("#") }
+                out.push(" ${b.text}")
+            }
+            "item" => {
+                for _ in 1..b.level { out.push("  ") }
+                out.push("${if b.mark == "•" { "-" } else { b.mark }} ${b.text}")
+            }
+            "code" => out.push("```${b.mark}\n${b.text}\n```")
+            "quote" => out.push("> ${b.text}")
+            "rule" => out.push("---")
+            _ => out.push(b.text)
+        }
+    }
+    out
+}
+
+/// A thread from top to bottom. `side` is for the side chat, whose text is a little smaller.
+pub fn transcript_of(s: App, view: ThreadView, side: bool, w: f32, mut v: ui.View<Msg>) {
+    let size: f32 = if side { 13.5 } else { 14.5 }
+    let base = if side { SIDE } else { 0 }
+    let muted = v.style(words(MUTED, font(12.5)))
+    let n = view.blocks.len()
+    if view.cut {
+        v.row("cut", ui.Box { justify: .Center, pad: ui.Insets.xy(0.0, 6.0) }) { mut v => v.text("t", "Earlier messages are not shown here.", muted) }
+    }
+    for i in 0..n {
+        let b = view.blocks[i]
+        // The same note twice in a row says nothing new.
+        if b.kind == "note" && i > 0 && view.blocks[i - 1].kind == "note" && view.blocks[i - 1].text == b.text { continue }
+        v.col("b$i", ui.Box {}) { mut v => block(s, b, base + i, view.busy && i + 1 == n, w, size, mut v) }
+        // An answer ends before the next message, or at the end when nobody works on it.
+        let ends = b.kind != "you" && b.kind != "note" && (if i + 1 == n { !view.busy } else { view.blocks[i + 1].kind == "you" }) && (b.kind != "steps" || (i > 0 && view.blocks[i - 1].kind != "you"))
+        if ends {
+            v.row("end$i", ui.Box { gap: 2.0, align: .Center }) { mut v => copy_button(s, mut v, "copy", "Copy", .CopyAnswer { side, to: i }) }
+        }
+    }
+    if view.busy {
+        v.row("working", ui.Box { gap: 10.0, align: .Center, h: .Fixed { pt: 30.0 } }) { mut v =>
+            spinner(mut v, "sp", 14.0)
+            let (_, name, about) = step_of(s, view.doing)
+            let doing = if view.doing.is_empty() || view.doing == "Thinking" { "Thinking" } else { "${now_of(name)}  $about" }
+            v.text_box("doing", short(doing, ((w - 100.0) / 7.6).to_u64()), .Fill, .Hug, v.style(words(SOFT, font(13.0))))
+            if !side && s.busy_ticks > 8 { v.text("et", elapsed_label(s.busy_ticks), muted) }
+        }
+    }
+}
+
+pub fn transcript(s: App, mut v: ui.View<Msg>) {
+    let room = main_width(s, mut v) - 48.0
+    let w = if room > 740.0 { 740.0 } else { room }
+    v.stack("view", ui.Box { h: .Fill }) { mut v =>
+        v.scroll("log", ui.Box { h: .Fill }) { mut v =>
+            v.row("middle", ui.Box { justify: .Center, pad: ui.Insets { left: 24.0, top: 26.0, right: 24.0, bottom: 22.0 } }) { mut v =>
+                v.col("lines", ui.Box { max_w: 740.0, gap: 10.0 }) { mut v =>
+                    if s.view.blocks.is_empty() && !s.view.busy {
+                        v.col("none", ui.Box { align: .Center, gap: 10.0, pad: ui.Insets.xy(0.0, 120.0) }) { mut v =>
+                            draw_brand(s, mut v, "i", agent_of(s), 30.0)
+                            v.text("t", "Nothing said yet", v.style(words(SOFT, font(15.0, ui.FACE_MEDIUM))))
+                        }
+                    }
+                    transcript_of(s, s.view, false, w, mut v)
+                }
+            }
+        }
+        if s.away {
+            let pill = v.style(ui.Style { bg: .Some(ink(CHOSEN)), hover_bg: .Some(ink(EDGE)), border: .Some(ink(0x4a4a58)), border_w: 1.0, corners: .Capsule, pad: ui.Insets.xy(13.0, 6.0), shadow_blur: 16.0, shadow_dy: 5.0, shadow_alpha: 0.35, animate: true })
+            v.col("newest", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 10.0 } }) { mut v =>
+                v.row("go", ui.Box { style: pill, w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                    v.on_click(.ToNewest)
+                    draw_ui_icon(mut v, "i", s.icons.down, 13.0)
+                    v.text("t", "Newest", v.style(words(SOFT, font(12.5, ui.FACE_MEDIUM))))
+                }
+            }
+        }
+    }
+}
+
+// ---- Permissions ----
+
+/// What a tool wants to do, to go after "wants to".
+pub fn wish_of(tool: str) -> str {
+    match tool.lower() {
+        "bash" | "execute" | "exec" | "shell" | "command" => "run a command"
+        "edit" | "multiedit" | "apply_patch" => "change a file"
+        "write" => "write a file"
+        "fetch" | "webfetch" => "open a page"
+        "" => "do this"
+        _ => "use ${tool.replace("mcp__", "").replace("__", " ").replace("_", " ")}"
+    }
+}
+
+pub fn asks(s: App, mut v: ui.View<Msg>) {
+    let box = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(BLOOD_DEEP)), border_w: 1.0, radius: 13.0, pad: ui.Insets.xy(14.0, 12.0) })
+    let head = v.style(words(FG, font(14.0, ui.FACE_MEDIUM)))
+    let muted = v.style(words(MUTED, font(12.5)))
+    let mono = v.style(words(0xd0d0d0, font(12.5, ui.FACE_MONO, 18.5)))
+    let well = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(LINE)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(12.0, 9.0) })
+    for a in s.view.asks {
+        v.col("ask${a.id}", ui.Box { style: box, gap: 10.0 }) { mut v =>
+            v.row("h", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+                draw_ui_icon(mut v, "i", s.icons.shield, 16.0)
+                v.text("t", "${harness_name(s, agent_of(s))} wants to ${wish_of(a.tool)}", head)
+            }
+            let what = if a.detail.is_empty() { a.text.clone() } else { a.detail.clone() }
+            v.scroll("what", ui.Box { style: well, max_h: 170.0 }) { mut v => v.text_box("t", what, .Fill, .Hug, mono) }
+            v.row("do", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+                v.text_box("why", if a.why.is_empty() { "" } else { short("It asks because this ${a.why}.", 60) }, .Fill, .Hug, muted)
+                quiet(mut v, "no", "Don't allow", .Answer { id: a.id, allow: false })
+                if !a.always.is_empty() { quiet(mut v, "always", "Always allow ${short(a.always, 20)}", .AnswerAlways { id: a.id }) }
+                primary(mut v, "yes", "Allow once", .Answer { id: a.id, allow: true })
+            }
+        }
+    }
+}
+
+test "long lines of code go on below" {
+    assert code_width(740.0) == 92 && code_width(100.0) == 22
+    let lines: Vec<Vec<Piece>> = [[Piece { k: "kw", t: "abc" }, Piece { t: "defg" }], []]
+    assert wrapped(lines, 5) == [[Piece { k: "kw", t: "abc" }, Piece { t: "de" }], [Piece { t: "fg" }], []]
+}
+
+test "long messages are cut, and answers copied as they were written" {
+    assert start_of("short") is .None
+    let long = ""
+    for i in 0..40u64 { long.push("line $i\n") }
+    assert start_of(long) is .Some(t) && t.starts_with("line 0") && t.split("\n").len() == 9
+    let blocks: Vec<Block> = [
+        Block { kind: "text", text: "old" }, Block { kind: "you", text: "q" }, Block { kind: "steps", text: "bash x" }
+        Block { kind: "heading", level: 2, text: "Result" }, Block { kind: "item", level: 1, mark: "•", text: "a" }
+        Block { kind: "item", level: 2, mark: "1.", text: "b" }, Block { kind: "code", mark: "sh", text: "ls" }
+    ]
+    assert answer_text(blocks, 6) == "## Result\n\n- a\n  1. b\n\n```sh\nls\n```"
+    assert answer_text(blocks, 0) == "old"
+}
