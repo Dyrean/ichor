@@ -1115,7 +1115,7 @@ priv const GATHER_NS: i64 = 4000000000
 
 /// Does what finished work makes due: passes answers on to the threads that wait for them and starts queued
 /// messages. Returns whether something still waits and needs another look soon.
-pub fn follow_up() -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, http.SseHub, PiRpc } {
+pub fn follow_up() -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, http.SseHub, PiRpc } {
     let started = start_queued() catch {
         err => {
             std.sys.Stdio.eprintln("could not start a queued message: ${err.format()}")
@@ -1138,7 +1138,7 @@ pub fn follow_up() -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.St
 }
 
 /// Starts what the clock makes due: timers of threads, automations and a look at pull requests.
-priv fn follow_clock() needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, http.SseHub, PiRpc } {
+priv fn follow_clock() needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, http.SseHub, PiRpc } {
     let news = try {
         if prices_due()? { PiRpc.read_prices() }
         if due_update_check()? {
@@ -1183,7 +1183,7 @@ priv fn close_ticks(move mu: std.sync.Mutex<TickState>) {
 }
 
 /// Reactor ticker polling agent output every 20ms and fanning events out via SSE.
-pub layer RoamTicker: http.Ticker needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, http.SseHub, PiRpc } {
+pub layer RoamTicker: http.Ticker needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, http.SseHub, PiRpc } {
     let mu: std.sync.Mutex<TickState> = std.sync.Mutex.new(TickState {})
     defer close_ticks(move mu)
 

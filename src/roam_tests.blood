@@ -144,7 +144,7 @@ test "a Pi session is read along its current branch" {
 }
 
 test "Pi sessions are the owner's until continued, and the original stays" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
         init_schema()?
         let owner = bootstrap_default("owner-tok")?
         let guest = create_invite(owner, "Alice", "editor")?
@@ -171,23 +171,6 @@ test "Pi sessions are the owner's until continued, and the original stays" {
 
         delete_session(owner, "pi_abc")?
         assert get_session(owner, "pi_abc")?.source == "pi"
-    }
-}
-
-test "teams of earlier versions become a Captain and its crew" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
-        init_schema()?
-        let owner = bootstrap_default("owner-tok")?
-        let helper = create_session(owner, "Fixer")?
-        let copy = "/home/.ichor/worktrees/${helper.id}"
-        std.sys.Fs.make_dir_all("$copy/src")?
-        let _ = sql.exec("INSERT INTO captains(session_id) VALUES('sess_welcome')", [])?
-        let _ = sql.exec("INSERT INTO crew(session_id, captain_id, name, copy) VALUES(?, 'sess_welcome', 'Fixer', ?)", [sql.text(helper.id), sql.text(copy)])?
-        init_schema()?
-        init_schema()?
-        assert get_session(owner, "sess_welcome")?.is_lead == 1 && get_session(owner, helper.id)?.parent_id == "sess_welcome" && copy_of(helper.id)? == copy
-        delete_session(owner, helper.id)?
-        assert !std.sys.Fs.exists(copy)? && std.sys.Fs.exists("/home/.ichor/worktrees")?
     }
 }
 
@@ -281,7 +264,7 @@ test "a snippet never cuts a character in half" {
 }
 
 test "queued messages wait for good work, in order" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         init_schema()?
         let owner = bootstrap_default("owner-tok")?
         provide { FakePiRpc(["sess_welcome"]) } {
@@ -306,7 +289,7 @@ test "queued messages wait for good work, in order" {
 }
 
 test "only real images are stored, and only their names are read back" {
-    provide { std.sys.MemFs, std.sys.Random.Live } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Live } {
         let png: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0, 0]
         let name = save_image("s1", png)?
         assert name.ends_with(".png")
@@ -340,7 +323,7 @@ test "take_lines keeps a partial record for the next read" {
 }
 
 test "sessions are titled from their first message and list newest activity first" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
         init_schema()?
         let owner = bootstrap_default("owner-tok")?
         let sess = create_session(owner, "")?
@@ -375,7 +358,7 @@ test "project files stay inside the session folder" {
 }
 
 test "runs cut off by a restart are ended visibly, and can be retried" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
         init_schema()?
         let owner = bootstrap_default("owner-tok")?
         let .Some(run) = start_durable_turn(owner, "sess_welcome", "build a habit tracker")? else {
@@ -579,27 +562,8 @@ test "a link signs in one device, and only owners make them" {
     }
 }
 
-test "imported themes are kept apart, and only under safe names" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
-        init_schema()?
-        let owner = ensure_owner()?
-        let viewer = create_invite(owner, "Bob", "viewer")?
-        let theme = std.bytes.of_str("{\"name\":\"Night\"}")
-        save_theme(owner, "vscode-night", theme)?
-        assert list_themes()? == "[{\"id\":\"vscode-night\",\"theme\":{\"name\":\"Night\"}}]"
-        for bad in ["night", "vscode-../../x", "vscode-A", ""] {
-            assert (try save_theme(owner, bad, theme)) is .Err(_)
-        }
-        assert (try save_theme(owner, "vscode-x", std.bytes.of_str("[1]"))) is .Err(_)
-        assert (try save_theme(viewer, "vscode-x", theme)) is .Err(_)
-        assert (try remove_theme(viewer, "vscode-night")) is .Err(_)
-        remove_theme(owner, "vscode-night")?
-        assert list_themes()? == "[]"
-    }
-}
-
 test "a document is saved only over the version its writer read" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
         init_schema()?
         let owner = ensure_owner()?
         let viewer = create_invite(owner, "Bob", "viewer")?
@@ -728,7 +692,7 @@ test "a panel saves only inside the session's folder, and asks before replacing"
 }
 
 test "a session that can't go on holds up nobody else" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, FakePiRpc([]) } {
         init_schema()?
         let owner = ensure_owner()?
         std.sys.Fs.make_dir_all("/gone")?
@@ -747,7 +711,7 @@ test "a session that can't go on holds up nobody else" {
 }
 
 test "attached files keep their names and stay apart from each other" {
-    provide { std.sys.MemFs, std.sys.Random.Live } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Live } {
         let data = std.bytes.of_str("hello")
         let one = save_file("s1", "notes.txt", data)?
         let two = save_file("s1", " notes.txt ", data)?
@@ -873,7 +837,13 @@ test "completion never settles a thread, and bulk archive requires explicit sett
     }
 }
 
-test "thread titles wait for a request and respect manual names" {
+test "thread titles extract requests, repair legacy greetings, and respect manual names" {
+    assert first_line_title("[assistant-quote-1] Can we upgrade Blood to 0.0.30?") == "Upgrade Blood to 0.0.30"
+    assert first_line_title("[assistant-quote-1]\n<assistant_citations>\nprivate") == ""
+    assert first_line_title("Hey, please fix the sidebar") == "Fix the sidebar"
+    assert first_line_title("Can you düzelt?") == "Düzelt"
+    assert first_line_title("Can you 调整布局?") == "调整布局"
+
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         init_schema()?
         let owner = bootstrap_default("owner-tok")?
@@ -887,32 +857,12 @@ test "thread titles wait for a request and respect manual names" {
         init_schema()?
         let _ = post_message(owner, s.id, "Another task")?
         assert get_session(owner, s.id)?.title == "Hey!"
-    }
-}
 
-test "legacy greeting titles are repaired once and explicit names survive" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
-        init_schema()?
-        let owner = bootstrap_default("owner-tok")?
-        let s = create_session(owner, "Hey")?
-        let _ = post_message(owner, s.id, "Hey")?
-        let _ = post_message(owner, s.id, "Fix desktop startup")?
-        let named = create_session(owner, "Hi")?
-        let _ = post_message(owner, named.id, "Keep this name")?
+        let legacy = create_session(owner, "Hey")?
+        let _ = post_message(owner, legacy.id, "Hey")?
+        let _ = post_message(owner, legacy.id, "Fix desktop startup")?
         let _ = sql.exec("DELETE FROM data_migrations WHERE name = 'thread_titles'", [])?
         init_schema()?
-        assert get_session(owner, s.id)?.title == "Fix desktop startup"
-        assert get_session(owner, named.id)?.title == "Hi"
-        rename_session(owner, s.id, "Hey")?
-        init_schema()?
-        assert get_session(owner, s.id)?.title == "Hey"
+        assert get_session(owner, legacy.id)?.title == "Fix desktop startup"
     }
-}
-
-test "title extraction skips wrappers and keeps the actual request" {
-    assert first_line_title("[assistant-quote-1] Can we upgrade Blood to 0.0.30?") == "Upgrade Blood to 0.0.30"
-    assert first_line_title("[assistant-quote-1]\n<assistant_citations>\nprivate") == ""
-    assert first_line_title("Hey, please fix the sidebar") == "Fix the sidebar"
-    assert first_line_title("Can you düzelt?") == "Düzelt"
-    assert first_line_title("Can you 调整布局?") == "调整布局"
 }

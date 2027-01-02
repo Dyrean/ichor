@@ -255,7 +255,7 @@ priv fn goals_text(from: Session) -> str needs { sql.Db } fails { RoamError } {
 }
 
 /// What a person does with a goal. Launching it, or going on with it, wakes the Captain.
-pub fn act_on_goal(actor: Participant, session_id: str, id: i64, body: GoalBody) needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } fails { RoamError } {
+pub fn act_on_goal(actor: Participant, session_id: str, id: i64, body: GoalBody) needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock, PiRpc } fails { RoamError } {
     if !participant_role(actor).can_decide() {
         fail .Forbidden { message: "guests can't decide about goals" }
     }

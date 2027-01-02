@@ -618,7 +618,7 @@ pub fn create_session(actor: Participant, title: str, cwd: str = "", harness: st
 
 /// Deletes a session with its messages, runs and what its agent kept. A session that came from Pi goes
 /// back to being the untouched original in Pi's own files.
-pub fn delete_session(actor: Participant, session_id: str) needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } fails { RoamError } {
+pub fn delete_session(actor: Participant, session_id: str) needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock, PiRpc } fails { RoamError } {
     if !participant_role(actor).can_write() {
         fail .Forbidden { message: "viewers cannot delete sessions" }
     }
@@ -631,7 +631,7 @@ pub fn delete_session(actor: Participant, session_id: str) needs { sql.Db, std.s
     }
     PiRpc.forget(session_id)
     forget_ties(session_id)?
-    for dir in [IMAGES_DIR, FILES_DIR] {
+    for dir in [images_dir(), files_dir()] {
         std.sys.Fs.remove_tree(std.path.join(dir, session_id)) catch { std.sys.IoError { .. } => fail .Storage { message: "could not delete this session's files" } }
     }
     for statement in [
@@ -1416,7 +1416,7 @@ pub fn finalize_durable_run(spec: FinalizeRunSpec) needs { sql.Db, std.sys.Clock
 }
 
 /// Runs the prompt of an interrupted, failed or aborted run again.
-pub fn retry_run(actor: Participant, run_id: str) -> Option<AgentRun> needs { sql.Db, std.sys.Fs, std.sys.Clock, PiRpc } fails { RoamError } {
+pub fn retry_run(actor: Participant, run_id: str) -> Option<AgentRun> needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock, PiRpc } fails { RoamError } {
     if !participant_role(actor).can_write() {
         fail .Forbidden { message: "viewers cannot retry runs" }
     }

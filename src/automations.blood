@@ -376,7 +376,7 @@ priv fn note_run(a: Automation, why: str, session_id: str, problem: str) needs {
 }
 
 /// Starts a run now. Returns its thread. What keeps it from starting is kept in its list of runs as well.
-pub fn run_automation(workspace_id: str, id: str, why: str, event: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs, PiRpc } fails { RoamError } {
+pub fn run_automation(workspace_id: str, id: str, why: str, event: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env, PiRpc } fails { RoamError } {
     let a = get_automation(workspace_id, id)?
     let made = try start_run(workspace_id, a, why, event)
     match made {
@@ -391,7 +391,7 @@ pub fn run_automation(workspace_id: str, id: str, why: str, event: str) -> str n
     }
 }
 
-priv fn start_run(workspace_id: str, a: Automation, why: str, event: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs, PiRpc } fails { RoamError } {
+priv fn start_run(workspace_id: str, a: Automation, why: str, event: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env, PiRpc } fails { RoamError } {
     if a.max_per_day > 0 {
         let since = std.time.format_rfc3339(std.time.Timestamp { ns: std.sys.Clock.wall().ns - 86400000000000 })
         let today = sql.query_one<CountRow>("SELECT COUNT(*) AS total FROM automation_runs WHERE automation_id = ? AND session_id <> '' AND at > ?", [sql.text(a.id), sql.text(since)]) catch { err => fail map_sql_err(err) }
@@ -438,7 +438,7 @@ priv fn start_run(workspace_id: str, a: Automation, why: str, event: str) -> str
 }
 
 /// Starts what is due. Returns the workspaces with news.
-pub fn run_due_automations() -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, PiRpc } fails { RoamError } {
+pub fn run_due_automations() -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, PiRpc } fails { RoamError } {
     let now = std.sys.Clock.wall().ns
     let news: Vec<str> = []
     for w in list_workspaces()? {
@@ -482,7 +482,7 @@ priv struct HookRow {
 }
 
 /// Runs the automation a secret address belongs to. A wrong one and a paused one look the same from outside.
-pub fn run_hook(secret: str, event: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs, PiRpc } fails { RoamError } {
+pub fn run_hook(secret: str, event: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env, PiRpc } fails { RoamError } {
     if !secret.starts_with("hook_") {
         fail .NotFound { message: "not found" }
     }

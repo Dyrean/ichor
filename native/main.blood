@@ -100,6 +100,7 @@ pub struct App {
     pub show_changes: bool = false
     pub show_sidechat: bool = false
     pub panel_wide: bool = false
+    pub confirm_delete: bool = false
     pub sidechat_id: str = ""
     pub sidechat_view: ThreadView = ThreadView { rev: "" }
     pub sidechat_draft: ui.TextField = ui.TextField {}
@@ -209,6 +210,7 @@ fn open_thread(mut s: App, id: str) needs { http.Client } fails { Trouble } {
     s.sidechat_id = ""
     s.sidechat_view = ThreadView { rev: "" }
     s.sidechat_draft.set("")
+    s.confirm_delete = false
     s.diff = GitDiff {}
     s.commit_note = ""
     load_view(mut s)?
@@ -324,6 +326,11 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         }
         .Open { id } => open_thread(mut s, id)?
         .DeleteThread { id } => {
+            if !s.confirm_delete {
+                s.confirm_delete = true
+                return
+            }
+            s.confirm_delete = false
             delete_thread(s.base, s.key, id)?
             if s.open == id {
                 s.open = ""
@@ -459,7 +466,15 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             if !text.is_empty() && !s.open.is_empty() {
                 let h = if s.view.harness.is_empty() { s.choice.harness.clone() } else { s.view.harness.clone() }
                 if s.sidechat_id.is_empty() {
-                    let made = create(s.base, s.key, s.view.folder, h, false)?
+                    let is_scratch = s.view.folder.contains("/.ichor/scratch/")
+                    for t in s.threads {
+                        if t.id == s.open && t.scratch != 0 { is_scratch = true; break }
+                    }
+                    let made = if is_scratch {
+                        create(s.base, s.key, "", h, true)?
+                    } else {
+                        create(s.base, s.key, s.view.folder, h, false)?
+                    }
                     s.sidechat_id = made.id
                     s.sidechat_view = ThreadView { rev: "", harness: h.clone() }
                 }
@@ -588,6 +603,7 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         }
         .Dismiss => {
             s.picking = false
+            s.confirm_delete = false
             s.overlay = .None
             if s.draft.value.is_empty() { s.suggestion = "" }
         }
@@ -1174,10 +1190,11 @@ fn draw(s: App, mut v: ui.View<Msg>) {
                                         let n = s.changes.files.len()
                                         v.text("t", if n > 0 { "Changes ($n)" } else { "Changes" }, fg)
                                     }
-                                    let del_btn = button_style(mut v, false)
+                                    let del_btn = pill_style(mut v, s.confirm_delete)
+                                    let del_txt = v.style(words(if s.confirm_delete { BLOOD } else { MUTED }, font(12.5, if s.confirm_delete { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })))
                                     v.row("delete_btn", ui.Box { style: del_btn, w: .Hug }) { mut v =>
                                         v.on_click(.DeleteThread { id: s.open.clone() })
-                                        v.text("t", "Delete", where_)
+                                        v.text("t", if s.confirm_delete { "Confirm?" } else { "Delete" }, del_txt)
                                     }
                                 }
                             }

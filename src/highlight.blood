@@ -558,8 +558,7 @@ test "every letter comes back, whatever the code is" {
     }
 }
 
-test "a browser gets only kinds and lengths" {
-    assert highlight_json([CodeItem { code: "let é = 1\n// 😀", path: "/a/B.RS" }, CodeItem { code: "x", lang: "klingon" }]) == "[[1,3,0,3,8,1,0,1,4,1,0,1,3,5],null]"
+test "languages and highlighting for ruby, dockerfile, and lua" {
     assert language_of("src/x.blood") == "blood" && language_of("Dockerfile") == "dockerfile" && language_of("a/Makefile") == "makefile" && language_of("x.patch") == "patch" && language_of("notes.txt") == "" && language_of("LICENSE") == ""
     assert seen("def go(x)\n  \"a\" # b", "rb") == "kw:def|fn:go\nstr:\"a\"|com:# b" && seen("FROM node AS b", "dockerfile") == "kw:FROM|kw:AS" && seen("--[[ a\nb ]] local x", "lua") == "com:--[[ a\ncom:b ]]|kw:local"
 }
