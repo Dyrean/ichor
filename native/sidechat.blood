@@ -5,13 +5,14 @@ namespace native
 
 priv const IDEAS: [str; 4] = ["Sum up this thread in a few lines", "Explain the last answer in simpler words", "What could go wrong with this?", "What is still left to do?"]
 
-priv fn tool_button(mut v: ui.View<Msg>, key: str, icon: ui.ImageId, name: str, move msg: Msg) {
+priv fn tool_button(s: App, mut v: ui.View<Msg>, key: str, icon: ui.ImageId, name: str, move msg: Msg) {
     let st = v.style(ui.Style { radius: 7.0, hover_bg: .Some(ink(HOVER)), animate: true })
     v.row(key, ui.Box { style: st, w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
         v.on_click(move msg)
         v.describe_click_label(name)
         draw_ui_icon(mut v, "t", icon, 14.0)
     }
+    hint_on(s, mut v, name)
 }
 
 pub fn sidechat_panel(s: App, mut v: ui.View<Msg>) {
@@ -28,11 +29,11 @@ pub fn sidechat_panel(s: App, mut v: ui.View<Msg>) {
             v.text("t", "Side chat", head)
             v.spacer("grow", .Fill, .Fixed { pt: 1.0 })
             if !s.sidechat_id.is_empty() {
-                tool_button(mut v, "new", s.icons.plus_m, "Start over", .NewSideChat)
-                tool_button(mut v, "open", s.icons.open, "Open as a thread", .PromoteSideChat)
+                tool_button(s, mut v, "new", s.icons.plus_m, "Start over", .NewSideChat)
+                tool_button(s, mut v, "open", s.icons.open, "Open as a thread", .PromoteSideChat)
             }
-            tool_button(mut v, "wide", if s.panel_wide { s.icons.shrink } else { s.icons.expand }, if s.panel_wide { "Narrower" } else { "Wider" }, .ToggleWide)
-            tool_button(mut v, "x", s.icons.close, "Close", .ToggleSideChat)
+            tool_button(s, mut v, "wide", if s.panel_wide { s.icons.shrink } else { s.icons.expand }, if s.panel_wide { "Narrower" } else { "Wider" }, .ToggleWide)
+            tool_button(s, mut v, "x", s.icons.close, "Close", .ToggleSideChat)
         }
         divider(mut v, "hl")
         v.scroll("log", ui.Box { h: .Fill }) { mut v =>

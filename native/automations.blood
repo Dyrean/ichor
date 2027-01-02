@@ -61,6 +61,7 @@ pub fn automations_view(s: App, mut v: ui.View<Msg>) {
                                     v.describe_click_label("Run now")
                                     draw_ui_icon(mut v, "i", s.icons.play, 14.0)
                                 }
+                                hint_on(s, mut v, "Run now")
                             }
                         }
                     }

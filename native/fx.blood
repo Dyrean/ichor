@@ -1,0 +1,191 @@
+namespace native
+
+// Small things that move: the orb of an agent at work, the light round the message box, choices that glide, hints.
+// Several follow ideas of SerumUI (https://github.com/rishabhx29/serumui), and the orb's shapes are adapted from it:
+// Copyright (c) 2026 Rishabh Tripathi, MIT License.
+
+priv const FULL: f32 = 6.2831853
+
+priv fn turned(x: f32, y: f32, z: f32, ax: f32, ay: f32) -> (f32, f32, f32) {
+    let (cx, sx) = (std.f32.cos(ax), std.f32.sin(ax))
+    let (y1, z1) = (y * cx - z * sx, y * sx + z * cx)
+    let (cy, sy) = (std.f32.cos(ay), std.f32.sin(ay))
+    (x * cy + z1 * sy, y1, z1 * cy - x * sy)
+}
+
+/// Where a dot is, from -1 to 1 each way, and how bright it is.
+priv fn dot_at(shape: u8, i: u64, n: u64, t: f32) -> (f32, f32, f32, f32) {
+    let fi = i.to_f32()
+    let of = fi / n.to_f32()
+    // Spread evenly over a ball.
+    let sy = 1.0 - (fi / (n - 1).to_f32()) * 2.0
+    let r = std.f32.sqrt(if 1.0 - sy * sy > 0.0 { 1.0 - sy * sy } else { 0.0 })
+    let (sx, sz) = (std.f32.cos(fi * 2.3999632) * r, std.f32.sin(fi * 2.3999632) * r)
+    if shape == 1u8 {
+        // Looking: a disk that a beam sweeps over.
+        let far = std.f32.sqrt(of) * 0.95
+        let angle = fi * 2.3999632
+        let turn = (t * 1.6 - angle) / FULL
+        let behind = (turn - std.f32.floor(turn)) * FULL
+        let (x, y, z) = turned(std.f32.cos(angle) * far, 0.0, std.f32.sin(angle) * far, -1.0, 0.0)
+        return (x, y, z, 0.25 + std.f32.exp(-behind * 1.5))
+    }
+    if shape == 2u8 {
+        // Running: two rings that turn against each other, each with a bright head.
+        let inner = i % 3 == 2
+        let count = if inner { n / 3 } else { n - n / 3 }
+        let place = (if inner { i / 3 } else { i - i / 3 }).to_f32() / count.to_f32()
+        let turn = place + t * (if inner { -0.42 } else { 0.3 })
+        let far = if inner { 0.45 } else { 0.92 }
+        let (x, y) = (std.f32.cos(turn * FULL) * far, std.f32.sin(turn * FULL) * far)
+        return (x, y, 0.0, 0.35 + 0.9 * (if inner { 1.0 - place } else { place }))
+    }
+    if shape == 3u8 {
+        // Writing: the edges of a turning cube. Three dots on each of the twelve.
+        let edge = i % 12
+        let along = ((i / 12).to_f32() / 1.5 - 1.0) * 0.56
+        let a: f32 = if edge % 2 == 0 { -0.56 } else { 0.56 }
+        let b: f32 = if edge / 2 % 2 == 0 { -0.56 } else { 0.56 }
+        let (px, py, pz): (f32, f32, f32) = if edge < 4 { (along, a, b) } else if edge < 8 { (a, along, b) } else { (a, b, along) }
+        let (x, y, z) = turned(px, py, pz, -0.5, t * 0.9)
+        return (x, y, z, 0.9)
+    }
+    // Thinking: a ball with a band of light going up and down.
+    let (x, y, z) = turned(sx * 0.88, sy * 0.88, sz * 0.88, 0.35, t * 0.55)
+    let off = sy - std.f32.sin(t * 1.7)
+    (x, y, z, 0.4 + std.f32.exp(-off * off * 8.0) * 0.9)
+}
+
+/// Dots that take the shape of what an agent does. `did` is what `step_of` calls it.
+pub fn orb(mut v: ui.View<Msg>, key: str, size: f32, did: str) {
+    let shape: u8 = match did {
+        "Read" | "Searched" | "Looked up" => 1u8
+        "Ran" | "Asked a helper" => 2u8
+        "Edited" | "Wrote" => 3u8
+        _ => 0u8
+    }
+    let n: u64 = if size < 18.0 { 18 } else { 36 }
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, time =>
+        let t = time.cycle_ms(628318u64) * 628.318
+        for i in 0..n {
+            let (x, y, z, light) = dot_at(shape, i, n, t)
+            let near = 3.2 / (3.2 - z)
+            let px = size * 0.5 + x * near * size * 0.42
+            let py = size * 0.5 - y * near * size * 0.42
+            let depth = (z + 1.0) * 0.5
+            let a = (0.22 + depth * 0.62) * light
+            let wide = size * (0.055 + depth * 0.04)
+            c.line(ui.canvas.Pt.new(px, py), ui.canvas.Pt.new(px + 0.01, py), ui.canvas.StrokeStyle { width: wide, ink: ink_a(if light > 0.95 { BLOOD_HI } else { BLOOD }, if a > 1.0 { 1.0 } else { a }), caps: 3u32 })
+        }
+    }
+}
+
+/// A light that runs round the rim of a box of `w` by `h`. It lies under the box, which leaves only the rim free.
+pub fn beam(mut v: ui.View<Msg>, key: str, w: f32, h: f32) {
+    v.canvas(key, ui.Size { w, h }) { mut c, time =>
+        let round = 2.0 * (w + h)
+        let head = time.cycle_ms(4200u64) * round
+        let parts: u64 = 64
+        for i in 0..parts {
+            let d = head - i.to_f32() * 6.0
+            let d = if d < 0.0 { d + round } else { d }
+            // Clockwise from the upper left corner.
+            let (x, y, dx, dy): (f32, f32, f32, f32) = if d < w { (d, 1.0, 6.0, 0.0) } else if d < w + h { (w - 1.0, d - w, 0.0, 6.0) } else if d < 2.0 * w + h { (2.0 * w + h - d, h - 1.0, -6.0, 0.0) } else { (1.0, round - d, 0.0, -6.0) }
+            let fade = 1.0 - i.to_f32() / parts.to_f32()
+            c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + dx, y + dy), ui.canvas.StrokeStyle { width: 3.0, ink: ink_a(if i < 6 { 0xffb3b0 } else { BLOOD }, fade * fade) })
+        }
+    }
+}
+
+/// A few choices in a row, with a plate that glides to the one that is on.
+pub fn segments(mut v: ui.View<Msg>, key: str, items: Vec<(str, str)>, now: str, send: |str| -> Msg) {
+    let f = font(12.5, ui.FACE_MEDIUM)
+    let widths: Vec<f32> = []
+    let all: f32 = 0.0
+    let x: f32 = 0.0
+    let wide: f32 = 0.0
+    for item in items {
+        let (id, label) = item
+        let w = std.f32.ceil(v.measure_text(label, f)) + 24.0
+        if id == now {
+            x = all
+            wide = w
+        }
+        widths.push(w)
+        all += w
+    }
+    let box = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, radius: 9.0, pad: ui.Insets.all(3.0) })
+    let plate = v.style(ui.Style { bg: .Some(ink(CHOSEN)), radius: 6.5, shadow_blur: 5.0, shadow_dy: 1.0, shadow_alpha: 0.25 })
+    let left = v.spring("x$key", x, motion.SNAP)
+    let w = v.spring("w$key", wide, motion.SNAP)
+    v.stack(key, ui.Box { style: box, w: .Fixed { pt: all + 6.0 }, h: .Fixed { pt: 32.0 } }) { mut v =>
+        v.row("under", ui.Box { h: .Fill, pad: ui.Insets { left, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            if wide > 0.0 { v.rect("plate", ui.Box { style: plate, w: .Fixed { pt: w }, h: .Fill }) }
+        }
+        v.row("items", ui.Box { h: .Fill }) { mut v =>
+            for i in 0..items.len() {
+                let (id, label) = items[i]
+                let on = id == now
+                let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), radius: 6.5 })
+                let text = v.style(ui.Style { color: .Some(ink(if on { FG } else { MUTED })), hover_color: .Some(ink(FG)), font: f })
+                v.row(id, ui.Box { style: st, w: .Fixed { pt: widths[i] }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.on_click(send(id))
+                    v.text("t", label, text)
+                }
+            }
+        }
+    }
+}
+
+/// A line of values without numbers, to see where they go.
+pub fn sparkline(mut v: ui.View<Msg>, key: str, w: f32, h: f32, values: Vec<i64>, color: u32) {
+    let most: i64 = 1
+    for n in values { if n > most { most = n } }
+    v.canvas_static(key, ui.Size { w, h }) { mut c =>
+        if values.len() < 2 { return }
+        let step = w / (values.len() - 1).to_f32()
+        for i in 1..values.len() {
+            let a = ui.canvas.Pt.new((i - 1).to_f32() * step, h - 2.0 - values[i - 1].to_f32() / most.to_f32() * (h - 4.0))
+            let b = ui.canvas.Pt.new(i.to_f32() * step, h - 2.0 - values[i].to_f32() / most.to_f32() * (h - 4.0))
+            c.line(a, b, ui.canvas.StrokeStyle { width: 1.5, ink: ink_a(color, 0.85), caps: 3u32 })
+        }
+    }
+}
+
+// ---- Hints ----
+
+/// What a button without words does, shown under it while the pointer rests there.
+pub struct Hint {
+    pub text: str = ""
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    /// It waits a moment first, so that crossing buttons shows nothing.
+    pub open: bool = false
+}
+
+/// Gives the button that was just drawn a hint. Presses go on to the button.
+pub fn hint_on(s: App, mut v: ui.View<Msg>, text: str) {
+    let shown = s.hint.text == text
+    v.on_input { move ev =>
+        match ev.kind {
+            .Move => if shown { .Pass } else { .Send(.HintAt { text: text.clone(), x: ev.rect.x + ev.rect.w * 0.5, y: ev.rect.y + ev.rect.h }) }
+            .Leave => .Send(.HintAt { text: "", x: 0.0, y: 0.0 })
+            _ => .Pass
+        }
+    }
+}
+
+pub fn hint_overlay(s: App, mut v: ui.View<Msg>) {
+    if !s.hint.open || s.hint.text.is_empty() { return }
+    let f = font(12.0, ui.FACE_MEDIUM)
+    let w = v.measure_text(s.hint.text, f) + 20.0
+    let x = s.hint.x - w * 0.5
+    let x = if x + w > v.width() - 6.0 { v.width() - 6.0 - w } else if x < 6.0 { 6.0 } else { x }
+    // Under the button, or over it at the lower edge.
+    let low = s.hint.y > v.height() - 44.0
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    let box = v.style(ui.Style { bg: .Some(ink(0x30303b)), border: .Some(ink(0x484856)), border_w: 1.0, radius: 7.0, pad: ui.Insets.xy(9.0, 4.0), shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.35, fade_enter: true })
+    v.col("hint", ui.Box { style: over, w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: if low { s.hint.y - 66.0 } else { s.hint.y + 6.0 }, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.row("b", ui.Box { style: box, w: .Hug }) { mut v => v.text("t", s.hint.text, v.style(words(FG, f))) }
+    }
+}

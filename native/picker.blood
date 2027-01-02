@@ -264,7 +264,7 @@ const PICK_LIST_W: f32 = 400.0
 const PICK_SIDE_W: f32 = 272.0
 
 priv fn pane_style(mut v: ui.View<Msg>, pad: f32) -> ui.StyleId {
-    v.style(ui.Style { bg: .Some(ink(RAISE)), hover_bg: .Some(ink(RAISE)), pressed_bg: .Some(ink(RAISE)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.all(pad), shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: 0.34 })
+    v.style(ui.Style { bg: .Some(ink(RAISE)), hover_bg: .Some(ink(RAISE)), pressed_bg: .Some(ink(RAISE)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.all(pad), shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: 0.34, fade_enter: true })
 }
 
 /// The panes over the message box, and under them a layer that closes them.

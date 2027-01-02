@@ -129,6 +129,9 @@ pub enum Msg {
     GoalAct { goal: i64, action: str }
     ToggleHistory { name: str }
     ChartAt { slot: i64 }
+    /// The pointer came to a button with a hint, or left it.
+    HintAt { text: str, x: f32, y: f32 }
+    HintOpen { text: str }
     Dismiss
 }
 
@@ -167,6 +170,7 @@ pub struct App {
     pub view: ThreadView = ThreadView { rev: "" }
     pub draft: Area = Area {}
     pub menu: Menu = Menu {}
+    pub hint: Hint = Hint {}
     pub sheet: Sheet = Sheet {}
     pub kits: Vec<CaptainKit> = []
     /// Of the open thread, when it is a Captain.
@@ -933,6 +937,8 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         }
         .ToggleHistory { name } => s.history_open = if s.history_open == name { "" } else { name }
         .ChartAt { slot } => s.chart_at = slot
+        .HintAt { text, x, y } => s.hint = Hint { text, x, y }
+        .HintOpen { text } => s.hint.open = s.hint.text == text
         .Dismiss => {
             s.menu = Menu {}
             s.sheet = Sheet {}
@@ -1026,6 +1032,7 @@ priv fn side_head(s: App, mut v: ui.View<Msg>, key: str, name: str, move add: Op
                 v.on_click(move msg)
                 draw_ui_icon(mut v, "plus", s.icons.plus_m, 14.0)
             }
+            hint_on(s, mut v, if key == "sec_cap" { "New Captain" } else { "New thread without a project" })
         }
     }
 }
@@ -1130,6 +1137,7 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
                         v.on_click(.NewIn { folder: cwd.clone() })
                         draw_ui_icon(mut v, "plus", s.icons.plus_m, 14.0)
                     }
+                    hint_on(s, mut v, "New thread in ${short(proj_label, 24)}")
                 }
                 if !closed {
                     v.col("grp_items_$gi", ui.Box { pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 6.0 }, gap: 1.0 }) { mut v =>
@@ -1306,87 +1314,97 @@ pub fn message_box(s: App, home: bool, mut v: ui.View<Msg>) {
             }
         }
     }
-    v.col("box", ui.Box { style: box, gap: 8.0 }) { mut v =>
-        let ghost_on = s.page == .Thread && !s.view.busy && s.draft.is_empty() && !s.suggestion.is_empty()
-        let hint = if s.view.busy { "Steer $agent while it works" } else if ghost_on { s.suggestion.clone() } else if home { "Describe a task, a bug or a question" } else { "Ask $agent anything" }
-        v.col("words", ui.Box {}) { mut v =>
-            area_field(s.draft, mut v, "draft", short(hint, 110), wide, if home { 3 } else { 1 }, 10, { move change => .Draft { change: move change } }) { mut v =>
-                // Shift and Enter start a new line.
-                v.on_key(.Enter, ui.Mods {}, .Send)
-                if ghost_on { v.on_key(.Tab, ui.Mods {}, .AcceptSuggestion) }
-            }
-        }
-        v.row("bar", ui.Box { align: .Center, gap: 3.0 }) { mut v =>
-            v.row("model", ui.Box { style: chip, w: .Hug, gap: 7.0, align: .Center }) { mut v =>
-                v.on_click(.Picking)
-                draw_brand(s, mut v, "pi", agent_of(s), 14.0)
-                let named = if chosen(s) is .Some(e) { if e.model.id.is_empty() { agent } else { model_label(e.model) } } else if s.page != .Thread || s.view.model.is_empty() { agent } else { s.view.model.clone() }
-                v.text("n", short(named, 26), model)
-                let level = chosen_level(s)
-                if !level.is_empty() && level != "off" { v.text("l", level_name(level), quiet) }
-                draw_ui_icon(mut v, "ch", s.icons.chevron, 12.0)
-            }
-            v.on_input { move ev =>
-                if ev.kind is .Down { button, .. } {
-                    if button == .Left { return .Send(.PickFrom { x: ev.rect.x, top: ev.rect.y, bottom: ev.rect.y + ev.rect.h }) }
-                }
-                .Pass
-            }
-            if home {
-                v.row("folder", ui.Box { style: plain, w: .Hug, gap: 7.0, align: .Center }) { mut v =>
-                    v.on_click(.OpenFolders)
-                    let none = s.scratch || s.folder.is_empty()
-                    draw_ui_icon(mut v, "ic", if none { s.icons.scratch } else { s.icons.folder }, 14.0)
-                    v.text("where", if none { "No project" } else { short(folder_name(s.folder), 24) }, quiet)
-                    draw_ui_icon(mut v, "ch", s.icons.chevron, 12.0)
-                }
-            }
-            if !s.trouble.is_empty() { v.text("trouble", short(s.trouble, if tight { 30 } else { 60 }), bad) }
-            v.spacer("grow", .Fill, .Fixed { pt: 1.0 })
-            if home {
-                for p in s.limits {
-                    if p.id != agent_of(s) || p.limits.is_empty() { continue }
-                    let used: i64 = 0
-                    for l in p.limits { if l.used > used { used = l.used } }
-                    v.row("quota", ui.Box { style: plain, w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                        v.on_click(.Nav { page: .Usage })
-                        vial(mut v, 100 - used)
-                        v.text("left", "${if used > 100 { 0 } else { 100 - used }}% left", if used >= 90 { bad } else { quiet })
+    let busy = s.view.busy && !home
+    // The light needs the size of the box: its words, the row under them, and what is between.
+    let tall = area_height(s.draft, mut v, wide, if home { 3 } else { 1 }, 10) + 4.0 + 8.0 + 32.0 + 9.0
+    let rim = v.style(ui.Style { radius: 15.5, clip_children: true })
+    v.stack("rim", ui.Box { style: rim, h: .Fixed { pt: tall + 3.0 } }) { mut v =>
+        if busy { beam(mut v, "beam", wide + 20.0, tall + 3.0) }
+        v.col("in", ui.Box { pad: ui.Insets.all(1.5) }) { mut v =>
+            v.col("box", ui.Box { style: box, h: .Fixed { pt: tall }, gap: 8.0 }) { mut v =>
+                let ghost_on = s.page == .Thread && !s.view.busy && s.draft.is_empty() && !s.suggestion.is_empty()
+                let hint = if s.view.busy { "Steer $agent while it works" } else if ghost_on { s.suggestion.clone() } else if home { "Describe a task, a bug or a question" } else { "Ask $agent anything" }
+                v.col("words", ui.Box {}) { mut v =>
+                    area_field(s.draft, mut v, "draft", short(hint, 110), wide, if home { 3 } else { 1 }, 10, { move change => .Draft { change: move change } }) { mut v =>
+                        // Shift and Enter start a new line.
+                        v.on_key(.Enter, ui.Mods {}, .Send)
+                        if ghost_on { v.on_key(.Tab, ui.Mods {}, .AcceptSuggestion) }
                     }
                 }
-            } else {
-                if s.view.usage.total > 0 && !tight { v.text("tokens", "${short_count(s.view.usage.total)} tokens", quiet) }
-                if s.view.usage.cost_micros > 0 && !tight {
-                    v.spacer("g1", .Fixed { pt: 5.0 }, .Fixed { pt: 1.0 })
-                    v.text("cost", money(s.view.usage.cost_micros), quiet)
-                }
-                if s.view.limit is .Some(l) {
-                    v.row("limit", ui.Box { style: plain, w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                        v.on_click(.Nav { page: .Usage })
-                        vial(mut v, 100 - l.used)
-                        v.text("left", "${100 - l.used}% left", if l.used >= 90 { bad } else { quiet })
+                v.row("bar", ui.Box { align: .Center, gap: 3.0 }) { mut v =>
+                    v.row("model", ui.Box { style: chip, w: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                        v.on_click(.Picking)
+                        draw_brand(s, mut v, "pi", agent_of(s), 14.0)
+                        let named = if chosen(s) is .Some(e) { if e.model.id.is_empty() { agent } else { model_label(e.model) } } else if s.page != .Thread || s.view.model.is_empty() { agent } else { s.view.model.clone() }
+                        v.text("n", short(named, 26), model)
+                        let level = chosen_level(s)
+                        if !level.is_empty() && level != "off" { v.text("l", level_name(level), quiet) }
+                        draw_ui_icon(mut v, "ch", s.icons.chevron, 12.0)
+                    }
+                    v.on_input { move ev =>
+                        if ev.kind is .Down { button, .. } {
+                            if button == .Left { return .Send(.PickFrom { x: ev.rect.x, top: ev.rect.y, bottom: ev.rect.y + ev.rect.h }) }
+                        }
+                        .Pass
+                    }
+                    if home {
+                        v.row("folder", ui.Box { style: plain, w: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                            v.on_click(.OpenFolders)
+                            let none = s.scratch || s.folder.is_empty()
+                            draw_ui_icon(mut v, "ic", if none { s.icons.scratch } else { s.icons.folder }, 14.0)
+                            v.text("where", if none { "No project" } else { short(folder_name(s.folder), 24) }, quiet)
+                            draw_ui_icon(mut v, "ch", s.icons.chevron, 12.0)
+                        }
+                    }
+                    if !s.trouble.is_empty() { v.text("trouble", short(s.trouble, if tight { 30 } else { 60 }), bad) }
+                    v.spacer("grow", .Fill, .Fixed { pt: 1.0 })
+                    if home {
+                        for p in s.limits {
+                            if p.id != agent_of(s) || p.limits.is_empty() { continue }
+                            let used: i64 = 0
+                            for l in p.limits { if l.used > used { used = l.used } }
+                            v.row("quota", ui.Box { style: plain, w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                v.on_click(.Nav { page: .Usage })
+                                vial(mut v, 100 - used)
+                                v.text("left", "${if used > 100 { 0 } else { 100 - used }}% left", if used >= 90 { bad } else { quiet })
+                            }
+                        }
+                    } else {
+                        if s.view.usage.total > 0 && !tight { v.text("tokens", "${short_count(s.view.usage.total)} tokens", quiet) }
+                        if s.view.usage.cost_micros > 0 && !tight {
+                            v.spacer("g1", .Fixed { pt: 5.0 }, .Fixed { pt: 1.0 })
+                            v.text("cost", money(s.view.usage.cost_micros), quiet)
+                        }
+                        if s.view.limit is .Some(l) {
+                            v.row("limit", ui.Box { style: plain, w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                v.on_click(.Nav { page: .Usage })
+                                vial(mut v, 100 - l.used)
+                                v.text("left", "${100 - l.used}% left", if l.used >= 90 { bad } else { quiet })
+                            }
+                        }
+                    }
+                    if ghost_on {
+                        v.row("tab_hint", ui.Box { style: plain, w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                            v.on_click(.AcceptSuggestion)
+                            cap(mut v, "k", "Tab")
+                            v.text("t", "use", quiet)
+                        }
+                    }
+                    if s.view.busy && !home {
+                        let halt = v.style(ui.Style { bg: .Some(ink(CHOSEN)), hover_bg: .Some(ink(EDGE)), radius: 9.0, animate: true })
+                        v.row("stop", ui.Box { style: halt, w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
+                            v.on_click(.Stop)
+                            v.describe_click_label("Stop")
+                            draw_ui_icon(mut v, "t", s.icons.stop, 14.0)
+                        }
+                        hint_on(s, mut v, "Stop")
+                    }
+                    v.row("send", ui.Box { style: go, w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
+                        v.on_click(.Send)
+                        v.describe_click_label("Send")
+                        draw_ui_icon(mut v, "t", if ready { s.icons.send_a } else { s.icons.send_m }, 16.0)
                     }
                 }
-            }
-            if ghost_on {
-                v.row("tab_hint", ui.Box { style: plain, w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                    v.on_click(.AcceptSuggestion)
-                    cap(mut v, "k", "Tab")
-                    v.text("t", "use", quiet)
-                }
-            }
-            if s.view.busy && !home {
-                let halt = v.style(ui.Style { bg: .Some(ink(CHOSEN)), hover_bg: .Some(ink(EDGE)), radius: 9.0, animate: true })
-                v.row("stop", ui.Box { style: halt, w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
-                    v.on_click(.Stop)
-                    v.describe_click_label("Stop")
-                    draw_ui_icon(mut v, "t", s.icons.stop, 14.0)
-                }
-            }
-            v.row("send", ui.Box { style: go, w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
-                v.on_click(.Send)
-                v.describe_click_label("Send")
-                draw_ui_icon(mut v, "t", if ready { s.icons.send_a } else { s.icons.send_m }, 16.0)
             }
         }
     }
@@ -1405,7 +1423,7 @@ fn composer(s: App, mut v: ui.View<Msg>) {
 /// A short message at the bottom that goes by itself.
 fn toast(s: App, mut v: ui.View<Msg>) {
     if s.notice.is_empty() || s.now > s.notice_until { return }
-    let st = v.style(ui.Style { bg: .Some(ink(CHOSEN)), border: .Some(ink(0x4a4a58)), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(16.0, 9.0), shadow_blur: 22.0, shadow_dy: 8.0, shadow_alpha: 0.4 })
+    let st = v.style(ui.Style { bg: .Some(ink(CHOSEN)), border: .Some(ink(0x4a4a58)), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(16.0, 9.0), shadow_blur: 22.0, shadow_dy: 8.0, shadow_alpha: 0.4, fade_enter: true })
     let over = v.style(ui.Style { overlay: true, blocks_input: false })
     v.col("toast", ui.Box { style: over, w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 26.0 } }) { mut v =>
         v.row("t", ui.Box { style: st, w: .Hug }) { mut v =>
@@ -1462,6 +1480,7 @@ fn draw(s: App, mut v: ui.View<Msg>) {
                                         draw_ui_icon(mut v, "ic", if s.show_sidechat { s.icons.sidechat_a } else { s.icons.sidechat_m }, 13.5)
                                         if !tight { v.text("t", "Side chat", fg) }
                                     }
+                                    hint_on(s, mut v, "Side chat  Ctrl+Shift+S")
                                     let ch_btn = pill_style(mut v, s.show_changes)
                                     v.row("changes_btn", ui.Box { style: ch_btn, w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                                         v.on_click(.ToggleChanges)
@@ -1470,12 +1489,14 @@ fn draw(s: App, mut v: ui.View<Msg>) {
                                         if !tight { v.text("t", "Changes", fg) }
                                         if n > 0 { v.text("n", "$n", fg) }
                                     }
+                                    hint_on(s, mut v, "Changes  Ctrl+Shift+G")
                                     let x = (if s.sidebar_open { 269.0 } else { 0.0 }) + room - 250.0
                                     v.row("more", ui.Box { style: button_style(mut v, !s.menu.id.is_empty() && s.menu.id == s.open), w: .Hug }) { mut v =>
                                         v.on_click(.OpenMenu { id: s.open.clone(), x, y: 52.0 })
                                         v.describe_click_label("More")
                                         draw_ui_icon(mut v, "ic", s.icons.dots, 16.0)
                                     }
+                                    hint_on(s, mut v, "More")
                                 }
                             }
                             divider(mut v, "bar_div")
@@ -1504,6 +1525,7 @@ fn draw(s: App, mut v: ui.View<Msg>) {
         if s.sheet.kind != .None { sheet_overlay(s, mut v) }
         if !s.menu.id.is_empty() { menu_overlay(s, mut v) }
         toast(s, mut v)
+        hint_overlay(s, mut v)
     }
     v.key(.Escape, ui.Mods {}, .Dismiss)
     v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .New)
@@ -1589,7 +1611,7 @@ fn field_id(s: App) -> ui.Id {
     if s.page == .Thread && s.show_sidechat && s.side_typing { return frame.child("root").child("sidechat").child("foot").child("box").child("draft").child("edit") }
     let main = frame.child("root").child("main")
     let at = if s.page == .Home { main.child("home").child("page").child("center").child("inner") } else { main.child("foot").child("composer") }
-    at.child("box").child("words").child("draft").child("edit")
+    at.child("rim").child("in").child("box").child("words").child("draft").child("edit")
 }
 
 /// How far down the thread is scrolled.
@@ -1631,13 +1653,10 @@ fn to_newest(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, log: ui.Id) -> 
         let leased = r.take_slot(ix)
         if move leased is .Some(slot) {
             defer r.restore_slot(ix, move slot)
-            let x: f32 = 700.0
-            let y: f32 = 200.0
-            if slot.session.scene.slab.shown.find(log) is .Some(at) {
-                let r = slot.session.scene.slab.shown.presented[at]
-                x = r.x + r.w * 0.5
-                y = r.y + r.h * 0.5
-            }
+            // Where it is now. When it isn't shown, the wheel would turn something else.
+            let .Some(ix) = slot.session.scene.slab.shown.find(log) else { return at }
+            let r = slot.session.scene.slab.shown.presented[ix]
+            let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
             slot.session.scene.input_with(mut s, .Wheel { x, y, dy: 1000000.0 }, draw, { mut _s, move _m, move c => move c })
             at = slot.session.scene.scroll_of(log)
         }
@@ -1720,6 +1739,10 @@ pub fn main() -> u8 {
                         let waiting = msg is .Tick
                         // Opening something puts the caret in its field. It is there once it has been drawn.
                         if msg is .FocusField { cmds.focus(was) }
+                        // A hint opens after a moment, and goes as soon as anything else is done.
+                        if msg is .HintAt { text, .. } {
+                            if !text.is_empty() { cmds.after(std.time.millis(420), .HintOpen { text: text.clone() }) }
+                        } else if !(msg is .Tick | .HintOpen { .. } | .FocusField | .ChartAt { .. }) { s.hint = Hint {} }
                         if msg is .New | .NewScratch | .NewIn { .. } | .Open { .. } | .Dismiss { cmds.after(std.time.millis(30), .FocusField) }
                         match try act(mut s, move msg) {
                             .Ok(_) => ()

@@ -205,20 +205,6 @@ pub fn switch(mut v: ui.View<Msg>, key: str, on: bool, move msg: Msg) {
     }
 }
 
-/// What holds choices of which one is on.
-pub fn segments_style(mut v: ui.View<Msg>) -> ui.StyleId {
-    v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, radius: 9.0, pad: ui.Insets.all(3.0) })
-}
-
-pub fn segment(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
-    let box = v.style(ui.Style { bg: if on { .Some(ink(CHOSEN)) } else { .None }, hover_bg: .Some(ink(if on { CHOSEN } else { HOVER })), radius: 6.0, pad: ui.Insets.xy(11.0, 4.5), animate: true })
-    let text = v.style(words(if on { FG } else { MUTED }, font(12.5, ui.FACE_MEDIUM)))
-    v.row(key, ui.Box { style: box, w: .Hug }) { mut v =>
-        v.on_click(move msg)
-        v.text("t", label, text)
-    }
-}
-
 priv fn digits_at(b: [u8], from: u64, n: u64) -> i64 {
     let sum: i64 = 0
     for i in from..(from + n) { sum = sum * 10 + b[i].to_i64() - 48 }

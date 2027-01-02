@@ -27,12 +27,10 @@ pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
     let add_st = v.style(words(0x9ccc8f, font(12.0, ui.FACE_MONO)))
     let del_st = v.style(words(0xf07178, font(12.0, ui.FACE_MONO)))
     let hunk_st = v.style(words(0x8fc3cf, font(12.0, ui.FACE_MONO)))
-    let ctx_st = v.style(words(SOFT, font(12.0, ui.FACE_MONO)))
     let field_st = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(LINE)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(9.0, 6.0), font: font(13.0) })
     let commit_btn = v.style(ui.Style { bg: .Some(ink(BLOOD)), hover_bg: .Some(ink(0xf0666f)), radius: 8.0, pad: ui.Insets.xy(12.0, 6.0), animate: true })
     let dark = v.style(words(0x190506, font(12.5, ui.FACE_SEMIBOLD)))
 
-    let line_cap: u64 = if s.panel_wide { 140 } else { 58 }
     let total_add: i64 = 0
     let total_del: i64 = 0
     for f in s.changes.files {
@@ -49,20 +47,19 @@ pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
                 if total_del > 0 { v.text("td", "-$total_del", del_st) }
             }
             v.row("acts", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                v.row("split", ui.Box { style: segments_style(mut v), w: .Hug }) { mut v =>
-                    segment(mut v, "one", "Unified", !s.diff_split, if s.diff_split { .ToggleDiffSplit } else { .Nothing })
-                    segment(mut v, "two", "Split", s.diff_split, if s.diff_split { .Nothing } else { .ToggleDiffSplit })
-                }
+                segments(mut v, "split", [("one", "Unified"), ("two", "Split")], if s.diff_split { "two" } else { "one" }) { id => if (id == "two") == s.diff_split { .Nothing } else { .ToggleDiffSplit } }
                 let wide_btn = button_style(mut v, s.panel_wide)
                 v.row("wide", ui.Box { style: wide_btn, w: .Hug }) { mut v =>
                     v.on_click(.ToggleWide)
                     draw_ui_icon(mut v, "t", if s.panel_wide { s.icons.shrink } else { s.icons.expand }, 13.0)
                 }
+                hint_on(s, mut v, "Wider or narrower")
                 let close = button_style(mut v, false)
                 v.row("x", ui.Box { style: close, w: .Hug }) { mut v =>
                     v.on_click(.ToggleChanges)
                     draw_ui_icon(mut v, "t", s.icons.close, 14.0)
                 }
+                hint_on(s, mut v, "Close")
             }
         }
 
@@ -78,7 +75,19 @@ pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
                     let row = button_style(mut v, on)
                     v.row("cf_${f.path}", ui.Box { style: row, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
                         v.on_click(.OpenDiff { path: f.path.clone() })
-                        v.text("p", short(f.path, 34), fg)
+                        let name = folder_name(f.path)
+                        let dir = f.path[0..f.path.len() - name.len()].clone()
+                        v.row("p", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+                            let (letter, color) = match f.status {
+                                "new" | "added" | "untracked" => ("A", add_st)
+                                "deleted" => ("D", del_st)
+                                "renamed" => ("R", hunk_st)
+                                _ => ("M", hunk_st)
+                            }
+                            v.text("s", letter, color)
+                            v.text("n", short(name, 30), fg)
+                            if !dir.is_empty() { v.text("d", short(dir, if s.panel_wide { 60 } else { 18 }), muted) }
+                        }
                         v.row("stat", ui.Box { w: .Hug, gap: 5.0 }) { mut v =>
                             if f.add is .Some(a) {
                                 if a > 0 { v.text("a", "+$a", add_st) }
@@ -91,61 +100,9 @@ pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
                 }
             }
 
-            // Diff preview (Unified or Split; click any line to attach a review comment chip to composer)
-            let diff_box = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(LINE)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(8.0, 8.0) })
-            v.scroll("ch_diff", ui.Box { style: diff_box, h: .Fill, gap: 1.0 }) { mut v =>
-                if s.diff.diff.is_empty() {
-                    v.text("empty", "Select a file to inspect its diff.", muted)
-                } else if s.diff_split {
-                    let half_cap: u64 = if s.panel_wide { 64 } else { 26 }
-                    let n: u64 = 0
-                    for line in s.diff.diff.split("\n") {
-                        if n >= 260 { break }
-                        let is_add = line.starts_with("+") && !line.starts_with("+++")
-                        let is_del = line.starts_with("-") && !line.starts_with("---")
-                        let is_hunk = line.starts_with("@@")
-                        let picked = !s.review_line.is_empty() && s.review_line == line
-                        let r_st = v.style(ui.Style { bg: if picked { .Some(ink_a(BLOOD, 0.14)) } else { .None }, hover_bg: .Some(ink(HOVER)), radius: 3.0 })
-                        v.row("dl$n", ui.Box { style: r_st, gap: 8.0 }) { mut v =>
-                            v.on_click(.PickDiffLine { line: line.clone() })
-                            if is_hunk {
-                                v.text_box("h", short(line, line_cap), .Fill, .Fixed { pt: 16.5 }, hunk_st)
-                            } else if is_del {
-                                v.text_box("l", short(line, half_cap), .Fill, .Fixed { pt: 16.5 }, del_st)
-                                v.text_box("r", "", .Fill, .Fixed { pt: 16.5 }, ctx_st)
-                            } else if is_add {
-                                v.text_box("l", "", .Fill, .Fixed { pt: 16.5 }, ctx_st)
-                                v.text_box("r", short(line, half_cap), .Fill, .Fixed { pt: 16.5 }, add_st)
-                            } else {
-                                v.text_box("l", short(line, half_cap), .Fill, .Fixed { pt: 16.5 }, ctx_st)
-                                v.text_box("r", short(line, half_cap), .Fill, .Fixed { pt: 16.5 }, ctx_st)
-                            }
-                        }
-                        n += 1
-                    }
-                } else {
-                    let n: u64 = 0
-                    for line in s.diff.diff.split("\n") {
-                        if n >= 260 { break }
-                        let st = if line.starts_with("+") && !line.starts_with("+++") {
-                            add_st
-                        } else if line.starts_with("-") && !line.starts_with("---") {
-                            del_st
-                        } else if line.starts_with("@@") {
-                            hunk_st
-                        } else {
-                            ctx_st
-                        }
-                        let picked = !s.review_line.is_empty() && s.review_line == line
-                        let r_st = v.style(ui.Style { bg: if picked { .Some(ink_a(BLOOD, 0.14)) } else { .None }, hover_bg: .Some(ink(HOVER)), radius: 3.0 })
-                        v.row("dl$n", ui.Box { style: r_st }) { mut v =>
-                            v.on_click(.PickDiffLine { line: line.clone() })
-                            v.text_box("t", short(line, line_cap), .Fill, .Fixed { pt: 16.5 }, st)
-                        }
-                        n += 1
-                    }
-                }
-            }
+            let diff_box = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(LINE)), border_w: 1.0, radius: 9.0 })
+            let whole = (if s.panel_wide { v.width() - (if s.sidebar_open { 269.0 } else { 0.0 }) } else { 420.0 }) - 30.0
+            v.scroll("ch_diff", ui.Box { style: diff_box, h: .Fill }) { mut v => diff_view(s, whole, mut v) }
 
             // Inline review comment bar (attaches as context chip to composer)
             if !s.diff.path.is_empty() {
@@ -274,6 +231,31 @@ priv fn summarize_models(rows: Vec<Spent>, by_cost: bool) -> Vec<ModelTotal> {
     out
 }
 
+/// How each of the five tiles went, in steps of the chart.
+priv fn trends_of(rows: Vec<Spent>, days: i64) -> Vec<Vec<i64>> {
+    let last: i64 = 0
+    for r in rows { if r.hour > last { last = r.hour } }
+    let step: i64 = if days == 1 { 1 } else if days <= 30 { 24 } else { 72 }
+    let count: i64 = if days == 1 { 24 } else if days <= 30 { days } else { 30 }
+    let out: Vec<Vec<i64>> = []
+    for _ in 0..5u64 {
+        let line: Vec<i64> = []
+        for _ in 0..count { line.push(0) }
+        out.push(line)
+    }
+    for r in rows {
+        let at = count - 1 - (last - r.hour) / step
+        if at < 0 || at >= count { continue }
+        let k = at.to_u64()
+        out[0][k] += spent_tokens(r)
+        out[1][k] += r.cached
+        out[2][k] += r.input + r.written
+        out[3][k] += r.output
+        out[4][k] += r.saved
+    }
+    out
+}
+
 priv fn build_chart_slots(rows: Vec<Spent>, days: i64, by_cost: bool) -> Vec<ChartSlot> {
     let max_hour: i64 = 0
     for r in rows {
@@ -393,20 +375,14 @@ pub fn usage_view(s: App, mut v: ui.View<Msg>) {
                         v.text("d", "From the logs of your agents on this computer.", muted)
                     }
                     v.row("ctrls", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                        v.row("range", ui.Box { style: segments_style(mut v), w: .Hug }) { mut v =>
-                            for d in [1i64, 7, 30, 90] {
-                                segment(mut v, "d_$d", if d == 1 { "24h" } else { "${d}d" }, s.usage_days == d, .SetUsageDays { days: d })
-                            }
-                        }
-                        v.row("metric", ui.Box { style: segments_style(mut v), w: .Hug }) { mut v =>
-                            segment(mut v, "mc", "Cost", by_cost, .SetUsageMetric { metric: "cost" })
-                            segment(mut v, "mt", "Tokens", !by_cost, .SetUsageMetric { metric: "tokens" })
-                        }
+                        segments(mut v, "range", [("1", "24h"), ("7", "7d"), ("30", "30d"), ("90", "90d")], "${s.usage_days}") { id => .SetUsageDays { days: count_in(id) } }
+                        segments(mut v, "metric", [("cost", "Cost"), ("tokens", "Tokens")], s.usage_metric) { id => .SetUsageMetric { metric: id.clone() } }
                         v.row("ref", ui.Box { style: btn, w: .Hug }) { mut v =>
                             v.on_click(.RefreshLimits)
                             v.describe_click_label("Read the limits again")
                             draw_ui_icon(mut v, "t", s.icons.refresh, 15.0)
                         }
+                        hint_on(s, mut v, "Read the limits again")
                     }
                 }
 
@@ -493,26 +469,22 @@ pub fn usage_view(s: App, mut v: ui.View<Msg>) {
                 }
 
                 // 5-tile KPI strip (matching web/usage.js)
+                let trends = trends_of(rows, s.usage_days)
                 v.row("kpis", ui.Box { gap: 10.0 }) { mut v =>
-                    v.col("k1", ui.Box { style: card, gap: 3.0 }) { mut v =>
-                        v.text("l", "Tokens", head)
-                        v.text("v", short_count(sum_tokens), kpi_val)
-                    }
-                    v.col("k2", ui.Box { style: card, gap: 3.0 }) { mut v =>
-                        v.text("l", "From cache", head)
-                        v.text("v", short_count(sum_cached), kpi_val)
-                    }
-                    v.col("k3", ui.Box { style: card, gap: 3.0 }) { mut v =>
-                        v.text("l", "New input", head)
-                        v.text("v", short_count(sum_in + sum_written), kpi_val)
-                    }
-                    v.col("k4", ui.Box { style: card, gap: 3.0 }) { mut v =>
-                        v.text("l", "Output", head)
-                        v.text("v", short_count(sum_out), kpi_val)
-                    }
-                    v.col("k5", ui.Box { style: card, gap: 3.0 }) { mut v =>
-                        v.text("l", "Saved by the cache", head)
-                        v.text("v", money(sum_saved), kpi_ok)
+                    let tiles: [(str, str, u32); 5] = [
+                        ("Tokens", short_count(sum_tokens), 0xb4b4c0), ("From cache", short_count(sum_cached), 0x9ccc8f)
+                        ("New input", short_count(sum_in + sum_written), 0x8ab8f0), ("Output", short_count(sum_out), BLOOD)
+                        ("Saved by the cache", money(sum_saved), 0x9ccc8f)
+                    ]
+                    let each = (wide - 40.0) / 5.0 - 34.0
+                    for i in 0..5u64 {
+                        let (name, value, color) = tiles[i]
+                        v.col("k$i", ui.Box { style: card, gap: 3.0 }) { mut v =>
+                            v.text("l", name, head)
+                            v.text("v", value, if i == 4 { kpi_ok } else { kpi_val })
+                            v.spacer("g", .Fill, .Fixed { pt: 4.0 })
+                            sparkline(mut v, "s", each, 26.0, trends[i], color)
+                        }
                     }
                 }
 

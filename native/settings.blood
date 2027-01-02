@@ -62,11 +62,7 @@ priv fn general(s: App, mut v: ui.View<Msg>) {
                 _ => ("Allow edits", "Agents edit the project and run routine commands. Other things may need your word.")
             }
             names(mut v, name, "", text)
-            v.row("modes", ui.Box { style: segments_style(mut v), w: .Hug }) { mut v =>
-                for (mode, label) in [("ask", "Ask"), ("edit", "Edit"), ("full", "Full")] {
-                    segment(mut v, mode, label, mode == s.default_mode, .SetDefaultMode { mode: mode.clone() })
-                }
-            }
+            segments(mut v, "modes", [("ask", "Ask"), ("edit", "Edit"), ("full", "Full")], s.default_mode) { id => .SetDefaultMode { mode: id.clone() } }
         }
     }
     block_of(mut v, "version", "Ichor", "") { mut v =>
@@ -151,6 +147,7 @@ priv fn mcp_page(s: App, mut v: ui.View<Msg>) {
                     v.describe_click_label("Remove")
                     draw_ui_icon(mut v, "t", s.icons.trash_m, 14.0)
                 }
+                hint_on(s, mut v, "Remove")
             }
             first = false
         }

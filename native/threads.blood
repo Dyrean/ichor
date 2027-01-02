@@ -144,7 +144,7 @@ pub fn thread_line(s: App, t: Thread, mut v: ui.View<Msg>) {
             v.text("t", short(title_of(t), 64), title)
             if !said.is_empty() {
                 v.row("s", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
-                    if works(s, t) { spinner(mut v, "sp", 11.0) }
+                    if works(s, t) { orb(mut v, "sp", 16.0, "") }
                     v.text("x", short(said, 74), if failed(t) { hot } else { muted })
                 }
             }
@@ -176,7 +176,7 @@ priv fn gap_line(mut v: ui.View<Msg>, key: str) {
 pub fn menu_overlay(s: App, mut v: ui.View<Msg>) {
     if thread_of(s, s.menu.id) is .Some(t) {
         let back = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()) })
-        let pane = v.style(ui.Style { bg: .Some(ink(RAISE)), hover_bg: .Some(ink(RAISE)), pressed_bg: .Some(ink(RAISE)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 11.0, pad: ui.Insets.all(5.0), shadow_blur: 26.0, shadow_dy: 8.0, shadow_alpha: 0.4 })
+        let pane = v.style(ui.Style { bg: .Some(ink(RAISE)), hover_bg: .Some(ink(RAISE)), pressed_bg: .Some(ink(RAISE)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 11.0, pad: ui.Insets.all(5.0), shadow_blur: 26.0, shadow_dy: 8.0, shadow_alpha: 0.4, fade_enter: true })
         let w: f32 = 232.0
         let x = if s.menu.x > v.width() - w - 8.0 { v.width() - w - 8.0 } else { s.menu.x }
         // In the lower half it grows upwards, so that all of it is seen.

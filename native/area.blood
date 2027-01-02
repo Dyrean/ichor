@@ -46,12 +46,17 @@ priv fn lines_of(text: str, mut v: ui.View<Msg>, f: ui.Font, w: f32, least: u64,
     if n < least { least } else { n }
 }
 
+/// How tall `area_field` is going to be.
+pub fn area_height(a: Area, mut v: ui.View<Msg>, w: f32, least: u64, most: u64) -> f32 {
+    lines_of(a.text(), mut v, font(14.5, ui.FACE_REGULAR, 21.0), w - 20.0, least, most).to_f32() * 21.0 + 16.0
+}
+
 /// Draws it as tall as its words, from `least` to `most` lines. `w` is the room for a line.
 pub fn area_field(a: Area, mut v: ui.View<Msg>, key: str, hint: str, w: f32, least: u64, most: u64, send: (move ui.EditorChange) -> Msg, keys: |mut ui.View<Msg>| -> ()) {
     let f = font(14.5, ui.FACE_REGULAR, 21.0)
     let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), color: .Some(ink(FG)), caret_ink: .Some(ink(BLOOD)), font: f })
     let text = a.text()
-    let h = lines_of(text, mut v, f, w - 20.0, least, most).to_f32() * 21.0 + 16.0
+    let h = area_height(a, mut v, w, least, most)
     v.stack(key, ui.Box { h: .Fixed { pt: h } }) { mut v =>
         if text.is_empty() {
             // The editor shows its own label in the colour of text, so it gets none.

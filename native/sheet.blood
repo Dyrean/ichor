@@ -489,7 +489,7 @@ pub fn quiet(mut v: ui.View<Msg>, key: str, text: str, move msg: Msg) {
 pub fn sheet_overlay(s: App, mut v: ui.View<Msg>) {
     let dim = ui.Color.from_rgb(0x000000, 0.6)
     let back = v.style(ui.Style { overlay: true, bg: .Some(dim), hover_bg: .Some(dim), pressed_bg: .Some(dim) })
-    let pane = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(PANEL)), pressed_bg: .Some(ink(PANEL)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 14.0, shadow_blur: 34.0, shadow_dy: 14.0, shadow_alpha: 0.45 })
+    let pane = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(PANEL)), pressed_bg: .Some(ink(PANEL)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 14.0, shadow_blur: 34.0, shadow_dy: 14.0, shadow_alpha: 0.45, fade_enter: true })
     let title = v.style(words(FG, font(17.0, ui.FACE_SEMIBOLD)))
     let muted = v.style(words(MUTED, font(13.0, ui.FACE_REGULAR, 19.0)))
     let k = s.sheet
@@ -604,15 +604,11 @@ priv fn automation_body(s: App, mut v: ui.View<Msg>) {
     label(mut v, "name", "Name", "") { mut v => line(mut v, "f", "Nightly check", k.name, .Name) }
     label(mut v, "prompt", "Prompt", "") { mut v => words_box(mut v, "b", "Run the tests. If any fail, find the cause and fix it, and tell me what it was.", k.about, .About, 4) }
     label(mut v, "when", "When", schedule_text((try cron_of(k)).ok() ?? "")) { mut v =>
-        v.row("kinds", ui.Box { style: segments_style(mut v), w: .Hug }) { mut v =>
-            for (value, text) in [("", "By hand"), ("hour", "Hourly"), ("day", "Daily"), ("work", "Weekdays"), ("week", "Weekly"), ("own", "Cron")] {
-                segment(mut v, "w$value", text, k.when == value, .SetSheet { what: "when", value: value.clone() })
-            }
-        }
+        segments(mut v, "kinds", [("", "By hand"), ("hour", "Hourly"), ("day", "Daily"), ("work", "Weekdays"), ("week", "Weekly"), ("own", "Cron")], k.when) { id => .SetSheet { what: "when", value: id.clone() } }
         if k.when == "week" {
-            v.row("days", ui.Box { style: segments_style(mut v), w: .Hug }) { mut v =>
-                for i in 0..7u64 { segment(mut v, "d$i", DAYS[i][0..3].clone(), k.day == i.to_i64(), .SetSheet { what: "day", value: "$i" }) }
-            }
+            let days: Vec<(str, str)> = []
+            for i in 0..7u64 { days.push(("$i", DAYS[i][0..3].clone())) }
+            segments(mut v, "days", days, "${k.day}") { id => .SetSheet { what: "day", value: id.clone() } }
         }
         if k.when == "own" {
             line(mut v, "cron", "0 9 * * 1-5", k.cron, .Cron)
@@ -623,11 +619,7 @@ priv fn automation_body(s: App, mut v: ui.View<Msg>) {
     agents(s, mut v)
     folders_row(s, mut v)
     label(mut v, "mode", "Permissions", "") { mut v =>
-        v.row("m", ui.Box { style: segments_style(mut v), w: .Hug }) { mut v =>
-            for (value, text) in [("ask", "Ask first"), ("edit", "Allow edits"), ("full", "Full access")] {
-                segment(mut v, value, text, k.mode == value, .SetSheet { what: "mode", value: value.clone() })
-            }
-        }
+        segments(mut v, "m", [("ask", "Ask first"), ("edit", "Allow edits"), ("full", "Full access")], k.mode) { id => .SetSheet { what: "mode", value: id.clone() } }
     }
     tick_line(s, mut v, "single", "Go on in the same thread", if k.single { "Each run remembers the last." } else { "Each run starts a thread of its own." }, k.single)
     label(mut v, "most", "Most runs a day", "Empty for no limit") { mut v =>

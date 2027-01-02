@@ -64,7 +64,8 @@ pub fn rich(mut v: ui.View<Msg>, key: str, b: Block, w: f32, size: f32, line: f3
         v.text_box(key, b.text, .Fill, .Hug, v.style(words(color, font(size, ui.FACE_REGULAR, line))))
         return
     }
-    let rows = lay_out(b.runs, mut v, size, w)
+    // A little less than there is: each text takes whole points.
+    let rows = lay_out(b.runs, mut v, size, w - 8.0)
     let code = v.style(ui.Style { bg: .Some(ink(CHOSEN)), radius: 5.0, pad: ui.Insets.xy(4.5, 0.0) })
     let inside = v.style(words(0xe6c9cc, font(size - 1.5, ui.FACE_MONO)))
     let strong = v.style(words(FG, font(size, ui.FACE_SEMIBOLD)))
@@ -394,9 +395,9 @@ pub fn transcript_of(s: App, view: ThreadView, side: bool, w: f32, mut v: ui.Vie
         }
     }
     if view.busy {
-        v.row("working", ui.Box { gap: 10.0, align: .Center, h: .Fixed { pt: 30.0 } }) { mut v =>
-            spinner(mut v, "sp", 14.0)
+        v.row("working", ui.Box { gap: 10.0, align: .Center, h: .Fixed { pt: 36.0 } }) { mut v =>
             let (_, name, about) = step_of(s, view.doing)
+            orb(mut v, "orb", 28.0, name)
             let doing = if view.doing.is_empty() || view.doing == "Thinking" { "Thinking" } else { "${now_of(name)}  $about" }
             v.text_box("doing", short(doing, ((w - 100.0) / 7.6).to_u64()), .Fill, .Hug, v.style(words(SOFT, font(13.0))))
             if !side && s.busy_ticks > 8 { v.text("et", elapsed_label(s.busy_ticks), muted) }
