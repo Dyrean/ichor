@@ -260,11 +260,6 @@ test "when a limit is full again" {
     assert even_left("5 hours", "2027-01-02T02:02:41Z", 1798855361 - 9000) == 50
 }
 
-/// Compact animated liquid vial (used in tight rows & headers).
-pub fn vial(mut v: ui.View<Msg>, left: i64) {
-    liquid_bar(mut v, "vial", 52.0, 11.0, left)
-}
-
 /// Hairline horizontal divider.
 pub fn divider(mut v: ui.View<Msg>, key: str) {
     let line = v.style(ui.Style { bg: .Some(ink(LINE)) })

@@ -121,6 +121,8 @@ pub enum Msg {
     RemoveReviewNote { index: u64 }
     QuickReply { text: str }
     OpenMenu { id: str, x: f32, y: f32 }
+    /// The card about what is left, at the ring that was pressed.
+    OpenMeter { right: f32, top: f32 }
     MenuPage { page: str }
     Do { id: str, act: Act }
     OpenSheet { kind: SheetKind, id: str }
@@ -602,6 +604,7 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
     match move msg {
         .Tick => tick(mut s)?
         .Nav { page } => {
+            s.menu = Menu {}
             s.page = page
             s.overlay = .None
             s.pick.open = false
@@ -991,6 +994,11 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             s.menu = Menu { id, x, y }
             s.pick.open = false
             s.confirm_delete = false
+        }
+        .OpenMeter { right, top } => {
+            s.menu = Menu { id: "meter", x: right, y: top, page: "meter" }
+            s.pick.open = false
+            s.limits = (try limits(s.base, s.key)).ok() ?? s.limits
         }
         .MenuPage { page } => s.menu.page = page
         .Do { id, act } => do_act(mut s, id, act)?
@@ -1472,31 +1480,7 @@ pub fn message_box(s: App, home: bool, mut v: ui.View<Msg>) {
                     }
                     if !s.trouble.is_empty() { v.text("trouble", short(s.trouble, if tight { 30 } else { 60 }), bad) }
                     v.spacer("grow", .Fill, .Fixed { pt: 1.0 })
-                    if home {
-                        for p in s.limits {
-                            if p.id != agent_of(s) || p.limits.is_empty() { continue }
-                            let used: i64 = 0
-                            for l in p.limits { if l.used > used { used = l.used } }
-                            v.row("quota", ui.Box { style: plain, w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                                v.on_click(.Nav { page: .Usage })
-                                vial(mut v, 100 - used)
-                                v.text("left", "${if used > 100 { 0 } else { 100 - used }}% left", if used >= 90 { bad } else { quiet })
-                            }
-                        }
-                    } else {
-                        if s.view.usage.total > 0 && !tight { v.text("tokens", "${short_count(s.view.usage.total)} tokens", quiet) }
-                        if s.view.usage.cost_micros > 0 && !tight {
-                            v.spacer("g1", .Fixed { pt: 5.0 }, .Fixed { pt: 1.0 })
-                            v.text("cost", money(s.view.usage.cost_micros), quiet)
-                        }
-                        if s.view.limit is .Some(l) {
-                            v.row("limit", ui.Box { style: plain, w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                                v.on_click(.Nav { page: .Usage })
-                                vial(mut v, 100 - l.used)
-                                v.text("left", "${100 - l.used}% left", if l.used >= 90 { bad } else { quiet })
-                            }
-                        }
-                    }
+                    meter(s, mut v, tight)
                     if ghost_on {
                         v.row("tab_hint", ui.Box { style: plain, w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                             v.on_click(.AcceptSuggestion)
@@ -1651,7 +1635,7 @@ fn draw(s: App, mut v: ui.View<Msg>) {
             folder_overlay(s, mut v)
         }
         if s.sheet.kind != .None { sheet_overlay(s, mut v) }
-        if !s.menu.id.is_empty() { menu_overlay(s, mut v) }
+        if s.menu.page == "meter" { meter_card(s, mut v) } else if !s.menu.id.is_empty() { menu_overlay(s, mut v) }
         toast(s, mut v)
         hint_overlay(s, mut v)
     }

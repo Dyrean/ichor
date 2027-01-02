@@ -1,0 +1,154 @@
+namespace native
+
+// What is left of the plan, as a ring in the message box, and the card it opens: how full the context is, what the
+// thread used, and every limit of the plan.
+
+/// Quiet while there is enough, amber when a quarter is left, and red at the end.
+pub fn left_color(left: i64) -> u32 {
+    if left <= 10 { BLOOD } else if left <= 25 { 0xe5a86b } else { SOFT }
+}
+
+/// The limits that count for the model in use: those of its group, or all when the plan has no groups.
+pub fn limits_now(s: App) -> Vec<PlanLimitItem> {
+    let model = if chosen(s) is .Some(e) { e.model.id.clone() } else { "" }
+    let model = if model.is_empty() && s.page == .Thread { s.view.model.clone() } else { model }
+    let all: Vec<PlanLimitItem> = []
+    let mine: Vec<PlanLimitItem> = []
+    for p in s.limits {
+        if p.id != agent_of(s) { continue }
+        for l in p.limits {
+            all.push(l.clone())
+            if !model.is_empty() && l.models.contains(model) { mine.push(l.clone()) }
+        }
+    }
+    if mine.is_empty() { all } else { mine }
+}
+
+/// What is left of the limit that ends first, 0 to 100, or -1 when the agent doesn't say.
+pub fn plan_left(s: App) -> i64 {
+    let used: i64 = -1
+    if s.page == .Thread {
+        if s.view.limit is .Some(l) { used = l.used }
+    } else {
+        for l in limits_now(s) { if l.used > used { used = l.used } }
+    }
+    if used < 0 { -1 } else if used >= 100 { 0 } else { 100 - used }
+}
+
+/// How full the context of the thread is, 0 to 100, or -1 when that isn't known.
+pub fn context_full(s: App) -> i64 {
+    let u = s.view.usage
+    if s.page != .Thread || u.used <= 0 || u.size <= 0 { return -1 }
+    let pct = (u.used * 100 + u.size / 2) / u.size
+    if pct > 100 { 100 } else { pct }
+}
+
+fn ring(mut v: ui.View<Msg>, key: str, size: f32, share: i64, color: u32) {
+    let at = v.spring("s$key", share.to_f32() / 100.0, motion.REFLOW)
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let mid = ui.canvas.Pt.new(size * 0.5, size * 0.5)
+        let r = size * 0.5 - 1.5
+        c.arc(mid, r, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: 2.2, ink: ink(if share <= 0 { BLOOD_DEEP } else { EDGE }) })
+        if at > 0.01 { c.arc(mid, r, -1.5707963, -1.5707963 + 6.2831853 * at, ui.canvas.StrokeStyle { width: 2.2, ink: ink(color), caps: 3u32 }) }
+    }
+}
+
+/// The ring and its words. Nothing is there when nothing is known.
+pub fn meter(s: App, mut v: ui.View<Msg>, tight: bool) {
+    let left = plan_left(s)
+    let full = context_full(s)
+    let total = if s.page == .Thread { s.view.usage.total } else { 0 }
+    if left < 0 && full < 0 && total <= 0 { return }
+    v.row("meter", ui.Box { style: button_style(mut v, s.menu.page == "meter"), w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.on_click(.OpenMeter { right: 0.0, top: 0.0 })
+        v.describe_click_label("What is left")
+        // The context is only worth words here when it gets tight, or when there is no plan to show.
+        if full >= 75 || (left < 0 && full >= 0) {
+            let color = left_color(100 - full)
+            ring(mut v, "cr", 14.0, full, color)
+            v.text("ct", if tight { "$full%" } else { "Context $full%" }, v.style(words(if full >= 75 { color } else { MUTED }, font(13.0))))
+        }
+        if left >= 0 {
+            let color = left_color(left)
+            ring(mut v, "lr", 14.0, left, color)
+            v.text("lt", if tight { "$left%" } else { "$left% left" }, v.style(words(if left <= 25 { color } else { MUTED }, font(13.0))))
+        } else if full < 0 {
+            v.text("tt", "${short_count(total)} tokens", v.style(words(MUTED, font(13.0))))
+        }
+    }
+    v.on_input { move ev =>
+        if ev.kind is .Down { button, .. } {
+            if button == .Left { return .Send(.OpenMeter { right: ev.rect.x + ev.rect.w, top: ev.rect.y }) }
+        }
+        .Pass
+    }
+}
+
+/// One thing that fills or empties: its name, how much, a bar, and a word under it.
+fn gauge(mut v: ui.View<Msg>, key: str, w: f32, name: str, says: str, share: i64, color: u32, under: str) {
+    v.col(key, ui.Box { gap: 6.0 }) { mut v =>
+        v.row("t", ui.Box { justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("n", name, v.style(words(FG, font(13.0))))
+            v.text("s", says, v.style(words(color, font(13.0))))
+        }
+        flat_bar(mut v, "b", w, share, color)
+        if !under.is_empty() { v.text("u", under, v.style(words(MUTED, font(12.0)))) }
+    }
+}
+
+pub fn meter_card(s: App, mut v: ui.View<Msg>) {
+    let back = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()) })
+    let pane = v.style(ui.Style { bg: .Some(ink(RAISE)), hover_bg: .Some(ink(RAISE)), pressed_bg: .Some(ink(RAISE)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.all(14.0), shadow_blur: 26.0, shadow_dy: 8.0, shadow_alpha: 0.4, fade_enter: true })
+    let head = v.style(words(MUTED, font(12.0, ui.FACE_MEDIUM)))
+    let quiet = v.style(words(MUTED, font(13.0)))
+    let soft = v.style(words(SOFT, font(13.0)))
+    let w: f32 = 300.0
+    let in_w = w - 30.0
+    let right = if s.menu.x <= 0.0 || s.menu.x > v.width() - 8.0 { v.width() - 8.0 } else { s.menu.x }
+    let x = if right - w < 8.0 { 8.0 } else { right - w }
+    let y = if s.menu.y <= 0.0 { v.height() - 60.0 } else { s.menu.y }
+    // Over the message box, or under it when there is no room.
+    let up = y > 340.0
+    let pad = if up { ui.Insets { left: x, top: 0.0, right: 0.0, bottom: v.height() - y + 8.0 } } else { ui.Insets { left: x, top: y + 40.0, right: 0.0, bottom: 0.0 } }
+    v.col("menu", ui.Box { style: back, w: .Fill, h: .Fill, justify: if up { .End } else { .Start }, pad }) { mut v =>
+        v.on_click(.Dismiss)
+        v.col("pane", ui.Box { style: pane, w: .Fixed { pt: w }, gap: 12.0 }) { mut v =>
+            v.on_click(.Nothing)
+            let u = s.view.usage
+            let full = context_full(s)
+            let here = s.page == .Thread && (full >= 0 || u.total > 0)
+            if here {
+                v.text("h1", "This thread", head)
+                if full >= 0 { gauge(mut v, "context", in_w, "Context", "${short_count(u.used)} of ${short_count(u.size)}", full, left_color(100 - full), if full >= 75 { "Nearly full. A new thread starts fresh." } else { "" }) }
+                if u.total > 0 {
+                    v.row("total", ui.Box { justify: .SpaceBetween }) { mut v =>
+                        v.text("n", "Used so far", quiet)
+                        v.text("s", if u.cost_micros > 0 { "${short_count(u.total)} tokens  ·  ${money(u.cost_micros)}" } else { "${short_count(u.total)} tokens" }, soft)
+                    }
+                }
+            }
+            let now = limits_now(s)
+            if !now.is_empty() {
+                if here { divider(mut v, "d1") }
+                v.text("h2", "${harness_name(s, agent_of(s))} plan", head)
+                let several = false
+                for l in now { several = several || l.group != now[0].group }
+                let i: u64 = 0
+                for l in now {
+                    if i >= 6 { break }
+                    let left = if l.used >= 100 { 0 } else { 100 - l.used }
+                    let wait = time_left(l.resets, s.now)
+                    let under = if !wait.is_empty() && left < 100 { "Full again in $wait" } else if !l.resets.is_empty() && wait.is_empty() && s.now > 0 { "Has reset since it was last read" } else { "" }
+                    gauge(mut v, "l$i", in_w, if several { "${short(l.group, 20)} · ${l.name}" } else { l.name.clone() }, "$left% left", left, left_color(left), under)
+                    i += 1
+                }
+            }
+            divider(mut v, "d2")
+            v.row("usage", ui.Box { style: button_style(mut v, false), align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.on_click(.Nav { page: .Usage })
+                v.text("t", "All usage", soft)
+                draw_ui_icon(mut v, "i", s.icons.usage_m, 14.0)
+            }
+        }
+    }
+}

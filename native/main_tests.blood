@@ -519,3 +519,23 @@ test "choices are answered once, and plugins open their pages" {
         assert beside.len() == 1 && beside[0].session == "s1" && panel_width(s) > 500.0
     }
 }
+
+test "the ring shows what is left, and opens the card about it" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/api/limits", 200, r#"[{"id":"pi","name":"Pi","limits":[{"group":"A","models":"one","name":"Week","used":27},{"group":"B","models":"two","name":"Week","used":95}]}]"#)
+        let s = sample()
+        s.open = "s1"
+        s.page = .Thread
+        let bar = ui.key("frame").child("root").child("main").child("foot").child("composer").child("rim").child("in").child("box").child("bar")
+        s.view = ThreadView { rev: "1", model: "one", usage: Usage { total: 2000000, used: 141048, size: 1048576 }, limit: .Some(Limit { name: "Week", used: 27 }) }
+        assert plan_left(s) == 73 && context_full(s) == 13
+        assert pressed(s, bar.child("meter"))[0] is .OpenMeter { .. }
+        act(mut s, .OpenMeter { right: 900.0, top: 760.0 })?
+        // Only the limits of the model in use.
+        assert limits_now(s).len() == 1 && limits_now(s)[0].used == 27
+        assert pressed(s, ui.key("frame").child("menu").child("pane").child("usage"))[0] is .Nav { page: .Usage }
+        act(mut s, .Nav { page: .Usage })?
+        assert s.menu.page.is_empty()
+        assert left_color(73) == SOFT && left_color(10) == BLOOD && left_color(20) != SOFT
+    }
+}

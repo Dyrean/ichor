@@ -174,6 +174,9 @@ pub struct Ask {
 pub struct Usage {
     pub total: i64 = 0
     pub cost_micros: i64 = -1
+    /// How much of the context is full, and how large it is.
+    pub used: i64 = -1
+    pub size: i64 = 0
 }
 
 /// The limit of a plan that would stop the thread first.
