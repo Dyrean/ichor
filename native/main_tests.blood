@@ -240,5 +240,10 @@ test "ichor:// deeplinks and side chat fullscreen toggles work" {
         assert s.panel_wide
         act(mut s, .ToggleSideChat)?
         assert !s.show_sidechat && !s.panel_wide
+
+        http.ClientStubCtrl.on_delete("/api/sessions/s1", 200, "true")
+        http.ClientStubCtrl.on_get("/api/sessions", 200, "[]")
+        act(mut s, .DeleteThread { id: "s1" })?
+        assert s.open.is_empty() && s.page == .Home && s.threads.is_empty()
     }
 }

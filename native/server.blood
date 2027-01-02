@@ -487,6 +487,10 @@ pub fn switch_to(base: str, key: str, id: str, harness: str) needs { http.Client
     let _ = send<Switch>(base, "/api/sessions/$id/harness", key, Switch { harness: harness.clone() })?
 }
 
+pub fn delete_thread(base: str, key: str, id: str) needs { http.Client } fails { Trouble } {
+    let _ = call(http.ClientRequest.delete("$base/api/sessions/$id"), key)?
+}
+
 pub fn default_mode(base: str, key: str) -> str needs { http.Client } fails { Trouble } {
     read<ModeBody>(base, "/api/default-mode", key)?.mode
 }

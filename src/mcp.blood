@@ -118,6 +118,7 @@ pub fn delete_session_artifact(workspace_id: str, session_id: str, id: str) -> b
         [sql.text(session_id), sql.text(clean)],
     ) catch { err => fail map_sql_err(err) }
     publish_pi(workspace_id, session_id, "{\"type\":\"artifact_removed\",\"id\":${std.json.encode(clean)}}")
+    publish_sync(workspace_id, "session.updated")
     true
 }
 

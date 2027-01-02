@@ -23,6 +23,7 @@ pub enum Msg {
     Tick
     Nav { page: Page }
     Open { id: str }
+    DeleteThread { id: str }
     New
     NewScratch
     NewIn { folder: str }
@@ -322,6 +323,19 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             load_page_data(mut s, page)?
         }
         .Open { id } => open_thread(mut s, id)?
+        .DeleteThread { id } => {
+            delete_thread(s.base, s.key, id)?
+            if s.open == id {
+                s.open = ""
+                s.page = .Home
+                s.view = ThreadView { rev: "" }
+                s.show_changes = false
+                s.show_sidechat = false
+                s.panel_wide = false
+                s.suggestion = ""
+            }
+            s.threads = threads(s.base, s.key)?
+        }
         .New => {
             s.open = ""
             s.scratch = false
@@ -1159,6 +1173,11 @@ fn draw(s: App, mut v: ui.View<Msg>) {
                                         v.on_click(.ToggleChanges)
                                         let n = s.changes.files.len()
                                         v.text("t", if n > 0 { "Changes ($n)" } else { "Changes" }, fg)
+                                    }
+                                    let del_btn = button_style(mut v, false)
+                                    v.row("delete_btn", ui.Box { style: del_btn, w: .Hug }) { mut v =>
+                                        v.on_click(.DeleteThread { id: s.open.clone() })
+                                        v.text("t", "Delete", where_)
                                     }
                                 }
                             }
