@@ -1,14 +1,14 @@
 # ![Ichor](docs/ichor-banner.svg)
 
-**Work with multiple coding agents in one local workspace.** Start a fix with Codex, ask Claude Code to review it in the same thread, then inspect the diff and commit the changes you choose.
+**Work with multiple coding agents in one local native workspace.** Start a fix with Codex, ask Claude Code to review it in the same thread, then inspect the diff and commit the changes you choose.
 
 ![Ichor — switch agents and keep the thread](docs/ichor-rope.webp)
 
-Ichor uses your installed agents and existing sign-ins. It supports Codex, Claude Code, Antigravity, OpenCode, Grok Build, Muse Code, Pi and other ACP agents. The server is written in [Blood](https://blood-lang.org) and stores threads locally in SQLite.
+Ichor uses your installed agents and existing sign-ins — Codex, Claude Code, Antigravity, OpenCode, Grok Build, Muse Code, Pi, and other ACP agents. Both the local server and the desktop app are written in pure [Blood](https://blood-lang.org) (no Electron, no WebView, no JavaScript) and store all local state in `~/.ichor/`.
 
 ## Install
 
-Install Blood, Git and at least one supported agent. Sign in to the agent first. Linux builds need Clang 16 or newer and LLD. On macOS, install the Xcode command line tools.
+Install Blood, Git, and at least one supported agent, and sign in to your agent first. Linux builds need Clang 16+ and LLD; macOS needs Xcode Command Line Tools.
 
 **Linux and macOS**
 
@@ -22,21 +22,27 @@ curl -fsSL https://raw.githubusercontent.com/Dyrean/ichor/main/install.sh | sh
 irm https://raw.githubusercontent.com/Dyrean/ichor/main/install.ps1 | iex
 ```
 
-Run `ichor .` in a project folder, or use `ichor web` to open the browser interface.
+Run `ichor .` in a project folder (or launch `ichor-native` from your app menu) to open the native desktop workspace, or `ichor serve` to run the local API server standalone.
 
 > [!WARNING]
-> Ichor is in early development. New personal threads default to **Full access**. Agents can change files and run commands without Ichor asking first. For untrusted projects, choose **Ask first** in **Settings → Agents** before starting a thread.
+> Ichor is in early development. New personal threads default to **Full access** so agents can edit files and run commands without asking first. For untrusted projects, switch to **Ask first** in **Settings** before starting a thread.
 
-## Start a project
+## Highlights
 
-- **Bring in earlier work.** Owners can copy selected Codex, Claude Code and Pi conversations from **Settings → Import**. Imports are shared with the workspace. The originals stay untouched.
-- **Organize threads.** Threads stay active when an agent finishes. Right-click a thread or open its tools menu to **Settle**, **Reopen** or **Snooze** it. You can also ask the agent to “settle this thread” or “snooze this thread for an hour.” Sending a message reopens it. Archive settled threads separately when you’re ready. Use **Settings → Shortcuts** to change key bindings.
-- **Work around limits.** When a provider reports a quota countdown, choose another model or snooze the thread until reset. **Settings → General** controls the default duration and reminders. Menu snoozes apply on this device. Snoozes requested through an agent apply across the workspace. Neither retries a request.
-- **Delegate work.** A Captain coordinates other threads and reviews their results. Try the UI reviewer preset for layout, accessibility and usability checks.
-- **Review and commit.** Create a branch, inspect changes and ask Codex, Claude Code or Pi to draft a commit subject from selected files or staged changes.
+- **Switch agents mid-thread.** Move a live conversation between Codex, Claude Code, Antigravity, Pi, or ACP agents while keeping history, diffs, and usage tracking intact.
+- **Project & scratch threads.** Organize threads by project folder or start a one-off **No project** scratch thread (`Ctrl+Shift+N`) under `~/.ichor/scratch/` and promote it to a project later.
+- **Side chat & diffs.** Open a side chat (`Ctrl+Shift+G` for git changes) alongside the main thread without losing your place, and toggle right panels fullscreen when reviewing diffs.
+- **Ghost-text suggestions.** When a thread is idle, Ichor surfaces next-step prompt suggestions from the agent's reply — press `Tab` to accept without extra AI calls.
+- **Automations & Captains.** Run scheduled or webhook automations from built-in presets, or use a Captain to coordinate crew threads within token and budget limits.
+- **Optional instructions.** Threads send your prompt cleanly by default; add optional global or per-project instructions in **Settings** whenever you want extra guidance.
+- **Local-first data.** Everything lives under `~/.ichor/` (`ichor.db`, `native.key`, `scratch/`, `images/`, `files/`, `durable/`, `undo/`), and deleting a thread cleans up its scratch folder and attachments.
 
-## Learn more
+## CLI & Learn More
 
-[CLI and keyboard shortcuts](docs/reference.md) · [Build from source](docs/reference.md#build-from-source) · [Native client](docs/reference.md#native-client-pure-blood-no-webkitgtk) · [Plugins](docs/plugins.md)
+- `ichor .` — open the native workspace for the current folder
+- `ichor status` / `ichor threads` / `ichor usage` — inspect the running server, threads, and quota
+- `ichor://thread/<id>` — deep-link directly into a thread in the native client
 
-Ichor listens on `127.0.0.1:7777` by default. To connect over Tailscale, run `tailscale serve 7777` and pair your device under **Settings → Devices**.
+[Reference & keyboard shortcuts](docs/reference.md) · [Build from source](docs/reference.md#build-from-source) · [Native client](docs/reference.md#native-client-pure-blood-no-webkitgtk) · [Plugins](docs/plugins.md)
+
+The local server listens on `127.0.0.1:7777` by default. To access it from another device over Tailscale, run `tailscale serve 7777` and pair the device in **Settings**.
