@@ -770,3 +770,18 @@ test "checks are shown, run again and given back to the agent" {
         assert s.open == "s1" && s.draft.text() == "mine"
     }
 }
+
+test "a suggestion outlives menus, and Escape takes it away" {
+    provide { http.Client.Stub(.empty()) } {
+        let s = sample()
+        s.open = "s1"
+        s.page = .Thread
+        s.view = ThreadView { rev: "1" }
+        s.suggestion = "Push it"
+        act(mut s, .OpenMenu { id: "s1", x: 9.0, y: 9.0 })?
+        act(mut s, .Dismiss)?
+        assert s.suggestion == "Push it"
+        act(mut s, .Dismiss)?
+        assert s.suggestion.is_empty()
+    }
+}

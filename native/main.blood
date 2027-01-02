@@ -498,10 +498,10 @@ fn load_view(mut s: App) needs { http.Client } fails { Trouble } {
     if s.view.busy {
         s.suggestion = ""
     } else if s.suggestion_rev != s.view.rev {
-        s.suggestion_rev = s.view.rev.clone()
-        s.suggestion = match (try suggestion(s.base, s.key, s.open)).ok() {
-            .Some(got_s) => got_s.text
-            .None => ""
+        // One that couldn't be read is asked for again the next time.
+        if (try suggestion(s.base, s.key, s.open)).ok() is .Some(got_s) {
+            s.suggestion_rev = s.view.rev.clone()
+            s.suggestion = got_s.text.clone()
         }
     }
 }
@@ -1604,12 +1604,14 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
                 s.options = []
                 return
             }
+            // Escape takes the suggestion away only when nothing else was there to close.
+            let other = !s.menu.id.is_empty() || s.sheet.kind != .None || s.pick.open || s.overlay != .None || !s.picture.is_empty()
             s.picture = ""
             s.menu = Menu {}
             s.sheet = Sheet {}
             s.pick.open = false
             s.overlay = .None
-            if s.draft.is_empty() { s.suggestion = "" }
+            if !other && s.draft.is_empty() { s.suggestion = "" }
         }
     }
 }

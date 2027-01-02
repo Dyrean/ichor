@@ -45,7 +45,8 @@ priv fn extract_tool_flags(body: str) -> (bool, bool) {
             let .Some(block) = next else { break }
             if json_str(block, "type") == "toolCall" {
                 let name = json_str(block, "name").lower()
-                if name == "edit" || name == "write" || name == "multiedit" { edited = true }
+                // Every agent calls it something else: `apply_patch`, `write_to_file`, `str_replace_editor`.
+                if name.contains("edit") || name.contains("write") || name.contains("patch") || name.contains("replace") || name == "filechange" { edited = true }
                 if json_bool(block, "isError", false) { failed = true }
             }
         }
@@ -108,8 +109,9 @@ priv fn clean_offer(raw: str) -> str {
             s = s[0..i].trim().clone()
         }
     }
-    if find_top_level(s, ", or ") is .Some(i) {
-        s = s[0..i].trim().clone()
+    // One thing to do is enough, without what the agent says around it.
+    for sep in [". ", "! ", ", or ", ", just ", ", let me ", ", say ", ", tell me ", ", so ", " if you "] {
+        if find_top_level(s, sep) is .Some(i) { s = s[0..i].trim().clone() }
     }
     // Keep ghost suggestions crisp: if still long with multiple comma-separated offers, pick the first.
     if s.len() > 64 {
@@ -165,6 +167,16 @@ priv fn offer_from_text(text: str) -> str {
         "should i ",
         "shall i ",
         "ready for me to ",
+        "if you'd like me to ",
+        "if you want me to ",
+        "i can also ",
+        "next, i'd ",
+        "next i'd ",
+        "next i would ",
+        "i'd start with ",
+        "i'd start by ",
+        "the next step is to ",
+        "next step: ",
     ]
     let best_pos: i64 = -1
     let best_end: u64 = 0
@@ -182,7 +194,36 @@ priv fn offer_from_text(text: str) -> str {
         }
     }
     if best_pos < 0 || best_end >= tail.len() { return "" }
-    clean_offer(tail[best_end..tail.len()].clone())
+    let rest = tail[best_end..tail.len()].clone()
+    // What it would begin with is a thing or a doing, and not yet a request.
+    let before = low[0..best_end]
+    let offer = clean_offer(rest)
+    if offer.is_empty() { return "" }
+    if before.ends_with("i'd start with ") || before.ends_with("i'd start by ") {
+        // Small again as it was written, for it no longer begins the sentence.
+        let small = if std.bytes.of_str(offer)[0] > 90u8 || rest.starts_with(offer[0..1]) { offer.clone() } else { "${offer[0..1].lower()}${offer[1..offer.len()]}" }
+        return "Yes, start with $small"
+    }
+    offer
+}
+
+priv fn says(low: str, any: Vec<str>) -> bool {
+    for a in any { if low.contains(a) { return true } }
+    false
+}
+
+/// What people mostly want after an answer that offers nothing itself. Empty only when the agent waits for something they must bring.
+priv fn usual_next(text: str, edits: bool) -> str {
+    let low = text.replace("’", "'").lower()
+    if says(low, ["paste the output", "send me the output", "tell me what it says"]) { return "" }
+    if says(low, ["passed", "all green", "tests pass"]) && !says(low, ["committed", "pushed"]) && edits { return "Commit and push these changes" }
+    if says(low, ["ahead of origin", "ahead of `origin`", "not pushed", "haven't pushed", "didn't push", "ready to push"]) { return "Push it" }
+    if says(low, ["did not run", "didn't run", "not tested", "haven't tested", "haven't tried", "i didn't test", "untested", "not verified"]) { return "Test what you haven't tried yet" }
+    if edits { return "Review the changes and run tests" }
+    if says(low, ["high:", "**high", "findings", "issues found"]) && !says(low, ["no findings", "no issues"]) { return "Fix the most important ones first" }
+    if says(low, ["still missing", "still left", "not done yet", "remaining limit", "**the rest", "the rest:"]) { return "Do the rest too" }
+    if text.len() < 160 && text.trim().ends_with("?") { return "What changed here lately?" }
+    "What would you do next?"
 }
 
 pub fn suggest_next_prompt(messages: Vec<Message>, has_plan: bool) -> str {
@@ -190,6 +231,7 @@ pub fn suggest_next_prompt(messages: Vec<Message>, has_plan: bool) -> str {
     let last_text = ""
     let had_error = false
     let had_edits = false
+    let saw_result = false
     let saw_assistant = false
     let i = messages.len()
     while i > 0 {
@@ -202,7 +244,11 @@ pub fn suggest_next_prompt(messages: Vec<Message>, has_plan: bool) -> str {
         if m.author_kind == "pi" || m.author_kind == "agent" {
             saw_assistant = true
             let (err, ed) = extract_tool_flags(m.body)
-            if err { had_error = true }
+            // Only the last result counts: what failed before it was most likely put right.
+            if m.body.contains("\"toolResult\"") && !saw_result {
+                saw_result = true
+                if err { had_error = true }
+            }
             if ed { had_edits = true }
             if last_text.is_empty() {
                 let t = extract_assistant_text(m.body)
@@ -211,18 +257,13 @@ pub fn suggest_next_prompt(messages: Vec<Message>, has_plan: bool) -> str {
         }
     }
     if !saw_assistant { return "" }
+    let low_text = last_text.replace("’", "'").lower()
+    if last_text.len() < 400 && says(low_text, ["hit your", "quota reached", "usage limit", "rate limit", "limit reached"]) { return "Go on where you stopped" }
     let offer = offer_from_text(last_text)
     if !offer.is_empty() { return offer }
     if has_plan { return "Proceed with the plan" }
     if had_error { return "Fix the failing command" }
-    if had_edits {
-        let low = last_text.lower()
-        if low.contains("passed") && !low.contains("committed") && !low.contains("pushed") {
-            return "Commit and push these changes"
-        }
-        return "Review the changes and run tests"
-    }
-    ""
+    usual_next(last_text, had_edits)
 }
 
 pub fn session_suggestion(actor: Participant, session_id: str) -> PromptSuggestion needs { sql.Db } fails { RoamError } {
@@ -233,7 +274,8 @@ pub fn session_suggestion(actor: Participant, session_id: str) -> PromptSuggesti
         [sql.text(session_id)],
     ) catch { err => fail map_sql_err(err) }
     let has_plan = match plan {
-        .Some(row) => !row.about.trim().is_empty()
+        // One that is done is nothing to go on with.
+        .Some(row) => row.about.contains("\"pending\"") || row.about.contains("\"in_progress\"")
         .None => false
     }
     PromptSuggestion { text: suggest_next_prompt(messages, has_plan) }
@@ -247,6 +289,8 @@ priv fn test_reply(text: str) -> Message {
     test_msg("pi", "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":${json_quote(text)}}]}}")
 }
 
+priv fn after(text: str) -> str { suggest_next_prompt([test_msg("human", "hi"), test_reply(text)], false) }
+
 test "prompt suggestions extract closing offers and fall back cleanly" {
     assert suggest_next_prompt([test_msg("human", "hi")], false) == ""
     assert suggest_next_prompt([test_msg("human", "hi"), test_reply("Done! Want me to fix those 4 bugs right now?")], false) == "Fix those 4 bugs"
@@ -256,5 +300,17 @@ test "prompt suggestions extract closing offers and fall back cleanly" {
     let edited = test_msg("pi", "{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"name\":\"Edit\"},{\"type\":\"text\",\"text\":\"Updated the sidebar. All 35 tests passed.\"}]}")
     assert suggest_next_prompt([test_msg("human", "hi"), edited], false) == "Commit and push these changes"
     let failed = test_msg("pi", "{\"role\":\"toolResult\",\"isError\":true}")
-    assert suggest_next_prompt([test_msg("human", "hi"), failed, test_reply("The build failed.")], false) == "Fix the failing command"
+    assert suggest_next_prompt([test_msg("human", "hi"), failed.clone(), test_reply("The build failed.")], false) == "Fix the failing command"
+    // What failed and was put right is no news.
+    let fine = test_msg("pi", "{\"role\":\"toolResult\",\"isError\":false}")
+    assert suggest_next_prompt([test_msg("human", "hi"), failed, fine, test_reply("It works.")], false) == "What would you do next?"
+    assert after("You've hit your weekly limit · resets Jan 2, 5am") == "Go on where you stopped"
+    assert after("Next I'd build a shared list of community plugins on this page, so people can find each other's work and install it in one click. **Do you want that, and where should it live?**") == "Build a shared list of community plugins on this page"
+    assert after("It builds.\n\nI’d start with the two crashes. Is that right?") == "Yes, start with the two crashes"
+    assert after("All good. If you want me to add a test, just say so.") == "Add a test"
+    assert after("I'd start with “the crash”.") == "Yes, start with “the crash”"
+    assert after("I did not run a real prompt through it.") == "Test what you haven't tried yet"
+    assert after("`main` is 21 commits ahead of `origin`.") == "Push it"
+    assert after("If you want custom numbers plugged in, just let me know!") == "What would you do next?"
+    assert after("Hey! What's next?") == "What changed here lately?" && after("Paste the output of step 1.") == ""
 }
