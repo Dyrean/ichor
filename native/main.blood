@@ -1316,6 +1316,9 @@ pub fn main() -> u8 {
                     s.key = (std.sys.Fs.read_text(key_path(home)) catch { _ => "" }).trim().clone()
                 }
                 if s.key.is_empty() {
+                    s.key = (std.sys.Fs.read_text(legacy_key_path(home)) catch { _ => "" }).trim().clone()
+                }
+                if s.key.is_empty() {
                     match try sign_in(s.base, here, home) {
                         .Ok(key) => s.key = key
                         .Err(t) => s.trouble = t.say

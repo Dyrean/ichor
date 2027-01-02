@@ -78,7 +78,9 @@ pub fn ensure_server(base: str, cwd: str, home: str) -> Option<str> needs { std.
     .Some(root)
 }
 
-pub fn key_path(home: str) -> str { std.path.join(home, ".config/ichor/native.key") }
+pub fn key_path(home: str) -> str { std.path.join(home, ".ichor/native.key") }
+
+pub fn legacy_key_path(home: str) -> str { std.path.join(home, ".config/ichor/native.key") }
 
 /// Asks the local `ichor` binary for a one-time sign-in link and saves the resulting device key (mode 0600).
 pub fn sign_in(base: str, cwd: str, home: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, http.Client } fails { Trouble } {
@@ -99,7 +101,7 @@ pub fn sign_in(base: str, cwd: str, home: str) -> str needs { std.sys.Process, s
         if (try word.find("#join=")).ok() is .Some(at) {
             let key = claim(base, word[at + 6..word.len()].clone())?
             let path = key_path(home)
-            let dir = std.path.join(home, ".config/ichor")
+            let dir = std.path.join(home, ".ichor")
             std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail Trouble { say: "Could not make $dir." } }
             let guard = std.sys.command("install")
             for a in ["-m", "600", "/dev/null", path.clone()] {

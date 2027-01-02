@@ -86,6 +86,36 @@ priv fn look(p: Place, args: Vec<str>) -> u8 needs { http.Client, std.sys.Fs, st
     write_out_line(if args[0] == "status" { status_text(l, threads, agents) } else if args[0] == "usage" { plans_text(l, plans, used) } else { threads_text(l, threads, most) })
 }
 
+priv fn default_data_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = std.sys.Env.var_non_empty("ICHOR_DATA") ?? match std.sys.Env.var_non_empty("HOME") {
+        .Some(h) => std.path.join(h, ".ichor")
+        .None => ".ichor"
+    }
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+priv fn default_db_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let data = default_data_dir()
+    let target = std.path.join(data, "ichor.db")
+    // One-time migration from legacy repo-local ichor.db into ~/.ichor/ichor.db.
+    let has_new = std.sys.Fs.exists(target) catch { std.sys.IoError { .. } => false }
+    if !has_new {
+        let legacy = "ichor.db"
+        let has_old = std.sys.Fs.exists(legacy) catch { std.sys.IoError { .. } => false }
+        if has_old {
+            let _ = try std.sys.Fs.rename(legacy, target)
+            for ext in ["-wal", "-shm"] {
+                let old_side = "$legacy$ext"
+                if std.sys.Fs.exists(old_side) catch { std.sys.IoError { .. } => false } {
+                    let _ = try std.sys.Fs.rename(old_side, "$target$ext")
+                }
+            }
+        }
+    }
+    target
+}
+
 /// `link` and `approve`: whoever can run them on the server's computer owns it already.
 priv fn let_in(ask: LetIn) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     if !(std.sys.Fs.exists(ask.db_path) catch { std.sys.IoError { .. } => false }) {
@@ -189,7 +219,7 @@ pub fn main() -> u8 {
                 }
             }
             if cmd == "history" {
-                let history_db = if args.len() > 2 && args[1] == "--db" { args[2].clone() } else { "ichor.db" }
+                let history_db = if args.len() > 2 && args[1] == "--db" { args[2].clone() } else { default_db_path() }
                 try {
                     provide { sql.sqlite.Open(history_db, sql.sqlite.OpenOptions {}) } {
                         read_logs(history_db)
@@ -208,7 +238,7 @@ pub fn main() -> u8 {
         }
 
         let port: u16 = 7777
-        let db_path = "ichor.db"
+        let db_path = default_db_path()
         let owner_token: Option<str> = .None
         let url = ""
         let code = ""
@@ -282,10 +312,11 @@ pub fn main() -> u8 {
                 return 1
             }
         }
+        let data_dir = default_data_dir()
         let pi_config = PiConfig {
-            durable_dir: std.path.join(home, ".ichor/durable")
+            durable_dir: std.path.join(data_dir, "durable")
             pi_dir: std.path.join(home, PI_DIR)
-            undo_dir: std.path.join(home, ".ichor/undo")
+            undo_dir: std.path.join(data_dir, "undo")
             extension_path: std.path.join(home, "extensions/ichor.js")
             server_url: "http://127.0.0.1:$port"
             home

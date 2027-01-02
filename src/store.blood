@@ -646,6 +646,18 @@ pub fn delete_session(actor: Participant, session_id: str) needs { sql.Db, std.s
     for table in ["documents", "queued", "undone_messages", "session_modes", "session_rules", "messages", "agent_runs", "session_entries", "pi_imports", "session_dirs", "archived_sessions", "thread_organization", "session_harnesses", "pi_parked", "session_artifacts", "session_plans", "mcp_tokens"] {
         let _ = sql.exec("DELETE FROM $table WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     }
+    // Remove an unpromoted scratch folder once no threads use it anymore.
+    if session.scratch == 1 && !session.cwd.is_empty() && session.cwd.contains("/.ichor/scratch/") {
+        let remaining = sql.query_opt<CountRow>(
+            "SELECT COUNT(*) AS total FROM sessions WHERE workspace_id = ? AND cwd = ?",
+            [sql.text(actor.workspace_id), sql.text(session.cwd)],
+        ) catch { err => fail map_sql_err(err) }
+        let count = match remaining { .Some(r) => r.total, .None => 0 }
+        if count == 0 {
+            let _ = sql.exec("DELETE FROM scratch_folders WHERE workspace_id = ? AND cwd = ? AND name = ''", [sql.text(actor.workspace_id), sql.text(session.cwd)]) catch { err => fail map_sql_err(err) }
+            let _ = try std.sys.Fs.remove_tree(session.cwd)
+        }
+    }
 }
 
 /// Archives or restores a session in the sidebar without deleting its messages.
