@@ -350,6 +350,13 @@ pub struct App {
     pub marks_due: Vec<str> = []
     /// What is written elsewhere and not sent, and where the message box is now: a thread, or empty for a new one.
     pub drafts: Vec<Draft_> = []
+    /// Where the person's own folder is, and with it `~/.ichor/drafts/`: what was last written there, and the pictures
+    /// there that this app looks after.
+    pub home: str = ""
+    pub drafts_kept: str = ""
+    pub draft_files: Vec<str> = []
+    /// How far a long message is scrolled in its box.
+    pub draft_up: f32 = 0.0
     pub draft_of: str = ""
     /// Threads as they were last, to tell what changed.
     pub known: Vec<Known> = []
@@ -820,6 +827,7 @@ fn tick(mut s: App) needs { http.Client } fails { Trouble } {
     }
     if s.ticks % 20 == 0 {
         s.threads = threads(s.base, s.key)?
+        forget_drafts(mut s)
         s.update = (try update_news(s.base, s.key)).ok() ?? s.update
         if s.first_version.is_empty() {
             s.first_version = s.update.version.clone()
@@ -2503,7 +2511,12 @@ fn field_id(s: App) -> ui.Id {
     if s.pick.open { return frame.child("pick").child("panes").child("main").child("head").child("query") }
     if s.page == .Thread && s.find.on { return frame.child("root").child("main").child("view").child("findbar").child("pane").child("f") }
     if s.page == .Thread && s.show_sidechat && s.side_typing { return frame.child("root").child("sidechat").child("foot").child("box").child("draft").child("edit") }
-    let main = frame.child("root").child("main")
+    draft_id(s)
+}
+
+/// The message box.
+fn draft_id(s: App) -> ui.Id {
+    let main = ui.key("frame").child("root").child("main")
     let at = if s.page == .Home { main.child("home").child("page").child("center").child("inner") } else { main.child("foot").child("composer") }
     at.child("rim").child("in").child("box").child("words").child("draft").child("edit")
 }
@@ -2570,7 +2583,7 @@ fn open_url(url: str) needs { std.sys.Process } fails { std.sys.IoError } {
 /// Where things are on the screen, which only is known once they are drawn: the words around those that are marked, and
 /// the message that the thread is scrolled to.
 fn look(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, log: ui.Id) {
-    if s.page != .Thread { return }
+    if s.page != .Thread && s.page != .Home { return }
     let changed = false
     if r.find_slot(ui.app.MAIN) is .Some(ix) {
         let leased = r.take_slot(ix)
@@ -2598,6 +2611,13 @@ pub fn look_at(mut s: App, w: ui.Scene<Msg>, log: ui.Id) -> bool {
                 s.sel.ox = o.x
                 s.sel.oy = o.y
             }
+        }
+    }
+    if !s.attached.is_empty() {
+        let up = draft_moved(w, draft_id(s))
+        if std.f32.abs(up - s.draft_up) > 0.2 {
+            s.draft_up = up
+            changed = true
         }
     }
     if w.rect_of(log) is .Some(area) {
@@ -2743,11 +2763,13 @@ pub fn main() -> u8 {
                 s.draft_of = s.open.clone()
                 s.sidechat_draft = Area.new("side")
                 s.global_instr = Area.new("instructions")
+                s.home = home.clone()
                 let kept = std.sys.Fs.read_text(prefs_path(home)) catch { _ => "" }
                 s.prefs = (try std.json.decode<Prefs>(kept)).ok() ?? Prefs {}
                 s.saved = s.prefs.clone()
                 s.started = std.time.wall_ns()
                 s.now = s.started / 1000000000
+                load_drafts(mut s)
                 if s.key.is_empty() {
                     s.key = (std.sys.Fs.read_text(key_path(home)) catch { _ => "" }).trim().clone()
                 }
@@ -2788,6 +2810,9 @@ pub fn main() -> u8 {
                             if !text.is_empty() { cmds.after(std.time.millis(420), .HintOpen { text: text.clone() }) }
                         } else if !(msg is .Tick | .StageTick | .PickTick | .AskTick | .LiquidTick | .HintOpen { .. } | .FocusField | .ChartAt { .. } | .RailAt { .. }) { s.hint = Hint {} }
                         if msg is .New | .NewScratch | .NewIn { .. } | .Open { .. } | .Dismiss | .SelUp | .Cite { .. } | .AskAside { .. } | .TakeOption { .. } | .EditQueued { .. } | .MentionFile | .AskPull | .SetMode { .. } | .TogglePlan { cmds.after(std.time.millis(30), .FocusField) }
+                        let sends = msg is .Send | .SendLater
+                        // With a file that is missing nothing is sent, and the message stays.
+                        let msg = if sends && !read_carried(mut s) { Msg.Nothing } else { move msg }
                         match try act(mut s, move msg) {
                             .Ok(_) => ()
                             .Err(t) => {
@@ -2822,6 +2847,9 @@ pub fn main() -> u8 {
                             if s.pick_dir.is_empty() { s.pick_dir = start_pick(s.picking) }
                         } else if !s.pick_dir.is_empty() { take_picked(mut s) }
                         if field_id(s) != was { cmds.after(std.time.millis(30), .FocusField) }
+                        if sends { drop_read(mut s) }
+                        // Not with every letter.
+                        if waiting || sends { save_drafts(mut s) }
                         if s.prefs != s.saved {
                             s.saved = s.prefs.clone()
                             let _ = try std.sys.write_text(prefs_path(home), std.json.encode(s.prefs))
@@ -2968,6 +2996,7 @@ pub fn main() -> u8 {
                     }
                 }
                 stage.finish()
+                save_drafts(mut s)
             }
         }
         0

@@ -28,5 +28,5 @@ blood build -o target/ichor
 ## Conventions
 
 - **No JavaScript / Web UI:** Keep all features and UI work in Blood (`src/` and `native/`).
-- **Local data layout:** User state lives under `~/.ichor/` (`ichor.db`, `native.key`, `scratch/`, `images/`, `files/`, `durable/`, `undo/`). Keep deletes synced across DB, filesystem, and SSE.
+- **Local data layout:** User state lives under `~/.ichor/` (`ichor.db`, `native.key`, `scratch/`, `images/`, `files/`, `durable/`, `undo/`, `drafts/`). Keep deletes synced across DB, filesystem, and SSE.
 - **Default agent context:** Keep ordinary prompts clean — do not inject always-on workspace or plugin tutorials into regular threads.

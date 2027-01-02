@@ -88,8 +88,8 @@ pub fn load_pics(mut s: App, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool nee
                 return true
             }
         }
-        for a in s.attached { if key == "mine:${a.path}" { mine = .Some(a.bytes.clone()) } }
-        let got = if mine is .Some(_) { mine } else { (try raw_bytes(s.base, s.key, path)).ok() }
+        for a in s.attached { if key == "mine:${a.path}" { mine = (try std.sys.Fs.read(a.path)).ok() } }
+        let got = if mine is .Some(_) || key.starts_with("mine:") { mine } else { (try raw_bytes(s.base, s.key, path)).ok() }
         if got is .Some(bytes) {
             if (try image.decode(bytes.view_of(), image.Caps {})).ok() is .Some(pic) {
                 let new = ui.ImageId.none()

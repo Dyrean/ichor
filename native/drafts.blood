@@ -1,0 +1,177 @@
+namespace native
+
+// Messages that aren't sent yet outlive the app: `~/.ichor/drafts/` has their words, and the pictures that were pasted
+// into them. Files that someone chose stay where they are, and only their places are kept. A picture that no draft uses
+// any more is deleted at once, so that nothing gathers there.
+
+@derive(std.Json, Eq, Show)
+priv struct KeptFile { path: str = "", own: bool = false, mark: str = "" }
+
+@derive(std.Json, Eq, Show)
+priv struct KeptName { text: str = "", id: str = "" }
+
+@derive(std.Json, Eq, Show)
+priv struct KeptDraft { of: str = "", text: str = "", files: Vec<KeptFile> = [], names: Vec<KeptName> = [] }
+
+pub fn drafts_dir(home: str) -> str { std.path.join(home, ".ichor/drafts") }
+
+priv fn kept(d: Draft_) -> KeptDraft {
+    let out = KeptDraft { of: d.of.clone(), text: d.text.clone() }
+    for a in d.attached { if goes(a, d.text) { out.files.push(KeptFile { path: a.path.clone(), own: a.own, mark: a.mark.clone() }) } }
+    for m in d.mentioned {
+        let (text, id) = m
+        if d.text.contains(text) { out.names.push(KeptName { text: text.clone(), id: id.clone() }) }
+    }
+    out
+}
+
+/// What is written and not sent, as it is kept: nothing when there is nothing.
+pub fn drafts_text(s: App) -> str {
+    let out: Vec<KeptDraft> = []
+    let now = kept(Draft_ { of: s.draft_of.clone(), text: s.draft.text(), attached: s.attached.clone(), mentioned: s.mentioned.clone() })
+    if !now.text.trim().is_empty() || !now.files.is_empty() { out.push(now) }
+    for d in s.drafts { if d.of != s.draft_of { out.push(kept(d)) } }
+    if out.is_empty() { "" } else { std.json.encode(out) }
+}
+
+/// Gets back what was written before the app was closed.
+pub fn load_drafts(mut s: App) needs { std.sys.Fs, std.sys.Clock } {
+    let dir = drafts_dir(s.home)
+    let text = std.sys.Fs.read_text(std.path.join(dir, "drafts.json")) catch { _ => "" }
+    let used: Vec<str> = []
+    for k in std.json.decode<Vec<KeptDraft>>(text) catch { std.json.Bad { .. } => [] } {
+        let d = Draft_ { of: k.of.clone(), text: k.text.clone() }
+        for f in k.files {
+            let there = (try std.sys.Fs.exists(f.path)).ok() ?? false
+            if there && f.own == f.path.starts_with("$dir/") {
+                d.attached.push(Carried { path: f.path.clone(), own: f.own, mark: f.mark.clone() })
+                if f.own { used.push(f.path.clone()) }
+            } else if !f.mark.is_empty() { d.text = d.text.replace(f.mark, "") }
+        }
+        for n in k.names { d.mentioned.push((n.text.clone(), n.id.clone())) }
+        s.drafts.push(d)
+    }
+    s.draft_files = used.clone()
+    // What an app that ended badly left here. Another window may be at work, so what is new stays.
+    let old = std.time.wall_ns() / 1000000000 - 3600
+    for f in std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] } {
+        let path = std.path.join(dir, f.name)
+        if f.name == "drafts.json" || used.contains(path) { continue }
+        let made = (try std.num.parse_i64(f.name.split("-")[0])).ok() ?? 0
+        if made > 0 && made / 1000000000 < old { let _ = try std.sys.Fs.remove(path) }
+    }
+    // Takes out what belongs where one is now.
+    let here = s.draft_of.clone()
+    s.draft_of = "-"
+    swap_draft(mut s, here)
+    s.drafts_kept = drafts_text(s)
+}
+
+/// Writes them down when something changed, and deletes pictures that nothing uses any more.
+pub fn save_drafts(mut s: App) needs { std.sys.Fs } {
+    if s.home.is_empty() { return }
+    let dir = drafts_dir(s.home)
+    let now = drafts_text(s)
+    if now != s.drafts_kept {
+        let path = std.path.join(dir, "drafts.json")
+        let done = if now.is_empty() { (try std.sys.Fs.remove(path)).is_ok() || !((try std.sys.Fs.exists(path)).ok() ?? false) } else {
+            let _ = try std.sys.Fs.make_dir_all(dir)
+            (try std.sys.Fs.write_atomic(path, std.bytes.of_str(now))).is_ok()
+        }
+        if !done { return }
+        s.drafts_kept = now
+    }
+    let stay: Vec<str> = []
+    for f in s.draft_files {
+        // One that was deleted from the text a moment ago can still come back with undo.
+        if s.attached.any(|a| a.path == f) || s.drafts.any(|d| d.attached.any(|a| a.path == f)) { stay.push(f.clone()) } else if f.starts_with("$dir/") { let _ = try std.sys.Fs.remove(f) }
+    }
+    s.draft_files = stay
+}
+
+/// Drafts of threads that are gone go too.
+pub fn forget_drafts(mut s: App) {
+    if s.threads.is_empty() { return }
+    let stay: Vec<Draft_> = []
+    for d in s.drafts { if d.of.is_empty() || s.threads.any(|t| t.id == d.of) { stay.push(d.clone()) } }
+    if stay.len() != s.drafts.len() { s.drafts = stay }
+}
+
+/// Copies a pasted picture to where it can stay until it is sent. Returns where that is.
+pub fn keep_file(mut s: App, path: str, bytes: [u8], at: i64) -> Option<str> needs { std.sys.Fs } {
+    if s.home.is_empty() { return .None }
+    let dir = drafts_dir(s.home)
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let name = folder_name(path)
+    let parts = name.split(".")
+    let to = std.path.join(dir, "$at-${s.draft_files.len()}.${if parts.len() > 1 { parts[parts.len() - 1].lower() } else { "png" }}")
+    std.sys.Fs.write_atomic(to, bytes) catch { _ => return .None }
+    s.draft_files.push(to.clone())
+    .Some(to)
+}
+
+/// The files themselves are only read when they are sent. Returns whether all of them are there.
+pub fn read_carried(mut s: App) -> bool needs { std.sys.Fs } {
+    for i in in_order(s) {
+        if !s.attached[i].bytes.is_empty() { continue }
+        match try std.sys.Fs.read_regular_bounded_nofollow(s.attached[i].path, 8000000) {
+            .Ok(b) => s.attached[i].bytes = b.into_vec()
+            .Err(_) => {
+                tell(mut s, "${if s.attached[i].mark.is_empty() { folder_name(s.attached[i].path) } else { mark_name(s.attached[i].mark) }} is gone, or is larger than 8 MB. Take it out, and send again.")
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn drop_read(mut s: App) { for i in 0..s.attached.len() { s.attached[i].bytes = [] } }
+
+test "drafts and their pictures come back, and leave nothing behind" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let s = App { base: "", key: "", folder: "", home: "/h", draft: Area.new("kept") }
+        s.draft_of = "t1"
+        let pic = keep_file(mut s, "/tmp/x/picture.PNG", [1u8, 2u8], 1700000000000000000) ?? ""
+        assert pic == "/h/.ichor/drafts/1700000000000000000-0.png"
+        let m = mark_for(s, pic, true)
+        s.attached = [Carried { path: pic.clone(), own: true, mark: m.clone() }]
+        s.draft.set("Look at $m now")
+        save_drafts(mut s)
+
+        let again = App { base: "", key: "", folder: "", home: "/h", draft: Area.new("kept2") }
+        again.draft_of = "t1"
+        load_drafts(mut again)
+        assert again.draft.text() == "Look at $m now" && again.attached.len() == 1 && again.drafts.is_empty()
+        assert read_carried(mut again)
+        assert again.attached[0].bytes.len() == 2
+        drop_read(mut again)
+        again.attached[0].path = "/gone.png"
+        assert !read_carried(mut again) && again.notice.contains("image-1.png")
+        again.attached[0].path = pic.clone()
+        // Going to another thread keeps it, and the thread's end takes it away.
+        swap_draft(mut again, "")
+        save_drafts(mut again)
+        assert std.sys.Fs.exists(pic)?
+        again.threads = [Thread { id: "t2" }]
+        forget_drafts(mut again)
+        save_drafts(mut again)
+        assert !std.sys.Fs.exists(pic)? && !std.sys.Fs.exists("/h/.ichor/drafts/drafts.json")? && again.draft_files.is_empty()
+
+        // A word that was deleted can come back; once the message is sent, its picture goes.
+        let p2 = keep_file(mut s, "/tmp/a.png", [1u8], 1700000000000000001) ?? ""
+        s.attached.push(Carried { path: p2.clone(), own: true, mark: "[x]" })
+        s.draft.set("without")
+        save_drafts(mut s)
+        assert std.sys.Fs.exists(p2)?
+        s.draft.set("")
+        s.attached = []
+        save_drafts(mut s)
+        assert !std.sys.Fs.exists(p2)?
+        // What an app that crashed left is swept away at the next start.
+        std.sys.Fs.make_dir_all("/h/.ichor/drafts")?
+        std.sys.Fs.write_atomic("/h/.ichor/drafts/1600000000000000000-0.png", [1u8])?
+        let last = App { base: "", key: "", folder: "", home: "/h", draft: Area.new("kept3") }
+        load_drafts(mut last)
+        assert !std.sys.Fs.exists("/h/.ichor/drafts/1600000000000000000-0.png")?
+    }
+}

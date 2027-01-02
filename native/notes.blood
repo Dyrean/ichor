@@ -54,7 +54,10 @@ pub fn swap_draft(mut s: App, to: str) {
         if d.of == to { next = d.clone() } else if d.of != s.draft_of { rest.push(d.clone()) }
     }
     let text = s.draft.text()
-    if !text.trim().is_empty() || !s.attached.is_empty() { rest.push(Draft_ { of: s.draft_of.clone(), text, attached: s.attached.clone(), mentioned: s.mentioned.clone() }) }
+    // What was deleted from the text can't come back once one has gone elsewhere.
+    let along: Vec<Carried> = []
+    for a in s.attached { if goes(a, text) { along.push(a.clone()) } }
+    if !text.trim().is_empty() || !along.is_empty() { rest.push(Draft_ { of: s.draft_of.clone(), text, attached: along, mentioned: s.mentioned.clone() }) }
     s.drafts = rest
     s.draft_of = to.clone()
     s.draft.set(next.text)

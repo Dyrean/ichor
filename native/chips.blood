@@ -77,7 +77,7 @@ pub struct ChipAt { pub i: u64, pub x: f32, pub y: f32, pub w: f32 }
 
 /// Finds the words of files in a text that is broken at spaces to fit in `w`, as the text box does it. There are none
 /// when that can't be told.
-pub fn chips_in(text: str, files: Vec<Carried>, w: f32, line: f32, most: u64, mut v: ui.View<Msg>) -> Vec<ChipAt> {
+pub fn chips_in(text: str, files: Vec<Carried>, w: f32, line: f32, mut v: ui.View<Msg>) -> Vec<ChipAt> {
     let out: Vec<ChipAt> = []
     let f = font(14.5, ui.FACE_REGULAR, 21.0)
     let row: u64 = 0
@@ -100,8 +100,7 @@ pub fn chips_in(text: str, files: Vec<Carried>, w: f32, line: f32, most: u64, mu
         }
         row += 1
     }
-    // A longer text is moved in its box, and then the words say it themselves.
-    if row > most { [] } else { out }
+    out
 }
 
 /// A sign with a name, as it stands in a line.
@@ -112,13 +111,25 @@ pub fn chip(s: App, mut v: ui.View<Msg>, key: str, name: str, size: f32, w: ui.S
     }
 }
 
-/// Draws the signs over the words in the message box.
+/// How far a long message is scrolled in its box.
+pub fn draft_moved(w: ui.Scene<Msg>, box: ui.Id) -> f32 {
+    let .Some(at) = w.slab.v.decl.find(box) else { return 0.0 }
+    for m in w.slab.shown.field_slides { if m.node == at { return 0.0 - m.dy } }
+    0.0
+}
+
+/// Over the edge of the box there is nothing to draw on.
+priv fn in_sight(y: f32, most: u64) -> bool { y > -5.0 && y < 21.0 * (most - 1).to_f32() + 5.0 }
+
+/// Draws the signs over the words in the message box, of which `most` lines are seen at once.
 pub fn chips(s: App, mut v: ui.View<Msg>, wide: f32, most: u64) {
     if s.attached.is_empty() { return }
-    for c in chips_in(s.draft.text(), s.attached, wide - 16.0, 21.0, most, mut v) {
+    for c in chips_in(s.draft.text(), s.attached, wide - 16.0, 21.0, mut v) {
+        let y = c.y - s.draft_up
+        if !in_sight(y, most) { continue }
         let a = s.attached[c.i]
         let under = v.style(ui.Style { bg: .Some(ink(PANEL)) })
-        at_(mut v, "chip${c.i}.${c.x}.${c.y}", 7.0 + c.x, 9.0 + c.y, c.w + 2.0, 22.0) { mut v =>
+        at_(mut v, "chip${c.i}.${c.x}.${c.y}", 7.0 + c.x, 9.0 + y, c.w + 2.0, 22.0) { mut v =>
             v.row("under", ui.Box { style: under, w: .Fill, h: .Fill, align: .Center }) { mut v => chip(s, mut v, "c", short(mark_name(a.mark), 42), 12.5, .Fill, 20.0) }
             if is_picture(a.path) {
                 v.on_click(.ShowPicture { key: "mine:${a.path}" })

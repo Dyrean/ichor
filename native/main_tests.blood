@@ -1022,3 +1022,31 @@ test "Ctrl+F finds words in the thread, marks them, and Escape closes it" {
         assert !s.find.on && s.page == .Thread
     }
 }
+
+test "chips go along when a long message scrolls in its box" {
+    provide { http.Client.Stub(.empty()) } {
+        let s = sample()
+        s.open = "s1"
+        s.page = .Thread
+        s.view = ThreadView { rev: "1" }
+        let m = mark_for(s, "/a.png", true)
+        s.attached = [Carried { path: "/a.png", own: true, mark: m.clone() }]
+        let text = ""
+        for i in 0..14u64 { text.push("line $i\n") }
+        s.draft.set("$text$m end")
+        let w = ui.Scene.open<Msg>(8192, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let (x, y) = middle(w, draft_id(s))
+        let _ = (x, y)
+        // Far down in the text there is nothing to see of it at first.
+        let chip = draft_id(s)
+        let spot = chips_in(s.draft.text(), s.attached, 700.0, 21.0, mut w.slab.v)
+        assert spot.len() == 1 && spot[0].y == 21.0 * 14.0 && !in_sight(spot[0].y - s.draft_up, 10)
+        // A window that isn't there doesn't scroll, so it is told that it did.
+        let .Some(node) = w.slab.v.decl.find(chip) else { assert false; return }
+        w.slab.shown.field_slides.push(ui.engine.TextSlide { node, dx: 0.0, dy: -126.0, fade_y: 0.0 })
+        let _ = look_at(mut s, w, lines_id(false))
+        assert s.draft_up == 126.0 && in_sight(spot[0].y - s.draft_up, 10)
+    }
+}

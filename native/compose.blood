@@ -525,7 +525,7 @@ printf %s "$d"
 }
 
 /// Takes what was chosen, once it is there.
-pub fn take_picked(mut s: App) needs { std.sys.Fs } {
+pub fn take_picked(mut s: App) needs { std.sys.Fs, std.sys.Clock } {
     let dir = s.pick_dir.clone()
     let .Some(got) = picked_files(dir) else { return }
     if (try std.sys.Fs.exists(std.path.join(dir, "missing"))).ok() ?? false { tell(mut s, match s.picking { "clip" => "Install wl-clipboard or xclip to paste pictures.", "files" | "theme" => "Install kdialog or zenity to choose files.", _ => "Install Spectacle, or grim and slurp, to take screenshots." }) } else if s.picking == "clip" && got.is_empty() { tell(mut s, "There is no picture on the clipboard.") }
@@ -540,7 +540,7 @@ pub fn take_picked(mut s: App) needs { std.sys.Fs } {
 }
 
 /// Takes files along with the next message.
-pub fn carry(mut s: App, got: Vec<str>) needs { std.sys.Fs } {
+pub fn carry(mut s: App, got: Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
     for path in got {
         if in_order(s).len() + s.marks_due.len() >= 10 {
             tell(mut s, "10 files at most.")
@@ -550,7 +550,13 @@ pub fn carry(mut s: App, got: Vec<str>) needs { std.sys.Fs } {
             .Ok(bytes) => {
                 let own = s.picking != "files"
                 let mark = mark_for(s, path, own)
-                s.attached.push(Carried { path: path.clone(), bytes: bytes.into_vec(), own, mark: mark.clone() })
+                // One that was pasted only exists here, so it is kept with the draft. Others are read again when they are sent.
+                let at = if own { keep_file(mut s, path, bytes.into_vec().view_of(), std.time.wall_ns()) } else { Option.Some(path.clone()) }
+                let .Some(place_) = at else {
+                    tell(mut s, "The picture could not be kept in ${drafts_dir("~")}.")
+                    continue
+                }
+                s.attached.push(Carried { path: place_, own, mark: mark.clone() })
                 s.marks_due.push(mark)
             }
             .Err(_) => tell(mut s, "${folder_name(path)} can't be read, or is larger than 8 MB.")
