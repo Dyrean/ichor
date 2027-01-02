@@ -14,7 +14,6 @@ pub enum Page {
     Plugins
     /// The page of one plugin.
     Plugin
-    Past
     Hub
 }
 
@@ -33,6 +32,9 @@ pub enum SettingsTab {
     Instructions
     Mcp
     Skills
+    Past
+    Settled
+    Archive
     Devices
 }
 
@@ -55,7 +57,8 @@ pub enum Msg {
     AnswerAlways { id: i64 }
     Picking
     /// The same from its button, whose place the picker opens at.
-    PickFrom { x: f32, top: f32, bottom: f32 }
+    PickSide
+    PickFrom { x: f32, top: f32, bottom: f32, side: bool }
     Choose { key: str }
     Level { key: str, level: str }
     PickFilter { filter: str }
@@ -90,7 +93,6 @@ pub enum Msg {
     JumpTo { block: u64 }
     /// Opens the search in the thread, or closes it.
     OpenFind
-    ShowKeys
     FindWords { change: ui.FieldChange }
     FindStep { by: i64 }
     /// The answer that ends at block `to`.
@@ -159,7 +161,7 @@ pub enum Msg {
     DeleteSheet
     LaunchGoal { goal: i64 }
     GoalAct { goal: i64, action: str }
-    ToggleHistory { name: str }
+    ToggleSnoozed
     ChartAt { slot: i64 }
     /// The pointer came to a button with a hint, or left it.
     HintAt { text: str, x: f32, y: f32 }
@@ -195,8 +197,7 @@ pub enum Msg {
     ApprovePlan
     ClearPlan
     DropStep { index: u64 }
-    /// Sends it once the agent is done.
-    SendLater
+    Steer
     SendQueued { id: i64 }
     EditQueued { id: i64 }
     DropQueued { id: i64 }
@@ -441,8 +442,7 @@ pub struct App {
     pub notice_until: i64 = 0
     /// What goes to the clipboard next.
     pub copy: str = ""
-    /// Which of the lists at the end of the sidebar is open: "snoozed", "settled", "archive" or none.
-    pub history_open: str = ""
+    pub snoozed_open: bool = false
     pub search_at: u64 = 0
     /// The column of the usage chart under the pointer, or -1.
     pub chart_at: i64 = -1
@@ -458,6 +458,8 @@ pub struct App {
     pub show_sidechat: bool = false
     pub panel_wide: bool = false
     pub sidechat_id: str = ""
+    pub side_choice: Choice = Choice { harness: "" }
+    pub side_linked: bool = false
     pub sidechat_view: ThreadView = ThreadView { rev: "" }
     pub sidechat_draft: Area = Area {}
     /// Move the side chat to its end.
@@ -647,9 +649,7 @@ pub fn open_thread(mut s: App, id: str) needs { http.Client } fails { Trouble } 
     s.suggestion = ""
     s.suggestion_rev = ""
     s.find = Find {}
-    s.sidechat_id = ""
-    s.sidechat_view = ThreadView { rev: "" }
-    s.sidechat_draft.set("")
+    reset_side(mut s)
     s.side_typing = false
     s.away = false
     s.diff = GitDiff {}
@@ -732,7 +732,6 @@ fn load_page_data(mut s: App, page: Page) needs { http.Client } fails { Trouble 
             s.limits = limits(s.base, s.key)?
             s.history = (try history(s.base, s.key)).ok() ?? HistoryView {}
         }
-        .Past => if !s.past_read { load_past(mut s)? }
         .Hub => if s.hub.open == 0 { load_hub(mut s)? }
         .Automations => {
             s.automations = (try automations(s.base, s.key)).ok() ?? s.automations
@@ -741,6 +740,7 @@ fn load_page_data(mut s: App, page: Page) needs { http.Client } fails { Trouble 
             }
         }
         .Settings => {
+            if s.settings_tab == .Past && !s.past_read { load_past(mut s)? }
             s.harnesses = harnesses(s.base, s.key)?
             s.default_mode = (try default_mode(s.base, s.key)).ok() ?? ""
             s.access = (try access(s.base, s.key)).ok() ?? AccessView {}
@@ -856,6 +856,14 @@ fn tick(mut s: App) needs { http.Client } fails { Trouble } {
 /// Takes a model for the next message. Pressing the one in use closes the picker.
 fn choose(mut s: App, key: str) {
     let .Some(e) = entry_of(s.catalog, key) else { return }
+    if s.pick.open && s.pick.side {
+        if !s.side_choice.harness.is_empty() && model_key(s.side_choice.harness, s.side_choice.model) == key {
+            s.pick.open = false
+        } else {
+            s.side_choice = Choice { harness: e.harness.clone(), level: usual_level(s.prefs, e), model: e.model }
+        }
+        return
+    }
     if !s.choice.model.id.is_empty() && model_key(s.choice.harness, s.choice.model) == key {
         s.pick.open = false
         return
@@ -958,7 +966,7 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             s.draft.edit(move change)
             suggest(mut s)
         }
-        .Send => send_draft(mut s, false)?
+        .Send => send_draft(mut s, s.page == .Thread && s.view.busy)?
         .Stop => stop(s.base, s.key, s.open)?
         .AnswerAlways { id } => {
             answer(s.base, s.key, s.open, id, true, true)?
@@ -1001,10 +1009,6 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             s.rail_y = y
         }
         .JumpTo { block } => s.jump = .Some(block)
-        .ShowKeys => {
-            act_on(mut s, .Nav { page: .Settings })?
-            s.settings_tab = .Shortcuts
-        }
         .OpenFind => {
             s.find.on = !s.find.on
             if s.find.on {
@@ -1051,8 +1055,14 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
                 s.prices = (try prices(s.base, s.key)).ok() ?? []
             }
         }
-        .PickFrom { x, top, bottom } => {
+        .PickSide => {
             act(mut s, .Picking)?
+            s.pick.side = true
+            s.pick.first = side_agent(s)
+            s.side_typing = true
+        }
+        .PickFrom { x, top, bottom, side } => {
+            act(mut s, if side { .PickSide } else { .Picking })?
             s.pick.x = x
             s.pick.top = top
             s.pick.bottom = bottom
@@ -1060,6 +1070,10 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         .Choose { key } => choose(mut s, key)
         .Level { key, level } => {
             if entry_of(s.catalog, key) is .Some(e) {
+                if s.pick.open && s.pick.side {
+                    s.side_choice = Choice { harness: e.harness, model: e.model, level }
+                    return
+                }
                 s.choice = Choice { harness: e.harness, model: e.model, level: level.clone() }
                 s.prefs.last = key.clone()
                 remember_level(mut s.prefs, key, level)
@@ -1117,11 +1131,7 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         .SideChatDraft { change } => {
             s.sidechat_draft.edit(move change)
         }
-        .NewSideChat => {
-            s.sidechat_id = ""
-            s.sidechat_view = ThreadView { rev: "" }
-            s.sidechat_draft.set("")
-        }
+        .NewSideChat => reset_side(mut s)
         .PromoteSideChat => {
             if !s.sidechat_id.is_empty() {
                 let target = s.sidechat_id.clone()
@@ -1300,6 +1310,9 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         }
         .SetSettingsTab { tab } => {
             s.settings_tab = tab
+            s.overlay = .None
+            if s.page != .Settings { act_on(mut s, .Nav { page: .Settings })? }
+            else if tab == .Past && !s.past_read { load_past(mut s)? }
         }
         .SetUsageDays { days } => {
             s.usage_days = days
@@ -1434,7 +1447,7 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             act_on_goal(s.base, s.key, s.open, goal, action, .None)?
             s.goals = goals(s.base, s.key, s.open)?
         }
-        .ToggleHistory { name } => s.history_open = if s.history_open == name { "" } else { name }
+        .ToggleSnoozed => s.snoozed_open = !s.snoozed_open
         .ChartAt { slot } => s.chart_at = slot
         .StageTick => ()
         .StageIn { key, method, params } => {
@@ -1566,7 +1579,7 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             tell_agent(s.base, s.key, s.open, "update_plan", ",\"plan\":${std.json.encode(less)}")?
             s.view.plan = .Some(less)
         }
-        .SendLater => send_draft(mut s, true)?
+        .Steer => send_draft(mut s, s.view.busy && !s.view.steers)?
         .SendQueued { id } => {
             send_queued(s.base, s.key, id)?
             load_view(mut s)?
@@ -1575,8 +1588,7 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             for q in s.view.queue.clone() {
                 if q.id != id { continue }
                 drop_queued(s.base, s.key, id)?
-                let had = s.draft.text().trim().clone()
-                s.draft.set(if had.is_empty() { q.body.clone() } else { "$had\n${q.body}" })
+                edit_queued(mut s, q)
             }
             load_view(mut s)?
         }
@@ -2026,9 +2038,9 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
                         v.on_click(.ToggleProject { cwd: cwd.clone() })
                         let sign = pic_of(s, "icon:$cwd") ?? Pic { key: "" }
                         if sign.image.is_none() { tag(mut v, proj_label) } else {
-                            v.row("sign", ui.Box { style: v.style(ui.Style { radius: 4.0, clip_children: true }), w: .Fixed { pt: 17.0 }, h: .Fixed { pt: 17.0 }, align: .Center, justify: .Center }) { mut v => v.image("i", ui.Size { w: 17.0, h: 17.0 }, if sign.small.is_none() { sign.image } else { sign.small }) }
+                            v.row("sign", ui.Box { style: v.style(ui.Style { radius: 7.0, clip_children: true }), w: .Fixed { pt: PROJECT_SIZE }, h: .Fixed { pt: PROJECT_SIZE }, align: .Center, justify: .Center }) { mut v => v.image("i", ui.Size { w: PROJECT_SIZE, h: PROJECT_SIZE }, if sign.small.is_none() { sign.image } else { sign.small }) }
                         }
-                        v.text("nm", short(proj_label, 20), proj_fg)
+                        v.text_box("nm", short(proj_label, 18), .Hug, .Fixed { pt: 18.0 }, proj_fg)
                         v.text("cnt", "${items.len()}", nav_muted)
                         v.spacer("grow", .Fill, .Fixed { pt: 1.0 })
                         draw_ui_icon(mut v, "ch", if closed { s.icons.next } else { s.icons.chevron }, 12.0)
@@ -2071,7 +2083,7 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
                 }
             }
         }
-        history_lists(s, mut v)
+        snoozed_list(s, mut v)
         update_card(s, mut v)
         divider(mut v, "nav_div")
         v.row("nav", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
@@ -2091,48 +2103,22 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
     }
 }
 
-/// What is out of the way, but not gone. It stays at the lower edge, and scrolls by itself.
-priv fn history_lists(s: App, mut v: ui.View<Msg>) {
+/// Snoozed threads are still active and return to the list when their timers expire.
+priv fn snoozed_list(s: App, mut v: ui.View<Msg>) {
+    let list = s.threads.filter { t => t.archived == 0 && t.settled == 0 && asleep(s, t) }
+    if list.is_empty() { return }
     let muted = v.style(words(MUTED, font(12.5)))
-    let soft = v.style(words(SOFT, font(12.5)))
-    v.col("history", ui.Box { gap: 1.0 }) { mut v =>
-        let past = s.page == .Past
-        v.row("old", ui.Box { style: button_style(mut v, past), align: .Center, gap: 9.0 }) { mut v =>
-            v.on_click(.Nav { page: .Past })
-            draw_ui_icon(mut v, "i", s.icons.terminal, 14.0)
-            v.text("t", "Old sessions", if past { soft } else { muted })
-        }
-        for (name, title) in [("snoozed", "Snoozed"), ("settled", "Settled"), ("archive", "Archive")] {
-            let list: Vec<Thread> = []
-            for t in s.threads {
-                let is = if name == "archive" { t.archived != 0 } else if t.archived != 0 { false } else if name == "settled" { t.settled != 0 } else { t.settled == 0 && asleep(s, t) }
-                if is { list.push(t.clone()) }
-            }
-            if list.is_empty() && name == "snoozed" { continue }
-            let open = s.history_open == name
-            v.row("h_$name", ui.Box { align: .Center, gap: 2.0 }) { mut v =>
-                v.row("tog", ui.Box { style: button_style(mut v, false), align: .Center, gap: 9.0 }) { mut v =>
-                    v.on_click(.ToggleHistory { name: name.clone() })
-                    draw_ui_icon(mut v, "i", if name == "snoozed" { s.icons.clock } else if name == "settled" { s.icons.settle } else { s.icons.archive }, 14.0)
-                    v.text("t", title, if open { soft } else { muted })
-                    if !list.is_empty() { v.text("n", "${list.len()}", muted) }
-                    v.spacer("grow", .Fill, .Fixed { pt: 1.0 })
-                    draw_ui_icon(mut v, "ch", if open { s.icons.chevron } else { s.icons.next }, 12.0)
-                }
-                if open && name == "settled" && !list.is_empty() {
-                    icon_button(s, mut v, "all", s.icons.archive, "Archive all of these", .ArchiveSettled)
-                }
-            }
-            if !open { continue }
-            v.scroll("l_$name", ui.Box { max_h: 240.0, gap: 1.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 4.0 } }) { mut v =>
-                if list.is_empty() { v.row("none", ui.Box { pad: ui.Insets.xy(9.0, 5.0) }) { mut v => v.text("t", if name == "settled" { "Threads you are done with" } else { "Threads you put away" }, muted) } }
-                let n: u64 = 0
-                for t in list {
-                    if n < 100 { thread_row(s, t, true, mut v) }
-                    n += 1
-                }
-                if n > 100 { v.row("more", ui.Box { pad: ui.Insets.xy(9.0, 5.0) }) { mut v => v.text("t", "${n - 100} more. Search finds them.", muted) } }
-            }
+    v.row("snoozed", ui.Box { style: button_style(mut v, false), align: .Center, gap: 9.0 }) { mut v =>
+        v.on_click(.ToggleSnoozed)
+        draw_ui_icon(mut v, "i", s.icons.clock, 14.0)
+        v.text("t", "Snoozed", muted)
+        v.text("n", "${list.len()}", muted)
+        v.spacer("grow", .Fill, .Fixed { pt: 1.0 })
+        draw_ui_icon(mut v, "ch", if s.snoozed_open { s.icons.chevron } else { s.icons.next }, 12.0)
+    }
+    if s.snoozed_open {
+        v.scroll("waiting", ui.Box { max_h: 240.0, gap: 1.0 }) { mut v =>
+            for t in list { thread_row(s, t, true, mut v) }
         }
     }
 }
@@ -2160,7 +2146,7 @@ pub fn message_box(s: App, home: bool, mut v: ui.View<Msg>) {
     let box = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 14.0, pad: ui.Insets { left: 9.0, top: 4.0, right: 9.0, bottom: 9.0 }, shadow_blur: if home { 30.0 } else { 0.0 }, shadow_dy: 10.0, shadow_alpha: if home { 0.35 } else { 0.0 } })
     let ready = !s.draft.is_empty() || !s.review_notes.is_empty() || any_goes(s)
     let go = v.style(ui.Style { bg: .Some(ink(if ready { BLOOD } else { CHOSEN })), hover_bg: .Some(ink(if ready { 0xf0666f } else { CHOSEN })), radius: 9.0 })
-    let chip = button_style(mut v, s.pick.open)
+    let chip = button_style(mut v, s.pick.open && !s.pick.side)
     let plain = button_style(mut v, false)
     let model = v.style(words(FG, font(13.0, ui.FACE_MEDIUM)))
     let quiet = v.style(words(MUTED, font(13.0)))
@@ -2169,7 +2155,8 @@ pub fn message_box(s: App, home: bool, mut v: ui.View<Msg>) {
     let room = main_width(s, mut v) - 48.0
     let most: f32 = if home { 720.0 } else { 740.0 }
     let wide = (if room > most { most } else { room }) - 20.0
-    let tight = wide < 520.0
+    let choosing = !home && s.view.busy && ready
+    let tight = wide < 520.0 || (choosing && wide < 670.0)
     if !s.review_notes.is_empty() {
         v.row("rchips", ui.Box { gap: 6.0, align: .Center }) { mut v =>
             let ri: u64 = 0
@@ -2187,6 +2174,7 @@ pub fn message_box(s: App, home: bool, mut v: ui.View<Msg>) {
     attached_row(s, mut v)
     option_list(s, mut v)
     let busy = s.view.busy && !home
+    let primary_queue = !s.view.steers || keys_of(s.prefs, "steer") != "Enter"
     // The light needs the size of the box: its words, the row under them, and what is between.
     let tall = area_height(s.draft, mut v, wide, if home { 3 } else { 1 }, 10) + 4.0 + 8.0 + 32.0 + 9.0
     let rim = v.style(ui.Style { radius: 15.5, clip_children: true })
@@ -2195,13 +2183,12 @@ pub fn message_box(s: App, home: bool, mut v: ui.View<Msg>) {
         v.col("in", ui.Box { pad: ui.Insets.all(1.5) }) { mut v =>
             v.col("box", ui.Box { style: box, h: .Fixed { pt: tall }, gap: 8.0 }) { mut v =>
                 let ghost_on = s.page == .Thread && !s.view.busy && s.draft.is_empty() && !s.suggestion.is_empty()
-                let hint = if s.view.busy { "Steer $agent while it works" } else if ghost_on { s.suggestion.clone() } else if home { "Describe a task, a bug or a question" } else { "Ask $agent anything.   / commands   $$ skills   @ files   # threads" }
+                let hint = if s.view.busy { (if s.view.steers { "Steer $agent, or queue what comes next" } else { "Queue what $agent does next" }) } else if ghost_on { s.suggestion.clone() } else if home { "Describe a task, a bug or a question" } else { "Ask $agent anything.   / commands   $$ skills   @ files   # threads" }
                 v.col("words", ui.Box {}) { mut v =>
                     area_field(s.draft, mut v, "draft", short(hint, 110), wide, if home { 3 } else { 1 }, 10, { move change => .Draft { change: move change } }) { mut v =>
                         // Shift and Enter start a new line.
                         if s.options.is_empty() {
-                            v.on_key(.Enter, ui.Mods {}, .Send)
-                            if busy { v.on_key(.Enter, ui.Mods { opt: true }, .SendLater) }
+                            composer_keys(s, mut v, busy)
                         } else {
                             v.on_key(.Enter, ui.Mods {}, .TakeOption { at: s.option_at })
                             v.on_key(.Tab, ui.Mods {}, .TakeOption { at: s.option_at })
@@ -2218,14 +2205,14 @@ pub fn message_box(s: App, home: bool, mut v: ui.View<Msg>) {
                         v.on_click(.Picking)
                         draw_brand(s, mut v, "pi", agent_of(s), 14.0)
                         let named = if chosen(s) is .Some(e) { if e.model.id.is_empty() { agent } else { model_label(e.model) } } else if s.page != .Thread || s.view.model.is_empty() { agent } else { s.view.model.clone() }
-                        v.text("n", short(named, if wide < 420.0 { 14 } else { 26 }), model)
+                        v.text("n", short(named, if choosing && wide < 480.0 { 8 } else if choosing || wide < 420.0 { 14 } else { 26 }), model)
                         let level = chosen_level(s)
-                        if !level.is_empty() && level != "off" { v.text("l", level_name(level), quiet) }
+                        if !level.is_empty() && level != "off" && !(choosing && tight) { v.text("l", level_name(level), quiet) }
                         draw_ui_icon(mut v, "ch", s.icons.chevron, 12.0)
                     }
                     v.on_input { move ev =>
                         if ev.kind is .Down { button, .. } {
-                            if button == .Left { return .Send(.PickFrom { x: ev.rect.x, top: ev.rect.y, bottom: ev.rect.y + ev.rect.h }) }
+                            if button == .Left { return .Send(.PickFrom { side: false, x: ev.rect.x, top: ev.rect.y, bottom: ev.rect.y + ev.rect.h }) }
                         }
                         .Pass
                     }
@@ -2241,7 +2228,7 @@ pub fn message_box(s: App, home: bool, mut v: ui.View<Msg>) {
                     compose_buttons(s, tight, mut v)
                     if !s.trouble.is_empty() { v.text("trouble", short(s.trouble, if tight { 30 } else { 60 }), bad) }
                     v.spacer("grow", .Fill, .Fixed { pt: 1.0 })
-                    meter(s, mut v, tight)
+                    if !choosing || wide >= 520.0 { meter(s, mut v, tight) }
                     if ghost_on && wide > 420.0 {
                         v.row("tab_hint", ui.Box { style: plain, w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                             v.on_click(.AcceptSuggestion)
@@ -2249,12 +2236,15 @@ pub fn message_box(s: App, home: bool, mut v: ui.View<Msg>) {
                             v.text("t", "use", quiet)
                         }
                     }
-                    if busy && ready && !tight {
-                        v.row("later", ui.Box { style: plain, w: .Hug }) { mut v =>
-                            v.on_click(.SendLater)
-                            v.text("t", "Queue", quiet)
+                    // Keep the action bound to Enter on the primary button.
+                    if busy && ready && s.view.steers && wide > 300.0 {
+                        v.row("later", ui.Box { style: pill_style(mut v, false), w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                            v.on_click(if primary_queue { .Steer } else { .Send })
+                            draw_ui_icon(mut v, "i", if primary_queue { s.icons.target } else { s.icons.clock }, 12.0)
+                            v.describe_click_label(if primary_queue { "Steer" } else { "Queue" })
+                            if wide >= 420.0 { v.text("t", if primary_queue { "Steer" } else { "Queue" }, quiet) }
                         }
-                        hint_on(s, mut v, "Send it when the agent is done  Alt+Enter")
+                        hint_on(s, mut v, action_hint(s, !primary_queue))
                     }
                     if s.view.busy && !home {
                         let halt = v.style(ui.Style { bg: .Some(ink(CHOSEN)), hover_bg: .Some(ink(EDGE)), radius: 9.0 })
@@ -2265,11 +2255,14 @@ pub fn message_box(s: App, home: bool, mut v: ui.View<Msg>) {
                         }
                         hint_on(s, mut v, "Stop")
                     }
-                    v.row("send", ui.Box { style: go, w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
-                        v.on_click(.Send)
-                        v.describe_click_label("Send")
+                    let named = choosing && wide >= 480.0
+                    v.row("send", ui.Box { style: go, w: .Fixed { pt: if named { 82.0 } else { 32.0 } }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+                        v.on_click(if busy && !primary_queue { .Steer } else { .Send })
+                        v.describe_click_label(if !busy { "Send" } else if primary_queue { "Queue" } else { "Steer" })
+                        if named { v.text("n", if primary_queue { "Queue" } else { "Steer" }, v.style(words(0x190506, font(13.0, ui.FACE_SEMIBOLD)))) }
                         draw_ui_icon(mut v, "t", if ready { s.icons.send_a } else { s.icons.send_m }, 16.0)
                     }
+                    if busy && ready { hint_on(s, mut v, action_hint(s, primary_queue)) }
                 }
             }
         }
@@ -2325,7 +2318,6 @@ fn draw(s: App, mut v: ui.View<Msg>) {
                         .Artifacts => artifacts_view(s, mut v)
                         .Plugins => plugins_view(s, mut v)
                         .Plugin => plugin_page(s, mut v)
-                        .Past => past_view(s, mut v)
                         .Hub => hub_view(s, mut v)
                         .Thread => {
                             // With a panel beside it there is room for the buttons' icons only.
@@ -2335,7 +2327,7 @@ fn draw(s: App, mut v: ui.View<Msg>) {
                             v.row("bar", ui.Box { style: bar, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
                                 v.row("left", ui.Box { w: .Hug, gap: 9.0, align: .Center }) { mut v =>
                                     let here = thread_of(s, s.open)
-                                    if here is .Some(t) { mark_of(s, t, mut v, 16.0) } else { draw_brand(s, mut v, "mark", agent_of(s), 16.0) }
+                                    if here is .Some(t) { mark_of(s, t, mut v, if t.is_lead != 0 { 32.0 } else { 18.0 }) } else { draw_brand(s, mut v, "mark", agent_of(s), 16.0) }
                                     v.text("title", if s.view.title.is_empty() { "New thread" } else { short(s.view.title, most) }, title)
                                     v.text("where", if s.view.folder.contains("/.ichor/scratch/") { "No project" } else { short(folder_name(s.view.folder), 20) }, where_)
                                     // Who it works for, to go back there.
@@ -2343,7 +2335,7 @@ fn draw(s: App, mut v: ui.View<Msg>) {
                                         if thread_of(s, t.parent_id) is .Some(lead) {
                                             v.row("lead", ui.Box { style: pill_style(mut v, false), w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
                                                 v.on_click(.Open { id: lead.id.clone() })
-                                                mark_of(s, lead, mut v, 16.0)
+                                                mark_of(s, lead, mut v, 24.0)
                                                 if !tight { v.text("t", short(title_of(lead), 18), fg) }
                                             }
                                         }
@@ -2810,7 +2802,7 @@ pub fn main() -> u8 {
                             if !text.is_empty() { cmds.after(std.time.millis(420), .HintOpen { text: text.clone() }) }
                         } else if !(msg is .Tick | .StageTick | .PickTick | .AskTick | .LiquidTick | .HintOpen { .. } | .FocusField | .ChartAt { .. } | .RailAt { .. }) { s.hint = Hint {} }
                         if msg is .New | .NewScratch | .NewIn { .. } | .Open { .. } | .Dismiss | .SelUp | .Cite { .. } | .AskAside { .. } | .TakeOption { .. } | .EditQueued { .. } | .MentionFile | .AskPull | .SetMode { .. } | .TogglePlan { cmds.after(std.time.millis(30), .FocusField) }
-                        let sends = msg is .Send | .SendLater
+                        let sends = msg is .Send | .Steer
                         // With a file that is missing nothing is sent, and the message stays.
                         let msg = if sends && !read_carried(mut s) { Msg.Nothing } else { move msg }
                         match try act(mut s, move msg) {

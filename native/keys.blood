@@ -31,6 +31,8 @@ pub fn binds() -> Vec<Bind> {
         Bind { id: "find", label: "Find in the thread", keys: "Ctrl+F" }
         Bind { id: "model", label: "Choose a model" }
         Bind { id: "shot", label: "Take a screenshot" }
+        Bind { id: "queue", label: "Queue while the agent works", keys: "Enter" }
+        Bind { id: "steer", label: "Steer while the agent works", keys: "Alt+Enter" }
         Bind { id: "stop", label: "Stop the agent" }
     ]
 }
@@ -80,6 +82,7 @@ pub fn chord_in(keys: str) -> Option<(ui.KeyIn, ui.Mods)> {
     let m = ui.Mods { cmd: keys.contains("Ctrl+"), shift: keys.contains("Shift+"), opt: keys.contains("Alt+") }
     let parts = keys.split("+")
     let last = parts[parts.len() - 1].lower()
+    if last == "enter" { return .Some((.Enter, m)) }
     for c in last.chars() { return .Some((.Char { ch: c }, m)) }
     .None
 }
@@ -90,15 +93,41 @@ priv const FIXED: [str; 8] = ["Ctrl+A", "Ctrl+C", "Ctrl+V", "Ctrl+X", "Ctrl+Y", 
 priv const LETTERS: str = "abcdefghijklmnopqrstuvwxyz0123456789"
 priv const SIGNS: str = ",./;[]-="
 
+priv fn composer_key(id: str) -> bool { id == "queue" || id == "steer" }
+
+/// Bind only inside the focused composer. Enter elsewhere still belongs to its own field.
+pub fn composer_keys(s: App, mut v: ui.View<Msg>, busy: bool) {
+    if !busy {
+        v.on_key(.Enter, ui.Mods {}, .Send)
+        return
+    }
+    for id in ["queue", "steer"] {
+        if chord_in(keys_of(s.prefs, id)) is .Some((key, mods)) {
+            v.on_key(key, mods, if id == "queue" { .Send } else { .Steer })
+        }
+    }
+}
+
+pub fn action_hint(s: App, queue: bool) -> str {
+    if queue { "Starts once the agent is done${keys_hint(s, "queue")}" }
+    else { "Guide the current task${keys_hint(s, "steer")}" }
+}
+
 /// Listens for what is set, or for any chord while one is being chosen.
 pub fn listen(s: App, mut v: ui.View<Msg>) {
     if s.recording.is_empty() {
         for b in binds() {
+            if composer_key(b.id) { continue }
             if (b.id == "changes" || b.id == "side" || b.id == "files" || b.id == "find" || b.id == "stop") && (s.page != .Thread || s.open.is_empty()) { continue }
             if (b.id == "shot" || b.id == "model") && s.page != .Thread && s.page != .Home { continue }
             if chord_in(keys_of(s.prefs, b.id)) is .Some((key, mods)) { v.key(key, mods, does(b.id)) }
         }
         return
+    }
+    if composer_key(s.recording) {
+        for (name, mods) in [("Enter", ui.Mods {}), ("Alt+Enter", ui.Mods { opt: true }), ("Ctrl+Enter", ui.Mods { cmd: true }), ("Ctrl+Alt+Enter", ui.Mods { cmd: true, opt: true }), ("Ctrl+Shift+Enter", ui.Mods { cmd: true, shift: true }), ("Alt+Shift+Enter", ui.Mods { opt: true, shift: true })] {
+            v.key(.Enter, mods, .SetKeys { id: s.recording.clone(), keys: name.clone() })
+        }
     }
     for c in "$LETTERS$SIGNS".chars() {
         let sign = SIGNS.contains(std.text.from_scalar(c))
@@ -115,24 +144,34 @@ pub fn listen(s: App, mut v: ui.View<Msg>) {
 /// Gives an action its keys, unless something else has them.
 pub fn set_keys(mut s: App, id: str, keys: str) {
     if !keys.is_empty() {
-        if has(FIXED.to_vec(), keys) {
+        if has(FIXED.to_vec(), keys) || keys == "Shift+Enter" {
             tell(mut s, "$keys always does the same in text. Try others.")
             return
         }
         for b in binds() {
             if b.id != id && keys_of(s.prefs, b.id) == keys {
+                // Swap the two composer actions without requiring a temporary third shortcut.
+                if composer_key(id) && composer_key(b.id) {
+                    let previous = keys_of(s.prefs, id)
+                    save_keys(mut s, b.id, previous)
+                    break
+                }
                 tell(mut s, "$keys already does \"${b.label}\". Try others.")
                 return
             }
         }
     }
+    save_keys(mut s, id, keys)
+    s.recording = ""
+}
+
+priv fn save_keys(mut s: App, id: str, keys: str) {
     let kept: Vec<KeyPref> = []
     for k in s.prefs.keys { if k.id != id { kept.push(k.clone()) } }
     let usual = ""
     for b in binds() { if b.id == id { usual = b.keys.clone() } }
     s.prefs.keys = kept
     if keys != usual { s.prefs.keys.push(KeyPref { id: id.clone(), keys: keys.clone() }) }
-    s.recording = ""
 }
 
 pub fn keys_page(s: App, mut v: ui.View<Msg>) {
@@ -159,7 +198,7 @@ pub fn keys_page(s: App, mut v: ui.View<Msg>) {
     block_of(mut v, "fixed", "Always the same", "") { mut v =>
         let first = true
         for (name, keys) in [
-            ("Send", "Enter"), ("New line in a message", "Shift+Enter"), ("Send once the agent is done", "Alt+Enter"), ("Use the suggestion", "Tab")
+            ("Send when idle", "Enter"), ("New line in a message", "Shift+Enter"), ("Use the suggestion", "Tab")
             ("Paste words, a screenshot or files", "Ctrl+V"), ("Back and forward", "Alt+← →"), ("Close what is open", "Escape")
         ] {
             if !first { divider(mut v, "d$keys") }

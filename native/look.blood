@@ -342,6 +342,8 @@ pub fn money(micros: i64) -> str {
 }
 
 /// A project's two letters on a colour of its own.
+pub const PROJECT_SIZE: f32 = 26.0
+
 pub fn tag(mut v: ui.View<Msg>, name: str) {
     let hues: [u32; 6] = [0x3a2430, 0x233a36, 0x2a2850, 0x40321e, 0x1f3448, 0x39243f]
     let inks: [u32; 6] = [0xf0a0b8, 0x8fe0cf, 0xb0a8ff, 0xf0c98a, 0x93c9f5, 0xe0a4ef]
@@ -350,9 +352,9 @@ pub fn tag(mut v: ui.View<Msg>, name: str) {
         sum = (sum * 31 + b.to_u64()) % 100003
     }
     let i = sum % 6
-    let box = v.style(ui.Style { bg: .Some(ink(hues[i])), radius: 4.0 })
-    let text = v.style(ui.Style { font: font(8.0, ui.FACE_BOLD), color: .Some(ink(inks[i])) })
-    v.row("tag", ui.Box { style: box, w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center }) { mut v =>
+    let box = v.style(ui.Style { bg: .Some(ink(hues[i])), radius: 7.0 })
+    let text = v.style(ui.Style { font: font(11.5, ui.FACE_BOLD), color: .Some(ink(inks[i])) })
+    v.row("tag", ui.Box { style: box, w: .Fixed { pt: PROJECT_SIZE }, h: .Fixed { pt: PROJECT_SIZE }, align: .Center, justify: .Center }) { mut v =>
         v.text("t", letters(name), text)
     }
 }

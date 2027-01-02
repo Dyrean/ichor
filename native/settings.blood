@@ -248,9 +248,34 @@ priv fn devices_page(s: App, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn saved_threads(s: App, mut v: ui.View<Msg>, archive: bool, count: u64) {
+    if count == 0 {
+        nothing(s, mut v, if archive { s.icons.archive } else { s.icons.settle }, if archive { "No archived threads" } else { "No settled threads" }, if archive { "Threads you archive will appear here." } else { "Settle a thread from its right-click menu when you finish working on it." })
+        return
+    }
+    v.col("saved", ui.Box { gap: 2.0 }) { mut v =>
+        for t in s.threads {
+            if archive && t.archived == 0 { continue }
+            if !archive && (t.archived != 0 || t.settled == 0) { continue }
+            v.row("row${t.id}", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                thread_line(s, t, mut v)
+                quiet(mut v, "back", if archive { "Restore" } else { "Reopen" }, .Do { id: t.id.clone(), act: if archive { .Restore } else { .Reopen } })
+            }
+        }
+    }
+}
+
 pub fn settings_view(s: App, mut v: ui.View<Msg>) {
+    let settled: u64 = 0
+    let archived: u64 = 0
+    for t in s.threads {
+        if t.archived != 0 { archived += 1 } else if t.settled != 0 { settled += 1 }
+    }
     let (title, text) = match s.settings_tab {
         .General => ("General", "")
+        .Past => ("Old sessions", "Open a local agent session to continue it in Ichor.")
+        .Settled => ("Settled", "Finished threads you can reopen or archive.")
+        .Archive => ("Archive", "Restore a thread to bring it back to the sidebar.")
         .Agents => ("Agents", "The coding agents that Ichor can run.")
         .Instructions => ("Instructions", "Every agent reads these in every project. Leave them empty to keep prompts clean.")
         .Mcp => ("MCP servers", "Tools for all agents: connect one once, and use it everywhere.")
@@ -271,11 +296,21 @@ pub fn settings_view(s: App, mut v: ui.View<Msg>) {
                     tab(s, mut v, "tab_mcp", "MCP servers", .Mcp, s.icons.mcp_a, s.icons.mcp_m, s.mcp_servers.len())
                     tab(s, mut v, "tab_skills", "Skills", .Skills, s.icons.skills_a, s.icons.skills_m, s.skills.len())
                     tab(s, mut v, "tab_devices", "Devices", .Devices, s.icons.devices_a, s.icons.devices_m, s.access.devices.len())
+                    v.row("break", ui.Box { pad: ui.Insets.xy(8.0, 9.0) }) { mut v => divider(mut v, "line") }
+                    tab(s, mut v, "tab_past", "Old sessions", .Past, s.icons.terminal, s.icons.terminal)
+                    tab(s, mut v, "tab_settled", "Settled", .Settled, s.icons.settle, s.icons.settle, settled)
+                    tab(s, mut v, "tab_archive", "Archive", .Archive, s.icons.archive, s.icons.archive, archived)
                 }
                 v.col("page", ui.Box { gap: 24.0 }) { mut v =>
-                    page_head(mut v, title, text) { mut _v => }
+                    page_head(mut v, title, text) { mut v =>
+                        if s.settings_tab == .Past { icon_button(s, mut v, "again", s.icons.refresh, "Look again", .ReadPast) }
+                        if s.settings_tab == .Settled && settled > 0 { quiet(mut v, "all", "Archive all", .ArchiveSettled) }
+                    }
                     match s.settings_tab {
                         .General => general(s, mut v)
+                        .Past => past_view(s, mut v)
+                        .Settled => saved_threads(s, mut v, false, settled)
+                        .Archive => saved_threads(s, mut v, true, archived)
                         .Shortcuts => keys_page(s, mut v)
                         .Agents => {
                             agents_page(s, mut v)

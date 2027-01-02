@@ -174,6 +174,9 @@ pub service PiRpc default PiRpc.Disabled {
     fn ensure_started(req: AgentTurnRequest) fails { RoamError }
     /// Starts a run, or steers the current one when the session is busy.
     fn send_prompt(req: AgentTurnRequest) fails { RoamError }
+    /// Ends what the session's agent did so far in this turn as a message of its own, before a person says something in
+    /// between. Returns its number and the event, which the caller keeps.
+    fn split(session_id: str) -> Option<(i64, str)>
     /// Writes one JSON command to a running session's agent.
     fn send_command(session_id: str, cmd_json: str) fails { RoamError }
     fn abort(session_id: str) fails { RoamError }
@@ -225,6 +228,7 @@ pub layer PiRpc.Disabled: PiRpc {
     fn send_prompt(_req: AgentTurnRequest) fails { RoamError } {
         fail .BadRequest { message: "agents are not configured" }
     }
+    fn split(_session_id: str) -> Option<(i64, str)> { .None }
     fn send_command(_session_id: str, _cmd_json: str) fails { RoamError } {
         fail .BadRequest { message: "agents are not configured" }
     }
@@ -1030,6 +1034,13 @@ priv struct LimitsEvent {
 
 // ---- What Ichor does around the turns of agents ----
 
+/// A UUID that no other message of this computer has.
+priv fn steer_uuid(ns: i64) -> str {
+    let d = "0000000000000000000$ns"
+    let d = d[d.len() - 19..d.len()].clone()
+    "${d[0..8]}-${d[8..12]}-4${d[12..15]}-8${d[15..18]}-${d[18..19]}c0000000000"
+}
+
 /// Starts one of Ichor's own jobs with a line that says what to do.
 priv fn start_job(mut pool: PiPool, config: PiConfig, scan: Scan, command: str, line: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     if config.program.is_empty() {
@@ -1593,7 +1604,7 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
                         let job = FilesJob { asker: Asker { session_id: req.session_id.clone(), workspace_id: req.workspace_id.clone() }, what: "before", run_id: req.run_id.clone() }
                         acp.holding = ask_files(mut pool, config, job, req.cwd, [], [])
                     }
-                    let step = acp_send_prompt(mut acp, text, req.choice.model.clone(), req.run_id.clone(), imgs, req.choice.thinking.clone())
+                    let step = acp_send_prompt(mut acp, text, req.choice.model.clone(), if req.run_id.is_empty() && acp.harness == "claude" { "$STEER_ID${steer_uuid(std.time.wall_ns())}" } else { req.run_id.clone() }, imgs, req.choice.thinking.clone())
                     pool.procs[i].acp = .Some(move acp)
                     for o in step.outgoing {
                         write_line(mut pool.procs[i], o)?
@@ -1609,6 +1620,26 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
                 pool.procs[i].run_id = req.run_id.clone()
                 pool.procs[i].last_error = ""
                 pool.procs[i].busy = true
+            }
+        }
+    }
+
+    fn split(session_id: str) -> Option<(i64, str)> {
+        mu.with { mut pool =>
+            let .Some(i) = find_proc(pool, session_id) else { return .None }
+            if !pool.procs[i].busy { return .None }
+            // One that isn't kept yet has an earlier number, and would be taken for an old one.
+            if pool.procs[i].queued_events.any(|e| e.contains("\"type\":\"message_end\"")) { return .None }
+            let taken = std.mem.replace(mut pool.procs[i].acp, .None)
+            match move taken {
+                .Some(acp) => {
+                    let out = acp_split(mut acp)
+                    pool.procs[i].acp = .Some(move acp)
+                    // Browsers hear of it like of any other.
+                    if out is .Some((_, event)) { pool.procs[i].queued_events.push(event.clone()) }
+                    out
+                }
+                .None => .None
             }
         }
     }

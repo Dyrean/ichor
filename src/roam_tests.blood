@@ -3,6 +3,7 @@ namespace ichor
 priv layer FakePiRpc(busy: Vec<str>): PiRpc {
     fn ensure_started(_req: AgentTurnRequest) fails { RoamError } { () }
     fn send_prompt(_req: AgentTurnRequest) fails { RoamError } { () }
+    fn split(_session_id: str) -> Option<(i64, str)> { .None }
     fn send_command(_session_id: str, _cmd_json: str) fails { RoamError } { () }
     fn abort(_session_id: str) fails { RoamError } { () }
     fn stop(_session_id: str) { () }

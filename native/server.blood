@@ -349,6 +349,8 @@ pub struct ThreadView {
     pub usage: Usage = Usage {}
     pub limit: Option<Limit> = .None
     pub queue: Vec<Queued> = []
+    /// Whether the agent takes in what is said while it works.
+    pub steers: bool = false
     pub planning: bool = false
     pub plan: Option<Plan> = .None
     /// The last run when it ended early, and how: `interrupted`, `failed` or `aborted`.
@@ -399,6 +401,8 @@ pub struct SecretAsk {
 pub struct Queued {
     pub id: i64
     pub body: str = ""
+    /// Names of its pictures on the server, with commas between.
+    pub images: str = ""
 }
 
 @derive(std.Json, Eq, Show)

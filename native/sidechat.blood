@@ -20,12 +20,26 @@ pub fn side_width(s: App, mut v: ui.View<Msg>) -> f32 {
     (if s.panel_wide { v.width() - side_w(s) } else { panel_size(s) }) - 32.0
 }
 
+pub fn reset_side(mut s: App) {
+    s.sidechat_id = ""
+    s.side_choice = Choice { harness: "" }
+    s.side_linked = false
+    s.sidechat_view = ThreadView { rev: "" }
+    s.sidechat_draft.set("")
+}
+
+pub fn side_agent(s: App) -> str {
+    if !s.side_choice.harness.is_empty() { return s.side_choice.harness.clone() }
+    if !s.sidechat_id.is_empty() { return s.sidechat_view.harness.clone() }
+    agent_of(s)
+}
+
 pub fn sidechat_panel(s: App, mut v: ui.View<Msg>) {
     let pane = v.style(ui.Style { bg: .Some(ink(PANEL)) })
     let head = v.style(words(FG, font(14.0, ui.FACE_SEMIBOLD)))
     let muted = v.style(words(MUTED, font(12.5)))
     let soft = v.style(words(SOFT, font(13.0)))
-    let harness = if !s.sidechat_view.harness.is_empty() && !s.sidechat_id.is_empty() { s.sidechat_view.harness.clone() } else { agent_of(s) }
+    let harness = side_agent(s)
     let w = if side_width(s, mut v) > 740.0 { 740.0 } else { side_width(s, mut v) }
     let empty = s.sidechat_view.blocks.is_empty() && !s.sidechat_view.busy
     v.col("sidechat", ui.Box { style: pane, w: if s.panel_wide { .Fill } else { .Fixed { pt: panel_size(s) } }, h: .Fill }) { mut v =>
@@ -72,8 +86,25 @@ pub fn sidechat_panel(s: App, mut v: ui.View<Msg>) {
                     v.on_key(.Enter, ui.Mods {}, .SendSideChat)
                 }
                 v.row("bar", ui.Box { align: .Center, gap: 7.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-                    draw_brand(s, mut v, "i", harness, 13.0)
-                    v.text("n", harness_name(s, harness), muted)
+                    let name = if chosen(s, true) is .Some(e) && !e.model.id.is_empty() { model_label(e.model) }
+                        else if !s.sidechat_view.model.is_empty() { s.sidechat_view.model.clone() }
+                        else { harness_name(s, harness) }
+                    let level = chosen_level(s, true)
+                    v.row("model", ui.Box { style: button_style(mut v, s.pick.open && s.pick.side), w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                        v.on_click(.PickSide)
+                        v.describe_click_label("Choose side chat model")
+                        draw_brand(s, mut v, "i", harness, 13.0)
+                        v.text("n", short(name, if w < 340.0 { 14 } else { 23 }), soft)
+                        if w >= 340.0 && !level.is_empty() && level != "off" { v.text("l", level_name(level), muted) }
+                        draw_ui_icon(mut v, "ch", s.icons.chevron, 12.0)
+                    }
+                    v.on_input { move ev =>
+                        if ev.kind is .Down { button, .. } && button == .Left {
+                            return .Send(.PickFrom { side: true, x: ev.rect.x, top: ev.rect.y, bottom: ev.rect.y + ev.rect.h })
+                        }
+                        .Pass
+                    }
+                    hint_on(s, mut v, "Choose side chat model")
                     v.spacer("grow", .Fill, .Fixed { pt: 1.0 })
                     if s.sidechat_view.busy {
                         v.row("stop", ui.Box { style: halt, w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center }) { mut v =>
@@ -96,16 +127,27 @@ pub fn sidechat_panel(s: App, mut v: ui.View<Msg>) {
 /// Asks on the side. The first question also lets the agent read the thread that it is about.
 pub fn ask_side(mut s: App, text: str) needs { http.Client } fails { Trouble } {
     if text.trim().is_empty() || s.open.is_empty() { return }
-    let first = s.sidechat_id.is_empty()
-    if first {
-        let h = if s.view.harness.is_empty() { s.choice.harness.clone() } else { s.view.harness.clone() }
+    let h = side_agent(s)
+    if s.sidechat_id.is_empty() {
+        // Freeze the inherited choice once this conversation starts.
+        if s.side_choice.harness.is_empty() && chosen(s) is .Some(e) {
+            s.side_choice = Choice { harness: h.clone(), model: e.model, level: chosen_level(s) }
+        }
         let scratch = s.view.folder.contains("/.ichor/scratch/")
         if thread_of(s, s.open) is .Some(t) { scratch = scratch || t.scratch != 0 }
         let made = create(s.base, s.key, if scratch { "" } else { s.view.folder }, h, scratch)?
         s.sidechat_id = made.id
-        s.sidechat_view = ThreadView { rev: "", harness: h }
+        s.sidechat_view = ThreadView { rev: "", harness: h.clone() }
+    } else if h != s.sidechat_view.harness {
+        switch_to(s.base, s.key, s.sidechat_id, h)?
+        s.sidechat_view.harness = h
+        s.sidechat_view.model = ""
+        s.sidechat_view.level = ""
     }
-    say(s.base, s.key, s.sidechat_id, text.trim(), "", "", if first { [s.open.clone()] } else { [] })?
+    let m = s.side_choice.model
+    let model = if m.id.is_empty() { "" } else if m.provider.is_empty() { m.id.clone() } else { "${m.provider}/${m.id}" }
+    say(s.base, s.key, s.sidechat_id, text.trim(), model, s.side_choice.level, if s.side_linked { [] } else { [s.open.clone()] })?
+    s.side_linked = true
     s.sidechat_draft.set("")
     s.sidechat_view.busy = true
     s.side_end = true

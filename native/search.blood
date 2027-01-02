@@ -11,7 +11,7 @@ pub enum Found {
     Automation
     Side
     Report
-    Keys
+    Setting { tab: SettingsTab }
     Thread { id: str }
     Said { id: str, text: str }
 }
@@ -52,10 +52,12 @@ pub fn found(s: App) -> Vec<Hit> {
         Hit { group: "Go to", title: "Artifacts", what: .Page { page: .Artifacts } }
         Hit { group: "Go to", title: "Plugins", what: .Page { page: .Plugins } }
         Hit { group: "Go to", title: "Issues and pull requests", what: .Page { page: .Hub } }
-        Hit { group: "Go to", title: "Old sessions", what: .Page { page: .Past } }
+        Hit { group: "Go to", title: "Old sessions", what: .Setting { tab: .Past } }
+        Hit { group: "Go to", title: "Settled threads", what: .Setting { tab: .Settled } }
+        Hit { group: "Go to", title: "Archive", what: .Setting { tab: .Archive } }
         Hit { group: "Actions", title: "Report a problem or an idea", what: .Report }
         Hit { group: "Go to", title: "Usage and limits", what: .Page { page: .Usage } }
-        Hit { group: "Go to", title: "Keyboard shortcuts", what: .Keys }
+        Hit { group: "Go to", title: "Keyboard shortcuts", what: .Setting { tab: .Shortcuts } }
         Hit { group: "Go to", title: "Settings", more: keys_of(s.prefs, "settings"), what: .Page { page: .Settings } }
     ]
     for h in todo {
@@ -78,7 +80,7 @@ pub fn go_to(what: Found) -> Msg {
         .Automation => .OpenSheet { kind: .Automation, id: "" }
         .Side => .ToggleSidebar
         .Report => .OpenSheet { kind: .Report, id: "" }
-        .Keys => .ShowKeys
+        .Setting { tab } => .SetSettingsTab { tab }
         .Thread { id } | .Said { id, .. } => .Open { id: id.clone() }
     }
 }
@@ -86,16 +88,16 @@ pub fn go_to(what: Found) -> Msg {
 priv fn icon_of(s: App, what: Found, mut v: ui.View<Msg>) {
     match what {
         .Thread { id } | .Said { id, .. } => {
-            if thread_of(s, id) is .Some(t) { mark_of(s, t, mut v, if t.is_lead != 0 { 16.0 } else { 15.0 }) } else { draw_ui_icon(mut v, "mark", s.icons.sidechat_m, 15.0) }
+            if thread_of(s, id) is .Some(t) { mark_of(s, t, mut v, if t.is_lead != 0 { 24.0 } else { 15.0 }) } else { draw_ui_icon(mut v, "mark", s.icons.sidechat_m, 15.0) }
         }
-        .Page { page } => draw_ui_icon(mut v, "mark", match page { .Home => s.icons.home_m, .Automations => s.icons.auto_m, .Usage => s.icons.usage_m, .Artifacts => s.icons.shapes_m, .Plugins => s.icons.mcp_m, .Hub => s.icons.pull, .Past => s.icons.terminal, _ => s.icons.settings_m }, 15.0)
+        .Page { page } => draw_ui_icon(mut v, "mark", match page { .Home => s.icons.home_m, .Automations => s.icons.auto_m, .Usage => s.icons.usage_m, .Artifacts => s.icons.shapes_m, .Plugins => s.icons.mcp_m, .Hub => s.icons.pull, _ => s.icons.settings_m }, 15.0)
         .New => draw_ui_icon(mut v, "mark", s.icons.plus_a, 15.0)
         .Scratch => draw_ui_icon(mut v, "mark", s.icons.scratch, 15.0)
         .Captain => draw_ui_icon(mut v, "mark", s.icons.crown_a, 15.0)
         .Automation => draw_ui_icon(mut v, "mark", s.icons.auto_m, 15.0)
         .Side => draw_ui_icon(mut v, "mark", s.icons.layers, 15.0)
         .Report => draw_ui_icon(mut v, "mark", s.icons.report, 15.0)
-        .Keys => draw_ui_icon(mut v, "mark", s.icons.key_m, 15.0)
+        .Setting { tab } => draw_ui_icon(mut v, "mark", match tab { .Past => s.icons.terminal, .Settled => s.icons.settle, .Archive => s.icons.archive, _ => s.icons.key_m }, 15.0)
     }
 }
 

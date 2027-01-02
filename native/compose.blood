@@ -10,6 +10,8 @@ pub struct Carried {
     pub bytes: Vec<u8> = []
     /// A copy of the clipboard, which nobody else needs.
     pub own: bool = false
+    /// Its name on the server when it is there already, as with a message that was queued.
+    pub there: str = ""
     /// The word that stands for it in the message, or empty. See `chips.blood`.
     pub mark: str = ""
 }
@@ -140,6 +142,10 @@ pub fn send_files(mut s: App) -> (Vec<str>, str) needs { http.Client } fails { T
     let paths: Vec<str> = []
     for i in in_order(s) {
         let a = s.attached[i].clone()
+        if !a.there.is_empty() {
+            pictures.push(a.there.clone())
+            continue
+        }
         let name = upload(s.base, s.key, s.open, if is_picture(a.path) { "" } else { folder_name(a.path) }, a.bytes)?
         if is_picture(a.path) { pictures.push(name) } else { paths.push("- $name") }
     }
@@ -232,7 +238,7 @@ pub fn attached_row(s: App, mut v: ui.View<Msg>) {
             if n < 8 && is_picture(a.path) {
                 let tile = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 10.0, clip_children: true })
                 v.stack("f$n", ui.Box { w: .Fixed { pt: 62.0 }, h: .Fixed { pt: 62.0 } }) { mut v =>
-                    v.row("tile", ui.Box { style: tile, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => picture(s, mut v, "p", "mine:${a.path}", 56.0, 56.0) }
+                    v.row("tile", ui.Box { style: tile, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => picture(s, mut v, "p", mine_key(s, a), 56.0, 56.0) }
                     at_(mut v, "x", 41.0, 3.0, 18.0, 18.0) { mut v =>
                         v.row("b", ui.Box { style: v.style(ui.Style { bg: .Some(ink_a(0x000000, 0.78)), hover_bg: .Some(ink(BLOOD)), corners: .Circle }), w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                             v.on_click(.Unattach { index: at })
@@ -279,6 +285,35 @@ pub fn option_list(s: App, mut v: ui.View<Msg>) {
     }
 }
 
+/// Puts a waiting message back into the message box, with its pictures.
+pub fn edit_queued(mut s: App, q: Queued) {
+    let text = ""
+    let images: Vec<str> = []
+    for name in q.images.split(",") {
+        if !name.trim().is_empty() { images.push(name.trim().clone()) }
+    }
+    let i: u64 = 0
+    // The server stores the pictures in mention order, including pictures picked by name.
+    for piece in with_files([Piece { t: q.body.clone() }]) {
+        if piece.k == "p" && is_picture(mark_name(piece.t)) && i < images.len() {
+            let name = mark_name(piece.t)
+            let m = mark_for(s, name, name.starts_with("image-") && name.ends_with(".png"))
+            text.push(m)
+            s.attached.push(Carried { path: images[i].clone(), there: images[i].clone(), mark: m })
+            i += 1
+        } else { text.push(piece.t) }
+    }
+    // Older clients sent pictures without inline labels.
+    while i < images.len() {
+        let m = mark_for(s, "image.png", true)
+        text.push(" $m")
+        s.attached.push(Carried { path: images[i].clone(), there: images[i].clone(), mark: m })
+        i += 1
+    }
+    let had = s.draft.text().trim_end().clone()
+    s.draft.set("${if had.trim().is_empty() { "" } else { "$had\n" }}$text")
+}
+
 /// Messages that wait for their turn.
 pub fn queue_list(s: App, mut v: ui.View<Msg>) {
     if s.view.queue.is_empty() { return }
@@ -287,12 +322,22 @@ pub fn queue_list(s: App, mut v: ui.View<Msg>) {
     let fg = v.style(words(FG, font(13.0)))
     let room = ((main_width(s, mut v) - 340.0) / 7.4).to_u64()
     v.col("queue", ui.Box { style: box, gap: 1.0 }) { mut v =>
+        let n = s.view.queue.len()
+        v.row("head", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 8.0 }) { mut v =>
+            draw_ui_icon(mut v, "i", s.icons.clock, 12.0)
+            v.text("t", if s.view.busy { if n == 1 { "Queued for the next turn" } else { "$n queued • Sent one at a time" } } else { "$n queued • Choose Send now to resume" }, v.style(words(MUTED, font(12.0))))
+        }
         for q in s.view.queue {
             v.row("q${q.id}", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: 3.0 }) { mut v =>
-                v.text("n", "Next", muted)
-                v.spacer("s", .Fixed { pt: 7.0 }, .Fixed { pt: 1.0 })
-                v.text_box("t", short(q.body.replace("\n", " "), if room > 62 { 62 } else { room }), .Fill, .Hug, fg)
-                small(mut v, "now", if s.view.busy { "Steer now" } else { "Send now" }, .SendQueued { id: q.id })
+                let pics: u64 = 0
+                for p in q.images.split(",") { if !p.trim().is_empty() { pics += 1 } }
+                let said = q.body.split("\n\nAttached files:\n")[0].split("\n\nSkills to use:\n")[0].replace("\n", " ")
+                v.text_box("t", short(said, if room > 62 { 62 } else { room }), .Fill, .Hug, fg)
+                if pics > 0 {
+                    draw_ui_icon(mut v, "pi", s.icons.picture, 12.0)
+                    v.text("pn", "$pics", muted)
+                }
+                small(mut v, "now", if s.view.busy && s.view.steers { "Steer now" } else if s.view.busy { "" } else { "Send now" }, .SendQueued { id: q.id })
                 small(mut v, "edit", "Edit", .EditQueued { id: q.id })
                 small(mut v, "no", "Remove", .DropQueued { id: q.id })
             }
@@ -301,6 +346,7 @@ pub fn queue_list(s: App, mut v: ui.View<Msg>) {
 }
 
 priv fn small(mut v: ui.View<Msg>, key: str, name: str, move msg: Msg) {
+    if name.is_empty() { return }
     let st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 4.0), radius: 6.0, hover_bg: .Some(ink(HOVER)) })
     v.row(key, ui.Box { style: st, w: .Hug }) { mut v =>
         v.on_click(move msg)

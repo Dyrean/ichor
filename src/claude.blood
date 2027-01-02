@@ -11,6 +11,10 @@ pub struct ClaudeState {
     pub pending_model_prompt: Option<AcpPendingPrompt> = .None
     pub rpc_model_req: str = ""
     pub rpc_model_prev: str = ""
+    /// Messages that it was given while it worked and hasn't taken in yet.
+    pub steers: Vec<str> = []
+    /// Sent but not yet confirmed as queued. Stop must cancel these too.
+    pub sent_steers: Vec<str> = []
 }
 
 priv fn claude_busy(s: AcpSession) -> bool {
@@ -43,15 +47,19 @@ pub fn claude_permission_mode(mode: str) -> str {
     if mode == "full" { "bypassPermissions" } else if mode == "edit" { "acceptEdits" } else { "default" }
 }
 
-priv fn claude_build_user_msg(mut s: AcpSession, text: str, images: Vec<AcpImage>) -> str {
+/// With a `uuid` it joins the turn that goes on, and Claude Code says under that name when it took it in.
+priv fn claude_build_user_msg(mut s: AcpSession, text: str, images: Vec<AcpImage>, uuid: str = "") -> str {
     s.claude.active_turn = true
-    s.turn_started = false
-    s.next_block_idx = 0
-    s.text_block_idx = .None
-    s.thinking_block_idx = .None
-    s.turn_text = ""
-    s.turn_thinking = ""
-    s.turn_tools.clear()
+    if uuid.is_empty() {
+        s.turn_started = false
+        s.next_block_idx = 0
+        s.text_block_idx = .None
+        s.thinking_block_idx = .None
+        s.turn_text = ""
+        s.turn_thinking = ""
+        s.turn_tools.clear()
+    }
+    let named = if uuid.is_empty() { "" } else { ",\"uuid\":${json_quote(uuid)}" }
     let full_text = if !s.seed_context.is_empty() {
         let seed = std.mem.replace(mut s.seed_context, "")
         "Earlier in this conversation:\n\n$seed\n\n---\n\n$text"
@@ -59,13 +67,13 @@ priv fn claude_build_user_msg(mut s: AcpSession, text: str, images: Vec<AcpImage
         text.clone()
     }
     if images.is_empty() {
-        return "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":${json_quote(full_text)}}}"
+        return "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":${json_quote(full_text)}}$named}"
     }
     let blocks: Vec<str> = ["{\"type\":\"text\",\"text\":${json_quote(full_text)}}"]
     for img in images {
         blocks.push("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":${json_quote(img.mime_type)},\"data\":${json_quote(img.data)}}}")
     }
-    "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[${std.text.join(blocks, ",")}]}}"
+    "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[${std.text.join(blocks, ",")}]}$named}"
 }
 
 priv fn claude_send_user_prompt(mut s: AcpSession, p: AcpPendingPrompt, mut step: AcpStep) {
@@ -92,6 +100,9 @@ priv fn claude_dispatch_prompt(mut s: AcpSession, p: AcpPendingPrompt, mut step:
     claude_send_user_prompt(mut s, p, mut step)
 }
 
+/// What a request is named by that joins a turn, before its UUID.
+pub const STEER_ID: str = "steer:"
+
 /// Queues or immediately dispatches a user prompt over Claude Code stream-json.
 pub fn claude_send_prompt(mut s: AcpSession, text: str, model: str, request_id: str, images: Vec<AcpImage>, level: str) -> AcpStep {
     let step = AcpStep {}
@@ -101,6 +112,12 @@ pub fn claude_send_prompt(mut s: AcpSession, text: str, model: str, request_id: 
         request_id: request_id.clone()
         images: images.clone()
         level: level.clone()
+    }
+    if s.initialized && s.claude.active_turn && s.claude.pending_model_req.is_empty() && request_id.starts_with(STEER_ID) && may_join(s, pending) {
+        let uuid = request_id[STEER_ID.len()..request_id.len()].clone()
+        s.claude.sent_steers.push(uuid.clone())
+        step.outgoing.push(claude_build_user_msg(mut s, text, images, uuid))
+        return step
     }
     if !s.initialized || claude_busy(s) || s.holding {
         s.pending_prompts.push(move pending)
@@ -142,6 +159,12 @@ pub fn claude_abort(mut s: AcpSession) -> AcpStep {
             step.events.push("{\"type\":\"agent_settled\",\"aborted\":true,\"error\":\"\"}")
         }
         return step
+    }
+    // What it was told and hasn't read would start a turn of its own after the stop.
+    for uuid in std.mem.replace(mut s.claude.sent_steers, []) { s.claude.steers.push(uuid.clone()) }
+    for uuid in std.mem.replace(mut s.claude.steers, []) {
+        let cid = acp_alloc_id(mut s)
+        step.outgoing.push("{\"type\":\"control_request\",\"request_id\":\"ichor_$cid\",\"request\":{\"subtype\":\"cancel_async_message\",\"message_uuid\":${json_quote(uuid)}}}")
     }
     let rid = acp_alloc_id(mut s)
     step.outgoing.push("{\"type\":\"control_request\",\"request_id\":\"ichor_$rid\",\"request\":{\"subtype\":\"interrupt\"}}")
@@ -470,7 +493,26 @@ pub fn claude_handle_line(mut s: AcpSession, line: str) -> AcpStep {
         return step
     }
 
+    if kind == "command_lifecycle" {
+        let uuid = json_str(cur, "command_uuid")
+        let state = json_str(cur, "state")
+        if s.claude.sent_steers.contains(uuid) {
+            s.claude.sent_steers = s.claude.sent_steers.filter { x => x != uuid }
+            if state == "queued" { s.claude.steers.push(uuid.clone()) }
+        }
+        if state != "queued" && s.claude.steers.contains(uuid) {
+            s.claude.steers = s.claude.steers.filter { x => x != uuid }
+            // It came just as the turn before was over, and has one of its own.
+            if state == "started" && !s.claude.active_turn {
+                s.claude.active_turn = true
+                step.events.push("{\"type\":\"agent_start\"}")
+            }
+        }
+        return step
+    }
+
     if kind == "result" {
+        s.claude.sent_steers.clear()
         s.claude.active_turn = false
         let sid = json_str(cur, "session_id")
         if !sid.is_empty() && s.external_session_id != sid && !s.session_id.is_empty() {
@@ -507,11 +549,18 @@ pub fn claude_handle_line(mut s: AcpSession, line: str) -> AcpStep {
             s.turn_tools.clear()
         }
         if !aborted && err_msg.is_empty() {
+            // What it was told at the very end it answers next, by itself.
+            if !s.claude.steers.is_empty() {
+                s.claude.active_turn = true
+                step.events.push("{\"type\":\"agent_start\"}")
+                return step
+            }
             if pop_front_prompt(mut s.pending_prompts) is .Some(next_p) {
                 claude_dispatch_prompt(mut s, next_p, mut step)
                 return step
             }
         } else {
+            s.claude.steers.clear()
             s.pending_prompts.clear()
         }
         step.events.push("{\"type\":\"agent_settled\",\"aborted\":$aborted,\"error\":${json_quote(err_msg)}}")
@@ -669,4 +718,46 @@ test "Claude reverts current_model_id when an in-chat set_model command is rejec
     assert s.current_model_id == "claude-opus-5-6"
     assert rej.events.len() == 2 && rej.events[0].contains("\"type\":\"agent_changed\"") && rej.events[0].contains("claude-opus-5-6")
     assert rej.events[1].contains("\"type\":\"server_error\"") && rej.events[1].contains("Model not found")
+}
+
+test "Claude takes in what is said while it works, and answers what came at the very end" {
+    let (s, _) = claude_new("/p", "edit", "", 0, "s1", "w1")
+    s.initialized = true
+    let _ = claude_send_prompt(mut s, "go", "", "run_1", [], "")
+    let _ = claude_handle_line(mut s, r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"t1","name":"Bash"}}}"#)
+    let _ = claude_handle_line(mut s, r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Looking."}}}"#)
+    // What was said so far ends, and the call that still runs goes on after the person's words.
+    let (entry, event) = acp_split(mut s) ?? (0, "")
+    assert entry == 1 && event.contains("Looking.") && !event.contains("t1") && s.turn_tools.len() == 1 && s.turn_text.is_empty()
+    assert acp_split(mut s) is .None
+    let told = claude_send_prompt(mut s, "skip the rest", "", "${STEER_ID}u1", [], "")
+    assert told.outgoing.len() == 1 && told.outgoing[0].contains("\"uuid\":\"u1\"") && told.events.is_empty() && s.pending_prompts.is_empty() && s.turn_tools.len() == 1
+    let _ = claude_handle_line(mut s, r#"{"type":"command_lifecycle","command_uuid":"u1","state":"queued"}"#)
+    let _ = claude_handle_line(mut s, r#"{"type":"command_lifecycle","command_uuid":"u1","state":"started"}"#)
+    let done = claude_handle_line(mut s, r#"{"type":"result","subtype":"success"}"#)
+    assert done.events[done.events.len() - 1].contains("agent_settled") && !s.claude.active_turn
+
+    // One that came too late gets a turn of its own, and the run goes on with it.
+    let _ = claude_send_prompt(mut s, "again", "", "run_2", [], "")
+    let _ = claude_send_prompt(mut s, "late", "", "${STEER_ID}u2", [], "")
+    let _ = claude_handle_line(mut s, r#"{"type":"command_lifecycle","command_uuid":"u2","state":"queued"}"#)
+    let over = claude_handle_line(mut s, r#"{"type":"result","subtype":"success"}"#)
+    assert !over.events.any(|e| e.contains("agent_settled")) && s.claude.active_turn
+    // And a stop takes back what it hasn't read.
+    let stop = claude_abort(mut s)
+    assert stop.outgoing.len() == 2 && stop.outgoing[0].contains("cancel_async_message") && stop.outgoing[0].contains("u2") && stop.outgoing[1].contains("interrupt")
+    // Another model has to wait for the next turn.
+    let other = claude_send_prompt(mut s, "with another", "claude/claude-haiku-5-5", "${STEER_ID}u3", [], "")
+    assert other.outgoing.is_empty() && s.pending_prompts.len() == 1
+}
+
+test "Claude stop also cancels a steer before the queue acknowledgement" {
+    let (s, _) = claude_new("/p", "edit", "", 0, "s1", "w1")
+    s.initialized = true
+    let _ = claude_send_prompt(mut s, "go", "", "run_1", [], "")
+    let _ = claude_send_prompt(mut s, "change", "", "${STEER_ID}early", [], "")
+    let stop = claude_abort(mut s)
+    assert stop.outgoing.len() == 2 && stop.outgoing[0].contains("early")
+    let _ = claude_handle_line(mut s, r#"{"type":"command_lifecycle","command_uuid":"early","state":"queued"}"#)
+    assert s.claude.steers.is_empty()
 }

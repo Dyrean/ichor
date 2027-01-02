@@ -5,7 +5,7 @@ namespace native
 // any more is deleted at once, so that nothing gathers there.
 
 @derive(std.Json, Eq, Show)
-priv struct KeptFile { path: str = "", own: bool = false, mark: str = "" }
+priv struct KeptFile { path: str = "", own: bool = false, mark: str = "", there: str = "" }
 
 @derive(std.Json, Eq, Show)
 priv struct KeptName { text: str = "", id: str = "" }
@@ -17,7 +17,7 @@ pub fn drafts_dir(home: str) -> str { std.path.join(home, ".ichor/drafts") }
 
 priv fn kept(d: Draft_) -> KeptDraft {
     let out = KeptDraft { of: d.of.clone(), text: d.text.clone() }
-    for a in d.attached { if goes(a, d.text) { out.files.push(KeptFile { path: a.path.clone(), own: a.own, mark: a.mark.clone() }) } }
+    for a in d.attached { if goes(a, d.text) { out.files.push(KeptFile { path: a.path.clone(), own: a.own, mark: a.mark.clone(), there: a.there.clone() }) } }
     for m in d.mentioned {
         let (text, id) = m
         if d.text.contains(text) { out.names.push(KeptName { text: text.clone(), id: id.clone() }) }
@@ -42,6 +42,10 @@ pub fn load_drafts(mut s: App) needs { std.sys.Fs, std.sys.Clock } {
     for k in std.json.decode<Vec<KeptDraft>>(text) catch { std.json.Bad { .. } => [] } {
         let d = Draft_ { of: k.of.clone(), text: k.text.clone() }
         for f in k.files {
+            if !f.there.is_empty() {
+                d.attached.push(Carried { path: f.path.clone(), own: f.own, mark: f.mark.clone(), there: f.there.clone() })
+                continue
+            }
             let there = (try std.sys.Fs.exists(f.path)).ok() ?? false
             if there && f.own == f.path.starts_with("$dir/") {
                 d.attached.push(Carried { path: f.path.clone(), own: f.own, mark: f.mark.clone() })
@@ -113,7 +117,7 @@ pub fn keep_file(mut s: App, path: str, bytes: [u8], at: i64) -> Option<str> nee
 /// The files themselves are only read when they are sent. Returns whether all of them are there.
 pub fn read_carried(mut s: App) -> bool needs { std.sys.Fs } {
     for i in in_order(s) {
-        if !s.attached[i].bytes.is_empty() { continue }
+        if !s.attached[i].bytes.is_empty() || !s.attached[i].there.is_empty() { continue }
         match try std.sys.Fs.read_regular_bounded_nofollow(s.attached[i].path, 8000000) {
             .Ok(b) => s.attached[i].bytes = b.into_vec()
             .Err(_) => {

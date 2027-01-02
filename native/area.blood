@@ -94,7 +94,7 @@ priv fn lines_of(text: str, mut v: ui.View<Msg>, f: ui.Font, w: f32, least: u64,
 
 /// How tall `area_field` is going to be.
 pub fn area_height(a: Area, mut v: ui.View<Msg>, w: f32, least: u64, most: u64) -> f32 {
-    lines_of(a.text(), mut v, font(14.5, ui.FACE_REGULAR, 21.0), w - 20.0, least, most).to_f32() * 21.0 + 16.0
+    lines_of(a.text(), mut v, font(14.5, ui.FACE_REGULAR, 21.0), w - 20.0, least, most).to_f32() * 21.0 + 19.0
 }
 
 /// Draws it as tall as its words, from `least` to `most` lines. `w` is the room for a line.

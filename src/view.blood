@@ -60,6 +60,8 @@ pub struct ThreadView {
     pub limit: Option<Limit> = .None
     /// Messages that wait until the agent is done.
     pub queue: Vec<QueuedMessage> = []
+    /// Whether the agent takes in what is said while it works. Another one hears it once it is done.
+    pub steers: bool = false
     /// Whether it makes a plan before it changes anything, and the plan.
     pub planning: bool = false
     pub plan: Option<SessionPlan> = .None
@@ -767,6 +769,7 @@ pub fn thread_view(actor: Participant, session_id: str, have: str, all: bool = f
         usage
         limit
         queue
+        steers: can_steer(session.harness)
         planning: planned.mode
         plan: planned.plan
         again

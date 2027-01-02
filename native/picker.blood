@@ -16,6 +16,7 @@ pub struct Entry {
 
 /// What is open in the picker right now.
 pub struct Pick {
+    pub side: bool = false
     pub open: bool = false
     /// "all", "favorites", or an agent's ID.
     pub filter: str = "all"
@@ -241,19 +242,24 @@ pub fn usual_level(p: Prefs, e: Entry) -> str {
 }
 
 /// What is picked now: for the next message, in this thread, or by the agent itself.
-pub fn chosen(s: App) -> Option<Entry> {
-    if !s.choice.model.id.is_empty() {
+pub fn chosen(s: App, side: bool = false) -> Option<Entry> {
+    if side && !s.side_choice.model.id.is_empty() {
+        return entry_of(s.catalog, model_key(s.side_choice.harness, s.side_choice.model))
+    }
+    let separate = side && (!s.sidechat_id.is_empty() || !s.side_choice.harness.is_empty())
+    if !separate && !s.choice.model.id.is_empty() {
         return entry_of(s.catalog, model_key(s.choice.harness, s.choice.model))
     }
     let in_thread = s.page == .Thread && !s.open.is_empty()
-    let harness = agent_of(s)
+    let harness = if side { side_agent(s) } else { agent_of(s) }
+    let model = if separate { s.sidechat_view.model.clone() } else { s.view.model.clone() }
     for h in s.catalog.harnesses {
         if h.id != harness { continue }
         if h.models.is_empty() { return entry_of(s.catalog, "$harness:") }
         for m in h.models {
             let is = if in_thread {
                 // An agent that hasn't said which model this thread has: nothing is marked.
-                s.view.model == m.name || s.view.model == m.id || s.view.model == "${m.provider}/${m.id}" || s.view.model == model_label(m)
+                !model.is_empty() && (model == m.name || model == m.id || model == "${m.provider}/${m.id}" || model == model_label(m))
             } else {
                 m.is_default || m.is_initial
             }
@@ -264,7 +270,9 @@ pub fn chosen(s: App) -> Option<Entry> {
 }
 
 /// The effort that goes with `chosen`.
-pub fn chosen_level(s: App) -> str {
+pub fn chosen_level(s: App, side: bool = false) -> str {
+    if side && !s.side_choice.model.id.is_empty() { return s.side_choice.level.clone() }
+    if side && (!s.sidechat_id.is_empty() || !s.side_choice.harness.is_empty()) { return s.sidechat_view.level.clone() }
     if !s.choice.model.id.is_empty() || s.page != .Thread { s.choice.level.clone() } else { s.view.level.clone() }
 }
 
@@ -306,7 +314,7 @@ pub fn shown(s: App) -> Vec<Entry> {
 pub fn pick_step(mut s: App, by: i64) {
     let list = shown(s)
     if list.is_empty() { return }
-    let now = if !s.pick.at.is_empty() { s.pick.at.clone() } else if chosen(s) is .Some(e) { e.key } else { "" }
+    let now = if !s.pick.at.is_empty() { s.pick.at.clone() } else if chosen(s, s.pick.side) is .Some(e) { e.key } else { "" }
     let at: i64 = if by > 0 { -1 } else { 0 }
     for i in 0..list.len() {
         if list[i].key == now { at = i.to_i64() }
@@ -365,7 +373,7 @@ pub fn picker_overlay(s: App, mut v: ui.View<Msg>) {
             let list = shown(s)
             model_list(s, list, mut v)
             // The model under the pointer, else where the arrow keys are, else the one in use.
-            let now = chosen(s)
+            let now = chosen(s, s.pick.side)
             let look = now.clone()
             if !s.pick.at.is_empty() {
                 if entry_of(s.catalog, s.pick.at) is .Some(e) { look = .Some(e.clone()) }
@@ -414,7 +422,7 @@ priv fn model_list(s: App, list: Vec<Entry>, mut v: ui.View<Msg>) {
     let name = v.style(words(FG, font(13.5)))
     let strong = v.style(words(FG, font(13.5, ui.FACE_MEDIUM)))
     let field = v.style(ui.Style { bg: .Some(ink(RAISE)), font: font(13.5), pad: ui.Insets.xy(6.0, 5.0) })
-    let now = chosen(s)
+    let now = chosen(s, s.pick.side)
     v.col("main", ui.Box { style: pane_style(mut v, 1.0), w: .Fixed { pt: PICK_LIST_W }, h: .Fill }) { mut v =>
         v.on_click(.Nothing)
         v.row("head", ui.Box { align: .Center, gap: 4.0, pad: ui.Insets { left: 12.0, top: 6.0, right: 6.0, bottom: 6.0 } }) { mut v =>
@@ -511,12 +519,14 @@ priv fn details(s: App, e: Entry, current: bool, mut v: ui.View<Msg>) {
             }
             if e.model.context_window > 0 { fact(mut v, "Context", context_label(e.model.context_window)) }
         }
-        if s.page == .Thread && !s.open.is_empty() && e.harness != s.view.harness {
+        if s.pick.side {
+            v.text_box("joins", "This choice applies only to the side chat.", .Fill, .Hug, muted)
+        } else if s.page == .Thread && !s.open.is_empty() && e.harness != s.view.harness {
             v.text_box("joins", "Picking it continues this thread in ${e.harness_name}, with what was said so far.", .Fill, .Hug, muted)
         }
         if e.model.levels.len() > 1 {
             divider(mut v, "l2")
-            effort(s, e, if current { chosen_level(s) } else { usual_level(s.prefs, e) }, mut v)
+            effort(s, e, if current { chosen_level(s, s.pick.side) } else { usual_level(s.prefs, e) }, mut v)
         }
         let act = v.style(ui.Style { bg: .Some(ink(CHOSEN)), hover_bg: .Some(ink(EDGE)), radius: 8.0 })
         if e.model.id.is_empty() {
@@ -533,7 +543,7 @@ priv fn details(s: App, e: Entry, current: bool, mut v: ui.View<Msg>) {
                 v.text("t", if fav { "In favorites" } else { "Add to favorites" }, fg)
             }
             let folder = if s.page == .Thread { s.view.folder.clone() } else if s.scratch { "" } else { s.folder.clone() }
-            if !folder.is_empty() {
+            if !s.pick.side && !folder.is_empty() {
                 let on = project_model(s.prefs, folder) == e.key
                 v.row("here", ui.Box { style: act, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
                     v.on_click(.ProjectModel { folder: folder.clone(), key: if on { "" } else { e.key.clone() } })

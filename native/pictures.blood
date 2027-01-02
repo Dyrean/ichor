@@ -19,10 +19,13 @@ pub fn pic_of(s: App, key: str) -> Option<Pic> {
 
 pub fn pic_key(session: str, item: str) -> str { "$session/${item[8..item.len()]}" }
 
+/// The key of a file that is about to be sent. One that is on the server already is read from there.
+pub fn mine_key(s: App, a: Carried) -> str { if a.there.is_empty() { "mine:${a.path}" } else { "${s.open}/${a.there}" } }
+
 /// The pictures that should be there now and aren't.
 pub fn pics_wanted(s: App) -> Vec<str> {
     let out: Vec<str> = []
-    if s.page == .Thread || s.page == .Home { for a in s.attached { if is_picture(a.path) { out.push("mine:${a.path}") } } }
+    if s.page == .Thread || s.page == .Home { for a in s.attached { if is_picture(a.path) { out.push(mine_key(s, a)) } } }
     if s.page == .Thread {
         for b in s.view.blocks {
             if b.kind != "you" { continue }

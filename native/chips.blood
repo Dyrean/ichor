@@ -132,7 +132,7 @@ pub fn chips(s: App, mut v: ui.View<Msg>, wide: f32, most: u64) {
         at_(mut v, "chip${c.i}.${c.x}.${c.y}", 7.0 + c.x, 9.0 + y, c.w + 2.0, 22.0) { mut v =>
             v.row("under", ui.Box { style: under, w: .Fill, h: .Fill, align: .Center }) { mut v => chip(s, mut v, "c", short(mark_name(a.mark), 42), 12.5, .Fill, 20.0) }
             if is_picture(a.path) {
-                v.on_click(.ShowPicture { key: "mine:${a.path}" })
+                v.on_click(.ShowPicture { key: mine_key(s, a) })
                 v.describe_click_label("Show ${mark_name(a.mark)}")
             }
         }

@@ -8,6 +8,10 @@ pub struct CodexState {
     pub models_rpc_id: Option<i64> = .None
     pub turn_id: str = ""
     pub active_turn: bool = false
+    /// Messages that were given to the turn, by the number of the request. They wait for a yes.
+    pub steers: Vec<(i64, AcpPendingPrompt)> = []
+    /// The turn ended before all turn/steer replies arrived.
+    pub awaiting_steers: bool = false
 }
 
 /// Creates a new native Codex app-server session and returns the initial `initialize` JSON-RPC request.
@@ -108,6 +112,26 @@ priv fn codex_dispatch_prompt(mut s: AcpSession, p: AcpPendingPrompt, mut step: 
     step.events.push("{\"type\":\"agent_start\"}")
 }
 
+/// Gives a message to the turn that goes on.
+priv fn codex_steer(mut s: AcpSession, p: AcpPendingPrompt, mut step: AcpStep) {
+    let id = acp_alloc_id(mut s)
+    let items: Vec<str> = ["{\"type\":\"text\",\"text\":${json_quote(p.text)}}"]
+    for img in p.images { items.push("{\"type\":\"image\",\"url\":${json_quote("data:${img.mime_type};base64,${img.data}")}}") }
+    step.outgoing.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"turn/steer\",\"params\":{\"threadId\":${json_quote(s.external_session_id)},\"expectedTurnId\":${json_quote(s.codex.turn_id)},\"input\":[${std.text.join(items, ",")}]}}")
+    s.codex.steers.push((id, p.clone()))
+}
+
+/// Only retry a rejected message. A successful reply can arrive after turn/completed.
+priv fn codex_continue(mut s: AcpSession, mut step: AcpStep) {
+    s.codex.awaiting_steers = !s.codex.steers.is_empty()
+    if s.codex.awaiting_steers { return }
+    if pop_front_prompt(mut s.pending_prompts) is .Some(next_p) {
+        codex_dispatch_prompt(mut s, next_p, mut step)
+    } else {
+        step.events.push(r#"{"type":"agent_settled","aborted":false,"error":""}"#)
+    }
+}
+
 /// Queues or immediately dispatches a user prompt over `codex app-server`.
 pub fn codex_send_prompt(mut s: AcpSession, text: str, model: str, request_id: str, images: Vec<AcpImage>, level: str) -> AcpStep {
     let step = AcpStep {}
@@ -118,7 +142,11 @@ pub fn codex_send_prompt(mut s: AcpSession, text: str, model: str, request_id: s
         images: images.clone()
         level: level.clone()
     }
-    if s.external_session_id.is_empty() || s.codex.active_turn || s.holding {
+    if s.codex.active_turn && !s.codex.turn_id.is_empty() && may_join(s, pending) {
+        codex_steer(mut s, pending, mut step)
+        return step
+    }
+    if s.external_session_id.is_empty() || s.codex.active_turn || s.codex.awaiting_steers || s.holding {
         s.pending_prompts.push(move pending)
         return step
     }
@@ -186,6 +214,12 @@ pub fn codex_abort(mut s: AcpSession) -> AcpStep {
     let step = AcpStep {}
     let had_queued = !s.pending_prompts.is_empty()
     s.pending_prompts.clear()
+    s.codex.steers.clear()
+    if s.codex.awaiting_steers {
+        s.codex.awaiting_steers = false
+        step.events.push(r#"{"type":"agent_settled","aborted":true,"error":""}"#)
+        return step
+    }
     let perms = std.mem.replace(mut s.pending_permissions, [])
     for p in perms {
         step.outgoing.push(codex_answer(p, false, false))
@@ -371,6 +405,17 @@ pub fn codex_handle_line(mut s: AcpSession, line: str) -> AcpStep {
                     let tid = json_str(t, "id")
                     if !tid.is_empty() {
                         s.codex.turn_id = tid
+                        // What was said before the turn had a name joins it now.
+                        while !s.pending_prompts.is_empty() {
+                            let waiting = std.mem.replace(mut s.pending_prompts, [])
+                            let first = waiting[0].clone()
+                            if !may_join(s, first) {
+                                s.pending_prompts = waiting
+                                break
+                            }
+                            codex_steer(mut s, first, mut step)
+                            s.pending_prompts = waiting[1..waiting.len()].to_vec()
+                        }
                     }
                 }
             }
@@ -533,14 +578,13 @@ pub fn codex_handle_line(mut s: AcpSession, line: str) -> AcpStep {
                 s.turn_thinking = ""
                 s.turn_tools.clear()
             }
-            if !aborted && err_msg.is_empty() {
-                if pop_front_prompt(mut s.pending_prompts) is .Some(next_p) {
-                    codex_dispatch_prompt(mut s, next_p, mut step)
-                    return step
-                }
-            } else {
-                s.pending_prompts.clear()
+            if !aborted && status != "failed" && err_msg.is_empty() {
+                codex_continue(mut s, mut step)
+                return step
             }
+            if status == "failed" && err_msg.is_empty() { err_msg = "Codex turn failed" }
+            s.codex.steers.clear()
+            s.pending_prompts.clear()
             step.events.push("{\"type\":\"agent_settled\",\"aborted\":$aborted,\"error\":${json_quote(err_msg)}}")
             return step
         }
@@ -554,6 +598,18 @@ pub fn codex_handle_line(mut s: AcpSession, line: str) -> AcpStep {
 
     // Response to one of our JSON-RPC requests
     let resp_id = opt_cursor_i64(cur, "id")
+    if resp_id is .Some(rid) {
+        for i in 0..s.codex.steers.len() {
+            let (of, _) = s.codex.steers[i]
+            if of != rid { continue }
+            let (_, p) = s.codex.steers[i].clone()
+            let _ = try s.codex.steers.remove(i)
+            // It can't take it in now, as in a review. So it waits until that is done.
+            if field(cur, "error") is .Some(_) { s.pending_prompts.push(p) }
+            if s.codex.awaiting_steers { codex_continue(mut s, mut step) }
+            return step
+        }
+    }
     if resp_id == s.quota_rpc_id && s.quota_rpc_id.is_some() {
         s.quota_rpc_id = .None
         let lims = match cur.opt_field("result") catch { std.json.Bad { .. } => .None } {
@@ -768,4 +824,37 @@ test "Codex command failures survive in saved activity" {
     assert end.events.len() == 1 && end.events[0].contains("tool_execution_end")
     let saved = codex_handle_line(mut s, r#"{"method":"turn/completed","params":{"turn":{"status":"completed"}}}"#)
     assert saved.events[0].contains("\"isError\":true")
+}
+
+test "Codex gets what is said while it works, and what it can't take waits" {
+    let (s, _) = codex_new("/p", "edit", "", 0, "s1", "w1")
+    s.external_session_id = "th"
+    let _ = codex_send_prompt(mut s, "go", "", "run_1", [], "")
+    // Before the turn has a name nothing can be given to it.
+    let early = codex_send_prompt(mut s, "one", "", "steer:a", [], "")
+    assert early.outgoing.is_empty() && s.pending_prompts.len() == 1
+    let named = codex_handle_line(mut s, r#"{"method":"turn/started","params":{"turn":{"id":"tu"}}}"#)
+    assert named.outgoing.len() == 1 && named.outgoing[0].contains("turn/steer") && named.outgoing[0].contains("\"expectedTurnId\":\"tu\"") && s.pending_prompts.is_empty()
+    let (first, _) = s.codex.steers[0].clone()
+    let _ = codex_handle_line(mut s, "{\"id\":$first,\"result\":{\"turnId\":\"tu\"}}")
+    assert s.codex.steers.is_empty() && s.pending_prompts.is_empty()
+    // A no means that it waits.
+    let _ = codex_send_prompt(mut s, "two", "", "steer:b", [], "")
+    let (second, _) = s.codex.steers[0].clone()
+    let no = codex_handle_line(mut s, "{\"id\":$second,\"error\":{\"message\":\"not now\"}}")
+    assert no.events.is_empty() && s.pending_prompts.len() == 1
+    s.pending_prompts.clear()
+    // A late rejection starts a follow-up. A late success never repeats the message.
+    let _ = codex_send_prompt(mut s, "three", "", "steer:c", [], "")
+    let (third, _) = s.codex.steers[0].clone()
+    let end = codex_handle_line(mut s, r#"{"method":"turn/completed","params":{"turn":{"id":"tu","status":"completed"}}}"#)
+    assert end.outgoing.is_empty() && !end.events.any(|e| e.contains("agent_settled"))
+    let retry = codex_handle_line(mut s, "{\"id\":$third,\"error\":{\"message\":\"no active turn\"}}")
+    assert retry.outgoing.len() == 1 && retry.outgoing[0].contains("turn/start") && retry.outgoing[0].contains("three")
+    let _ = codex_handle_line(mut s, r#"{"method":"turn/started","params":{"turn":{"id":"next"}}}"#)
+    let _ = codex_send_prompt(mut s, "four", "", "steer:d", [], "")
+    let (fourth, _) = s.codex.steers[0].clone()
+    let _ = codex_handle_line(mut s, r#"{"method":"turn/completed","params":{"turn":{"id":"next","status":"completed"}}}"#)
+    let ok = codex_handle_line(mut s, "{\"id\":$fourth,\"result\":{\"turnId\":\"next\"}}")
+    assert ok.outgoing.is_empty() && ok.events.any(|e| e.contains("agent_settled"))
 }

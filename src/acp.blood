@@ -52,6 +52,7 @@ pub struct AcpToolBlock {
     pub name: str
     pub title: str
     pub failed: bool = false
+    pub done: bool = false
     /// What went in, as JSON, where the agent says so.
     pub input: str = ""
     pub out: str = ""
@@ -63,6 +64,7 @@ priv fn finish_tool(mut s: AcpSession, mut step: AcpStep, id: str, failed: bool,
     for i in 0..s.turn_tools.len() {
         if s.turn_tools[i].id == id {
             s.turn_tools[i].failed = failed
+            s.turn_tools[i].done = true
             if !out.is_empty() { s.turn_tools[i].out = kept(out) }
             if !diff.is_empty() { s.turn_tools[i].diff = diff.clone() }
             step.events.push("{\"type\":\"tool_execution_end\",\"toolCallId\":${json_quote(id)},\"isError\":$failed}")
@@ -101,6 +103,8 @@ pub struct AcpSession {
     /// It reports totals, so its single calls aren't counted again.
     pub counts_total: bool = false
     pub prompt_rpc_id: Option<i64> = .None
+    /// Prompts that a later one took the place of while the agent worked. Their answers end nothing.
+    pub steered_rpc_ids: Vec<i64> = []
     pub initialized: bool = false
     pub load_supported: bool = false
     pub loading_history: bool = false
@@ -213,16 +217,52 @@ priv fn acp_session_new_req(mut s: AcpSession) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"session/new\",\"params\":{\"cwd\":$cwd,\"mcpServers\":$mcp}}"
 }
 
-priv fn acp_build_prompt_req(mut s: AcpSession, text: str, images: Vec<AcpImage>, mut step: AcpStep) -> str {
-    let id = acp_alloc_id(mut s)
-    s.prompt_rpc_id = .Some(id)
+/// Agents that take in what a person says while they work, each in its own way. Others hear it once they are done.
+pub fn can_steer(harness: str) -> bool { harness == "pi" || harness == "codex" || harness == "claude" || harness == "antigravity" }
+
+/// Whether a prompt can join the turn that goes on: nothing waits before it, and it asks for no other model.
+priv fn may_join(s: AcpSession, p: AcpPendingPrompt) -> bool {
+    let model = strip_provider_prefix(p.model, s.harness)
+    !s.holding && s.pending_prompts.is_empty() && (model.is_empty() || model == s.current_model_id) && (p.level.is_empty() || p.level == s.current_level)
+}
+
+/// Ends what the agent said and did so far as a message of its own, so that what a person says now stands after it. Calls
+/// that still run go on in the next one. Returns the number of the entry and the event, or nothing when there is nothing.
+pub fn acp_split(mut s: AcpSession) -> Option<(i64, str)> {
+    if s.harness == "pi" || !can_steer(s.harness) { return .None }
+    let going: Vec<AcpToolBlock> = []
+    let done: Vec<AcpToolBlock> = []
+    for t in std.mem.replace(mut s.turn_tools, []) { if t.done { done.push(t.clone()) } else { going.push(t.clone()) } }
+    if done.is_empty() && s.turn_text.trim().is_empty() && s.turn_thinking.trim().is_empty() {
+        s.turn_tools = going
+        return .None
+    }
+    s.turn_tools = done
+    let entry = s.next_entry_id
+    let event = build_message_end_event(mut s, "stop", "")
+    s.turn_tools = going
+    s.turn_text = ""
+    s.turn_thinking = ""
     s.turn_started = false
     s.next_block_idx = 0
     s.text_block_idx = .None
     s.thinking_block_idx = .None
-    s.turn_text = ""
-    s.turn_thinking = ""
-    s.turn_tools.clear()
+    .Some((entry, event))
+}
+
+/// `joins` keeps what the turn did so far.
+priv fn acp_build_prompt_req(mut s: AcpSession, text: str, images: Vec<AcpImage>, mut step: AcpStep, joins: bool = false) -> str {
+    let id = acp_alloc_id(mut s)
+    s.prompt_rpc_id = .Some(id)
+    if !joins {
+        s.turn_started = false
+        s.next_block_idx = 0
+        s.text_block_idx = .None
+        s.thinking_block_idx = .None
+        s.turn_text = ""
+        s.turn_thinking = ""
+        s.turn_tools.clear()
+    }
     let sid = json_quote(s.external_session_id)
     // What was said before this agent joined goes before its first prompt, once.
     let full_text = if !s.seed_context.is_empty() {
@@ -329,6 +369,13 @@ pub fn acp_send_prompt(mut s: AcpSession, text: str, model: str, request_id: str
         return claude_send_prompt(mut s, text, model, request_id, images, level)
     }
     let step = AcpStep {}
+    let pending = AcpPendingPrompt { text: text.clone(), model: model.clone(), request_id: request_id.clone(), images: images.clone(), level: level.clone() }
+    if can_steer(s.harness) && !s.external_session_id.is_empty() && s.prompt_rpc_id is .Some(old) && may_join(s, pending) {
+        // It ends the prompt before it at once, and goes on with this one.
+        s.steered_rpc_ids.push(old)
+        step.outgoing.push(acp_build_prompt_req(mut s, text, images, mut step, true))
+        return step
+    }
     if s.external_session_id.is_empty() || s.prompt_rpc_id.is_some() || s.holding {
         s.pending_prompts.push(AcpPendingPrompt { text: text.clone(), model: model.clone(), request_id: request_id.clone(), images: images.clone(), level: level.clone() })
         return step
@@ -958,6 +1005,14 @@ pub fn acp_handle_line(mut s: AcpSession, line: str) -> AcpStep {
 
     // Response to one of our requests (require an actual integer ID so null/missing IDs never match idle slots).
     let resp_id = opt_cursor_i64(cur, "id")
+    if resp_id is .Some(old) && s.steered_rpc_ids.contains(old) {
+        s.steered_rpc_ids = s.steered_rpc_ids.filter { x => x != old }
+        if field(cur, "result") is .Some(r) && field(r, "usage") is .Some(usage) {
+            let ev = acp_counts(usage, true, s.current_model_id)
+            if ev.total > 0 && !s.counts_total { step.events.push(std.json.encode(ev)) }
+        }
+        return step
+    }
     let err_field = cur.opt_field("error") catch { std.json.Bad { .. } => .None }
     if resp_id == s.quota_rpc_id && s.quota_rpc_id.is_some() {
         s.quota_rpc_id = .None
@@ -1502,4 +1557,21 @@ test "catalog startup hints come only from scans and include the Pi provider" {
     s.session_id = ""
     let json = scan_catalog(mut s)
     assert !json.is_empty() && !s.models[0].is_initial && s.models[1].is_initial
+}
+
+test "Antigravity goes on with a second prompt, and other agents hear it once they are done" {
+    let (s, _) = acp_new("antigravity", "/p", "edit", "", 0)
+    s.external_session_id = "x"
+    let _ = acp_send_prompt(mut s, "go", "", "run_1")
+    let first = s.prompt_rpc_id ?? 0
+    let told = acp_send_prompt(mut s, "skip the rest", "", "steer:a")
+    let second = s.prompt_rpc_id ?? 0
+    assert told.outgoing.len() == 1 && told.outgoing[0].contains("session/prompt") && second > first && told.events.is_empty()
+    assert acp_handle_line(mut s, "{\"id\":$first,\"result\":{\"stopReason\":\"end_turn\"}}").events.is_empty()
+    let end = acp_handle_line(mut s, "{\"id\":$second,\"result\":{\"stopReason\":\"end_turn\"}}")
+    assert end.events.any(|e| e.contains("agent_settled"))
+    let (o, _) = acp_new("opencode", "/p", "edit", "", 0)
+    o.external_session_id = "x"
+    let _ = acp_send_prompt(mut o, "go", "", "run_1")
+    assert acp_send_prompt(mut o, "later", "", "steer:b").outgoing.is_empty() && o.pending_prompts.len() == 1 && !can_steer("opencode") && acp_split(mut o) is .None
 }

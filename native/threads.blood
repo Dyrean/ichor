@@ -120,9 +120,9 @@ pub fn thread_row(s: App, t: Thread, show_project: bool, mut v: ui.View<Msg>) {
     let box = v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0), radius: 8.0, bg: if here { .Some(ink(CHOSEN)) } else { .None }, hover_bg: .Some(ink(if here { CHOSEN } else { HOVER })) })
     let title = v.style(words(if on || works(s, t) { FG } else { SOFT }, font(13.0)))
     let small = v.style(words(MUTED, font(11.5)))
-    v.row("t${t.id}", ui.Box { style: box, h: .Fixed { pt: 31.0 }, gap: 9.0, align: .Center }) { mut v =>
+    v.row("t${t.id}", ui.Box { style: box, h: .Fixed { pt: if t.is_lead != 0 { 42.0 } else { 31.0 } }, gap: 9.0, align: .Center }) { mut v =>
         v.on_click(.Open { id: t.id.clone() })
-        mark_of(s, t, mut v, if t.is_lead != 0 { 16.0 } else { 14.0 })
+        mark_of(s, t, mut v, if t.is_lead != 0 { 32.0 } else { 16.0 })
         v.text_box("title", short(title_of(t), if show_project { 20 } else { 25 }), .Fill, .Fixed { pt: 18.0 }, title)
         if !t.needs.is_empty() {
             v.rect("ask", ui.Box { style: v.style(ui.Style { bg: .Some(ink(0xe5a86b)), corners: .Circle }), w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 } })
@@ -146,7 +146,7 @@ pub fn thread_line(s: App, t: Thread, mut v: ui.View<Msg>) {
     let said = said_of(s, t)
     v.row("l${t.id}", ui.Box { style: box, align: .Center, gap: 12.0 }) { mut v =>
         v.on_click(.Open { id: t.id.clone() })
-        mark_of(s, t, mut v, 16.0)
+        mark_of(s, t, mut v, if t.is_lead != 0 { 32.0 } else { 16.0 })
         v.col("what", ui.Box { gap: 1.0 }) { mut v =>
             v.text("t", short(title_of(t), 64), title)
             if !said.is_empty() {
@@ -290,12 +290,12 @@ pub fn do_act(mut s: App, id: str, act: Act) needs { http.Client } fails { Troub
         .Unpin => mark_thread(base, key, id, "pin", false)?
         .Archive => {
             mark_thread(base, key, id, "archive", true)?
-            said = "Archived. It is under Archive at the end of the sidebar."
+            said = "Archived. Find it in Settings → Archive."
         }
         .Restore => mark_thread(base, key, id, "archive", false)?
         .Settle => {
             organize_thread(base, key, id, "settle")?
-            said = "Settled. It is under Settled at the end of the sidebar."
+            said = "Settled. Find it in Settings → Settled."
         }
         .Reopen => organize_thread(base, key, id, "reopen")?
         .Snooze { minutes } => {

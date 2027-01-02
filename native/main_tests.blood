@@ -362,7 +362,7 @@ test "search finds commands and threads, and Enter goes there" {
     assert found(s)[0].what is .Thread { .. }
     s.search_query.set("new capt")
     assert found(s).len() == 1 && found(s)[0].what is .Captain
-    s.search_query.set("sett")
+    s.search_query.set("settings")
     provide { http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_get("/api/harnesses", 200, "[]")
         act(mut s, .SearchMove { by: 1 })?
@@ -642,10 +642,15 @@ test "older threads open on a press, and finished ones have a place of their own
         w.invalidate()
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
         assert w.rect_of(items.child("tt7")) is .Some(_)
-        // Both lists are there even when they are empty.
-        assert pressed(s, side.child("history").child("h_archive").child("tog"))[0] is .ToggleHistory { name: "archive" }
-        act(mut s, .ToggleHistory { name: "settled" })?
-        assert pressed(s, side.child("history").child("h_settled").child("all"))[0] is .ArchiveSettled
+        assert w.rect_of(side.child("history")) is .None
+        s.page = .Settings
+        let layout = ui.key("frame").child("root").child("main").child("settings").child("center").child("layout")
+        let rail = layout.child("rail")
+        let page = layout.child("page")
+        assert pressed(s, rail.child("tab_archive"))[0] is .SetSettingsTab { tab: .Archive }
+        act(mut s, .SetSettingsTab { tab: .Settled })?
+        assert pressed(s, page.child("saved").child("rowt8").child("back"))[0] is .Do { act: .Reopen, .. }
+        assert pressed(s, page.child("top").child("a").child("all"))[0] is .ArchiveSettled
         act(mut s, .ArchiveSettled)?
         assert s.sure is .Some(k) && k.title == "Archive the settled thread?"
         act(mut s, .Yes)?
@@ -667,7 +672,7 @@ test "messages can wait, take files along, and start with a plan" {
         s.page = .Thread
         s.view = ThreadView { rev: "1", busy: true, mode: "edit" }
         s.attached = [Carried { path: "/a/shot.png", bytes: [1u8] }, Carried { path: "/a/b.txt", bytes: [2u8] }]
-        act(mut s, .SendLater)?
+        act(mut s, .Send)?
         assert s.attached.is_empty() && s.view.queue.len() == 1 && s.view.again == "r1"
         let foot = ui.key("frame").child("root").child("main").child("foot").child("composer")
         assert pressed(s, foot.child("queue").child("q4").child("edit"))[0] is .EditQueued { id: 4 }
@@ -1049,4 +1054,189 @@ test "chips go along when a long message scrolls in its box" {
         let _ = look_at(mut s, w, lines_id(false))
         assert s.draft_up == 126.0 && in_sight(spot[0].y - s.draft_up, 10)
     }
+}
+
+test "messages steer or wait, and a waiting one comes back with its pictures" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_delete("/api/queue/4", 204, "")
+        http.ClientStubCtrl.on_get("/api/sessions/s1/view", 200, r#"{"rev":"2","busy":true,"steers":true}"#)
+        let s = sample()
+        s.open = "s1"
+        s.page = .Thread
+        s.view = ThreadView { rev: "1", busy: true, steers: true, queue: [Queued { id: 4, body: "See [image-1.png] and [image-2.png], then go", images: "aa.png,bb.png" }] }
+        s.attached = [Carried { path: "/x.png", own: true, mark: mark_for(s, "/x.png", true) }]
+        s.draft.set("First ${s.attached[0].mark}")
+        act(mut s, .EditQueued { id: 4 })?
+        assert plain_marks(s.draft.text()) == "First [image-1.png]\nSee [image-2.png] and [image-3.png], then go"
+        assert in_order(s) == [0, 1, 2] && s.attached[1].there == "aa.png" && mine_key(s, s.attached[2]) == "s1/bb.png"
+    }
+}
+
+test "busy composer sends the selected action and reuses uploaded pictures" {
+    for swapped in [false, true] {
+        for alternate in [false, true] {
+            provide { http.Client.Stub(.empty()) } {
+                http.ClientStubCtrl.on_post("/api/sessions/s1/messages", 202, "null")
+                http.ClientStubCtrl.on_get("/api/sessions", 200, "[]")
+                http.ClientStubCtrl.on_get("/api/sessions/s1/view", 200, r#"{"rev":"2","busy":true}"#)
+                let s = sample()
+                s.open = "s1"
+                s.page = .Thread
+                s.view = ThreadView { rev: "1", busy: true, steers: true }
+                if swapped { set_keys(mut s, "steer", "Enter") }
+                edit_queued(mut s, Queued { id: 2, body: "See [map.jpg] and [image-1.png] [image-note]", images: "a.jpg,b.png" })
+                assert plain_marks(s.draft.text()) == "See [map.jpg] and [image-1.png] [image-note]"
+                let w = ui.Scene.open<Msg>(4096, 1280.0, 820.0)
+                let sh = ui.FakeShell {}
+                let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+                feed(mut w, mut s, [.Focus { id: field_id(s) }, .Key { key: .Enter, mods: ui.Mods { opt: alternate } }])
+                assert s.draft.is_empty()
+                let sent = http.ClientStubCtrl.requests()
+                let body = if sent[0].body is .Json { data } { data.clone() } else { "" }
+                assert sent[0].url.ends_with("/messages") && body.contains(r#""images":["a.jpg","b.png"]"#)
+                assert body.contains("\"queue\":${swapped == alternate}")
+            }
+        }
+    }
+}
+
+test "composer records custom shortcuts and reserves Shift Enter for new lines" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/sessions/s1/messages", 202, "null")
+        http.ClientStubCtrl.on_get("/api/sessions", 200, "[]")
+        http.ClientStubCtrl.on_get("/api/sessions/s1/view", 200, r#"{"rev":"2","busy":true}"#)
+        let s = sample()
+        s.open = "s1"
+        s.page = .Settings
+        act(mut s, .RecordKeys { id: "steer" })?
+        let w = ui.Scene.open<Msg>(4096, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        feed(mut w, mut s, [.Key { key: .Enter, mods: ui.Mods { cmd: true } }])
+        assert s.recording.is_empty() && action_hint(s, false).ends_with("Ctrl+Enter")
+        set_keys(mut s, "queue", "Alt+Q")
+        set_keys(mut s, "queue", "Shift+Enter")
+        assert action_hint(s, true).ends_with("Alt+Q")
+        s.page = .Thread
+        s.view = ThreadView { rev: "1", busy: true, steers: true }
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        feed(mut w, mut s, [.Focus { id: field_id(s) }, .Commit { text: "first" }, .Key { key: .Enter, mods: ui.Mods { shift: true } }, .Commit { text: "second" }])
+        assert s.draft.text() == "first\nsecond"
+        feed(mut w, mut s, [.Key { key: .Char { ch: 'q' }, mods: ui.Mods { opt: true } }])
+        assert s.draft.is_empty()
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].body is .Json { data } && data.contains(r#""queue":true"#)
+        // A steering shortcut still queues safely for agents without live steering.
+        s.view.steers = false
+        feed(mut w, mut s, [.Focus { id: field_id(s) }, .Commit { text: "later" }, .Key { key: .Enter, mods: ui.Mods { cmd: true } }])
+        assert s.draft.is_empty()
+        let posts = http.ClientStubCtrl.requests().filter { r => r.url.ends_with("/messages") }
+        assert posts.len() == 2 && posts[1].body is .Json { data } && data.contains(r#""queue":true"#)
+        act(mut s, .ResetKeys { id: "queue" })?
+        act(mut s, .ResetKeys { id: "steer" })?
+        assert s.prefs.keys.is_empty()
+    }
+}
+
+test "side model picker sends its own model and effort and switches only the linked chat" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/sessions", 201, r#"{"id":"q1","title":""}"#)
+        http.ClientStubCtrl.on_post("/api/sessions/q1/messages", 202, "null")
+        http.ClientStubCtrl.on_post("/api/sessions/q1/harness", 200, "null")
+        http.ClientStubCtrl.on_get("/api/sessions", 200, "[]")
+        http.ClientStubCtrl.on_get("/api/sessions/q1/view", 200, r#"{"rev":"1","harness":"codex","model":"astra"}"#)
+        let s = sample()
+        s.catalog.harnesses.push(Harness { id: "claude", name: "Claude", available: true, models: [Model { provider: "claude", id: "opus" }] })
+        s.sidechat_draft = Area.new("side")
+        s.open = "s1"
+        s.page = .Thread
+        s.view = ThreadView { rev: "1", folder: "/x/site", harness: "claude", model: "opus" }
+        act(mut s, .Choose { key: "claude:claude/opus" })?
+        let main = s.choice.clone()
+        let prefs = s.prefs.clone()
+        act(mut s, .ToggleSideChat)?
+        let w = ui.Scene.open<Msg>(4096, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let chip = ui.key("frame").child("root").child("sidechat").child("foot").child("box").child("bar").child("model")
+        let (x, y) = middle(w, chip)
+        feed(mut w, mut s, [.Move { x, y }, .Down { x, y }, .Up { x, y }])
+        assert s.pick.open && s.pick.side && s.pick.first == "claude" && s.pick.x > 0.0
+        let panes = ui.key("frame").child("pick").child("panes")
+        assert w.rect_of(panes.child("about").child("here")) is .None
+        let (x, y) = middle(w, panes.child("main").child("list").child("mcodex:codex/astra"))
+        feed(mut w, mut s, [.Move { x, y }, .Down { x, y }, .Up { x, y }])
+        assert side_agent(s) == "codex" && agent_of(s) == "claude"
+        act(mut s, .Level { key: "codex:codex/astra", level: "high" })?
+        act(mut s, .Dismiss)?
+        act(mut s, .SideAsk { text: "Why?" })?
+        assert s.choice == main && s.prefs == prefs && chosen_level(s, true) == "high"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.any(|r| r.url.ends_with("/sessions") && r.body is .Json { data } && data.contains(r#""harness":"codex""#))
+        assert sent.any(|r| r.url.ends_with("/q1/messages") && r.body is .Json { data } && data.contains("codex/astra") && data.contains("high") && data.contains(r#""threads":["s1"]"#))
+        act(mut s, .PickSide)?
+        act(mut s, .Choose { key: "claude:claude/opus" })?
+        act(mut s, .Dismiss)?
+        s.sidechat_draft.set("And now?")
+        act(mut s, .SendSideChat)?
+        let all = http.ClientStubCtrl.requests()
+        assert all.any(|r| r.url.ends_with("/q1/harness") && r.body is .Json { data } && data.contains("claude"))
+        assert all.any(|r| r.url.ends_with("/q1/messages") && r.body is .Json { data } && data.contains("claude/opus") && data.contains(r#""threads":[]"#))
+        assert s.choice == main && s.prefs == prefs && s.open == "s1"
+        act(mut s, .NewSideChat)?
+        assert s.side_choice.harness.is_empty() && !s.side_linked && s.sidechat_id.is_empty()
+    }
+}
+
+test "side chat inherits the current model and keeps the parent link for a retry" {
+    let s = sample()
+    s.sidechat_draft = Area.new("side")
+    s.sidechat_draft.set("What changed?")
+    s.open = "s1"
+    s.page = .Thread
+    s.view = ThreadView { rev: "1", folder: "/x/site", harness: "codex", model: "astra", level: "low" }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/sessions", 201, r#"{"id":"q1","title":""}"#)
+        http.ClientStubCtrl.on_post("/api/sessions/q1/messages", 503, "unavailable")
+        let failed = try act(mut s, .SendSideChat)
+        assert failed is .Err(_) && !s.side_linked && s.sidechat_id == "q1"
+        assert s.sidechat_draft.text() == "What changed?"
+    }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/sessions/q1/messages", 202, "null")
+        http.ClientStubCtrl.on_get("/api/sessions", 200, "[]")
+        http.ClientStubCtrl.on_get("/api/sessions/q1/view", 200, r#"{"rev":"1","harness":"codex"}"#)
+        act(mut s, .SendSideChat)?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].body is .Json { data } && data.contains("codex/astra") && data.contains("low") && data.contains(r#""threads":["s1"]"#)
+        assert s.side_linked && s.sidechat_draft.is_empty()
+    }
+}
+
+test "history in Settings opens old sessions and restores archived threads" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/api/harnesses", 200, "[]")
+        http.ClientStubCtrl.on_get("/api/imports", 200, r#"[{"id":"old","harness":"codex","title":"Old session"}]"#)
+        let s = sample()
+        s.threads.push(Thread { id: "saved", title: "Saved", archived: 1, settled: 1 })
+        s.search_query.set("old sessions")
+        act(mut s, go_to(found(s)[0].what))?
+        assert s.page == .Settings && s.settings_tab == .Past && s.past_read
+        let page = ui.key("frame").child("root").child("main").child("settings").child("center").child("layout").child("page")
+        assert pressed(s, page.child("list").child("pold"))[0] is .OpenPast { id: "old" }
+        act(mut s, .SetSettingsTab { tab: .Archive })?
+        assert pressed(s, page.child("saved").child("rowsaved").child("back"))[0] is .Do { id: "saved", act: .Restore }
+    }
+}
+
+test "Captain portraits and project initials have room in the sidebar" {
+    let s = sample()
+    s.threads.push(Thread { id: "lead", title: "Code keeper", is_lead: 1 })
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let list = ui.key("frame").child("root").child("side").child("list")
+    assert w.rect_of(list.child("tlead").child("mark")) is .Some(r) && r.w == 32.0 && r.h == 32.0
+    assert w.rect_of(list.child("grp_0").child("tog").child("tag")) is .Some(r) && r.w == 26.0 && r.h == 26.0
 }

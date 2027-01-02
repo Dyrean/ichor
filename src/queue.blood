@@ -111,6 +111,8 @@ pub fn start_queued() -> Vec<str> needs { sql.Db, std.sys.Fs, std.sys.Env, std.s
 /// Posts a person's message and gives it to the session's agent.
 pub fn send_message(actor: Participant, session_id: str, body: str, choice: ModelChoice, images: Vec<str>) -> Option<AgentRun> needs { sql.Db, std.sys.Fs, std.sys.Env, std.sys.Clock, PiRpc } fails { RoamError } {
     let paths = image_paths(session_id, images)?
+    // While the agent works this joins in. What it did so far stands before it then.
+    if PiRpc.split(session_id) is .Some((entry, event)) { record_pi_message(session_id, entry, event)? }
     let _ = post_message(actor, session_id, body)?
     attach_images(session_id, images)?
     // A Captain gets what `/goal` and `/swarm` mean; the chat keeps what was typed.
