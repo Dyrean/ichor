@@ -73,6 +73,10 @@ pub fn captains_of(s: App) -> Vec<Thread> {
     out
 }
 
+pub fn handoff_targets(s: App, source: str) -> Vec<Thread> {
+    captains_of(s).filter { t => t.id != source }
+}
+
 /// What to say about a thread in a few words, or empty.
 pub fn said_of(s: App, t: Thread) -> str {
     if !t.needs.is_empty() { return "${harness_name(s, t.harness)} ${t.needs}" }
@@ -110,7 +114,7 @@ pub fn menu_on(mut v: ui.View<Msg>, id: str) {
 
 /// A thread's own mark: a Captain's face, or that of its agent.
 pub fn mark_of(s: App, t: Thread, mut v: ui.View<Msg>, size: f32) {
-    if t.is_lead != 0 { face(mut v, "mark", t.id, size, works(s, t)) } else { draw_brand(s, mut v, "mark", t.harness, size) }
+    if t.is_lead != 0 { face(mut v, "mark", t.title, size, works(s, t)) } else { draw_brand(s, mut v, "mark", t.harness, size) }
 }
 
 /// One line in the sidebar.
@@ -189,7 +193,7 @@ pub fn menu_overlay(s: App, mut v: ui.View<Msg>) {
         // In the lower half it grows upwards, so that all of it is seen.
         let low = s.menu.y > v.height() * 0.5
         // The long one is moved until it fits.
-        let room = v.height() - (if s.menu.page.is_empty() { 530.0 } else { 200.0 })
+        let room = v.height() - (if s.menu.page.is_empty() { 570.0 } else { 200.0 })
         let over = if room < 8.0 { 8.0 } else { room }
         let pad = if low { ui.Insets { left: x, top: 0.0, right: 0.0, bottom: if v.height() - s.menu.y > over { over } else { v.height() - s.menu.y } } } else { ui.Insets { left: x, top: if s.menu.y > over { over } else { s.menu.y }, right: 0.0, bottom: 0.0 } }
         let id = t.id
@@ -239,6 +243,9 @@ pub fn menu_overlay(s: App, mut v: ui.View<Msg>) {
                 item(mut v, "new", s.icons.plus_m, "New thread here", .Do { id: id.clone(), act: .NewHere })
                 item(mut v, "about", s.icons.sidechat_m, "New thread about this", .Do { id: id.clone(), act: .About })
                 if s.open != id && (s.page == .Thread || s.page == .Home) { item(mut v, "mention", s.icons.mention, "Mention in this message", .Do { id: id.clone(), act: .Mention }) }
+                if !handoff_targets(s, id).is_empty() {
+                    item(mut v, "handoff", s.icons.crown_a, "Hand off to Captain…", .OpenSheet { kind: .Handoff, id: id.clone() })
+                }
                 if alone && !works(s, t) {
                     if t.settled != 0 || asleep(s, t) {
                         item(mut v, "reopen", s.icons.restore, "Reopen", .Do { id: id.clone(), act: .Reopen })
@@ -290,12 +297,12 @@ pub fn do_act(mut s: App, id: str, act: Act) needs { http.Client } fails { Troub
         .Unpin => mark_thread(base, key, id, "pin", false)?
         .Archive => {
             mark_thread(base, key, id, "archive", true)?
-            said = "Archived. Find it in Settings → Archive."
+            said = "Archived. Find it in the sidebar under Archive."
         }
         .Restore => mark_thread(base, key, id, "archive", false)?
         .Settle => {
             organize_thread(base, key, id, "settle")?
-            said = "Settled. Find it in Settings → Settled."
+            said = "Settled. Find it in the sidebar under Settled."
         }
         .Reopen => organize_thread(base, key, id, "reopen")?
         .Snooze { minutes } => {
@@ -334,4 +341,73 @@ pub fn do_act(mut s: App, id: str, act: Act) needs { http.Client } fails { Troub
     }
     s.threads = threads(base, key)?
     if !said.is_empty() { tell(mut s, said) }
+}
+
+pub fn saved_count(s: App, page: Page) -> u64 {
+    let count: u64 = 0
+    for t in s.threads {
+        if in_saved(t, page) { count += 1 }
+    }
+    count
+}
+
+priv fn in_saved(t: Thread, page: Page) -> bool {
+    if page == .Archive { t.archived != 0 } else { t.archived == 0 && t.settled != 0 }
+}
+
+pub fn saved_page(s: App, mut v: ui.View<Msg>) {
+    let archive = s.page == .Archive
+    let count = saved_count(s, s.page)
+    v.scroll(if archive { "archive" } else { "settled" }, ui.Box { h: .Fill }) { mut v =>
+        v.row("center", ui.Box { justify: .Center, pad: ui.Insets.xy(28.0, 34.0) }) { mut v =>
+            v.col("page", ui.Box { max_w: 920.0, gap: 24.0 }) { mut v =>
+                page_head(mut v, if archive { "Archive" } else { "Settled" }, if archive { "Restore a thread to bring it back to the sidebar." } else { "Finished threads you can reopen or archive." }) { mut v =>
+                    if !archive && count > 0 { quiet(mut v, "all", "Archive all", .ArchiveSettled) }
+                }
+                saved_threads(s, mut v, archive, count)
+            }
+        }
+    }
+}
+
+priv fn saved_threads(s: App, mut v: ui.View<Msg>, archive: bool, count: u64) {
+    if count == 0 {
+        nothing(s, mut v, if archive { s.icons.archive } else { s.icons.settle }, if archive { "No archived threads" } else { "No settled threads" }, if archive { "Threads you archive will appear here." } else { "Settle a thread from its right-click menu when you finish working on it." })
+        return
+    }
+    v.col("saved", ui.Box { gap: 2.0 }) { mut v =>
+        for t in s.threads {
+            if !in_saved(t, s.page) { continue }
+            v.row("row${t.id}", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                thread_line(s, t, mut v)
+                quiet(mut v, "back", if archive { "Restore" } else { "Reopen" }, .Do { id: t.id.clone(), act: if archive { .Restore } else { .Reopen } })
+            }
+        }
+    }
+}
+
+
+/// Archived threads can retain the settled flag. Match the list they actually belong to.
+pub fn thread_status(s: App, t: Thread) -> str {
+    if t.archived != 0 { return "Archived" }
+    if works(s, t) { return "Working" }
+    if t.settled != 0 { return "Settled" }
+    if asleep(s, t) { return "Snoozed" }
+    "Active"
+}
+
+pub fn status_badge(s: App, t: Thread, mut v: ui.View<Msg>) {
+    let state = thread_status(s, t)
+    let color = match state {
+        "Working" => 0x88baff
+        "Settled" => GOOD
+        "Archived" => SOFT
+        "Snoozed" => 0xe5b875
+        _ => 0x75d5c2
+    }
+    let style = v.style(ui.Style { bg: .Some(ink_a(color, 0.11)), radius: 10.0, pad: ui.Insets.xy(8.0, 3.0) })
+    v.row("status", ui.Box { style, w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+        v.rect("dot", ui.Box { style: v.style(ui.Style { bg: .Some(ink(color)), corners: .Circle }), w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 } })
+        v.text("label", state, v.style(words(color, font(11.5, ui.FACE_MEDIUM))))
+    }
 }

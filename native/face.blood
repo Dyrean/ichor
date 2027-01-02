@@ -1,58 +1,5 @@
 namespace native
 
-// A pixel drop of blood for every Captain. The same ID always gives the same face.
-
-priv const BODY: [str; 16] = [
-    "................"
-    ".......oo......."
-    "......obbo......"
-    "......obbo......"
-    ".....obbbbo....."
-    "....obhbbbbo...."
-    "...obhbbbbbbo..."
-    "...obhbbbbbbo..."
-    "..obhbbbbbbbbo.."
-    "..obbbbbbbbbbo.."
-    "..obbbbbbbbbbo.."
-    "..obbbbbbbbbso.."
-    "..obbbbbbbbsso.."
-    "...obbbbbbsso..."
-    "....obbsssso...."
-    ".....oooooo....."
-]
-
-/// Body, light, shade and rim of a drop, and the grounds it stands out on.
-priv fn bloods(i: u64) -> [u32; 8] {
-    match i {
-        0 => [0xcf3340, 0xf0838a, 0x9c1f2c, 0x2a0a0e, 0xeadfca, 0x4d6b5a, 0x3f526e, 0xd9a441]
-        1 => [0x8e2430, 0xbd5560, 0x641621, 0x21070b, 0xeadfca, 0xc9b6a0, 0xa9bcae, 0xd9a441]
-        2 => [0x3f63bd, 0x8ba6ea, 0x294489, 0x0c1530, 0xeadfca, 0xd9a441, 0x7a2631, 0xc7cfdf]
-        3 => [0xdca638, 0xf7dc90, 0xa87719, 0x2e2006, 0x7a2631, 0x3f526e, 0x4d6b5a, 0x4a3a52]
-        _ => [0x58a35f, 0xa3dba4, 0x3a7543, 0x0d2411, 0x4a3a52, 0xeadfca, 0x7a2631, 0x33415a]
-    }
-}
-
-/// What a face wears: rows of pixels from `x`, `y` on.
-priv fn extras(i: u64) -> Vec<(u64, u64, Vec<str>)> {
-    match i {
-        0 => []
-        1 => [(6, 12, ["kkkk", "w..w"])]
-        2 => [(4, 5, [".wwwwww.", "wwwrrwww"]), (3, 6, ["wwwwrrwwww"])]
-        3 => [(3, 7, ["...kkkkkkk", "kkkkk....."]), (4, 9, ["kkkk", ".kk."])]
-        4 => [(5, 5, ["..k.k.", "kkkkkk", ".k.k.."])]
-        5 => [(2, 2, ["w..........w", "ww........ww", ".rr......rr."])]
-        6 => [(4, 1, [".gg..gg.", "g......g", ".gggggg."])]
-        7 => [(4, 2, ["g..gg..g", "gggggggg", "grggggrg"])]
-        8 => [(3, 8, ["kkkkkkkkkk"]), (6, 11, ["wwww", "wwww", ".www", "..ww"])]
-        9 => [(8, 8, ["gggg", "g..g", "g..g", "gggg", "...g", "...g"])]
-        10 => [(6, 0, [".ff.", ".gg."])]
-        11 => [(3, 6, ["mmmmmmmmmm"]), (6, 4, [".ww.", "wmmw", ".ww."])]
-        12 => [(2, 3, ["k..........k", "kk........kk", "kpk......kpk", ".kk......kk."])]
-        13 => [(6, 5, ["wwww", "wkkw"])]
-        _ => [(3, 11, ["wwwwwwwwww", ".wmmmmmmw.", "..wwwwww.."])]
-    }
-}
-
 pub fn hash_of(text: str) -> u64 {
     let h: u64 = 2166136261
     for b in std.bytes.of_str(text) { h = ((h ^ b.to_u64()) * 16777619) & 0xffffffff }
@@ -60,51 +7,115 @@ pub fn hash_of(text: str) -> u64 {
     h ^ (h >> 13)
 }
 
-pub fn face(mut v: ui.View<Msg>, key: str, id: str, size: f32, working: bool = false) {
-    let h = hash_of(id)
-    let order: [u64; 8] = [0, 0, 0, 1, 1, 2, 3, 4]
-    let c = bloods(order[h % 8])
-    let wears = (h >> 4) % 15
-    let back = c[4 + (h >> 12) % 4]
-    let layers: Vec<(u64, u64, Vec<str>)> = []
-    let body: Vec<str> = []
-    for row in BODY { body.push(row.clone()) }
-    layers.push((0, 0, body))
-    // Some things cover the mouth.
-    if wears != 1 && wears != 8 && wears != 14 { layers.push(if working { (7, 12, ["kk"]) } else { (6, 12, ["k..k", ".kk."]) }) }
-    layers.push((5, 9, ["ww..ww", "wk..wk"]))
-    for l in extras(wears) { layers.push(l.clone()) }
-    let box = v.style(ui.Style { bg: .Some(ink(back)), radius: size * 0.24, clip_children: true })
-    let px = size / 16.0
+// The preview and every saved portrait use the same name. No image files or network calls.
+priv fn portrait(name: str) -> (u64, u64, u64) {
+    let key = name.trim().lower()
+    let h = hash_of(key)
+    match key {
+        "" => (0, 0, 0)
+        "bug hunter" => (1, 1, 1)
+        "code keeper" => (2, 2, 0)
+        "docs keeper" => (3, 3, 2)
+        "feature lead" => (4, 4, 0)
+        "release manager" => (5, 5, 1)
+        "researcher" => (6, 6, 0)
+        "ui reviewer" => (7, 7, 2)
+        _ => (h % 8, (h >> 8) % 10, (h >> 16) % 4)
+    }
+}
+
+// Background, shadow, shell, reflected light and accent.
+priv fn palette(i: u64) -> [u32; 5] {
+    match i {
+        0 => [0x461e30, 0xac2245, 0xff5067, 0xffb3a0, 0xffdc90]
+        1 => [0x153e39, 0x128575, 0x36d5a3, 0xa0ffe0, 0xe0ff95]
+        2 => [0x222b59, 0x4052bb, 0x778eff, 0xc1daff, 0x81f5ff]
+        3 => [0x49311f, 0xc65825, 0xff994e, 0xffdd99, 0xffefb5]
+        4 => [0x3b2354, 0x7a39b4, 0xbf79ff, 0xefbbff, 0xffd66e]
+        5 => [0x153752, 0x1976ae, 0x45b9f4, 0xb2f5ff, 0xffefe1]
+        6 => [0x452144, 0xab347b, 0xf677bb, 0xffcee1, 0xffde89]
+        7 => [0x3b401d, 0x7a9224, 0xc3e458, 0xf2ffa7, 0xf7ffe6]
+        8 => [0x49271d, 0xbc4326, 0xff7350, 0xffc395, 0xffed92]
+        _ => [0x243842, 0x568493, 0xaccfdb, 0xf1faff, 0x69f7e3]
+    }
+}
+
+priv fn bar(mut c: ui.canvas.Ctx, u: f32, x: f32, y: f32, to_x: f32, to_y: f32, w: f32, color: u32) {
+    c.line(ui.canvas.Pt.new(x*u, y*u), ui.canvas.Pt.new(to_x*u, to_y*u), ui.canvas.StrokeStyle { width: w*u, ink: ink(color), caps: 3u32 })
+}
+
+priv fn lens(mut c: ui.canvas.Ctx, u: f32, x: f32, r: f32, color: u32) {
+    c.arc(ui.canvas.Pt.new(x*u, 24.0*u), r*u, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: 1.5*u, ink: ink(color) })
+}
+
+/// Draw in a 40 point square, with a dark visor so the eyes read at sidebar size.
+pub fn face(mut v: ui.View<Msg>, key: str, name: str, size: f32, working: bool = false) {
+    let (gear, hue, eyes) = portrait(name)
+    let p = palette(hue)
+    let u = size / 40.0
+    let dark: u32 = 0x111326
+    let box = v.style(ui.Style { bg: .Some(ink(p[0])), radius: size * 0.28, clip_children: true })
     v.row(key, ui.Box { style: box, w: .Fixed { pt: size }, h: .Fixed { pt: size } }) { mut v =>
-        v.canvas_static("f", ui.Size { w: size, h: size }) { mut g =>
-            for l in layers {
-                let (x0, y0, rows) = l
-                for y in 0..rows.len() {
-                    let b = std.bytes.of_str(rows[y])
-                    let at = (y0 + y).to_f32() * px + px * 0.5
-                    let x: u64 = 0
-                    while x < b.len() {
-                        let from = x
-                        while x < b.len() && b[x] == b[from] { x += 1 }
-                        let color: u32 = match b[from] {
-                            98u8 => c[0]
-                            104u8 => c[1]
-                            115u8 => c[2]
-                            111u8 => c[3]
-                            107u8 => 0x1b0d10
-                            119u8 => 0xf7f1e6
-                            114u8 => 0xb3202c
-                            103u8 => 0xe3b13f
-                            109u8 => 0xaab4bf
-                            102u8 => 0xf08a2e
-                            112u8 => 0x5b2a63
-                            _ => continue
-                        }
-                        g.line(ui.canvas.Pt.new((x0 + from).to_f32() * px, at), ui.canvas.Pt.new((x0 + x).to_f32() * px, at), ui.canvas.StrokeStyle { width: px, ink: ink(color) })
-                    }
+        v.canvas_static("f$gear.$hue.$eyes.$working", ui.Size { w: size, h: size }) { mut c =>
+            if gear == 1 {
+                for x in [9.0f32, 31.0f32] {
+                    bar(mut c, u, 20.0, 21.0, x, 9.0, 1.8, p[3])
+                    bar(mut c, u, x, 8.0, x, 9.0, 4.5, p[4])
                 }
             }
+            if gear == 5 {
+                for x in [4.0f32, 36.0f32] {
+                    bar(mut c, u, x, 15.0, 20.0, 28.0, 4.0, p[4])
+                    bar(mut c, u, x, 21.0, 20.0, 30.0, 3.0, p[3])
+                }
+            }
+            paint_drop(mut c, 20.0*u, 3.0*u, 33.0*u, p[1])
+            paint_drop(mut c, 20.0*u, 3.0*u, 30.5*u, p[2])
+            bar(mut c, u, 15.0, 24.0, 25.0, 24.0, 12.0, p[1])
+            bar(mut c, u, 15.0, 24.0, 25.0, 24.0, 10.0, dark)
+            if gear == 2 {
+                c.arc(ui.canvas.Pt.new(20.0*u, 23.0*u), 12.0*u, 3.14, 6.28, ui.canvas.StrokeStyle { width: 2.0*u, ink: ink(p[4]) })
+                for x in [7.5f32, 32.5f32] { bar(mut c, u, x, 21.0, x, 26.0, 4.0, p[4]) }
+            }
+            if gear == 3 || gear == 6 {
+                if gear == 3 { lens(mut c, u, 15.0, 5.0, p[4]) }
+                else { bar(mut c, u, 29.0, 28.0, 33.0, 32.0, 2.5, p[4]) }
+                lens(mut c, u, 25.0, 5.0, p[4])
+            }
+            if gear == 4 {
+                for x in [13.0f32, 20.0f32, 27.0f32] {
+                    bar(mut c, u, x, if x == 20.0 { 5.0 } else { 7.0 }, 20.0 + (x - 20.0)*0.7, 13.0, 4.0, p[4])
+                }
+                bar(mut c, u, 15.0, 13.0, 25.0, 13.0, 4.0, p[4])
+            }
+            if gear == 7 {
+                bar(mut c, u, 8.0, 19.0, 32.0, 19.0, 2.0, p[4])
+                bar(mut c, u, 8.0, 19.0, 8.0, 24.0, 2.0, p[4])
+                bar(mut c, u, 32.0, 19.0, 32.0, 24.0, 2.0, p[4])
+            }
+            for x in [15.5f32, 24.5f32] {
+                let light = if working { 0xffffff } else { p[4] }
+                if working || eyes == 0 {
+                    bar(mut c, u, x, 22.5, x, 25.5, 2.9, light)
+                } else if eyes == 1 {
+                    bar(mut c, u, x - 1.3, if x < 20.0 { 23.0 } else { 25.0 }, x + 1.3, if x < 20.0 { 25.0 } else { 23.0 }, 2.3, light)
+                } else if eyes == 2 {
+                    bar(mut c, u, x, 23.8, x, 24.2, 3.4, light)
+                } else {
+                    bar(mut c, u, x - 1.8, 25.0, x, 23.0, 2.0, light)
+                    bar(mut c, u, x, 23.0, x + 1.8, 25.0, 2.0, light)
+                }
+            }
+            if working { bar(mut c, u, 18.0, 32.0, 22.0, 32.0, 1.7, p[4]) }
         }
+    }
+}
+
+test "Captain portraits follow the name, with distinct built-in characters" {
+    assert portrait(" Mobile ") == portrait("mobile") && portrait("Mobile") != portrait("Backend")
+    let names = ["", "Bug hunter", "Code keeper", "Docs keeper", "Feature lead", "Release manager", "Researcher", "UI reviewer"]
+    for i in 0..names.len() {
+        let (gear, hue, _) = portrait(names[i])
+        assert gear == i && hue == i
     }
 }

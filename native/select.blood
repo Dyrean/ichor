@@ -391,7 +391,8 @@ pub fn mark_menu(s: App, text: str, mut v: ui.View<Msg>) {
     // Under the words when there is no room over them. It goes with them when they are scrolled away.
     let y = if y < 58.0 { s.sel.oy + low + 22.0 } else { y }
     if y < 58.0 || y > v.height() - 90.0 { return }
-    let w: f32 = if s.sel.side { 176.0 } else { 312.0 }
+    let handoff = !s.sel.side && !handoff_targets(s, s.open).is_empty()
+    let w: f32 = if s.sel.side { 176.0 } else if handoff { 430.0 } else { 312.0 }
     let x = s.sel.ox + x - 40.0
     let x = if x + w > v.width() - 8.0 { v.width() - 8.0 - w } else if x < 8.0 { 8.0 } else { x }
     let over = v.style(ui.Style { overlay: true, blocks_input: false })
@@ -400,6 +401,7 @@ pub fn mark_menu(s: App, text: str, mut v: ui.View<Msg>) {
         v.row("b", ui.Box { style: box, w: .Hug, align: .Center }) { mut v =>
             choice(mut v, "copy", s.icons.copy_s, "Copy", .CopyText { text: text.clone() })
             choice(mut v, "cite", s.icons.quote, "Cite", .Cite { text: text.clone(), side: s.sel.side })
+            if handoff { choice(mut v, "handoff", s.icons.crown_a, "Hand off", .HandOffSelection { text: text.clone() }) }
             if !s.sel.side { choice(mut v, "ask", s.icons.sidechat_s, "Ask in side chat", .AskAside { text: text.clone() }) }
         }
     }

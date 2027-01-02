@@ -840,6 +840,12 @@ pub fn say(base: str, key: str, id: str, body: str, model: str, level: str, thre
     let _ = send<NewMessage>(base, "/api/sessions/$id/messages", key, NewMessage { body: body.clone(), model: model.clone(), thinking: level.clone(), threads: threads.clone(), images: images.clone(), queue })?
 }
 
+/// Ask the server to queue if busy, even if the Captain started work since the dialog opened.
+pub fn handoff(base: str, key: str, id: str, task: str, threads: Vec<str>) -> bool needs { http.Client } fails { Trouble } {
+    let reply = send<NewMessage>(base, "/api/sessions/$id/messages", key, NewMessage { body: task.clone(), model: "", thinking: "", threads: threads.clone(), queue: true })?
+    reply.trim() == "\"queued\""
+}
+
 pub fn stop(base: str, key: str, id: str) needs { http.Client } fails { Trouble } {
     let _ = call(http.ClientRequest.post("$base/api/sessions/$id/abort"), key)?
 }

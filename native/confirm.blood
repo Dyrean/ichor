@@ -68,7 +68,7 @@ pub fn sure_overlay(s: App, mut v: ui.View<Msg>) {
 
 /// What may go along with a report: nothing of what was said, no names and no paths.
 pub fn diagnostics(s: App) -> str {
-    let page = match s.page { .Home => "New thread", .Thread => "Thread", .Automations => "Automations", .Usage => "Usage", .Settings => "Settings", .Artifacts => "Artifacts", .Plugins | .Plugin => "Plugins", .Hub => "Issues and pull requests" }
+    let page = match s.page { .Home => "New thread", .Thread => "Thread", .Automations => "Automations", .Usage => "Usage", .Settings => "Settings", .Settled => "Settled", .Archive => "Archive", .Artifacts => "Artifacts", .Plugins | .Plugin => "Plugins", .Hub => "Issues and pull requests" }
     let model = if chosen(s) is .Some(e) { e.model.id.clone() } else if s.page == .Thread { s.view.model.clone() } else { "" }
     "- Ichor: ${if s.update.version.is_empty() { "unknown" } else { s.update.version }}, native app\n- Page: $page\n- Agent: ${agent_of(s)}${if model.is_empty() { "" } else { ", $model" }}\n- Theme: ${theme_of(s.prefs.theme).name}"
 }

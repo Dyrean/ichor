@@ -9,6 +9,7 @@ pub enum SheetKind {
     Promote
     Captain
     CaptainEdit
+    Handoff
     Limits
     Automation
     SaveFile
@@ -54,6 +55,8 @@ pub struct Sheet {
     pub rules: Area = Area {}
     pub crew: Area = Area {}
     pub plan: Area = Area {}
+    pub recipient: str = ""
+    pub link_source: bool = true
     /// The Captain to start from, or empty.
     pub kit: str = ""
     /// Whether the agent writes its own rules first.
@@ -195,6 +198,10 @@ pub fn open_sheet(mut s: App, kind: SheetKind, id: str) needs { http.Client } fa
         .Rename | .Promote => {
             if t is .Some(x) { k.name.set(title_of(x)) }
             k.name.select_all()
+        }
+        .Handoff => {
+            let targets = handoff_targets(s, id)
+            if targets.len() == 1 { k.recipient = targets[0].id.clone() }
         }
         .Captain => {
             if s.kits.is_empty() { s.kits = captain_kits(s.base, s.key)? }
@@ -347,6 +354,8 @@ pub fn use_preset(mut s: App, id: str) {
 
 pub fn set_sheet(mut s: App, what: str, value: str) {
     match what {
+        "recipient" => s.sheet.recipient = value.clone()
+        "link_source" => s.sheet.link_source = !s.sheet.link_source
         "kit" => {
             let was = kit_of(s, s.sheet.kit)
             s.sheet.kit = value.clone()
@@ -380,6 +389,20 @@ pub fn save_sheet(mut s: App) needs { http.Client } fails { Trouble } {
     let (base, key, id) = (s.base.clone(), s.key.clone(), s.sheet.id.clone())
     let name = s.sheet.name.value.trim().clone()
     match s.sheet.kind {
+        .Handoff => {
+            let task = s.sheet.about.text().trim().clone()
+            if task.is_empty() { fail Trouble { say: "Describe the task to hand off." } }
+            let .Some(target) = thread_of(s, s.sheet.recipient) else { fail Trouble { say: "Choose a Captain." } }
+            if target.is_lead == 0 || target.archived != 0 || target.id == id {
+                fail Trouble { say: "Choose an available Captain." }
+            }
+            if s.sheet.link_source && thread_of(s, id) is .None { fail Trouble { say: "The source thread is no longer available." } }
+            let task = if s.sheet.body.is_empty() { task } else { "$task\n\nSelected excerpt:\n${quoted("", s.sheet.body).trim_end()}" }
+            let queued = handoff(base, key, target.id, "Task handoff\n\n$task", if s.sheet.link_source { [id.clone()] } else { [] })?
+            s.sheet = Sheet {}
+            tell(mut s, if queued { "Queued for ${title_of(target)}." } else { "Sent to ${title_of(target)}." })
+            return
+        }
         .Rename => {
             if name.is_empty() { fail Trouble { say: "Give it a name." } }
             rename_thread(base, key, id, name)?
@@ -695,6 +718,7 @@ pub fn sheet_overlay(s: App, mut v: ui.View<Msg>) {
         .Rename => ("Rename", "", "Rename")
         .Promote => ("Turn into a project", "The conversation and its files stay in place. Threads in this folder appear together under the name.", "Make a project")
         .Captain => (if k.id.is_empty() { "New Captain" } else { "Make it a Captain" }, "A Captain is a thread with a job. It gives work to other threads, its crew, checks what they report, and brings decisions back to you.", if k.kit.is_empty() && k.draft { "Create and set up" } else { "Create" })
+        .Handoff => ("Hand off to Captain", "The Captain works in its own project and replies in its thread. If busy, it queues the task.", "Hand off")
         .CaptainEdit => ("Captain's rules and plan", "", "Save")
         .Limits => (if k.goal > 0 { "Launch this goal" } else { "What it may use" }, "Counts from now on, for the Captain and its crew. At a limit nothing new starts, and turns that already run finish.", if k.goal > 0 { "Launch" } else { "Save" })
         .Automation => (if k.id.is_empty() { "New automation" } else { "Automation" }, "A prompt that starts by itself while Ichor runs.", "Save")
@@ -726,6 +750,7 @@ pub fn sheet_overlay(s: App, mut v: ui.View<Msg>) {
                 match k.kind {
                     .Rename | .Promote => line(mut v, "name", "Name", k.name, .Name)
                     .Captain => captain_body(s, mut v)
+                    .Handoff => handoff_body(s, mut v)
                     .CaptainEdit => {
                         label(mut v, "about", "What it is for", "") { mut v => words_box(mut v, "b", "Its job, in a few words", k.about, .About, 2) }
                         label(mut v, "rules", "Its rules", "What needs your word first, for example") { mut v => words_box(mut v, "b", "AGENTS.md", k.rules, .Rules, 4) }
@@ -925,7 +950,7 @@ priv fn captain_body(s: App, mut v: ui.View<Msg>) {
                     let st = v.style(ui.Style { bg: .Some(ink(if on { RAISE } else { BG })), hover_bg: .Some(ink(HOVER)), border: .Some(ink(if on { BLOOD } else { LINE })), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(11.0, 9.0) })
                     v.row("k$id", ui.Box { style: st, h: .Fixed { pt: 66.0 }, align: .Center, gap: 11.0 }) { mut v =>
                         v.on_click(.SetSheet { what: "kit", value: id.clone() })
-                        face(mut v, "f", if id.is_empty() { "own" } else { id }, 32.0)
+                        face(mut v, "f", if on { k.name.value.clone() } else if id.is_empty() { "" } else { title.clone() }, 40.0)
                         v.col("t", ui.Box { gap: 1.0 }) { mut v =>
                             v.text("n", title, name)
                             v.text_box("d", short(text, 62), .Fill, .Hug, muted)
@@ -936,7 +961,12 @@ priv fn captain_body(s: App, mut v: ui.View<Msg>) {
             at += 2
         }
     }
-    label(mut v, "name", "Name", "") { mut v => line(mut v, "f", "Mobile", k.name, .Name) }
+    label(mut v, "name", "Name", "The portrait follows the name") { mut v =>
+        v.row("identity", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            face(mut v, "preview", k.name.value, 48.0)
+            line(mut v, "f", "Mobile", k.name, .Name)
+        }
+    }
     label(mut v, "about", "What it is for", "") { mut v => words_box(mut v, "b", "The iOS app: split the work, keep track of it, and tell me what needs a decision.", k.about, .About, 3) }
     if k.kit.is_empty() { tick_line(s, mut v, "draft", "Have it write its own rules from this brief", if k.draft { "Runs one turn now. You can change the rules afterwards." } else { "No agent runs until you send a message." }, k.draft) }
     if k.id.is_empty() {
@@ -1002,4 +1032,40 @@ priv fn automation_body(s: App, mut v: ui.View<Msg>) {
             }
         }
     }
+}
+
+priv fn handoff_body(s: App, mut v: ui.View<Msg>) {
+    let k = s.sheet
+    let name = v.style(words(FG, font(13.5, ui.FACE_MEDIUM)))
+    let muted = v.style(words(MUTED, font(12.5)))
+    label(mut v, "to", "Captain", "") { mut v =>
+        v.scroll("list", ui.Box { max_h: 186.0, gap: 5.0 }) { mut v =>
+            for t in handoff_targets(s, k.id) {
+                let on = k.recipient == t.id
+                let st = v.style(ui.Style { bg: .Some(ink(if on { RAISE } else { BG })), hover_bg: .Some(ink(HOVER)), border: .Some(ink(if on { BLOOD } else { EDGE })), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(12.0, 8.0) })
+                v.row("c${t.id}", ui.Box { style: st, align: .Center, gap: 10.0 }) { mut v =>
+                    v.on_click(.SetSheet { what: "recipient", value: t.id.clone() })
+                    mark_of(s, t, mut v, 32.0)
+                    v.col("who", ui.Box { gap: 2.0 }) { mut v =>
+                        v.text("n", short(title_of(t), 42), name)
+                        v.text("p", "${harness_name(s, t.harness)} · ${short(place_of(t), 32)}", muted)
+                    }
+                    if works(s, t) { v.text("busy", "Busy", muted) }
+                    if on { draw_ui_icon(mut v, "yes", s.icons.check, 16.0) }
+                }
+            }
+        }
+    }
+    label(mut v, "about", "Task", "Ctrl+Enter to hand off") { mut v =>
+        words_box(mut v, "b", "What should the Captain do, and what should it report back?", k.about, .About, 4)
+    }
+    if !k.body.is_empty() {
+        label(mut v, "quote", "Selected excerpt", "") { mut v =>
+            v.scroll("excerpt", ui.Box { max_h: 110.0 }) { mut v =>
+                v.text_box("t", k.body, .Fill, .Hug, v.style(words(SOFT, font(13.0, ui.FACE_REGULAR, 19.0))))
+            }
+        }
+    }
+    let source = if thread_of(s, k.id) is .Some(t) { title_of(t) } else { "Source thread" }
+    tick_line(s, mut v, "link_source", "Link “${short(source, 48)}”", if k.link_source { "The Captain can read this conversation for context." } else if k.body.is_empty() { "Send only the task." } else { "Send only the task and selected excerpt." }, k.link_source)
 }

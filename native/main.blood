@@ -14,6 +14,8 @@ pub enum Page {
     Plugins
     /// The page of one plugin.
     Plugin
+    Settled
+    Archive
     Hub
 }
 
@@ -33,8 +35,6 @@ pub enum SettingsTab {
     Mcp
     Skills
     Past
-    Settled
-    Archive
     Devices
 }
 
@@ -89,6 +89,7 @@ pub enum Msg {
     /// Puts words into the message box, or that of the side chat, as a quote.
     Cite { text: str, side: bool }
     AskAside { text: str }
+    HandOffSelection { text: str }
     RailAt { at: i64, x: f32, y: f32 }
     JumpTo { block: u64 }
     /// Opens the search in the thread, or closes it.
@@ -755,7 +756,7 @@ fn load_page_data(mut s: App, page: Page) needs { http.Client } fails { Trouble 
             s.artifacts = artifacts(s.base, s.key)?
         }
         .Plugins => s.plugins = plugins(s.base, s.key)?
-        .Plugin | .Thread => ()
+        .Plugin | .Thread | .Settled | .Archive => ()
     }
 }
 
@@ -998,6 +999,11 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         } else {
             s.draft.set(quoted(s.draft.text(), text))
             s.side_typing = false
+        }
+        .HandOffSelection { text } => {
+            open_sheet(mut s, .Handoff, s.open.clone())?
+            s.sheet.body = text
+            s.sheet.link_source = false
         }
         .AskAside { text } => {
             if !s.show_sidechat { act(mut s, .ToggleSideChat)? }
@@ -2085,6 +2091,19 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
         }
         snoozed_list(s, mut v)
         update_card(s, mut v)
+        v.col("history", ui.Box { gap: 1.0 }) { mut v =>
+            for (page, name, icon) in [(Page.Settled, "Settled", s.icons.settle), (Page.Archive, "Archive", s.icons.archive)] {
+                let on = s.page == page
+                let count = saved_count(s, page)
+                v.row(name, ui.Box { style: button_style(mut v, on), align: .Center, gap: 9.0 }) { mut v =>
+                    v.on_click(.Nav { page })
+                    draw_ui_icon(mut v, "i", icon, 15.0)
+                    v.text("t", name, if on { nav_fg } else { v.style(words(SOFT, font(13.0))) })
+                    v.spacer("grow", .Fill, .Fixed { pt: 1.0 })
+                    if count > 0 { v.text("n", "$count", nav_muted) }
+                }
+            }
+        }
         divider(mut v, "nav_div")
         v.row("nav", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
             if s.plugins.any(|p| p.id == "inbox" && p.enabled) {
@@ -2315,6 +2334,7 @@ fn draw(s: App, mut v: ui.View<Msg>) {
                         .Automations => automations_view(s, mut v)
                         .Usage => usage_view(s, mut v)
                         .Settings => settings_view(s, mut v)
+                        .Settled | .Archive => saved_page(s, mut v)
                         .Artifacts => artifacts_view(s, mut v)
                         .Plugins => plugins_view(s, mut v)
                         .Plugin => plugin_page(s, mut v)
@@ -2323,13 +2343,16 @@ fn draw(s: App, mut v: ui.View<Msg>) {
                             // With a panel beside it there is room for the buttons' icons only.
                             let room = main_width(s, mut v)
                             let tight = room < 720.0
-                            let most: u64 = if room < 420.0 { 16 } else { ((room - (if tight { 370.0 } else { 490.0 })) / 8.2).to_u64() }
+                            let show_status = room >= 640.0
+                            let reserve: f32 = (if tight { 370.0 } else { 490.0 }) + (if show_status { 90.0 } else { 0.0 })
+                            let most: u64 = if room < reserve + 82.0 { 10 } else { ((room - reserve) / 8.2).to_u64() }
                             v.row("bar", ui.Box { style: bar, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
                                 v.row("left", ui.Box { w: .Hug, gap: 9.0, align: .Center }) { mut v =>
                                     let here = thread_of(s, s.open)
                                     if here is .Some(t) { mark_of(s, t, mut v, if t.is_lead != 0 { 32.0 } else { 18.0 }) } else { draw_brand(s, mut v, "mark", agent_of(s), 16.0) }
                                     v.text("title", if s.view.title.is_empty() { "New thread" } else { short(s.view.title, most) }, title)
                                     v.text("where", if s.view.folder.contains("/.ichor/scratch/") { "No project" } else { short(folder_name(s.view.folder), 20) }, where_)
+                                    if show_status && here is .Some(t) { status_badge(s, t, mut v) }
                                     // Who it works for, to go back there.
                                     if here is .Some(t) {
                                         if thread_of(s, t.parent_id) is .Some(lead) {
@@ -2495,7 +2518,8 @@ fn field_id(s: App) -> ui.Id {
     match s.sheet.kind {
         .None => ()
         .Rename | .Promote => return body.child("name")
-        .CaptainEdit => return body.child("about").child("b").child("a").child("edit")
+        .Captain => return body.child("name").child("identity").child("f")
+        .Handoff | .CaptainEdit => return body.child("about").child("b").child("a").child("edit")
         .Limits => return body.child("money").child("f")
         _ => return body.child("name").child("f")
     }

@@ -574,6 +574,9 @@ test "words are marked with the pointer, and copied, cited or asked about" {
         feed(mut w, mut s, [.Move { x: two.x + 700.0, y: two.y + 10.0 + 18.5 + 6.0 }, .Up { x: two.x + 700.0, y: two.y + 34.5 }])
         assert s.sel.on && !s.sel.held && s.sel.spots.len() == 4
         let menu = ui.key("frame").child("marked").child("b")
+        s.threads.push(Thread { id: "lead", title: "Code keeper", is_lead: 1 })
+        let handoff = pressed(s, menu.child("handoff"))
+        assert handoff[0] is .HandOffSelection { text } && text.contains("Three things look off here.") && text.contains("cat x")
         let heard = pressed(s, menu.child("copy"))
         assert heard[0] is .CopyText { text } && text == "Three things look off here.\n\n- First point\n\nls -la\ncat x"
         act(mut s, .Cite { text: "a\nb", side: false })?
@@ -642,13 +645,10 @@ test "older threads open on a press, and finished ones have a place of their own
         w.invalidate()
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
         assert w.rect_of(items.child("tt7")) is .Some(_)
-        assert w.rect_of(side.child("history")) is .None
-        s.page = .Settings
-        let layout = ui.key("frame").child("root").child("main").child("settings").child("center").child("layout")
-        let rail = layout.child("rail")
-        let page = layout.child("page")
-        assert pressed(s, rail.child("tab_archive"))[0] is .SetSettingsTab { tab: .Archive }
-        act(mut s, .SetSettingsTab { tab: .Settled })?
+        assert pressed(s, side.child("history").child("Archive"))[0] is .Nav { page: .Archive }
+        assert pressed(s, side.child("history").child("Settled"))[0] is .Nav { page: .Settled }
+        act(mut s, .Nav { page: .Settled })?
+        let page = ui.key("frame").child("root").child("main").child("settled").child("center").child("page")
         assert pressed(s, page.child("saved").child("rowt8").child("back"))[0] is .Do { act: .Reopen, .. }
         assert pressed(s, page.child("top").child("a").child("all"))[0] is .ArchiveSettled
         act(mut s, .ArchiveSettled)?
@@ -1214,7 +1214,7 @@ test "side chat inherits the current model and keeps the parent link for a retry
     }
 }
 
-test "history in Settings opens old sessions and restores archived threads" {
+test "old sessions stay in Settings and Archive opens from search" {
     provide { http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_get("/api/harnesses", 200, "[]")
         http.ClientStubCtrl.on_get("/api/imports", 200, r#"[{"id":"old","harness":"codex","title":"Old session"}]"#)
@@ -1225,7 +1225,10 @@ test "history in Settings opens old sessions and restores archived threads" {
         assert s.page == .Settings && s.settings_tab == .Past && s.past_read
         let page = ui.key("frame").child("root").child("main").child("settings").child("center").child("layout").child("page")
         assert pressed(s, page.child("list").child("pold"))[0] is .OpenPast { id: "old" }
-        act(mut s, .SetSettingsTab { tab: .Archive })?
+        s.search_query.set("archive")
+        act(mut s, go_to(found(s)[0].what))?
+        assert s.page == .Archive && saved_count(s, .Archive) == 1 && saved_count(s, .Settled) == 0
+        let page = ui.key("frame").child("root").child("main").child("archive").child("center").child("page")
         assert pressed(s, page.child("saved").child("rowsaved").child("back"))[0] is .Do { id: "saved", act: .Restore }
     }
 }
@@ -1239,4 +1242,107 @@ test "Captain portraits and project initials have room in the sidebar" {
     let list = ui.key("frame").child("root").child("side").child("list")
     assert w.rect_of(list.child("tlead").child("mark")) is .Some(r) && r.w == 32.0 && r.h == 32.0
     assert w.rect_of(list.child("grp_0").child("tog").child("tag")) is .Some(r) && r.w == 26.0 && r.h == 26.0
+}
+
+test "the Captain name field updates the portrait while typing" {
+    provide { http.Client.Stub(.empty()) } {
+        let s = sample()
+        s.kits = [CaptainKit { name: "code-keeper", title: "Code keeper" }]
+        act(mut s, .OpenSheet { kind: .Captain, id: "" })?
+        let w = ui.Scene.open<Msg>(4096, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let preview = ui.key("frame").child("sheet").child("pane").child("body").child("name").child("identity").child("preview")
+        assert w.rect_of(preview) is .Some(r) && r.w == 48.0
+        feed(mut w, mut s, [.Focus { id: field_id(s) }, .Commit { text: "Code keeper" }])
+        assert s.sheet.name.value == "Code keeper"
+        assert w.rect_of(preview.child("f2.2.0.false")) is .Some(_)
+    }
+}
+
+test "a thread hands off a task without moving the thread or interrupting a busy Captain" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/sessions/c1/messages", 202, r#""queued""#)
+        let s = sample()
+        s.open = "s1"
+        s.page = .Thread
+        s.draft.set("Keep this draft")
+        s.threads.push(Thread { id: "c1", title: "Mobile", is_lead: 1, run_status: "running" })
+        s.threads.push(Thread { id: "old", title: "Old", is_lead: 1, archived: 1 })
+        assert handoff_targets(s, "c1").is_empty()
+        act(mut s, .OpenMenu { id: "s2", x: 90.0, y: 200.0 })?
+        let item = ui.key("frame").child("menu").child("pane").child("handoff")
+        let actions = pressed(s, item)
+        assert actions[0] is .OpenSheet { kind: .Handoff, id: "s2" }
+        act(mut s, .OpenSheet { kind: .Handoff, id: "s2" })?
+        assert s.sheet.recipient == "c1" && s.sheet.link_source
+        let empty = try act(mut s, .SaveSheet)
+        assert empty is .Err(_) && http.ClientStubCtrl.requests().is_empty()
+        s.sheet.about.set("Check the build")
+        act(mut s, .SaveSheet)?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].url.ends_with("/c1/messages")
+        assert sent[0].body is .Json { data } && data.contains("Check the build") && data.contains(r#""threads":["s2"]"#) && data.contains(r#""queue":true"#)
+        assert s.sheet.kind == .None && s.notice == "Queued for Mobile."
+        assert s.draft.text() == "Keep this draft" && s.open == "s1"
+    }
+}
+
+test "a selected excerpt goes only to the chosen Captain and failed sends keep the brief" {
+    let s = sample()
+    s.open = "s1"
+    s.page = .Thread
+    s.threads.push(Thread { id: "c1", title: "First", is_lead: 1 })
+    s.threads.push(Thread { id: "c2", title: "Second", is_lead: 1 })
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/sessions/c2/messages", 503, "unavailable")
+        act(mut s, .HandOffSelection { text: "Line one\nLine two" })?
+        assert !s.sheet.link_source && s.sheet.recipient.is_empty()
+        s.sheet.about.set("Review this")
+        let missing = try act(mut s, .SaveSheet)
+        assert missing is .Err(_) && http.ClientStubCtrl.requests().is_empty()
+        let target = ui.key("frame").child("sheet").child("pane").child("body").child("to").child("list").child("cc2")
+        assert pressed(s, target)[0] is .SetSheet { what: "recipient", value: "c2" }
+        act(mut s, .SetSheet { what: "recipient", value: "c2" })?
+        let failed = try act(mut s, .SaveSheet)
+        assert failed is .Err(_) && s.sheet.kind == .Handoff && s.sheet.about.text() == "Review this"
+    }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/sessions/c2/messages", 202, "null")
+        act(mut s, .SaveSheet)?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].url.ends_with("/c2/messages")
+        assert sent[0].body is .Json { data } && data.contains("Review this") && data.contains("> Line one") && data.contains("> Line two") && data.contains(r#""threads":[]"#)
+        assert s.notice == "Sent to Second." && s.open == "s1"
+    }
+}
+
+test "search shows thread status on titles and matching messages" {
+    let s = sample()
+    s.open = "s1"
+    s.page = .Thread
+    s.view = ThreadView { rev: "1", busy: true }
+    s.threads = [
+        Thread { id: "s1", title: "Team build" }
+        Thread { id: "s2", title: "Team review", settled: 1 }
+        Thread { id: "s3", title: "Team setup", settled: 1, archived: 1 }
+        Thread { id: "s4", title: "Team notes" }
+        Thread { id: "s5", title: "Team plans", snoozed_until: 1000000 }
+    ]
+    s.now = 1
+    assert thread_status(s, s.threads[0]) == "Working"
+    assert thread_status(s, s.threads[1]) == "Settled"
+    assert thread_status(s, s.threads[2]) == "Archived"
+    assert thread_status(s, s.threads[3]) == "Active"
+    assert thread_status(s, s.threads[4]) == "Snoozed"
+    assert saved_count(s, .Settled) == 1 && saved_count(s, .Archive) == 1
+    s.overlay = .Search
+    s.search_query.set("team")
+    s.search_hits = [SearchHit { session_id: "s2", text: "Team status" }]
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let list = ui.key("frame").child("search").child("pane").child("list")
+    for i in 0..6u64 { assert w.rect_of(list.child("h$i").child("status")) is .Some(r) && r.w > 40.0 }
+    assert pressed(s, list.child("h5"))[0] is .Open { id: "s2" }
 }
