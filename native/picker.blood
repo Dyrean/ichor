@@ -107,6 +107,8 @@ pub struct Prefs {
     pub quiet: bool = false
     /// Blood stands still, and Home has none.
     pub still: bool = false
+    /// Long lines of a diff go on below.
+    pub wrap: bool = false
     /// What new threads of a project start with.
     pub projects: Vec<ProjectModel> = []
     /// Models that an agent doesn't list itself.

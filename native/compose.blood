@@ -390,6 +390,7 @@ pub fn files_panel(s: App, mut v: ui.View<Msg>) {
             }
             v.spacer("g", .Fill, .Fixed { pt: 1.0 })
             if !s.file.is_empty() {
+                if !s.file_blocks.is_empty() { segments(mut v, "how", [("nice", "Formatted"), ("plain", "Source")], if s.file_plain { "plain" } else { "nice" }) { id => .PlainFile { on: id == "plain" } } }
                 icon_button(s, mut v, "at", s.icons.mention, "Mention it in the message", .MentionFile)
                 icon_button(s, mut v, "copy", s.icons.copy, "Copy the path", .CopyText { text: s.file.clone() })
             }
@@ -400,6 +401,12 @@ pub fn files_panel(s: App, mut v: ui.View<Msg>) {
         divider(mut v, "l")
         if !s.file.is_empty() {
             let n = font(12.5, ui.FACE_MONO, 18.5)
+            if !s.file_blocks.is_empty() && !s.file_plain {
+                v.scroll("nice", ui.Box { h: .Fill }) { mut v =>
+                    v.col("in", ui.Box { gap: 9.0, pad: ui.Insets.xy(18.0, 14.0) }) { mut v => transcript_of(s, ThreadView { rev: "", blocks: s.file_blocks.clone() }, true, whole - 36.0, mut v) }
+                }
+                return
+            }
             v.scroll("text", ui.Box { h: .Fill, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
                 let tall = v.height() - 120.0
                 if is_picture(s.file) { v.row("p", ui.Box { pad: ui.Insets.xy(16.0, 6.0) }) { mut v => picture(s, mut v, "i", "file:${s.open}/${s.file}", whole - 40.0, tall) } }

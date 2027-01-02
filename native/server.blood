@@ -277,6 +277,8 @@ pub struct GitFileChange {
     pub status: str = ""
     pub add: Option<i64> = .None
     pub del: Option<i64> = .None
+    /// It is set aside for the next commit with git itself.
+    pub staged: bool = false
 }
 
 @derive(std.Json, Eq, Show)
@@ -504,6 +506,7 @@ struct ModeBody {
 struct CommitReq {
     message: str
     paths: Vec<str>
+    staged: bool = false
 }
 
 @derive(std.Json)
@@ -851,13 +854,25 @@ pub fn changes(base: str, key: str, id: str) -> GitChanges needs { http.Client }
     read<GitChanges>(base, "/api/sessions/$id/changes", key)?
 }
 
-pub fn diff(base: str, key: str, id: str, path: str) -> GitDiff needs { http.Client } fails { Trouble } {
-    read<GitDiff>(base, "/api/sessions/$id/diff?path=${url_encode(path)}", key)?
+pub fn diff(base: str, key: str, id: str, path: str, staged: bool = false) -> GitDiff needs { http.Client } fails { Trouble } {
+    read<GitDiff>(base, "/api/sessions/$id/diff?path=${url_encode(path)}${if staged { "&staged=1" } else { "" }}", key)?
 }
 
-pub fn commit(base: str, key: str, id: str, message: str, paths: Vec<str>) -> GitCommitResult needs { http.Client } fails { Trouble } {
-    let got = send<CommitReq>(base, "/api/sessions/$id/commit", key, CommitReq { message: message.clone(), paths: paths.clone() })?
+pub fn commit(base: str, key: str, id: str, message: str, paths: Vec<str>, staged: bool = false) -> GitCommitResult needs { http.Client } fails { Trouble } {
+    let got = send<CommitReq>(base, "/api/sessions/$id/commit", key, CommitReq { message: message.clone(), paths: paths.clone(), staged })?
     std.json.decode<GitCommitResult>(got) catch { std.json.Bad { .. } => fail Trouble { say: "Could not read commit result." } }
+}
+
+/// Puts what a helper changed in its own copy into the project. Returns the files.
+pub fn bring_in(base: str, key: str, id: str) -> Vec<str> needs { http.Client } fails { Trouble } {
+    let raw = raw_post(base, key, "/api/sessions/$id/copy", "{}")?
+    std.json.decode<Vec<str>>(raw) catch { std.json.Bad { .. } => [] }
+}
+
+pub fn markdown(base: str, key: str, text: str) -> Vec<Block> needs { http.Client } fails { Trouble } {
+    let raw = raw_post(base, key, "/api/markdown", "{\"texts\":[${std.json.encode(text)}]}")?
+    let all = std.json.decode<Vec<Vec<Block>>>(raw) catch { std.json.Bad { .. } => [] }
+    if all.is_empty() { [] } else { all[0].clone() }
 }
 
 pub fn update_news(base: str, key: str) -> UpdateView needs { http.Client } fails { Trouble } {

@@ -891,3 +891,35 @@ test "a used up plan, an agent's thoughts, and who wrote a message are shown" {
         assert mentions_in(s, s.draft.text()) == ["s9"]
     }
 }
+
+test "changes can be all shown, only the staged ones, and brought in" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/api/sessions/s1/changes", 200, r#"{"repo":true,"branch":"main","files":[{"path":"a.rs","status":"modified","add":1,"del":0,"staged":true},{"path":"b.rs","status":"modified","add":1,"del":0}]}"#)
+        http.ClientStubCtrl.on_get("/api/sessions/s1/diff", 200, r#"{"path":"a.rs","diff":"@@ -1 +1,2 @@\n same\n+new","cut":false}"#)
+        http.ClientStubCtrl.on_get("/api/sessions/s1/view", 200, r#"{"rev":"2"}"#)
+        http.ClientStubCtrl.on_post("/api/sessions/s1/copy", 200, r#"["a.rs"]"#)
+        http.ClientStubCtrl.on_get("/api/sessions/s1/file", 200, r#"{"lines":[[{"t":"Hi","k":""}]],"cut":false}"#)
+        http.ClientStubCtrl.on_post("/api/markdown", 200, r#"[[{"kind":"heading","text":"Hi","level":1}]]"#)
+        let s = sample()
+        s.threads = [Thread { id: "s0", title: "Lead" }, Thread { id: "s1", title: "Helper", parent_id: "s0", cwd: "/x/.ichor/worktrees/s1" }]
+        s.open = "s1"
+        s.page = .Thread
+        act(mut s, .ToggleChanges)?
+        act(mut s, .AllDiffs)?
+        assert s.diffs.len() == 2 && s.diffs[1].path == "b.rs" && to_commit(s).len() == 2
+        let w = ui.Scene.open<Msg>(8192, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let panel = ui.key("frame").child("root").child("changes")
+        assert w.rect_of(panel.child("ch_diff").child("diff_b.rs")) is .Some(_)
+        act(mut s, .PickDiffLine { path: "b.rs", line: "+new" })?
+        assert s.diff.path == "b.rs" && s.review_line == "+new"
+        act(mut s, .StagedOnly { on: true })?
+        assert to_commit(s) == ["a.rs"]
+        assert pressed(s, panel.child("bring").child("go"))[0] is .BringIn
+        act(mut s, .BringIn)?
+        assert s.notice.contains("Commit them from Lead")
+        act(mut s, .ShowFile { path: "docs/a.md" })?
+        assert s.file_blocks.len() == 1 && s.file_blocks[0].kind == "heading"
+    }
+}

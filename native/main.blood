@@ -128,7 +128,14 @@ pub enum Msg {
     SetUsageMetric { metric: str }
     ToggleUsageAgent { agent: str }
     ToggleDiffSplit
-    PickDiffLine { line: str }
+    PickDiffLine { path: str, line: str }
+    WrapDiff
+    AllDiffs
+    StagedOnly { on: bool }
+    /// Takes over what a helper changed in its own copy of the project.
+    BringIn
+    /// A Markdown file as it is written, or as it is meant to look.
+    PlainFile { on: bool }
     ReviewDraft { change: ui.FieldChange }
     AddReviewNote
     RemoveReviewNote { index: u64 }
@@ -372,6 +379,8 @@ pub struct App {
     pub next_mode: str = ""
     pub file: str = ""
     pub file_lines: FileLines = FileLines {}
+    pub file_blocks: Vec<Block> = []
+    pub file_plain: bool = false
     pub file_find: ui.TextField = ui.TextField {}
     pub left_out: Vec<str> = []
     /// Projects that show all their threads.
@@ -456,6 +465,10 @@ pub struct App {
     pub usage_metric: str = "cost"
     pub usage_agent: str = ""
     pub diff_split: bool = false
+    /// Every diff under the other, which `diffs` has.
+    pub all_diffs: bool = false
+    pub diffs: Vec<GitDiff> = []
+    pub staged_only: bool = false
     pub review_line: str = ""
     pub review_draft: ui.TextField = ui.TextField {}
     pub review_notes: Vec<ReviewNote> = []
@@ -521,21 +534,46 @@ fn load_changes(mut s: App) needs { http.Client } fails { Trouble } {
     if s.open.is_empty() {
         return
     }
+    let was = s.changes.clone()
     s.changes = changes(s.base, s.key, s.open)?
-    if s.diff.path.is_empty() && !s.changes.files.is_empty() {
-        let first = s.changes.files[0].path.clone()
-        s.diff = diff(s.base, s.key, s.open, first)?
+    if !s.changes.files.any(|f| f.staged) { s.staged_only = false }
+    let shown = shown_changes(s)
+    // Each is a question to git, so they are only read again when something changed.
+    if s.all_diffs && (s.diffs.is_empty() || was != s.changes) {
+        s.diffs = []
+        for f in shown {
+            if s.diffs.len() >= 30 { break }
+            if (try diff(s.base, s.key, s.open, f.path, s.staged_only)).ok() is .Some(d) { s.diffs.push(GitDiff { path: f.path.clone(), diff: d.diff, cut: d.cut }) }
+        }
+    }
+    if s.diff.path.is_empty() && !shown.is_empty() {
+        let first = shown[0].path.clone()
+        s.diff = diff(s.base, s.key, s.open, first, s.staged_only)?
     } else if !s.diff.path.is_empty() {
         let still = false
-        for f in s.changes.files {
+        for f in shown {
             if f.path == s.diff.path { still = true }
         }
         if still {
-            s.diff = diff(s.base, s.key, s.open, s.diff.path)?
+            s.diff = diff(s.base, s.key, s.open, s.diff.path, s.staged_only)?
         } else {
             s.diff = GitDiff {}
         }
     }
+}
+
+/// The changed files that are listed: all, or only those that git has set aside for a commit.
+pub fn shown_changes(s: App) -> Vec<GitFileChange> {
+    let out: Vec<GitFileChange> = []
+    for f in s.changes.files { if !s.staged_only || f.staged { out.push(f.clone()) } }
+    out
+}
+
+/// What the next commit takes. What is staged goes as a whole.
+pub fn to_commit(s: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in shown_changes(s) { if s.staged_only || !s.left_out.contains(f.path) { out.push(f.path.clone()) } }
+    out
 }
 
 /// Says something for a few seconds.
@@ -578,6 +616,8 @@ pub fn open_thread(mut s: App, id: str) needs { http.Client } fails { Trouble } 
     s.side_typing = false
     s.away = false
     s.diff = GitDiff {}
+    s.staged_only = false
+    s.diffs = []
     s.commit_note = ""
     s.left_out = []
     s.file = ""
@@ -1019,7 +1059,8 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         .StopSide => stop(s.base, s.key, s.sidechat_id)?
         .OpenDiff { path } => {
             if !s.open.is_empty() {
-                s.diff = diff(s.base, s.key, s.open, path)?
+                s.all_diffs = false
+                s.diff = diff(s.base, s.key, s.open, path, s.staged_only)?
             }
         }
         .CommitDraft { change } => {
@@ -1029,9 +1070,9 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             let message = s.commit_msg.value.trim().clone()
             if !s.open.is_empty() && !message.is_empty() && !s.changes.files.is_empty() {
                 let paths: Vec<str> = []
-                for f in s.changes.files { if !s.left_out.contains(f.path) { paths.push(f.path.clone()) } }
+                for f in to_commit(s) { paths.push(f.clone()) }
                 if paths.is_empty() { fail Trouble { say: "Tick the files to commit." } }
-                let res = commit(s.base, s.key, s.open, message, paths)?
+                let res = commit(s.base, s.key, s.open, message, paths, s.staged_only)?
                 s.commit_msg.set("")
                 s.left_out = []
                 s.commit_note = "Committed ${short(res.commit, 12)}"
@@ -1193,7 +1234,30 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         .ToggleDiffSplit => {
             s.diff_split = !s.diff_split
         }
-        .PickDiffLine { line } => {
+        .WrapDiff => s.prefs.wrap = !s.prefs.wrap
+        .AllDiffs => {
+            s.all_diffs = !s.all_diffs
+            s.diffs = []
+            load_changes(mut s)?
+        }
+        .StagedOnly { on } => {
+            s.staged_only = on
+            s.diff = GitDiff {}
+            s.diffs = []
+            load_changes(mut s)?
+        }
+        .BringIn => {
+            let got = bring_in(s.base, s.key, s.open)?
+            let home = if thread_of(s, s.open) is .Some(t) { if thread_of(s, t.parent_id) is .Some(p) { title_of(p) } else { "" } } else { "" }
+            tell(mut s, if got.is_empty() { "There is nothing new to bring in." } else { "Brought in ${got.len()} ${if got.len() == 1 { "file" } else { "files" }}.${if home.is_empty() { "" } else { " Commit them from $home." }}" })
+            load_changes(mut s)?
+        }
+        .PlainFile { on } => s.file_plain = on
+        .PickDiffLine { path, line } => {
+            if s.diff.path != path {
+                for d in s.diffs { if d.path == path { s.diff = d.clone() } }
+                s.review_line = ""
+            }
             s.review_line = if s.review_line == line { "" } else { line }
         }
         .ReviewDraft { change } => {
@@ -1466,6 +1530,15 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         .FindFile { change } => { let _ = s.file_find.apply_change(change) }
         .ShowFile { path } => {
             s.file_lines = if path.is_empty() || is_picture(path) { FileLines {} } else { file_lines(s.base, s.key, s.open, path)? }
+            s.file_blocks = []
+            if path.lower().ends_with(".md") && !s.file_lines.cut {
+                let text = ""
+                for l in s.file_lines.lines {
+                    for p in l { text.push(p.t) }
+                    text.push("\n")
+                }
+                s.file_blocks = (try markdown(s.base, s.key, text.replace("![", "[").replace("[!WARNING]", "**Warning**").replace("[!NOTE]", "**Note**").replace("[!TIP]", "**Tip**").replace("[!IMPORTANT]", "**Important**").replace("[!CAUTION]", "**Careful**"))).ok() ?? []
+            }
             s.file = path
         }
         .MentionFile => {
@@ -1519,7 +1592,7 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         .RedoMessage => ask_thread(mut s, "redo", "", .Redo)?
         .DraftCommit => {
             let paths: Vec<str> = []
-            for f in s.changes.files { if !s.left_out.contains(f.path) { paths.push(f.path.clone()) } }
+            for f in to_commit(s) { paths.push(f.clone()) }
             if paths.is_empty() { fail Trouble { say: "Tick the files to commit." } }
             let h = s.view.harness
             // The thread's own agent, or another that can do it and is there.
@@ -1528,7 +1601,7 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
                 if writer.is_empty() && has(["claude", "codex", "antigravity", "pi"], w) && (w == h || s.catalog.harnesses.any(|x| x.id == w && x.available)) { writer = w.clone() }
             }
             if writer.is_empty() { fail Trouble { say: "Claude Code, Codex or Antigravity has to be installed for that." } }
-            ask_thread(mut s, "git_commit_message", ",\"paths\":${std.json.encode(paths)},\"staged\":false,\"writer\":\"$writer\",\"model\":\"\"", .CommitWords)?
+            ask_thread(mut s, "git_commit_message", ",\"paths\":${std.json.encode(paths)},\"staged\":${s.staged_only},\"writer\":\"$writer\",\"model\":\"\"", .CommitWords)?
         }
         .SecretLine { at, change } => if at < s.secret_lines.len() { let _ = s.secret_lines[at].apply_change(change) }
         .SendSecret => answer_secret(mut s, false)?

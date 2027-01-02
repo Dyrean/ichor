@@ -32,7 +32,8 @@ pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
 
     let total_add: i64 = 0
     let total_del: i64 = 0
-    for f in s.changes.files {
+    let listed = shown_changes(s)
+    for f in listed {
         if f.add is .Some(a) { total_add += a }
         if f.del is .Some(d) { total_del += d }
     }
@@ -47,6 +48,19 @@ pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
             }
             v.row("acts", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
                 segments(mut v, "split", [("one", "Unified"), ("two", "Split")], if s.diff_split { "two" } else { "one" }) { id => if (id == "two") == s.diff_split { .Nothing } else { .ToggleDiffSplit } }
+                let many = s.changes.files.len() > 1
+                if many {
+                    v.row("all", ui.Box { style: button_style(mut v, s.all_diffs), w: .Hug }) { mut v =>
+                        v.on_click(.AllDiffs)
+                        draw_ui_icon(mut v, "t", s.icons.layers, 13.0)
+                    }
+                    hint_on(s, mut v, if s.all_diffs { "One file at a time" } else { "All files under each other" })
+                }
+                v.row("wrap", ui.Box { style: button_style(mut v, s.prefs.wrap), w: .Hug }) { mut v =>
+                    v.on_click(.WrapDiff)
+                    draw_ui_icon(mut v, "t", s.icons.restore, 13.0)
+                }
+                hint_on(s, mut v, if s.prefs.wrap { "Cut long lines" } else { "Wrap long lines" })
                 let wide_btn = button_style(mut v, s.panel_wide)
                 v.row("wide", ui.Box { style: wide_btn, w: .Hug }) { mut v =>
                     v.on_click(.ToggleWide)
@@ -67,20 +81,31 @@ pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
         } else if s.changes.files.is_empty() {
             v.text("clean", "Working tree is clean.", muted)
         } else {
+            if thread_of(s, s.open) is .Some(t) {
+                if !t.parent_id.is_empty() && t.cwd.contains("/.ichor/worktrees/") {
+                    v.row("bring", ui.Box { style: v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 9.0, pad: ui.Insets.xy(12.0, 8.0) }), align: .Center, gap: 10.0 }) { mut v =>
+                        v.text_box("t", if works(s, t) { "It still works in its own copy of the project." } else { "These are in its own copy of the project." }, .Fill, .Hug, v.style(words(SOFT, font(12.5, ui.FACE_REGULAR, 18.0))))
+                        if !works(s, t) { primary(mut v, "go", "Bring them in", .BringIn) }
+                    }
+                }
+            }
+            if s.changes.files.any(|f| f.staged) {
+                segments(mut v, "which", [("all", "All changes"), ("staged", "Staged")], if s.staged_only { "staged" } else { "all" }) { id => .StagedOnly { on: id == "staged" } }
+            }
             // File list
             v.scroll("ch_files", ui.Box { h: .Fixed { pt: 170.0 }, gap: 2.0 }) { mut v =>
-                for f in s.changes.files {
+                for f in listed {
                     let on = s.diff.path == f.path
                     let row = button_style(mut v, on)
                     let out = s.left_out.contains(f.path)
                     v.row("cr_${f.path}", ui.Box { align: .Center, gap: 2.0 }) { mut v =>
-                    v.row("tick", ui.Box { style: button_style(mut v, false), w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
+                    if !s.staged_only { v.row("tick", ui.Box { style: button_style(mut v, false), w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
                         v.on_click(.ToggleCommit { path: f.path.clone() })
                         v.describe_click_label(if out { "Commit this file" } else { "Leave it out of the commit" })
                         v.row("b", ui.Box { style: v.style(ui.Style { bg: if out { .None } else { .Some(ink(CHOSEN)) }, border: .Some(ink(0x4a4a58)), border_w: 1.0, radius: 4.0 }), w: .Fixed { pt: 15.0 }, h: .Fixed { pt: 15.0 }, align: .Center, justify: .Center }) { mut v =>
                             if !out { draw_ui_icon(mut v, "c", s.icons.check, 10.0) }
                         }
-                    }
+                    } }
                     v.row("cf_${f.path}", ui.Box { style: row, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
                         v.on_click(.OpenDiff { path: f.path.clone() })
                         let name = folder_name(f.path)
@@ -134,9 +159,8 @@ pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
                 if wants(s, |w| w is .CommitWords) { spinner(mut v, "w", 14.0) } else { icon_button(s, mut v, "draft", s.icons.skills_m, "Have the agent write it", .DraftCommit) }
                 v.row("go", ui.Box { style: commit_btn, w: .Hug }) { mut v =>
                     v.on_click(.CommitAll)
-                    let n: u64 = 0
-                    for f in s.changes.files { if !s.left_out.contains(f.path) { n += 1 } }
-                    v.text("t", if n == s.changes.files.len() { "Commit all" } else { "Commit $n" }, dark)
+                    let n = to_commit(s).len()
+                    v.text("t", if s.staged_only { "Commit staged" } else if n == s.changes.files.len() { "Commit all" } else { "Commit $n" }, dark)
                 }
             }
             if !s.commit_note.is_empty() {
