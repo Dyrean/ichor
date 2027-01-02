@@ -461,6 +461,8 @@ pub struct App {
     pub follow: bool = false
     /// Move to the end wherever it is now: the thread was just opened, or its reader wrote in it.
     pub to_end: bool = false
+    /// The same, but moving there for the eye to follow.
+    pub glide_end: bool = false
 }
 
 pub fn harness_name(s: App, id: str) -> str {
@@ -905,7 +907,7 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         }
         .OpenUrl { url } => s.url = url
         .ToNewest => {
-            s.to_end = true
+            s.glide_end = true
             s.away = false
         }
         .Answer { id, allow } => {
@@ -2389,19 +2391,60 @@ pub fn look_at(mut s: App, w: ui.Scene<Msg>, log: ui.Id) -> bool {
     changed
 }
 
-/// Scrolls `log` until `what` is at its top.
-fn scroll_to(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, log: ui.Id, what: ui.Id) {
+/// How long a jump to another message takes, and how softly it lands.
+priv const GLIDE: motion.Spring = motion.Spring { duration: 0.55, bounce: 0.0 }
+
+/// Moves `log` smoothly until `what` is at its top, or to its end without one. The wheel can take over at any time.
+fn scroll_to(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, log: ui.Id, what: Option<ui.Id>) {
     if r.find_slot(ui.app.MAIN) is .Some(ix) {
         let leased = r.take_slot(ix)
         if move leased is .Some(slot) {
             defer r.restore_slot(ix, move slot)
-            let .Some(area) = slot.session.scene.rect_of(log) else { return }
-            let .Some(b) = slot.session.scene.rect_of(what) else { return }
-            let (x, y) = (area.x + area.w * 0.5, area.y + area.h * 0.5)
-            slot.session.scene.input_with(mut s, .Wheel { x, y, dy: b.y - area.y - 8.0 }, draw, { mut _s, move _m, move c => move c })
+            glide(mut slot.session.scene, mut s, log, what)
         }
     }
     r.invalidate(ui.app.MAIN)
+}
+
+pub fn glide(mut w: ui.Scene<Msg>, mut s: App, log: ui.Id, what: Option<ui.Id>) {
+    let .Some(area) = w.rect_of(log) else { return }
+    let far: f32 = 1000000.0
+    if what is .Some(id) {
+        let .Some(b) = w.rect_of(id) else { return }
+        // A notch counts from where the last one goes, and not from where the thread is now.
+        far = b.y - area.y - 8.0 + w.eph.scroll_at(log, w.now_ns).x - w.scroll_of(log)
+    }
+    // It goes on from the jump that is still under way, without a stop.
+    let from = w.eph.scroll_at(log, w.now_ns).x.to_f64()
+    let ease = motion.WheelEase.still(from, .Spring(GLIDE))
+    for e in w.eph.scroll { if e.id == log && e.wheel is .Some(old) { ease = old } }
+    // One notch of a wheel knows how far it can go. It only moves too fast for a long way, so it gets another curve.
+    let (px, py) = (w.eph.pointer_x, w.eph.pointer_y)
+    w.eph.wheel_kind.reset()
+    w.input_with(mut s, .Wheel { x: area.x + area.w * 0.5, y: area.y + area.h * 0.5, dy: far, notch: true }, draw, { mut _s, move _m, move c => move c })
+    w.eph.pointer_x = px
+    w.eph.pointer_y = py
+    let scale = w.eph.pixel_scale.to_f64()
+    for i in 0..w.eph.scroll.len() {
+        if w.eph.scroll[i].id != log { continue }
+        if w.eph.scroll[i].wheel is .Some(notch) {
+            ease.follow(from)
+            if ease.retarget_with(notch.target(), scale, .Spring(GLIDE)) { w.eph.scroll[i].wheel = .Some(ease) }
+        }
+    }
+}
+
+/// Whether `log` is still on its way.
+fn gliding(mut r: ui.app.Runner<ui.app.Main, Msg>, log: ui.Id) -> bool {
+    let on = false
+    if r.find_slot(ui.app.MAIN) is .Some(ix) {
+        let leased = r.take_slot(ix)
+        if move leased is .Some(slot) {
+            defer r.restore_slot(ix, move slot)
+            for e in slot.session.scene.eph.scroll { if e.id == log && e.wheel is .Some(_) { on = true } }
+        }
+    }
+    on
 }
 
 /// Scrolls `log` to its end the way a wheel does, and returns where that is.
@@ -2601,9 +2644,16 @@ pub fn main() -> u8 {
                         s.jump = .None
                         pins = 0
                         s.follow = false
-                        scroll_to(mut r, mut s, log, lines_id(false).child("b$block"))
+                        scroll_to(mut r, mut s, log, .Some(lines_id(false).child("b$block")))
                     }
-                    if s.follow || s.to_end {
+                    if s.glide_end {
+                        s.glide_end = false
+                        pins = 0
+                        scroll_to(mut r, mut s, log, .None)
+                        end = scrolled(mut r, log)
+                    }
+                    // New words wait until a jump has landed, or they would cut it short.
+                    if s.to_end || (s.follow && !gliding(mut r, log)) {
                         if s.to_end || scrolled(mut r, log) >= end - 60.0 { pins = 3 }
                         s.follow = false
                         s.to_end = false

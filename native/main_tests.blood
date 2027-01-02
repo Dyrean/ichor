@@ -785,3 +785,50 @@ test "a suggestion outlives menus, and Escape takes it away" {
         assert s.suggestion.is_empty()
     }
 }
+
+test "a jump to a message glides there, turns on the way, and lands on it" {
+    provide { http.Client.Stub(.empty()) } {
+        let s = sample()
+        s.open = "s1"
+        s.page = .Thread
+        s.view = ThreadView { rev: "1" }
+        for i in 0..40u64 { s.view.blocks.push(Block { kind: if i % 2 == 0 { "you" } else { "text" }, text: "Words $i" }) }
+        let w = ui.Scene.open<Msg>(8192, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let now: u64 = 1000000000
+        feed(mut w, mut s, [.Tick { now_ns: now }])
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let log = ui.key("frame").child("root").child("main").child("view").child("log")
+        glide(mut w, mut s, log, .Some(lines_id(false).child("b20")))
+        let goal = w.scroll_of(log)
+        assert goal > 400.0
+        let last: f32 = 0.0
+        let steps: u64 = 0
+        for i in 0..120u64 {
+            now += 16000000
+            feed(mut w, mut s, [.Tick { now_ns: now }])
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+            let at = w.eph.scroll_at(log, now).x
+            assert at >= last && at <= goal + 0.5
+            if at > last { steps += 1 }
+            last = at
+        }
+        // Many small steps, and the message is at the top.
+        assert steps > 15 && std.f32.abs(last - goal) < 1.0
+        let area = w.rect_of(log) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        let b = w.rect_of(lines_id(false).child("b20")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        assert std.f32.abs(b.y - area.y - 8.0) < 1.5
+        // Another one is asked for while it still moves.
+        glide(mut w, mut s, log, .Some(lines_id(false).child("b2")))
+        for i in 0..5u64 {
+            now += 16000000
+            feed(mut w, mut s, [.Tick { now_ns: now }])
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        }
+        assert w.eph.scroll_at(log, now).x < last - 5.0
+        glide(mut w, mut s, log, .Some(lines_id(false).child("b20")))
+        assert std.f32.abs(w.scroll_of(log) - goal) < 1.5
+        glide(mut w, mut s, log, .None)
+        assert w.scroll_of(log) > goal
+    }
+}
