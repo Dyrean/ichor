@@ -53,7 +53,7 @@ priv fn extras(i: u64) -> Vec<(u64, u64, Vec<str>)> {
     }
 }
 
-priv fn hash(text: str) -> u64 {
+pub fn hash_of(text: str) -> u64 {
     let h: u64 = 2166136261
     for b in std.bytes.of_str(text) { h = ((h ^ b.to_u64()) * 16777619) & 0xffffffff }
     h = ((h ^ (h >> 15)) * 2246822507) & 0xffffffff
@@ -61,7 +61,7 @@ priv fn hash(text: str) -> u64 {
 }
 
 pub fn face(mut v: ui.View<Msg>, key: str, id: str, size: f32, working: bool = false) {
-    let h = hash(id)
+    let h = hash_of(id)
     let order: [u64; 8] = [0, 0, 0, 1, 1, 2, 3, 4]
     let c = bloods(order[h % 8])
     let wears = (h >> 4) % 15

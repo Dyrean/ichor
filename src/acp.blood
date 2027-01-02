@@ -52,13 +52,19 @@ pub struct AcpToolBlock {
     pub name: str
     pub title: str
     pub failed: bool = false
+    /// What went in, as JSON, where the agent says so.
+    pub input: str = ""
+    pub out: str = ""
+    pub diff: str = ""
 }
 
 // Keep the outcome with the saved call even when the agent sends no Pi toolResult.
-priv fn finish_tool(mut s: AcpSession, mut step: AcpStep, id: str, failed: bool) {
+priv fn finish_tool(mut s: AcpSession, mut step: AcpStep, id: str, failed: bool, out: str = "", diff: str = "") {
     for i in 0..s.turn_tools.len() {
         if s.turn_tools[i].id == id {
             s.turn_tools[i].failed = failed
+            if !out.is_empty() { s.turn_tools[i].out = kept(out) }
+            if !diff.is_empty() { s.turn_tools[i].diff = diff.clone() }
             step.events.push("{\"type\":\"tool_execution_end\",\"toolCallId\":${json_quote(id)},\"isError\":$failed}")
             return
         }
@@ -627,7 +633,7 @@ priv fn build_message_end_event(mut s: AcpSession, stop_reason: str, error_msg: 
         blocks.push("{\"type\":\"thinking\",\"thinking\":${json_quote(s.turn_thinking)}}")
     }
     for tb in s.turn_tools {
-        blocks.push("{\"type\":\"toolCall\",\"id\":${json_quote(tb.id)},\"name\":${json_quote(tb.name)},\"isError\":${tb.failed},\"arguments\":{\"title\":${json_quote(tb.title)}}}")
+        blocks.push("{\"type\":\"toolCall\",\"id\":${json_quote(tb.id)},\"name\":${json_quote(tb.name)},\"isError\":${tb.failed},\"output\":${json_quote(tb.out)},\"diff\":${json_quote(tb.diff)},\"arguments\":${if tb.input.is_empty() { "{\"title\":${json_quote(tb.title)}}" } else { tb.input }}}")
     }
     if !s.turn_text.is_empty() {
         blocks.push("{\"type\":\"text\",\"text\":${json_quote(s.turn_text)}}")
@@ -761,7 +767,10 @@ priv fn handle_session_update(mut s: AcpSession, update: std.json.Cursor, mut st
         let status = json_str(update, "status")
         if !call_id.is_empty() {
             if status == "completed" || status == "failed" {
-                finish_tool(mut s, mut step, call_id, status == "failed")
+                let content = field(update, "content")
+                let out = if content is .Some(c) { result_text(c) } else { "" }
+                let diff = if content is .Some(c) { result_diff(c) } else { "" }
+                finish_tool(mut s, mut step, call_id, status == "failed", out, diff)
             }
             let summary = if !title.is_empty() && !status.is_empty() { "$title ($status)" } else if !title.is_empty() { title } else { status }
             if !summary.is_empty() {

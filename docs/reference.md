@@ -161,7 +161,7 @@ GitHub runs the same script on every push to `main` and every pull request. To r
 
 ## Native Client (Pure Blood, No WebKitGTK)
 
-`native/` is a standalone desktop client written purely in Blood (`wgpu-native`)—no WebKitGTK, no browser engine, and no JavaScript. Once built, running `ichor` automatically prefers it over the WebKitGTK wrapper and auto-starts the local server if needed.
+`native/` is a standalone desktop client written purely in Blood (`wgpu-native`)—no WebKitGTK and no JavaScript in the app itself. Interactive cards, HTML artifacts and plugin pages are drawn by a hidden, sealed Chromium-family browser if one is installed (`ICHOR_BROWSER` picks another). Once built, running `ichor` automatically prefers it over the WebKitGTK wrapper and auto-starts the local server if needed.
 
 It includes:
 - **Home & Folder picker:** Active threads, plan limit vials, and project folder browsing.

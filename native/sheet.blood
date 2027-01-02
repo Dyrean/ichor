@@ -11,6 +11,9 @@ pub enum SheetKind {
     CaptainEdit
     Limits
     Automation
+    SaveFile
+    AddPlugin
+    PluginSettings
 }
 
 @derive(Eq, Copy)
@@ -48,6 +51,13 @@ pub struct Sheet {
     pub mode: str = "edit"
     pub single: bool = false
     pub sure: bool = false
+    /// What goes into a file that is saved.
+    pub body: str = ""
+    /// A plugin that is being looked at before it is added.
+    pub token: str = ""
+    pub found: FetchedPlugin = FetchedPlugin {}
+    /// The values of a plugin's settings, in their order.
+    pub fields: Vec<ui.TextField> = []
 }
 
 /// What a Captain that writes its own rules is asked first. Any agent can do it, as all have the tool.
@@ -213,8 +223,30 @@ pub fn open_sheet(mut s: App, kind: SheetKind, id: str) needs { http.Client } fa
                 if a.max_per_day > 0 { k.most.set("${a.max_per_day}") }
             }
         }
-        .None => ()
+        .PluginSettings => {
+            let got = raw_get(s.base, s.key, "/api/plugins/${url_encode(id)}/settings")?
+            let values = raw_of(std.json.Cursor.new(std.bytes.of_str(got)), "values", "{}")
+            let cur = std.json.Cursor.new(std.bytes.of_str(values))
+            for p in s.plugins {
+                if p.id != id { continue }
+                for set in p.settings {
+                    let f = ui.TextField {}
+                    let now = str_of(cur, set.key)
+                    f.set(if now.is_empty() && set.kind != "secret" { set.default_value } else { now })
+                    k.fields.push(f)
+                }
+            }
+        }
+        .SaveFile | .AddPlugin | .None => ()
     }
+    s.sheet = move k
+}
+
+/// Asks where in the project something goes.
+pub fn open_save(mut s: App, session: str, name: str, text: str) {
+    let k = blank(s, .SaveFile, session)
+    k.name.set(name)
+    k.body = text.clone()
     s.sheet = move k
 }
 
@@ -273,6 +305,12 @@ pub fn set_sheet(mut s: App, what: str, value: str) {
         "single" => s.sheet.single = !s.sheet.single
         "draft" => s.sheet.draft = !s.sheet.draft
         "preset" => use_preset(mut s, value)
+        "field" => {
+            // `2=true`: the setting at a place, and its value.
+            let at = (try value.find("=")).ok() ?? 0
+            let i = count_in(value[0..at])
+            if i >= 0 && i.to_u64() < s.sheet.fields.len() { s.sheet.fields[i.to_u64()].set(value[at + 1..value.len()]) }
+        }
         _ => ()
     }
 }
@@ -341,6 +379,39 @@ pub fn save_sheet(mut s: App) needs { http.Client } fails { Trouble } {
             }
             save_automation(base, key, a)?
             s.automations = automations(base, key)?
+        }
+        .SaveFile => {
+            if name.is_empty() { fail Trouble { say: "Say where it goes, such as docs/plan.html." } }
+            save_file(base, key, id, name, s.sheet.body, s.sheet.single)?
+            tell(mut s, "Saved $name.")
+        }
+        .AddPlugin => {
+            if s.sheet.found.status == "ready" {
+                if s.sheet.found.code && !s.sheet.single { fail Trouble { say: "It brings code that runs on this computer. Turn that on first, if you trust it." } }
+                install_plugin(base, key, s.sheet.token, s.sheet.single)?
+                tell(mut s, "Added ${s.sheet.found.title}.")
+                s.plugins = plugins(base, key)?
+            } else {
+                if name.is_empty() { fail Trouble { say: "Give the address of a Git repository, or a folder." } }
+                s.sheet.found = FetchedPlugin { status: "working" }
+                s.sheet.token = fetch_plugin(base, key, name)?
+                return
+            }
+        }
+        .PluginSettings => {
+            let parts: Vec<str> = []
+            for p in s.plugins {
+                if p.id != id { continue }
+                for i in 0..p.settings.len() {
+                    if i >= s.sheet.fields.len() { break }
+                    let value = s.sheet.fields[i].value
+                    // A secret that stays as it was isn't sent, as this app never sees it.
+                    if p.settings[i].kind == "secret" && value.is_empty() { continue }
+                    parts.push("${std.json.encode(p.settings[i].key)}:${std.json.encode(value)}")
+                }
+            }
+            let _ = raw_post(base, key, "/api/plugins/${url_encode(id)}/settings", "{\"values\":{${std.text.join(parts, ",")}},\"clear\":[]}")?
+            tell(mut s, "Saved.")
         }
         .None => ()
     }
@@ -500,9 +571,12 @@ pub fn sheet_overlay(s: App, mut v: ui.View<Msg>) {
         .CaptainEdit => ("Captain's rules and plan", "", "Save")
         .Limits => (if k.goal > 0 { "Launch this goal" } else { "What it may use" }, "Counts from now on, for the Captain and its crew. At a limit nothing new starts, and turns that already run finish.", if k.goal > 0 { "Launch" } else { "Save" })
         .Automation => (if k.id.is_empty() { "New automation" } else { "Automation" }, "A prompt that starts by itself while Ichor runs.", "Save")
+        .SaveFile => ("Save to the project", "", "Save")
+        .AddPlugin => if k.found.status == "ready" { (k.found.title.clone(), k.found.description.clone(), "Add") } else { ("Add a plugin", "From a Git repository or a folder on this computer. You see what is in it before anything of it is used.", "Look inside") }
+        .PluginSettings => (plugin_title(s, k.id), "", "Save")
         .None => return
     }
-    let small = k.kind == .Rename || k.kind == .Promote || k.kind == .Limits
+    let small = k.kind == .Rename || k.kind == .Promote || k.kind == .Limits || k.kind == .SaveFile
     v.col("sheet", ui.Box { style: back, w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
         // A press beside it does nothing: what was written would be lost.
         v.on_click(.Nothing)
@@ -531,6 +605,12 @@ pub fn sheet_overlay(s: App, mut v: ui.View<Msg>) {
                         label(mut v, "most", "Threads at once", "1 to 16") { mut v => line(mut v, "f", "8", k.most, .Most) }
                     }
                     .Automation => automation_body(s, mut v)
+                    .SaveFile => {
+                        label(mut v, "name", "Path in the project", "") { mut v => line(mut v, "f", "docs/plan.html", k.name, .Name) }
+                        tick_line(s, mut v, "single", "Replace a file that is there", "", k.single)
+                    }
+                    .AddPlugin => add_plugin_body(s, mut v)
+                    .PluginSettings => plugin_settings_body(s, mut v)
                     .None => ()
                 }
             }
@@ -540,6 +620,61 @@ pub fn sheet_overlay(s: App, mut v: ui.View<Msg>) {
                 v.spacer("grow", .Fill, .Fixed { pt: 1.0 })
                 quiet(mut v, "no", "Cancel", .Dismiss)
                 primary(mut v, "yes", go, .SaveSheet)
+            }
+        }
+    }
+}
+
+priv fn add_plugin_body(s: App, mut v: ui.View<Msg>) {
+    let k = s.sheet
+    let soft = v.style(words(SOFT, font(13.0, ui.FACE_REGULAR, 20.0)))
+    let muted = v.style(words(MUTED, font(12.0, ui.FACE_MONO, 18.0)))
+    if k.found.status != "ready" {
+        label(mut v, "name", "Address", "") { mut v => line(mut v, "f", "https://github.com/someone/plugin", k.name, .Name) }
+        if k.found.status == "working" {
+            v.row("wait", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+                spinner(mut v, "s", 14.0)
+                v.text("t", "Getting it…", soft)
+            }
+        }
+        if k.found.status == "failed" { v.text_box("bad", k.found.error, .Fill, .Hug, v.style(words(BLOOD_HI, font(13.0, ui.FACE_REGULAR, 19.0)))) }
+        return
+    }
+    let has: Vec<str> = []
+    if k.found.app { has.push("A page of its own") }
+    if k.found.panel { has.push("A panel beside threads") }
+    if k.found.guide { has.push("Instructions that every agent reads") }
+    for m in k.found.mcp { has.push("The MCP server $m") }
+    for c in k.found.commands { has.push("The command /$c") }
+    if k.found.needs.contains("read-files") { has.push("May read the files of a project") }
+    label(mut v, "has", "What it brings", "") { mut v =>
+        v.col("l", ui.Box { gap: 3.0 }) { mut v => for h in has { v.text(h, "•  $h", soft) } }
+    }
+    label(mut v, "files", "Its files", "${k.found.files.len()}") { mut v =>
+        let well = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(LINE)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(12.0, 8.0) })
+        v.scroll("l", ui.Box { style: well, max_h: 170.0 }) { mut v => for f in k.found.files { v.text(f, f, muted) } }
+    }
+    if k.found.code { tick_line(s, mut v, "single", "Let its code run on this computer", "It can do anything that you can. Only for people you trust.", k.single) }
+}
+
+priv fn plugin_settings_body(s: App, mut v: ui.View<Msg>) {
+    let st = field_style(mut v)
+    for p in s.plugins {
+        if p.id != s.sheet.id { continue }
+        for i in 0..p.settings.len() {
+            if i >= s.sheet.fields.len() { break }
+            let set = p.settings[i]
+            let f = s.sheet.fields[i]
+            label(mut v, "s$i", set.label, set.description) { mut v =>
+                if set.kind == "toggle" {
+                    switch(mut v, "f", f.value == "true", .SetSheet { what: "field", value: "$i=${if f.value == "true" { "false" } else { "true" }}" })
+                } else if set.kind == "select" {
+                    let all: Vec<(str, str)> = []
+                    for o in set.options { all.push((o.clone(), o.clone())) }
+                    segments(mut v, "f", all, f.value) { o => .SetSheet { what: "field", value: "$i=$o" } }
+                } else {
+                    v.text_field("f", if set.kind == "secret" { "Kept as it is when empty" } else { set.placeholder }, f, ui.FieldSpec { style: st }) { move change => .SheetField { at: i, change: move change } }
+                }
             }
         }
     }

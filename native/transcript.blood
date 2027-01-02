@@ -110,6 +110,68 @@ pub fn rich(mut v: ui.View<Msg>, key: str, b: Block, w: f32, size: f32, line: f3
 
 // ---- Steps ----
 
+/// Cuts lines that are longer than `most`, and puts spaces for tabs.
+pub fn wrapped(lines: Vec<Vec<Piece>>, most: u64) -> Vec<Vec<Piece>> {
+    let out: Vec<Vec<Piece>> = []
+    for line in lines {
+        let now: Vec<Piece> = []
+        let used: u64 = 0
+        for p in line {
+            let part = ""
+            for c in p.t.chars() {
+                if used == most {
+                    if !part.is_empty() {
+                        now.push(Piece { k: p.k.clone(), t: std.mem.replace(mut part, "") })
+                    }
+                    out.push(std.mem.replace(mut now, []))
+                    used = 0
+                }
+                if c == '\t' {
+                    part.push("    ")
+                    used = if used + 4 > most { most } else { used + 4 }
+                } else {
+                    part.push_char(c)
+                    used += 1
+                }
+            }
+            if !part.is_empty() {
+                now.push(Piece { k: p.k.clone(), t: part })
+            }
+        }
+        out.push(now)
+    }
+    out
+}
+
+pub fn toggle_open_step(mut list: Vec<u64>, index: u64) {
+    let found: Option<u64> = .None
+    for i in 0..list.len() {
+        if list[i] == index { found = .Some(i); break }
+    }
+    if found is .Some(ix) {
+        let next: Vec<u64> = []
+        for i in 0..list.len() {
+            if i != ix { next.push(list[i]) }
+        }
+        list = next
+    } else {
+        list.push(index)
+    }
+}
+
+pub fn is_step_open(list: Vec<u64>, index: u64) -> bool {
+    for item in list {
+        if item == index { return true }
+    }
+    false
+}
+
+/// Formats elapsed ticks (120ms/tick while busy) as `14s` or `1m 22s`.
+pub fn elapsed_label(busy_ticks: u64) -> str {
+    let secs = (busy_ticks * 120) / 1000
+    if secs < 60 { "${secs}s" } else { "${secs / 60}m ${secs % 60}s" }
+}
+
 /// What a tool call is, for a person: its sign, what it did, and to what.
 pub fn step_of(s: App, text: str) -> (ui.ImageId, str, str) {
     let line = text.trim()
@@ -125,7 +187,15 @@ pub fn step_of(s: App, text: str) -> (ui.ImageId, str, str) {
         "fetch" | "webfetch" | "websearch" | "web_search" | "browse" => (s.icons.globe, "Looked up", about)
         "think" | "thinking" => (s.icons.skills_m, "Thought", about)
         "task" | "agent" | "start_thread" => (s.icons.fork, "Asked a helper", about)
-        "todowrite" | "update_plan" | "plan" => (s.icons.settle, "Planned", about)
+        "todowrite" | "update_plan" | "plan" | "propose_plan" | "update_plan_step" => (s.icons.settle, "Planned", about)
+        "codemode" => (s.icons.terminal, "Ran", if about.is_empty() { "a script" } else { about })
+        "create_artifact" | "update_artifact" => (s.icons.shapes_m, "Made", about)
+        "render_widget" => (s.icons.shapes_m, "Showed a card", about)
+        "read_thread" | "list_threads" | "message_thread" | "review_thread" => (s.icons.sidechat_m, if tool == "message_thread" { "Messaged" } else if tool == "list_threads" { "Looked for threads" } else { "Read a thread" }, about)
+        "read_document" | "list_documents" => (s.icons.instructions_m, "Looked at", about)
+        "write_document" | "edit_document" => (s.icons.pen, "Changed", about)
+        "notify_person" => (s.icons.inbox, "Notified you", about)
+        "save_project_memory" | "write_note" => (s.icons.pen, "Noted", about)
         _ => {
             let name = line[0..at].clone().replace("mcp__", "").replace("__", " ").replace("_", " ").trim().clone()
             (s.icons.mcp_m, if name.is_empty() { "Used a tool" } else { "${name[0..1].upper()}${name[1..name.len()]}" }, about)
@@ -149,42 +219,175 @@ priv fn now_of(did: str) -> str {
     }
 }
 
-priv fn step_line(s: App, mut v: ui.View<Msg>, text: str, most: u64) {
-    let did = v.style(words(SOFT, font(13.0, ui.FACE_MEDIUM)))
-    let what = v.style(words(MUTED, font(12.0, ui.FACE_MONO)))
-    let (icon, name, about) = step_of(s, text)
-    draw_ui_icon(mut v, "i", icon, 14.0)
-    v.text("n", name, did)
-    v.text_box("a", short(about, most), .Fill, .Hug, what)
+priv fn many(n: u64, one: str, more: str) -> str { if n == 1 { one.clone() } else { "$n $more" } }
+
+/// A few calls in words, such as `Ran 3 commands, edited session.rs`.
+pub fn sum_of(s: App, calls: Vec<Call>) -> str {
+    let names: Vec<str> = []
+    let counts: Vec<u64> = []
+    let only: Vec<str> = []
+    for c in calls {
+        let (_, did, _) = step_of(s, c.tool)
+        let at: Option<u64> = .None
+        for i in 0..names.len() { if names[i] == did { at = .Some(i) } }
+        if at is .Some(i) {
+            counts[i] += 1
+            if only[i] != c.about { only[i] = "" }
+        } else {
+            names.push(did)
+            counts.push(1)
+            only.push(c.about.clone())
+        }
+    }
+    let out: Vec<str> = []
+    for i in 0..names.len() {
+        let n = counts[i]
+        let did = names[i]
+        out.push(match did {
+            "Ran" => "ran ${many(n, "a command", "commands")}"
+            "Read" | "Edited" | "Wrote" => "${did.lower()} ${if !only[i].is_empty() && only[i].str_width() < 90 { folder_name(only[i]) } else { many(n, "a file", "files") }}"
+            "Searched" => if n == 1 { "searched" } else { "searched $n times" }
+            "Looked up" => "looked up ${many(n, "a page", "pages")}"
+            "Asked a helper" => if n == 1 { "asked a helper" } else { "asked $n helpers" }
+            _ => if n == 1 { did.lower() } else { "${did.lower()} ×$n" }
+        })
+    }
+    let text = std.text.join(out, ", ")
+    if text.is_empty() { text } else { "${text[0..1].upper()}${text[1..text.len()]}" }
 }
 
-priv fn steps(s: App, b: Block, n: u64, last: bool, w: f32, mut v: ui.View<Msg>) {
-    let open = is_step_open(s.open_steps, n)
+/// `850ms`, `1.2s` or `2m 5s`; nothing for what took no time.
+pub fn took(ms: i64) -> str {
+    if ms < 100 { return "" }
+    if ms < 1000 { return "${ms}ms" }
+    if ms < 60000 { return "${ms / 1000}.${(ms % 1000) / 100}s" }
+    "${ms / 60000}m ${(ms % 60000) / 1000}s"
+}
+
+/// By which a call in a group is opened and closed.
+pub fn call_index(n: u64, at: u64) -> u64 { 10000000000 + n * 1000 + at }
+
+priv fn call_line(s: App, c: Call, n: u64, running: bool, w: f32, mut v: ui.View<Msg>) {
+    let did = v.style(words(if c.state == "failed" { BLOOD_HI } else { SOFT }, font(13.0, ui.FACE_MEDIUM)))
+    let what = v.style(words(MUTED, font(12.0, ui.FACE_MONO)))
     let muted = v.style(words(MUTED, font(12.0)))
-    let head = v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0), radius: 8.0, hover_bg: .Some(ink(RAISE)), animate: true })
-    let most = ((w - 200.0) / 7.3).to_u64()
-    v.col("steps", ui.Box { gap: 2.0 }) { mut v =>
-        v.row("head", ui.Box { style: head, h: .Fixed { pt: 32.0 }, align: .Center, gap: 9.0 }) { mut v =>
-            v.on_click(.ToggleStep { index: n })
-            if open && b.level > 1 {
-                draw_ui_icon(mut v, "i", s.icons.layers, 14.0)
-                v.text_box("n", "${b.level} steps", .Fill, .Hug, v.style(words(SOFT, font(13.0, ui.FACE_MEDIUM))))
-            } else {
-                step_line(s, mut v, b.text, most)
-                if last { spinner(mut v, "sp", 12.0) }
-                if b.level > 1 { v.text("c", "${b.level} steps", muted) }
+    let (icon, name, about) = step_of(s, "${c.tool} ${c.about}")
+    let more = !c.out.is_empty() || !c.diff.is_empty() || c.about.str_width() > ((w - 190.0) / 7.3).to_u64()
+    let open = more && is_step_open(s.open_steps, n)
+    let st = v.style(ui.Style { pad: ui.Insets.xy(13.0, 0.0), hover_bg: if more { .Some(ink(RAISE)) } else { .None }, animate: true })
+    v.row("call", ui.Box { style: st, h: .Fixed { pt: 34.0 }, align: .Center, gap: 10.0 }) { mut v =>
+        v.on_click(if more { .ToggleStep { index: n } } else { .Nothing })
+        if running { spinner(mut v, "i", 14.0) } else { draw_ui_icon(mut v, "i", if c.state == "failed" { s.icons.cross } else { icon }, 14.0) }
+        v.text("n", if running { now_of(name) } else { name }, did)
+        v.text_box("a", short(about, ((w - 190.0) / 7.3).to_u64()), .Fill, .Hug, what)
+        if c.state == "failed" { v.text("f", "failed", v.style(words(BLOOD_HI, font(12.0)))) }
+        let time = took(c.ms)
+        if !time.is_empty() { v.text("t", time, muted) }
+        if more { draw_ui_icon(mut v, "ch", if open { s.icons.chevron } else { s.icons.next }, 12.0) }
+    }
+    if open { call_detail(s, c, name, about, n, w, mut v) }
+}
+
+priv fn call_detail(s: App, c: Call, did: str, about: str, n: u64, w: f32, mut v: ui.View<Msg>) {
+    let well = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(LINE)), border_w: 1.0, radius: 8.0 })
+    let f = font(12.0, ui.FACE_MONO, 18.0)
+    let most = ((w - 64.0) / 7.3).to_u64()
+    v.col("more", ui.Box { pad: ui.Insets { left: 13.0, top: 2.0, right: 13.0, bottom: 11.0 } }) { mut v =>
+        v.col("well", ui.Box { style: well }) { mut v =>
+            if did == "Ran" {
+                v.row("cmd", ui.Box { gap: 8.0, pad: ui.Insets { left: 12.0, top: 8.0, right: 6.0, bottom: 6.0 } }) { mut v =>
+                    v.text("p", "$$", v.style(words(BLOOD_HI, f)))
+                    v.text_box("c", about, .Fill, .Hug, v.style(words(0xe0e0e6, f)))
+                    copy_button(s, mut v, "copy", "", .CopyText { text: about.clone() })
+                }
+                if !c.out.is_empty() { divider(mut v, "l") }
             }
-            draw_ui_icon(mut v, "ch", if open { s.icons.chevron } else { s.icons.next }, 12.0)
-        }
-        if open {
-            let rail = v.style(ui.Style { bg: .Some(ink(EDGE)) })
-            v.row("items", ui.Box { gap: 14.0, pad: ui.Insets { left: 15.0, top: 2.0, right: 0.0, bottom: 4.0 } }) { mut v =>
-                v.rect("rail", ui.Box { style: rail, w: .Fixed { pt: 1.0 }, h: .Fixed { pt: b.items.len().to_f32() * 26.0 } })
-                v.col("list", ui.Box {}) { mut v =>
-                    for i in 0..b.items.len() {
-                        v.row("s$i", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 9.0 }) { mut v => step_line(s, mut v, b.items[i], most) }
+            if !c.diff.is_empty() {
+                v.col("diff", ui.Box { pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+                    let i: u64 = 0
+                    for line in c.diff.split("\n") {
+                        let sign = if line.is_empty() { " " } else { line[0..1].clone() }
+                        let band: Option<ui.Color> = if sign == "+" { .Some(ink(0x14241a)) } else if sign == "-" { .Some(ink(0x2a1519)) } else { .None }
+                        let color = if sign == "+" { 0xc3e6c8 } else if sign == "-" { 0xf0c4c8 } else { MUTED }
+                        v.row("d$i", ui.Box { style: v.style(ui.Style { bg: band, pad: ui.Insets.xy(12.0, 0.0) }), h: .Fixed { pt: 18.0 }, align: .Center, gap: 9.0 }) { mut v =>
+                            v.text("s", if sign == "-" { "−" } else { sign }, v.style(words(color, f)))
+                            v.text_box("t", cut_code(if line.is_empty() { "" } else { line[1..line.len()].clone() }, most - 3), .Fill, .Hug, v.style(words(color, f)))
+                        }
+                        i += 1
                     }
                 }
+            }
+            // What an edit answers says no more than its diff.
+            if !c.out.is_empty() && (c.diff.is_empty() || c.state == "failed") {
+                let lines = wrapped(plain_lines(c.out), most)
+                let all = is_step_open(s.open_steps, n + 500)
+                let long = lines.len() > 18
+                v.col("out", ui.Box { pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
+                    for i in 0..(if long && !all { 14 } else { lines.len() }) {
+                        v.row("o$i", ui.Box { h: .Fixed { pt: 18.0 } }) { mut v =>
+                            for p in lines[i] { v.text("t", p.t, v.style(words(if c.state == "failed" { 0xe7b9bd } else { 0xa9a9b6 }, f))) }
+                        }
+                    }
+                }
+                divider(mut v, "l2")
+                v.row("foot", ui.Box { align: .Center, gap: 4.0, pad: ui.Insets.xy(5.0, 2.0) }) { mut v =>
+                    if long { copy_button_plain(mut v, "all", if all { "Show less" } else { "Show all ${lines.len()} lines" }, .ToggleStep { index: n + 500 }) }
+                    v.spacer("g", .Fill, .Fixed { pt: 1.0 })
+                    copy_button(s, mut v, "copy", "Copy", .CopyText { text: c.out.clone() })
+                }
+            }
+        }
+    }
+}
+
+priv fn plain_lines(text: str) -> Vec<Vec<Piece>> {
+    let out: Vec<Vec<Piece>> = []
+    for l in text.split("\n") { out.push([Piece { t: l.clone() }]) }
+    out
+}
+
+priv fn copy_button_plain(mut v: ui.View<Msg>, key: str, name: str, move msg: Msg) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(7.0, 4.0), radius: 6.0, hover_bg: .Some(ink(HOVER)), animate: true })
+    v.row(key, ui.Box { style: st, w: .Hug }) { mut v =>
+        v.on_click(move msg)
+        v.text("t", name, v.style(words(MUTED, font(12.0))))
+    }
+}
+
+/// What an agent did between two things it said: one card, with a line for each call once it is open.
+priv fn steps(s: App, b: Block, n: u64, last: bool, w: f32, mut v: ui.View<Msg>) {
+    let box = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, radius: 10.0, clip_children: true })
+    let calls = b.calls.clone()
+    // A server from before says only what was done.
+    if calls.is_empty() { for i in b.items { calls.push(Call { tool: i.clone() }) } }
+    let many = calls.len()
+    if many == 1 {
+        v.col("steps", ui.Box { style: box }) { mut v => call_line(s, calls[0], call_index(n, 0), last, w, mut v) }
+        return
+    }
+    let open = is_step_open(s.open_steps, n)
+    let failed: u64 = 0
+    for c in calls { if c.state == "failed" { failed += 1 } }
+    let muted = v.style(words(MUTED, font(12.0)))
+    let st = v.style(ui.Style { pad: ui.Insets.xy(13.0, 0.0), hover_bg: .Some(ink(RAISE)), animate: true })
+    v.col("steps", ui.Box { style: box }) { mut v =>
+        v.row("head", ui.Box { style: st, h: .Fixed { pt: 36.0 }, align: .Center, gap: 10.0 }) { mut v =>
+            v.on_click(.ToggleStep { index: n })
+            if last { spinner(mut v, "i", 14.0) } else { draw_ui_icon(mut v, "i", s.icons.layers, 14.0) }
+            v.text_box("n", short(sum_of(s, calls), ((w - 170.0) / 7.2).to_u64()), .Fill, .Hug, v.style(words(SOFT, font(13.0, ui.FACE_MEDIUM))))
+            if failed > 0 { v.text("f", "$failed failed", v.style(words(BLOOD_HI, font(12.0)))) }
+            v.text("c", "$many steps", muted)
+            draw_ui_icon(mut v, "ch", if open { s.icons.chevron } else { s.icons.next }, 12.0)
+        }
+        // While it works, the newest one shows by itself.
+        if last && !open {
+            divider(mut v, "l")
+            call_line(s, calls[many - 1], call_index(n, many - 1), true, w, mut v)
+        }
+        if open {
+            for i in 0..many {
+                divider(mut v, "l$i")
+                v.col("c$i", ui.Box {}) { mut v => call_line(s, calls[i], call_index(n, i), last && i + 1 == many, w, mut v) }
             }
         }
     }
@@ -199,7 +402,7 @@ priv fn copy_button(s: App, mut v: ui.View<Msg>, key: str, name: str, move msg: 
     v.row(key, ui.Box { style: st, w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
         v.on_click(move msg)
         draw_ui_icon(mut v, "i", s.icons.copy, 12.0)
-        v.text("t", name, muted)
+        if !name.is_empty() { v.text("t", name, muted) }
     }
 }
 
@@ -291,8 +494,22 @@ priv fn yours(s: App, b: Block, n: u64, w: f32, size: f32, mut v: ui.View<Msg>) 
     }
 }
 
+priv fn artifact_card(s: App, b: Block, mut v: ui.View<Msg>) {
+    let box = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(RAISE)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(14.0, 11.0), animate: true })
+    let tile = v.style(ui.Style { bg: .Some(ink(CHOSEN)), radius: 9.0 })
+    v.row("art", ui.Box { style: box, align: .Center, gap: 13.0 }) { mut v =>
+        v.on_click(.OpenArtifact { session: if s.show_sidechat && s.sidechat_view.blocks.any(|x| x == b) { s.sidechat_id.clone() } else { s.open.clone() }, id: b.mark.clone() })
+        v.row("i", ui.Box { style: tile, w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center }) { mut v => draw_ui_icon(mut v, "i", s.icons.shapes_a, 17.0) }
+        v.col("t", ui.Box { gap: 1.0 }) { mut v =>
+            v.text("n", if b.text.is_empty() { b.mark.clone() } else { short(b.text, 60) }, v.style(words(FG, font(14.0, ui.FACE_MEDIUM))))
+            v.text("d", "Artifact", v.style(words(MUTED, font(12.0))))
+        }
+        draw_ui_icon(mut v, "o", s.icons.next, 14.0)
+    }
+}
+
 /// One block. `w` is the room it has, and `n` its number, by which it is opened and closed.
-priv fn block(s: App, b: Block, n: u64, last: bool, w: f32, size: f32, mut v: ui.View<Msg>) {
+priv fn block(s: App, b: Block, n: u64, last: bool, reply: str, w: f32, size: f32, mut v: ui.View<Msg>) {
     let line = size * 1.55
     match b.kind {
         "you" => yours(s, b, n, w, size, mut v)
@@ -317,7 +534,8 @@ priv fn block(s: App, b: Block, n: u64, last: bool, w: f32, size: f32, mut v: ui
             }
         }
         "table" => table_block("table", b.text, mut v)
-        "widget" => widget_block("widget", b.text, w, mut v)
+        "widget" => widget_block(s, "widget", b.text, w, reply, mut v)
+        "artifact" => artifact_card(s, b, mut v)
         "code" => code(s, b, n, w, mut v)
         "rule" => v.col("rule", ui.Box { pad: ui.Insets.xy(0.0, 8.0) }) { mut v => divider(mut v, "l") }
         "steps" => steps(s, b, n, last, w, mut v)
@@ -353,7 +571,7 @@ pub fn answer_text(blocks: Vec<Block>, to: u64) -> str {
     let was = ""
     for i in from..(to + 1) {
         let b = blocks[i]
-        if b.kind == "steps" || b.kind == "note" || b.kind == "widget" { continue }
+        if b.kind == "steps" || b.kind == "note" || b.kind == "widget" || b.kind == "artifact" { continue }
         if !out.is_empty() { out.push(if b.kind == "item" && was == "item" { "\n" } else { "\n\n" }) }
         was = b.kind.clone()
         match b.kind {
@@ -387,9 +605,19 @@ pub fn transcript_of(s: App, view: ThreadView, side: bool, w: f32, mut v: ui.Vie
         let b = view.blocks[i]
         // The same note twice in a row says nothing new.
         if b.kind == "note" && i > 0 && view.blocks[i - 1].kind == "note" && view.blocks[i - 1].text == b.text { continue }
-        v.col("b$i", ui.Box {}) { mut v => block(s, b, base + i, view.busy && i + 1 == n, w, size, mut v) }
+        // A card with choices shows the one that was taken: what the person said next.
+        let reply = ""
+        if b.kind == "widget" && b.mark == "choices" {
+            for j in (i + 1)..n {
+                if view.blocks[j].kind == "you" {
+                    reply = view.blocks[j].text.clone()
+                    break
+                }
+            }
+        }
+        v.col("b$i", ui.Box {}) { mut v => block(s, b, base + i, view.busy && i + 1 == n, reply, w, size, mut v) }
         // An answer ends before the next message, or at the end when nobody works on it.
-        let ends = b.kind != "you" && b.kind != "note" && (if i + 1 == n { !view.busy } else { view.blocks[i + 1].kind == "you" }) && (b.kind != "steps" || (i > 0 && view.blocks[i - 1].kind != "you"))
+        let ends = b.kind != "you" && b.kind != "note" && !view.rev.is_empty() && (if i + 1 == n { !view.busy } else { view.blocks[i + 1].kind == "you" }) && (b.kind != "steps" || (i > 0 && view.blocks[i - 1].kind != "you"))
         if ends {
             v.row("end$i", ui.Box { gap: 2.0, align: .Center }) { mut v => copy_button(s, mut v, "copy", "Copy", .CopyAnswer { side, to: i }) }
         }
@@ -491,4 +719,13 @@ test "long messages are cut, and answers copied as they were written" {
     ]
     assert answer_text(blocks, 6) == "## Result\n\n- a\n  1. b\n\n```sh\nls\n```"
     assert answer_text(blocks, 0) == "old"
+}
+
+priv fn test_call(tool: str, about: str) -> Call { Call { tool: tool.clone(), about: about.clone() } }
+
+test "calls are summed up in words" {
+    let s = App { base: "", key: "", folder: "" }
+    assert sum_of(s, [test_call("bash", "ls"), test_call("bash", "pwd"), test_call("edit", "/a/b/session.rs"), test_call("grep", "x")]) == "Ran 2 commands, edited session.rs, searched"
+    assert sum_of(s, [test_call("read", "a"), test_call("read", "b")]) == "Read 2 files"
+    assert took(50).is_empty() && took(850) == "850ms" && took(1250) == "1.2s" && took(125000) == "2m 5s"
 }

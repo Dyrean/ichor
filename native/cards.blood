@@ -1,0 +1,232 @@
+namespace native
+
+// The cards that agents put in a thread: numbers, charts, tables, choices, and pages of their own.
+
+/// The pages of cards on stage at once. Older ones come back when someone presses them.
+pub const CARDS_LIVE: u64 = 5
+
+@derive(std.Json)
+priv struct CardHead { kind: str = "", title: str = "" }
+@derive(std.Json)
+priv struct Metric { label: str = "", value: str = "", sub: str = "", tone: str = "" }
+@derive(std.Json)
+priv struct Metrics { items: Vec<Metric> = [] }
+@derive(std.Json)
+priv struct MetricsCard { data: Metrics = Metrics {} }
+@derive(std.Json)
+priv struct Point { label: str = "", value: f64 = 0.0 }
+@derive(std.Json)
+priv struct Chart { r#type: str = "bar", unit: str = "", items: Vec<Point> = [] }
+@derive(std.Json)
+priv struct ChartCard { data: Chart = Chart {} }
+@derive(std.Json)
+priv struct Grid { columns: Vec<str> = [], rows: Vec<Vec<str>> = [] }
+@derive(std.Json)
+priv struct GridCard { data: Grid = Grid {} }
+@derive(std.Json)
+priv struct Option_ { label: str = "", description: str = "", reply: str = "" }
+@derive(std.Json)
+priv struct Choices { prompt: str = "", options: Vec<Option_> = [] }
+@derive(std.Json)
+priv struct ChoicesCard { data: Choices = Choices {} }
+@derive(std.Json)
+priv struct Html { html: str = "", height: i64 = 260 }
+@derive(std.Json)
+priv struct HtmlCard { data: Html = Html {} }
+
+/// The page in a card, or nothing for one that this app draws itself.
+pub fn card_page(text: str, w: f32) -> Option<Page_> {
+    let head = std.json.decode<CardHead>(text) catch { std.json.Bad { .. } => return .None }
+    if head.kind != "html" && head.kind != "svg" { return .None }
+    let card = std.json.decode<HtmlCard>(text) catch { std.json.Bad { .. } => return .None }
+    .Some(Page_ { key: card_key(text), html: sealed(card.data.html, head.kind, false, ""), w: std.f32.floor(w), h: card.data.height.to_f32() })
+}
+
+pub fn card_key(text: str) -> str { "card:${hash_of(text)}:${text.len()}" }
+
+/// A value without more digits than it has.
+pub fn number_text(n: f64, unit: str) -> str {
+    let whole = n.to_i64()
+    let text = if whole.to_f64() == n { "$whole" } else {
+        let h = ((if n < 0.0 { -n } else { n }) * 100.0 + 0.5).to_i64()
+        let rest = h % 100
+        "${if n < 0.0 { "-" } else { "" }}${h / 100}${if rest == 0 { "" } else if rest % 10 == 0 { ".${rest / 10}" } else if rest < 10 { ".0$rest" } else { ".$rest" }}"
+    }
+    if unit.is_empty() { text } else if unit == "%" || unit == "ms" || unit == "s" { "$text$unit" } else if unit == "$$" { "$$$text" } else { "$text $unit" }
+}
+
+priv fn card_box(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(15.0, 13.0) })
+}
+
+priv fn metrics_card(c: MetricsCard, w: f32, mut v: ui.View<Msg>) {
+    let muted = v.style(words(MUTED, font(12.0)))
+    let n = c.data.items.len()
+    let across: u64 = if w < 430.0 { 2 } else if n == 4 && w < 620.0 { 2 } else if n < 5 { n } else { 3 }
+    let at: u64 = 0
+    while at < n && across > 0 {
+        v.row("m$at", ui.Box { gap: 20.0 }) { mut v =>
+            for i in at..(at + across) {
+                if i >= n {
+                    v.spacer("x$i", .Fill, .Fixed { pt: 1.0 })
+                    continue
+                }
+                let m = c.data.items[i]
+                let color = if m.tone == "good" { GOOD } else if m.tone == "bad" { BLOOD_HI } else { FG }
+                // Long values get smaller letters before they break.
+                let big = if m.value.str_width() > 12 { 16.0 } else { 21.0 }
+                v.col("i$i", ui.Box { gap: 3.0 }) { mut v =>
+                    v.text("l", short(m.label, 30), muted)
+                    v.text("v", m.value, v.style(words(color, font(big, ui.FACE_SEMIBOLD))))
+                    if !m.sub.is_empty() { v.text_box("s", m.sub, .Fill, .Hug, muted) }
+                }
+            }
+        }
+        at += across
+    }
+}
+
+priv fn bars(c: ChartCard, w: f32, mut v: ui.View<Msg>) {
+    let soft = v.style(words(SOFT, font(12.5)))
+    let fg = v.style(words(FG, font(12.5, ui.FACE_MEDIUM)))
+    let most: f64 = 0.0
+    let name: f32 = 40.0
+    let side: f32 = 30.0
+    for p in c.data.items {
+        let a = if p.value < 0.0 { -p.value } else { p.value }
+        if a > most { most = a }
+        name = std.f32.max(name, v.measure_text(short(p.label, 22), font(12.5)))
+        side = std.f32.max(side, v.measure_text(number_text(p.value, c.data.unit), font(12.5, ui.FACE_MEDIUM)))
+    }
+    let room = w - name - side - 62.0
+    v.col("bars", ui.Box { gap: 7.0 }) { mut v =>
+        for i in 0..c.data.items.len() {
+            let p = c.data.items[i]
+            let share = if most > 0.0 { ((if p.value < 0.0 { -p.value } else { p.value }) / most).to_f32() } else { 0.0 }
+            let fill = v.style(ui.Style { bg: .Some(ink(if p.value < 0.0 { 0x6a6a78 } else { BLOOD })), radius: 4.0 })
+            v.row("b$i", ui.Box { align: .Center, gap: 12.0, h: .Fixed { pt: 20.0 } }) { mut v =>
+                v.row("n", ui.Box { w: .Fixed { pt: name + 2.0 } }) { mut v => v.text("t", short(p.label, 22), soft) }
+                v.row("r", ui.Box { w: .Fixed { pt: room }, h: .Fixed { pt: 14.0 } }) { mut v =>
+                    let wide = v.spring("w", room * share, motion.REFLOW)
+                    v.rect("f", ui.Box { style: fill, w: .Fixed { pt: if wide < 2.0 { 2.0 } else { wide } }, h: .Fill })
+                }
+                v.text("v", number_text(p.value, c.data.unit), fg)
+            }
+        }
+    }
+}
+
+priv fn line_card(c: ChartCard, w: f32, mut v: ui.View<Msg>) {
+    let muted = v.style(words(MUTED, font(11.5)))
+    let n = c.data.items.len()
+    let low: f64 = 0.0
+    let high: f64 = 0.0001
+    for p in c.data.items {
+        if p.value > high { high = p.value }
+        if p.value < low { low = p.value }
+    }
+    let h: f32 = 170.0
+    let step = w / n.to_f32()
+    v.col("line", ui.Box { gap: 4.0 }) { mut v =>
+        v.row("top", ui.Box { justify: .SpaceBetween }) { mut v =>
+            v.text("a", number_text(high, c.data.unit), muted)
+        }
+        v.canvas_static("c", ui.Size { w, h }) { mut g =>
+            for i in 0..4u64 { g.line(ui.canvas.Pt.new(0.0, 1.0 + (h - 2.0) * i.to_f32() / 3.0), ui.canvas.Pt.new(w, 1.0 + (h - 2.0) * i.to_f32() / 3.0), ui.canvas.StrokeStyle { width: 1.0, ink: ink(LINE) }) }
+            let last = ui.canvas.Pt.new(0.0, 0.0)
+            for i in 0..n {
+                let up = ((c.data.items[i].value - low) / (high - low)).to_f32()
+                let now = ui.canvas.Pt.new(step * (i.to_f32() + 0.5), h - 6.0 - up * (h - 12.0))
+                if i > 0 {
+                    g.tri_solid(last, now, ui.canvas.Pt.new(now.x, h), ink_a(BLOOD, 0.05), 0u32)
+                    g.tri_solid(last, ui.canvas.Pt.new(now.x, h), ui.canvas.Pt.new(last.x, h), ink_a(BLOOD, 0.05), 0u32)
+                    g.line(last, now, ui.canvas.StrokeStyle { width: 2.0, ink: ink(BLOOD), caps: 3u32 })
+                }
+                if n <= 40 { g.line(now, ui.canvas.Pt.new(now.x + 0.01, now.y), ui.canvas.StrokeStyle { width: 6.0, ink: ink(BLOOD_HI), caps: 3u32 }) }
+                last = now
+            }
+        }
+        // Each name stands under its point; of many, only some are shown.
+        let every = (n + 9) / 10
+        v.row("names", ui.Box {}) { mut v =>
+            for i in 0..n {
+                if i % every != 0 { continue }
+                v.row("n$i", ui.Box { w: .Fixed { pt: step * every.to_f32() }, justify: if every == 1 { .Center } else { .Start } }) { mut v => v.text("t", short(c.data.items[i].label, if every == 1 { (step / 7.0).to_u64() + 1 } else { 12 }), muted) }
+            }
+        }
+    }
+}
+
+/// `reply` is what the person said after this card, to show which choice it was.
+pub fn widget_block(s: App, key: str, text: str, w: f32, reply: str, mut v: ui.View<Msg>) {
+    let head = std.json.decode<CardHead>(text) catch { std.json.Bad { .. } => CardHead {} }
+    let title = v.style(words(FG, font(14.0, ui.FACE_MEDIUM)))
+    let muted = v.style(words(MUTED, font(12.5)))
+    let box = card_box(mut v)
+    let room = w - 32.0
+    if head.kind == "table" {
+        let c = std.json.decode<GridCard>(text) catch { std.json.Bad { .. } => GridCard {} }
+        draw_table_rows(key, head.title, c.data.columns, c.data.rows, mut v)
+        return
+    }
+    if head.kind == "html" || head.kind == "svg" {
+        page_card(s, key, text, head.title, head.kind, w, mut v)
+        return
+    }
+    v.col(key, ui.Box { style: box, gap: 12.0 }) { mut v =>
+        if !head.title.is_empty() && !(head.kind == "metrics" && head.title == "Summary") { v.text("t", head.title, title) }
+        match head.kind {
+            "metrics" => metrics_card(std.json.decode<MetricsCard>(text) catch { std.json.Bad { .. } => MetricsCard {} }, room, mut v)
+            "chart" => {
+                let c = std.json.decode<ChartCard>(text) catch { std.json.Bad { .. } => ChartCard {} }
+                if c.data.type == "line" && c.data.items.len() > 1 { line_card(c, room, mut v) } else { bars(c, room, mut v) }
+            }
+            "choices" => {
+                let c = std.json.decode<ChoicesCard>(text) catch { std.json.Bad { .. } => ChoicesCard {} }
+                if !c.data.prompt.is_empty() { v.text_box("p", c.data.prompt, .Fill, .Hug, v.style(words(SOFT, font(13.5, ui.FACE_REGULAR, 20.0)))) }
+                v.col("o", ui.Box { gap: 7.0 }) { mut v =>
+                    for i in 0..c.data.options.len() {
+                        let o = c.data.options[i]
+                        let says = if o.reply.is_empty() { o.label.clone() } else { o.reply.clone() }
+                        let mine = !reply.is_empty() && reply.trim() == says.trim()
+                        let over = !reply.is_empty()
+                        let st = v.style(ui.Style { bg: .Some(ink(if mine { CHOSEN } else { RAISE })), hover_bg: .Some(ink(if over { if mine { CHOSEN } else { RAISE } } else { HOVER })), border: .Some(ink(if mine { BLOOD } else { EDGE })), hover_border: .Some(ink(if over { if mine { BLOOD } else { EDGE } } else { 0x6a6a78 })), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(13.0, 10.0), opacity: if over && !mine { 0.5 } else { 1.0 }, animate: true })
+                        v.row("c$i", ui.Box { style: st, align: .Center, gap: 12.0 }) { mut v =>
+                            v.on_click(if over { .Nothing } else { .QuickReply { text: says.clone() } })
+                            v.col("w", ui.Box { gap: 2.0 }) { mut v =>
+                                v.text_box("l", o.label, .Fill, .Hug, title)
+                                if !o.description.is_empty() { v.text_box("d", o.description, .Fill, .Hug, muted) }
+                            }
+                            draw_ui_icon(mut v, "i", if mine { s.icons.check } else { s.icons.next }, 14.0)
+                        }
+                    }
+                }
+            }
+            _ => v.text("none", "This app can't show a card of the kind “${head.kind}”.", muted)
+        }
+    }
+}
+
+priv fn page_card(s: App, key: str, text: str, title: str, kind: str, w: f32, mut v: ui.View<Msg>) {
+    let box = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, radius: 12.0, clip_children: true })
+    let at = card_key(text)
+    v.col(key, ui.Box { style: box }) { mut v =>
+        v.row("h", ui.Box { align: .Center, gap: 9.0, h: .Fixed { pt: 38.0 }, pad: ui.Insets { left: 14.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+            v.text_box("t", short(if title.is_empty() { "Page" } else { title }, (w / 9.0).to_u64()), .Fill, .Hug, v.style(words(FG, font(13.0, ui.FACE_MEDIUM))))
+            icon_button(s, mut v, "out", s.icons.open, "Open in the browser", .OpenCard { text: text.clone() })
+        }
+        divider(mut v, "l")
+        let _ = kind
+        // One that isn't among the last few waits until someone wants it.
+        if on_stage(s, at) { stage_view(s, mut v, "page", at, w - 2.0, 260.0) } else {
+            v.row("wait", ui.Box { h: .Fixed { pt: 90.0 }, align: .Center, justify: .Center }) { mut v => quiet(mut v, "go", "Show this page", .WakeCard { key: at.clone() }) }
+        }
+    }
+}
+
+test "values read as people write them" {
+    assert number_text(42.0, "ms") == "42ms" && number_text(1.5, "") == "1.5" && number_text(-3.25, "%") == "-3.25%" && number_text(7.0, "launches") == "7 launches"
+    let text = r#"{"kind":"svg","title":"T","data":{"html":"<svg/>","height":300}}"#
+    assert card_page(text, 700.4) is .Some(p) && p.w == 700.0 && p.h == 300.0 && p.html.contains("<svg/>") && p.plugin.is_empty()
+    assert card_page(r#"{"kind":"chart","data":{"items":[]}}"#, 700.0) is .None
+}

@@ -154,7 +154,7 @@ priv fn mcp_page(s: App, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn nothing(s: App, mut v: ui.View<Msg>, icon: ui.ImageId, title: str, text: str) {
+pub fn nothing(s: App, mut v: ui.View<Msg>, icon: ui.ImageId, title: str, text: str) {
     let _ = s
     let fg = v.style(words(FG, font(13.5, ui.FACE_MEDIUM)))
     let muted = v.style(words(MUTED, font(12.5)))

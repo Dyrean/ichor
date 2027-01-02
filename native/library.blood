@@ -1,0 +1,168 @@
+namespace native
+
+// Artifacts and plugins: what agents made to look at, and what was added to Ichor.
+
+pub fn plugin_title(s: App, id: str) -> str {
+    for p in s.plugins { if p.id == id { return p.title.clone() } }
+    id.clone()
+}
+
+pub fn plugin_icon(s: App, id: str) -> ui.ImageId {
+    match id {
+        "inbox" => s.icons.inbox
+        "kanban" => s.icons.grid_m
+        "notes" => s.icons.instructions_m
+        "excalidraw" => s.icons.pen
+        _ => s.icons.mcp_m
+    }
+}
+
+priv fn kind_icon(s: App, kind: str) -> ui.ImageId { if kind == "markdown" { s.icons.instructions_m } else if kind == "svg" { s.icons.pen } else { s.icons.globe } }
+
+pub fn artifacts_view(s: App, mut v: ui.View<Msg>) {
+    if !s.art.id.is_empty() {
+        artifact_page(s, mut v)
+        return
+    }
+    let name = v.style(words(FG, font(14.0, ui.FACE_MEDIUM)))
+    let muted = v.style(words(MUTED, font(12.5)))
+    let card = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(RAISE)), border: .Some(ink(LINE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(15.0, 13.0), animate: true })
+    let across: u64 = if main_width(s, mut v) > 900.0 { 3 } else { 2 }
+    v.scroll("artifacts", ui.Box { h: .Fill }) { mut v =>
+        v.row("center", ui.Box { justify: .Center, pad: ui.Insets.xy(28.0, 34.0) }) { mut v =>
+            v.col("inner", ui.Box { max_w: 860.0, gap: 24.0 }) { mut v =>
+                page_head(mut v, "Artifacts", "Pages, drawings and reports that agents made, from every thread.") { mut _v => }
+                if s.artifacts.is_empty() {
+                    nothing(s, mut v, s.icons.globe, "Nothing here yet", "Ask an agent for a dashboard, a diagram or a prototype, and it appears here.")
+                    v.row("ideas", ui.Box { gap: 8.0, justify: .Center }) { mut v =>
+                        for idea in ["Draw how this project fits together", "Make a dashboard of this repo's history"] { quiet(mut v, idea, idea, .Idea { text: idea.clone() }) }
+                    }
+                }
+                v.col("grid", ui.Box { gap: 10.0 }) { mut v =>
+                    let at: u64 = 0
+                    while at < s.artifacts.len() {
+                        v.row("r$at", ui.Box { gap: 10.0 }) { mut v =>
+                            for i in at..(at + across) {
+                                if i >= s.artifacts.len() {
+                                    v.spacer("x$i", .Fill, .Fixed { pt: 1.0 })
+                                    continue
+                                }
+                                let a = s.artifacts[i]
+                                v.col("a$i", ui.Box { style: card, h: .Fixed { pt: 104.0 }, gap: 6.0 }) { mut v =>
+                                    v.on_click(.OpenArtifact { session: a.session_id.clone(), id: a.id.clone() })
+                                    draw_ui_icon(mut v, "i", kind_icon(s, a.kind), 16.0)
+                                    v.text_box("t", short(if a.title.is_empty() { "Untitled" } else { a.title }, 34), .Fill, .Fixed { pt: 19.0 }, name)
+                                    v.row("w", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                                        v.text_box("f", short(thread_title(s, a.session_id), 26), .Fill, .Hug, muted)
+                                        v.text("a", ago(a.updated_at, s.now), muted)
+                                    }
+                                }
+                            }
+                        }
+                        at += across
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn artifact_page(s: App, mut v: ui.View<Msg>) {
+    let title = v.style(words(FG, font(14.5, ui.FACE_SEMIBOLD)))
+    let muted = v.style(words(MUTED, font(13.0)))
+    let w = main_width(s, mut v)
+    v.row("bar", ui.Box { h: .Fixed { pt: PAGE_HEAD - 1.0 }, align: .Center, gap: 4.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+        icon_button(s, mut v, "back", s.icons.back, "All artifacts", .Nav { page: .Artifacts })
+        v.spacer("s", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
+        v.text("t", short(s.art.title, 48), title)
+        v.row("from", ui.Box { style: button_style(mut v, false), w: .Hug }) { mut v =>
+            v.on_click(.Open { id: s.art.session_id.clone() })
+            v.text("t", "from ${short(thread_title(s, s.art.session_id), 30)}", muted)
+        }
+        v.spacer("g", .Fill, .Fixed { pt: 1.0 })
+        if s.art.kind != "markdown" { icon_button(s, mut v, "out", s.icons.open, "Open in the browser", .OpenArtOutside) } else { icon_button(s, mut v, "copy", s.icons.copy, "Copy", .CopyText { text: s.art.content.clone() }) }
+        icon_button(s, mut v, "save", s.icons.folder, "Save to the project", .SaveArtifact)
+        if !s.art.id.starts_with("card.") { icon_button(s, mut v, "del", if s.confirm_delete { s.icons.trash_a } else { s.icons.trash_m }, if s.confirm_delete { "Press again to delete" } else { "Delete" }, .DeleteArtifact) }
+    }
+    divider(mut v, "l")
+    if s.art.kind == "markdown" {
+        v.scroll("text", ui.Box { h: .Fill }) { mut v =>
+            v.row("middle", ui.Box { justify: .Center, pad: ui.Insets.xy(28.0, 28.0) }) { mut v =>
+                v.col("lines", ui.Box { max_w: 740.0, gap: 10.0 }) { mut v =>
+                    let room = w - 56.0
+                    transcript_of(s, ThreadView { rev: "", blocks: s.art.blocks.clone() }, false, if room > 740.0 { 740.0 } else { room }, mut v)
+                }
+            }
+        }
+    } else {
+        stage_view(s, mut v, "page", art_key(s), w, 420.0, true)
+    }
+}
+
+pub fn plugins_view(s: App, mut v: ui.View<Msg>) {
+    let muted = v.style(words(MUTED, font(12.5)))
+    let head = v.style(words(MUTED, font(12.5, ui.FACE_MEDIUM)))
+    v.scroll("plugins", ui.Box { h: .Fill }) { mut v =>
+        v.row("center", ui.Box { justify: .Center, pad: ui.Insets.xy(28.0, 34.0) }) { mut v =>
+            v.col("inner", ui.Box { max_w: 860.0, gap: 22.0 }) { mut v =>
+                page_head(mut v, "Plugins", "Pages and panels that you and your agents use together.") { mut v => quiet(mut v, "add", "Add from Git…", .OpenSheet { kind: .AddPlugin, id: "" }) }
+                v.row("make", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    let st = field_style(mut v)
+                    v.text_field("f", "Describe a plugin, and an agent builds it: a habit tracker, a map of our servers…", s.plugin_idea, ui.FieldSpec { style: st }) { move change => .PluginIdea { change: move change } }
+                    v.on_key(.Enter, ui.Mods {}, .MakePlugin)
+                    primary(mut v, "go", "Make it", .MakePlugin)
+                }
+                for on in [true, false] {
+                    let list: Vec<PluginInfo> = []
+                    for p in s.plugins { if p.enabled == on { list.push(p.clone()) } }
+                    if list.is_empty() { continue }
+                    v.col(if on { "on" } else { "off" }, ui.Box { gap: 10.0 }) { mut v =>
+                        if !on { v.text("h", "Turned off", head) }
+                        for p in list { plugin_row(s, p, mut v) }
+                    }
+                }
+                if s.plugins.is_empty() { v.text("none", "No plugins found.", muted) }
+            }
+        }
+    }
+}
+
+priv fn plugin_row(s: App, p: PluginInfo, mut v: ui.View<Msg>) {
+    let box = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(16.0, 14.0), opacity: if p.enabled { 1.0 } else { 0.65 } })
+    let tile = v.style(ui.Style { bg: .Some(ink(CHOSEN)), radius: 10.0 })
+    let name = v.style(words(FG, font(14.5, ui.FACE_MEDIUM)))
+    let text = v.style(words(SOFT, font(13.0, ui.FACE_REGULAR, 19.0)))
+    let muted = v.style(words(MUTED, font(12.0)))
+    let has: Vec<str> = []
+    if p.app { has.push("A page of its own") }
+    if p.panel { has.push("A panel beside threads") }
+    if p.guide { has.push("Agents know how to use it") }
+    if !p.mcp.is_empty() { has.push("${p.mcp.len()} MCP ${if p.mcp.len() == 1 { "server" } else { "servers" }}") }
+    if p.needs.contains("read-files") { has.push("Reads project files") }
+    v.col("p${p.id}", ui.Box { style: box, gap: 12.0 }) { mut v =>
+        v.row("top", ui.Box { align: .Center, gap: 13.0 }) { mut v =>
+            v.row("i", ui.Box { style: tile, w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 38.0 }, align: .Center, justify: .Center }) { mut v => draw_ui_icon(mut v, "i", plugin_icon(s, p.id), 18.0) }
+            v.col("n", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("t", p.title, name)
+                v.text("h", std.text.join(has, "  ·  "), muted)
+            }
+            if p.enabled && (p.app || p.panel) { quiet(mut v, "open", if p.app { "Open" } else { "Open beside a thread" }, if p.app { .OpenApp { id: p.id.clone() } } else { .OpenPanel { id: p.id.clone() } }) }
+            if p.enabled && !p.settings.is_empty() { icon_button(s, mut v, "set", s.icons.tune_m, "Settings", .OpenSheet { kind: .PluginSettings, id: p.id.clone() }) }
+            if p.removable || !p.source.is_empty() { icon_button(s, mut v, "del", if s.sure_of == p.id { s.icons.trash_a } else { s.icons.trash_m }, if s.sure_of == p.id { "Press again to remove" } else { "Remove" }, .RemovePlugin { id: p.id.clone() }) }
+            switch(mut v, "on", p.enabled, .EnablePlugin { id: p.id.clone(), on: !p.enabled })
+        }
+        if !p.description.is_empty() { v.text_box("d", p.description, .Fill, .Hug, text) }
+        if p.enabled && !p.examples.is_empty() {
+            v.col("x", ui.Box { gap: 5.0 }) { mut v =>
+                for i in 0..p.examples.len() {
+                    if i >= 2 { break }
+                    v.row("e$i", ui.Box { style: button_style(mut v, false), align: .Center, gap: 8.0 }) { mut v =>
+                        v.on_click(.Idea { text: p.examples[i].clone() })
+                        draw_ui_icon(mut v, "i", s.icons.sidechat_m, 13.0)
+                        v.text("t", p.examples[i], muted)
+                    }
+                }
+            }
+        }
+    }
+}

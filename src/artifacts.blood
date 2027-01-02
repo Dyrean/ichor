@@ -1,0 +1,93 @@
+namespace ichor
+
+// Everything visual that agents made in this workspace: artifacts, and the pages and drawings of cards.
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct ArtifactInfo {
+    pub session_id: str
+    pub id: str
+    pub title: str
+    /// `html`, `svg` or `markdown`.
+    pub kind: str
+    pub updated_at: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ArtifactView {
+    pub session_id: str
+    pub id: str
+    pub title: str
+    pub kind: str
+    pub content: str
+    /// A Markdown one, ready to draw.
+    pub blocks: Vec<Block> = []
+}
+
+@derive(sql.Row)
+priv struct CardRow {
+    id: i64
+    session_id: str
+    body: str
+    created_at: str
+}
+
+/// Cards have ids of their own kind, so that they never meet those that agents choose.
+priv const CARD: str = "card."
+
+/// The newest first. Only of threads that `actor` may see.
+pub fn list_artifacts(actor: Participant) -> Vec<ArtifactInfo> needs { sql.Db } fails { RoamError } {
+    let mine: Vec<str> = []
+    for s in list_sessions(actor)? { mine.push(s.id.clone()) }
+    let out: Vec<ArtifactInfo> = []
+    for a in sql.query_as<ArtifactInfo>("SELECT session_id, id, title, kind, updated_at FROM session_artifacts ORDER BY updated_at DESC LIMIT 300", []) catch { err => fail map_sql_err(err) } {
+        if mine.contains(a.session_id) { out.push(a.clone()) }
+    }
+    let cards = sql.query_as<CardRow>("SELECT id, session_id, body, created_at FROM messages WHERE author_kind = 'widget' AND (body LIKE '{\"kind\":\"html\"%' OR body LIKE '{\"kind\":\"svg\"%') ORDER BY id DESC LIMIT 200", []) catch { err => fail map_sql_err(err) }
+    for c in cards {
+        if !mine.contains(c.session_id) { continue }
+        let cur = std.json.Cursor.new(std.bytes.of_str(c.body))
+        out.push(ArtifactInfo { session_id: c.session_id.clone(), id: "$CARD${c.id}", title: json_str(cur, "title"), kind: json_str(cur, "kind"), updated_at: c.created_at.clone() })
+    }
+    newest_first(move out)
+}
+
+/// Both lists are in order already, so this only has to merge them.
+priv fn newest_first(move list: Vec<ArtifactInfo>) -> Vec<ArtifactInfo> {
+    let first = list.len()
+    for i in 0..list.len() { if list[i].id.starts_with(CARD) { first = i; break } }
+    let out: Vec<ArtifactInfo> = []
+    let a: u64 = 0
+    let b = first
+    while a < first || b < list.len() {
+        let take_a = b >= list.len() || (a < first && list[a].updated_at >= list[b].updated_at)
+        if take_a {
+            out.push(list[a].clone())
+            a += 1
+        } else {
+            out.push(list[b].clone())
+            b += 1
+        }
+    }
+    out
+}
+
+pub fn read_artifact(actor: Participant, session_id: str, id: str) -> ArtifactView needs { sql.Db } fails { RoamError } {
+    let _ = get_session(actor, session_id)?
+    if id.starts_with(CARD) {
+        let number = (try std.num.parse_u64(id[CARD.len()..id.len()])).ok() ?? 0
+        let row = sql.query_opt<CardRow>("SELECT id, session_id, body, created_at FROM messages WHERE author_kind = 'widget' AND session_id = ? AND id = ?", [sql.text(session_id), sql.int(number.to_i64())]) catch { err => fail map_sql_err(err) }
+        let .Some(c) = row else { fail .NotFound { message: "That card is gone." } }
+        let cur = std.json.Cursor.new(std.bytes.of_str(c.body))
+        let html = if field(cur, "data") is .Some(d) { json_str(d, "html") } else { "" }
+        return ArtifactView { session_id: session_id.clone(), id: id.clone(), title: json_str(cur, "title"), kind: json_str(cur, "kind"), content: html }
+    }
+    let .Some(a) = get_session_artifact(session_id, id)? else { fail .NotFound { message: "That artifact is gone." } }
+    ArtifactView { session_id: session_id.clone(), id: a.id, title: a.title, blocks: if a.kind == "markdown" { markdown_blocks(a.content) } else { [] }, kind: a.kind, content: a.content }
+}
+
+/// Removes an artifact. A card stays, as it is part of what was said.
+pub fn remove_artifact(actor: Participant, session_id: str, id: str) needs { sql.Db, http.SseHub } fails { RoamError } {
+    let _ = get_session(actor, session_id)?
+    if id.starts_with(CARD) { fail .BadRequest { message: "A card belongs to its thread. Delete the thread to remove it." } }
+    if !delete_session_artifact(actor.workspace_id, session_id, id)? { fail .NotFound { message: "That artifact is gone." } }
+}

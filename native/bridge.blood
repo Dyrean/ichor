@@ -1,0 +1,207 @@
+namespace native
+
+// What the pages of plugins may ask for, as `docs/plugins.md` tells their authors. They run sealed: no network, no key
+// of this app, and nothing but these calls. Pages of agents that belong to no plugin get none of it.
+
+/// The side of the bridge that runs in the page.
+priv const BRIDGE: str = r#"(()=>{let n=0;const wait=new Map(),subs=[],docs=[],agents=[],themes=[];
+const call=(op,...args)=>new Promise((ok,no)=>{wait.set(++n,{ok,no});window.ichorHost(JSON.stringify({n,op,args:JSON.stringify(args)}))});
+window.ichorTell=(m)=>{if(m.ichor==="change")subs.forEach((f)=>f());
+else if(m.ichor==="agent"){ichor.agent=m.name;agents.forEach((f)=>f(m.name))}
+else if(m.ichor==="document")docs.forEach((f)=>f({name:m.name,version:m.version}));
+else if(m.ichor==="reply"){const w=wait.get(m.n);wait.delete(m.n);if(w)m.error?w.no(new Error(m.error)):w.ok(m.value)}};
+const off=(l,f)=>(l.push(f),()=>{const at=l.indexOf(f);if(at>=0)l.splice(at,1)});
+window.ichor={theme:"dark",canWrite:true,agent:AGENT,list:(kind)=>call("list",kind),save:(o)=>call("save",o),remove:(id)=>call("remove",id),onChange:(f)=>off(subs,f),onAgent:(f)=>off(agents,f),onTheme:(f)=>off(themes,f),settings:()=>call("settings"),toast:(msg)=>call("toast",msg),openThread:(id)=>call("openThread",id),
+docs:{list:()=>call("docs.list"),read:(name)=>call("docs.read",name),write:(name,text,more)=>call("docs.write",name,text,more),remove:(name)=>call("docs.remove",name),onChange:(f)=>off(docs,f)},
+files:{list:()=>call("files.list"),read:(path)=>call("files.read",path)},
+attach:(image,text)=>call("attach",image,text),draft:(text)=>call("draft",text),saveToProject:(name,text)=>call("saveToProject",name,text)};})()"#
+
+/// A whole page round someone's HTML: no network, in the colours of this app, and for a plugin with the bridge.
+pub fn sealed(html: str, kind: str, bridge: bool, agent: str) -> str {
+    let colors = "--bg:#0e0e11;--fg:#ededf2;--muted:#8a8a98;--line:#2c2c36;--panel:#19191f;--accent:#e4505a;--on-accent:#190506"
+    let inner = if kind == "svg" { "<div style=\"display:grid;place-items:center;min-height:100vh;box-sizing:border-box;padding:14px\">$html</div>" } else { html.clone() }
+    let script = if bridge { "<script>${BRIDGE.replace("AGENT", std.json.encode(agent))}</script>" } else { "" }
+    "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline';img-src data: blob:;font-src data:;media-src data: blob:;form-action 'none'\"><style>:root{color-scheme:dark;$colors}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}</style>$script$inner"
+}
+
+/// One of the arguments, as JSON.
+priv fn arg(args: std.json.Cursor, nth: u64) -> Option<str> {
+    let c = args
+    for i in 0..(nth + 1) {
+        let .Some(e) = (c.next_elem() catch { std.json.Bad { .. } => .None }) else { return .None }
+        if i == nth { return .Some(raw_json(e)) }
+    }
+    .None
+}
+
+pub fn raw_json(c: std.json.Cursor) -> str {
+    let raw = c.raw() catch { std.json.Bad { .. } => return "null" }
+    std.text.from_utf8_lossy(raw)
+}
+
+priv fn arg_str(args: std.json.Cursor, nth: u64) -> str {
+    let .Some(c) = arg(args, nth) else { return "" }
+    std.json.decode<str>(c) catch { std.json.Bad { .. } => "" }
+}
+
+pub fn raw_of(c: std.json.Cursor, key: str, other: str) -> str {
+    match c.opt_field(key) catch { std.json.Bad { .. } => .None } {
+        .Some(x) => raw_json(x)
+        .None => other.clone()
+    }
+}
+
+pub fn str_of(c: std.json.Cursor, key: str) -> str { (c.opt_str(key) catch { std.json.Bad { .. } => .None }) ?? "" }
+
+/// One thing that plugins share, as pages see it.
+priv fn object_json(o: ChordObject) -> str {
+    let data = if o.data_json.trim().is_empty() { "{}" } else { o.data_json.clone() }
+    "{\"id\":${std.json.encode(o.id)},\"kind\":${std.json.encode(o.kind)},\"title\":${std.json.encode(o.title)},\"data\":$data}"
+}
+
+priv fn doc_path(a: StageAsk, name: str) -> str { "/api/sessions/${a.session}/document?plugin=${url_encode(a.plugin)}&name=${url_encode(name)}" }
+
+/// Does what a page asks. The answer is JSON.
+priv fn answer_ask(mut s: App, a: StageAsk) -> str needs { http.Client } fails { Trouble } {
+    let args = std.json.Cursor.new(std.bytes.of_str(a.args))
+    let (base, key) = (s.base.clone(), s.key.clone())
+    match a.op {
+        "list" => {
+            let kind = arg_str(args, 0)
+            let out: Vec<str> = []
+            for o in objects(base, key, kind)? { out.push(object_json(o)) }
+            return "[${std.text.join(out, ",")}]"
+        }
+        "save" => {
+            let .Some(given) = arg(args, 0) else { fail Trouble { say: "There is nothing to save." } }
+            let o = std.json.Cursor.new(std.bytes.of_str(given))
+            let made = save_object(base, key, str_of(o, "id"), str_of(o, "kind"), str_of(o, "title"), raw_of(o, "data", "{}"))?
+            s.objects_rev = ""
+            return object_json(made)
+        }
+        "remove" => {
+            remove_object(base, key, arg_str(args, 0))?
+            s.objects_rev = ""
+            return "true"
+        }
+        "settings" => {
+            let has = false
+            for p in s.plugins { if p.id == a.plugin { has = !p.settings.is_empty() } }
+            if !has { return "{}" }
+            let got = raw_get(base, key, "/api/plugins/${url_encode(a.plugin)}/settings")?
+            return raw_of(std.json.Cursor.new(std.bytes.of_str(got)), "values", "{}")
+        }
+        "openThread" => {
+            let id = arg_str(args, 0)
+            if thread_of(s, id) is .None { fail Trouble { say: "That thread is gone." } }
+            open_thread(mut s, id)?
+            return "true"
+        }
+        "draft" => {
+            let text = arg_str(args, 0)
+            if a.session.is_empty() { act_new(mut s, "", false) }
+            s.draft.set(text)
+            return "true"
+        }
+        "toast" => {
+            let text = arg_str(args, 0)
+            if !text.trim().is_empty() { tell(mut s, text) }
+            return "true"
+        }
+        _ => ()
+    }
+    // The rest is for panels, and reaches only their own documents in the thread they are open in.
+    if a.session.is_empty() { fail Trouble { say: "Only a panel beside a thread can do that." } }
+    match a.op {
+        "docs.list" => {
+            let out: Vec<str> = []
+            for d in documents(base, key, a.session)? {
+                if d.plugin == a.plugin { out.push("{\"name\":${std.json.encode(d.name)},\"version\":${d.version},\"by\":${std.json.encode(d.updated_by)}}") }
+            }
+            "[${std.text.join(out, ",")}]"
+        }
+        "docs.read" => raw_get(base, key, doc_path(a, arg_str(args, 0)))?
+        "docs.write" => {
+            let version: i64 = 0
+            let picture = ""
+            if arg(args, 2) is .Some(given) {
+                let more = std.json.Cursor.new(std.bytes.of_str(given))
+                version = (more.opt_i64("version") catch { std.json.Bad { .. } => .None }) ?? 0
+                picture = str_of(more, "picture")
+            }
+            let body = "{\"plugin\":${std.json.encode(a.plugin)},\"name\":${std.json.encode(arg_str(args, 0))},\"text\":${std.json.encode(arg_str(args, 1))},\"version\":$version,\"picture\":${std.json.encode(picture)}}"
+            raw_post(base, key, "/api/sessions/${a.session}/document", body)?
+        }
+        "docs.remove" => {
+            raw_delete(base, key, doc_path(a, arg_str(args, 0)))?
+            "true"
+        }
+        "files.list" | "files.read" => {
+            let may = false
+            for p in s.plugins { if p.id == a.plugin { may = p.needs.contains("read-files") } }
+            if !may { fail Trouble { say: "This plugin may not read files." } }
+            if a.op == "files.list" { return raw_get(base, key, "/api/sessions/${a.session}/files")? }
+            std.json.encode(raw_get(base, key, "/api/sessions/${a.session}/file?path=${url_encode(arg_str(args, 0))}")?)
+        }
+        "saveToProject" => {
+            // The person sees where it goes, and can say no.
+            open_save(mut s, a.session, arg_str(args, 0), arg_str(args, 1))
+            "true"
+        }
+        "attach" => fail Trouble { say: "This app can't put pictures in a message yet." }
+        _ => fail Trouble { say: "Ichor doesn't know that call." }
+    }
+}
+
+priv fn tell_page(mut s: App, key: str, json: str) {
+    s.stage_do.push(StageDo { key: key.clone(), method: "Runtime.evaluate", params: "{\"expression\":${std.json.encode("window.ichorTell&&ichorTell($json)")}}" })
+}
+
+/// Answers everything that pages asked for since the last time.
+pub fn answer_pages(mut s: App) needs { http.Client } {
+    let all = std.mem.replace(mut s.stage_ask, [])
+    for a in all {
+        let said = match try answer_ask(mut s, a) {
+            .Ok(value) => "{\"ichor\":\"reply\",\"n\":${a.n},\"value\":$value}"
+            .Err(t) => "{\"ichor\":\"reply\",\"n\":${a.n},\"error\":${std.json.encode(t.say)}}"
+        }
+        tell_page(mut s, a.key, said)
+    }
+}
+
+/// Tells open pages what others changed, such as an agent that moves a card.
+pub fn news_for_pages(mut s: App) needs { http.Client } {
+    if !s.app_open.is_empty() && s.page == .Plugin {
+        let now = (try raw_get(s.base, s.key, "/api/objects")).ok() ?? s.objects_rev
+        if now != s.objects_rev {
+            let first = s.objects_rev.is_empty()
+            s.objects_rev = now
+            if !first { tell_page(mut s, "app:${s.app_open}", "{\"ichor\":\"change\"}") }
+        }
+    }
+    if !s.panel.is_empty() && s.page == .Thread && !s.open.is_empty() {
+        let docs = (try documents(s.base, s.key, s.open)).ok() ?? s.docs
+        for d in docs {
+            if d.plugin != s.panel { continue }
+            let was: i64 = -1
+            for o in s.docs { if o.plugin == d.plugin && o.name == d.name { was = o.version } }
+            if was != d.version && !s.docs.is_empty() { tell_page(mut s, "panel:${s.panel}:${s.open}", "{\"ichor\":\"document\",\"name\":${std.json.encode(d.name)},\"version\":${d.version}}") }
+        }
+        s.docs = docs
+    }
+}
+
+test "pages are sealed, and only plugins get a way out" {
+    let page = sealed("<b>x</b>", "html", false, "")
+    assert page.contains("default-src 'none'") && page.ends_with("<b>x</b>") && !page.contains("ichorHost")
+    assert sealed("", "html", true, "Codex \"x\"").contains("agent:\"Codex \\\"x\\\"\"")
+    let args = std.json.Cursor.new(std.bytes.of_str(r#"["a b",{"id":"1","data":{"k":[1,2]}}]"#))
+    assert arg_str(args, 0) == "a b"
+    let .Some(second) = arg(args, 1) else {
+        assert false
+        return
+    }
+    let o = std.json.Cursor.new(std.bytes.of_str(second))
+    assert str_of(o, "id") == "1" && raw_of(o, "data", "{}") == r#"{"k":[1,2]}"#
+    assert arg(args, 2) is .None
+}

@@ -101,7 +101,7 @@ priv fn cell(s: App, mut v: ui.View<Msg>, key: str, r: DiffRow, both: bool, befo
 }
 
 /// A line of code that fits, with its indent as it was.
-priv fn cut_code(text: str, most: u64) -> str {
+pub fn cut_code(text: str, most: u64) -> str {
     let line = text.replace("\t", "    ")
     if line.str_width() <= most { return line }
     "${line[0..line.floor_char_boundary(if most > 1 { most - 1 } else { 1 })]}…"

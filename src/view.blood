@@ -12,6 +12,8 @@ pub struct Block {
     pub mark: str = ""
     /// How deep an `item` is, or how big a `heading` is, from 1.
     pub level: i64 = 0
+    /// What each of the `steps` did.
+    pub calls: Vec<ToolCall> = []
     /// The lines of `code` in pieces to colour, when its language is known.
     pub lines: Vec<Vec<Piece>> = []
     /// The words of `text` in parts, when some are bold, code or a link.
@@ -445,20 +447,23 @@ priv fn code_block(lang: str, text: str) -> Block {
 }
 
 /// Adds a step. Steps in a row are one block that names the newest; `level` counts them.
-priv fn add_step(mut out: Vec<Block>, text: str) {
+priv fn add_step(mut out: Vec<Block>, text: str, call: ToolCall = ToolCall { tool: "" }) {
     let n = out.len()
     if n > 0 && out[n - 1].kind == "steps" {
         out[n - 1].level += 1
         out[n - 1].text = text.clone()
         out[n - 1].items.push(text.clone())
+        out[n - 1].calls.push(call.clone())
     } else {
-        out.push(Block { kind: "steps", level: 1, text: text.clone(), items: [text.clone()] })
+        out.push(Block { kind: "steps", level: 1, text: text.clone(), items: [text.clone()], calls: [call.clone()] })
     }
 }
 
 /// The blocks of messages as they are stored.
 pub fn message_blocks(msgs: Vec<Message>) -> Vec<Block> {
     let out: Vec<Block> = []
+    // Where each call is, for the result that comes later.
+    let made: Vec<(str, u64, u64)> = []
     for m in msgs {
         if m.author_kind == "human" {
             out.push(Block { kind: "you", text: without_mentions(m.body) })
@@ -481,6 +486,21 @@ pub fn message_blocks(msgs: Vec<Message>) -> Vec<Block> {
             }
         } else if m.author_kind == "pi" {
             let .Some(msg) = field(std.json.Cursor.new(std.bytes.of_str(m.body)), "message") else { continue }
+            if json_str(msg, "role") == "toolResult" {
+                let id = json_str(msg, "toolCallId")
+                for entry in made {
+                    let (of, at, nth) = entry
+                    if of != id { continue }
+                    if json_bool(msg, "isError", false) { out[at].calls[nth].state = "failed" }
+                    if field(msg, "content") is .Some(c) { out[at].calls[nth].out = kept(result_text(c)) }
+                    out[at].calls[nth].ms = (msg.opt_i64("durationMs") catch { std.json.Bad { .. } => .None }) ?? 0
+                }
+                // A card that Pi shows comes with the result.
+                if field(msg, "details") is .Some(details) {
+                    if field(details, "widget") is .Some(card) { out.push(Block { kind: "widget", mark: json_str(card, "kind"), text: raw_str(card) }) }
+                }
+                continue
+            }
             if json_str(msg, "role") != "assistant" {
                 continue
             }
@@ -495,7 +515,20 @@ pub fn message_blocks(msgs: Vec<Message>) -> Vec<Block> {
                             out.push(b.clone())
                         }
                     } else if kind == "toolCall" {
-                        add_step(mut out, "${json_str(part, "name").replace(OWN_TOOLS, "")} ${call_subject(field(part, "arguments"))}".trim())
+                        let call = call_of(part)
+                        // What it shows speaks for itself.
+                        if call.tool == "render_widget" && call.state.is_empty() { continue }
+                        if (call.tool == "create_artifact" || call.tool == "update_artifact") && call.state.is_empty() {
+                            if field(part, "arguments") is .Some(a) {
+                                if !json_str(a, "id").is_empty() {
+                                    out.push(Block { kind: "artifact", mark: sanitize_artifact_id(json_str(a, "id")), text: json_str(a, "title") })
+                                    continue
+                                }
+                            }
+                        }
+                        add_step(mut out, "${call.tool} ${call.about}".trim(), call)
+                        let at = out.len() - 1
+                        made.push((json_str(part, "id"), at, out[at].calls.len() - 1))
                     }
                 }
             }
@@ -530,7 +563,17 @@ pub fn thread_view(actor: Participant, session_id: str, have: str) -> str needs 
     for i in first..msgs.len() {
         shown.push(msgs[i].clone())
     }
-    let blocks = message_blocks(shown)
+    let blocks: Vec<Block> = []
+    let kept_ones = list_session_artifacts(session_id)?
+    for b in message_blocks(shown) {
+        // An artifact that someone deleted can't be opened any more.
+        if b.kind == "artifact" {
+            let is = false
+            for a in kept_ones { is = is || a.id == b.mark }
+            if !is { continue }
+        }
+        blocks.push(b.clone())
+    }
     for p in live.parts {
         if !p.thinking {
             for b in markdown_blocks(p.text) {
@@ -590,5 +633,23 @@ test "live records add up to what the agent is saying" {
 test "tool calls in a row are one block" {
     let record = r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","name":"read","arguments":{"path":"a"}},{"type":"toolCall","name":"edit","arguments":{"path":"b"}},{"type":"text","text":"Done"}]}}"#
     let blocks = message_blocks([Message { id: 1, session_id: "s", author: "Pi", author_kind: "pi", body: record, created_at: "", run_id: "", images: "" }])
-    assert blocks == [Block { kind: "steps", level: 2, text: "edit b", items: ["read a", "edit b"] }, Block { kind: "text", text: "Done" }]
+    assert blocks.len() == 2 && blocks[0].kind == "steps" && blocks[0].level == 2 && blocks[0].items == ["read a", "edit b"]
+    assert blocks[0].calls[0] == ToolCall { tool: "read", about: "a" } && blocks[1].text == "Done"
+}
+
+fn pi_said(id: i64, body: str) -> Message {
+    Message { id, session_id: "s", author: "Pi", author_kind: "pi", body: body.clone(), created_at: "", run_id: "", images: "" }
+}
+
+test "results find their calls, and cards and artifacts stand for themselves" {
+    let blocks = message_blocks([
+        pi_said(1, r#"{"message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"ls"}},{"type":"toolCall","id":"c2","name":"mcp__ichor__render_widget","arguments":{"kind":"chart"}}]}}"#)
+        pi_said(2, r#"{"message":{"role":"toolResult","toolCallId":"c1","content":[{"type":"text","text":"a\nb"}],"isError":true,"durationMs":1200}}"#)
+        pi_said(3, r#"{"message":{"role":"toolResult","toolCallId":"c2","content":[],"details":{"widget":{"kind":"chart","title":"T","data":{}}}}}"#)
+        pi_said(4, r#"{"message":{"role":"assistant","content":[{"type":"toolCall","id":"c3","name":"create_artifact","arguments":{"id":"My page","title":"Page"}}]}}"#)
+    ])
+    assert blocks.len() == 3
+    let call = blocks[0].calls[0]
+    assert call.state == "failed" && call.out == "a\nb" && call.ms == 1200
+    assert blocks[1].kind == "widget" && blocks[1].mark == "chart" && blocks[2] == Block { kind: "artifact", mark: "My-page", text: "Page" }
 }

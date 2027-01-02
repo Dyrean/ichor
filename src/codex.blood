@@ -442,7 +442,24 @@ pub fn codex_handle_line(mut s: AcpSession, line: str) -> AcpStep {
             if params is .Some(p) {
                 if field(p, "item") is .Some(it) {
                     let failed = json_str(it, "status") == "failed" || (opt_cursor_i64(it, "exitCode") ?? 0) != 0
-                    finish_tool(mut s, mut step, json_str(it, "id"), failed)
+                    // Files that changed come with their diffs.
+                    let diff: Vec<str> = []
+                    let paths: Vec<str> = []
+                    if field(it, "changes") is .Some(list) {
+                        let c = list
+                        while true {
+                            let .Some(change) = (c.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+                            paths.push(json_str(change, "path"))
+                            if !json_str(change, "diff").is_empty() { diff.push(json_str(change, "diff")) }
+                        }
+                    }
+                    let id = json_str(it, "id")
+                    if !paths.is_empty() {
+                        for i in 0..s.turn_tools.len() {
+                            if s.turn_tools[i].id == id { s.turn_tools[i].title = std.text.join(paths, ", ") }
+                        }
+                    }
+                    finish_tool(mut s, mut step, id, failed, json_str(it, "aggregatedOutput"), kept(std.text.join(diff, "\n")))
                 }
             }
             return step

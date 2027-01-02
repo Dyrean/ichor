@@ -367,6 +367,33 @@ pub fn claude_handle_line(mut s: AcpSession, line: str) -> AcpStep {
         return step
     }
 
+    if kind == "assistant" {
+        // The stream only names a tool. Here is what it was called with.
+        if field(cur, "message") is .Some(message) {
+            if field(message, "content") is .Some(content) {
+                let blocks = content
+                while true {
+                    let next = blocks.next_elem() catch { std.json.Bad { .. } => .None }
+                    let .Some(block) = next else { break }
+                    if json_str(block, "type") != "tool_use" { continue }
+                    let input = field(block, "input")
+                    let .Some(given) = input else { continue }
+                    let id = json_str(block, "id")
+                    for i in 0..s.turn_tools.len() {
+                        if s.turn_tools[i].id != id || !s.turn_tools[i].input.is_empty() { continue }
+                        s.turn_tools[i].input = kept_input(raw_str(given))
+                        let about = call_subject(input)
+                        if !about.is_empty() {
+                            s.turn_tools[i].title = about.clone()
+                            step.events.push("{\"type\":\"tool_execution_start\",\"toolCallId\":${json_quote(id)},\"toolName\":${json_quote(s.turn_tools[i].name)},\"detail\":${json_quote(about)}}")
+                        }
+                    }
+                }
+            }
+        }
+        return step
+    }
+
     if kind == "user" {
         if field(cur, "message") is .Some(message) {
             if field(message, "content") is .Some(content) {
@@ -375,7 +402,7 @@ pub fn claude_handle_line(mut s: AcpSession, line: str) -> AcpStep {
                     let next = blocks.next_elem() catch { std.json.Bad { .. } => .None }
                     let .Some(block) = next else { break }
                     if json_str(block, "type") == "tool_result" {
-                        finish_tool(mut s, mut step, json_str(block, "tool_use_id"), json_bool(block, "is_error", false))
+                        finish_tool(mut s, mut step, json_str(block, "tool_use_id"), json_bool(block, "is_error", false), if field(block, "content") is .Some(c) { result_text(c) } else { "" })
                     }
                 }
             }

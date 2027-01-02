@@ -322,3 +322,22 @@ test "new thread defaults are personal, separate for shared workspaces and never
         assert agent_default(owner)?.mode == "edit" && agent_default(editor)?.mode == "ask"
     }
 }
+
+test "artifacts of all threads are listed, opened and removed" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.SseHub.None } {
+        init_schema()?
+        let owner = ensure_owner()?
+        let s = create_session(owner, "One", "/tmp", "codex")?
+        let _ = upsert_session_artifact(owner.workspace_id, s.id, "plan", "The plan", "markdown", "# Hi\n\n**now**")?
+        post_widget(owner.workspace_id, s.id, "html", "Dial", "{\"html\":\"<b>x</b>\"}")?
+        post_widget(owner.workspace_id, s.id, "metrics", "", "{\"items\":[{\"label\":\"a\",\"value\":\"1\"}]}")?
+        let all = list_artifacts(owner)?
+        assert all.len() == 2
+        for a in all {
+            let seen = read_artifact(owner, s.id, a.id)?
+            if a.kind == "markdown" { assert seen.blocks.len() == 2 && a.title == "The plan" } else { assert seen.content == "<b>x</b>" && a.title == "Dial" && (try remove_artifact(owner, s.id, a.id)).is_err() }
+        }
+        remove_artifact(owner, s.id, "plan")?
+        assert list_artifacts(owner)?.len() == 1 && (try read_artifact(owner, s.id, "plan")).is_err()
+    }
+}

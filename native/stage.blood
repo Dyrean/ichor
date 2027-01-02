@@ -1,0 +1,407 @@
+namespace native
+
+// Pages that agents and plugins write in HTML. This app draws no HTML itself. When there is a Chromium on this
+// computer, one runs unseen, draws the page, and sends its picture; presses and keys go the other way. It has a folder
+// of its own that is deleted again, no network, and no way to this app except the few calls in `bridge.blood`.
+
+/// A page that should be on stage.
+pub struct Page_ {
+    pub key: str
+    pub html: str
+    pub w: f32
+    pub h: f32
+    /// As tall as what is in it. Else it has the size it gets, and scrolls.
+    pub fit: bool = true
+    /// The plugin it belongs to, and the thread it is open in. Only a plugin's page may ask for anything.
+    pub plugin: str = ""
+    pub session: str = ""
+}
+
+/// The picture of a page as it is now.
+pub struct Shot {
+    pub key: str
+    pub image: ui.ImageId = ui.ImageId.none()
+    /// Its size in points, which is what presses are measured in.
+    pub w: f32
+    pub h: f32
+}
+
+/// Something for a page: a method of the browser's protocol and its parameters.
+pub struct StageDo {
+    pub key: str
+    pub method: str
+    pub params: str
+}
+
+/// What a plugin's page asked for.
+pub struct StageAsk {
+    pub key: str
+    pub plugin: str
+    pub session: str
+    pub n: i64
+    pub op: str
+    pub args: str
+}
+
+priv struct Live {
+    key: str
+    cdp: str
+    target: str
+    w: f32
+    h: f32
+    fit: bool
+    plugin: str
+    session: str
+}
+
+@derive(Eq, Copy)
+pub enum StageState {
+    Off
+    Starting
+    On
+    /// There is no browser to use, or it didn't start.
+    Missing
+}
+
+pub struct Stage {
+    pub state: StageState = .Off
+    priv conn: Option<http.WsConn> = .None
+    priv dir: str = ""
+    priv since: i64 = 0
+    priv idle: i64 = 0
+    priv next: i64 = 1
+    priv lives: Vec<Live> = []
+    /// Events that came while something else was waited for.
+    priv late: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct Reply { id: i64 = 0, method: str = "", sessionId: str = "" }
+@derive(std.Json)
+priv struct TargetMade { targetId: str = "" }
+@derive(std.Json)
+priv struct TargetReply { result: TargetMade = TargetMade {} }
+@derive(std.Json)
+priv struct Attached { sessionId: str = "" }
+@derive(std.Json)
+priv struct AttachReply { result: Attached = Attached {} }
+@derive(std.Json)
+priv struct FrameNode { id: str = "" }
+@derive(std.Json)
+priv struct FrameTree { frame: FrameNode = FrameNode {} }
+@derive(std.Json)
+priv struct FrameTreeResult { frameTree: FrameTree = FrameTree {} }
+@derive(std.Json)
+priv struct FrameTreeReply { result: FrameTreeResult = FrameTreeResult {} }
+@derive(std.Json)
+priv struct NumberValue { value: f64 = 0.0 }
+@derive(std.Json)
+priv struct NumberResult { result: NumberValue = NumberValue {} }
+@derive(std.Json)
+priv struct NumberReply { result: NumberResult = NumberResult {} }
+@derive(std.Json)
+priv struct CastParams { data: str = "", sessionId: i64 = 0 }
+@derive(std.Json)
+priv struct CastEvent { sessionId: str = "", params: CastParams = CastParams {} }
+@derive(std.Json)
+priv struct CallParams { name: str = "", payload: str = "" }
+@derive(std.Json)
+priv struct CallEvent { sessionId: str = "", params: CallParams = CallParams {} }
+
+/// Starts the browser. It lives no longer than this app, and its folder goes with it.
+priv const START: str = r#"
+for b in "$ICHOR_BROWSER" chromium chromium-browser google-chrome-stable google-chrome brave brave-browser microsoft-edge-stable microsoft-edge vivaldi-stable "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" "/Applications/Chromium.app/Contents/MacOS/Chromium"; do
+  [ -n "$b" ] && command -v "$b" >/dev/null 2>&1 && break
+  b=
+done
+[ -n "$b" ] || exit 3
+d=$(mktemp -d "${TMPDIR:-/tmp}/ichor-stage.XXXXXX") || exit 4
+app=$PPID
+(
+  trap "" HUP
+  "$b" --headless=new --remote-debugging-port=0 --user-data-dir="$d" --no-first-run --no-default-browser-check --disable-extensions --disable-sync --disable-background-networking --disable-component-update --hide-scrollbars --mute-audio --proxy-server=127.0.0.1:9 --proxy-bypass-list='<-loopback>' about:blank >/dev/null 2>&1 &
+  c=$!
+  while kill -0 "$app" 2>/dev/null && kill -0 "$c" 2>/dev/null && [ ! -e "$d/stop" ]; do sleep 1; done
+  kill "$c" 2>/dev/null
+  sleep 1
+  rm -rf "$d"
+) </dev/null >/dev/null 2>&1 &
+printf %s "$d"
+"#
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000 }
+
+priv fn soon(ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + ms * 1000000 }
+
+priv fn launch(mut g: Stage) needs { std.sys.Process, std.sys.Clock } {
+    g.since = now_ms()
+    let cmd = std.sys.command("sh")
+    for a in ["-c", START] { cmd.args.push(a.clone()) }
+    cmd.stderr = .Null
+    let ran = try std.sys.Process.run_status(cmd)
+    g.state = .Missing
+    if ran is .Ok(out) {
+        if out.status is .Code { code: 0 } && !out.stdout.trim().is_empty() {
+            g.dir = out.stdout.trim().clone()
+            g.state = .Starting
+        }
+    }
+}
+
+priv fn connect(mut g: Stage) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let port = std.sys.Fs.read_text(std.path.join(g.dir, "DevToolsActivePort")) catch { _ => "" }
+    let lines = port.trim().split("\n")
+    if lines.len() < 2 {
+        if now_ms() - g.since > 12000 { g.state = .Missing }
+        return
+    }
+    let config = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 1500, client: http.WsClientConfig { max_frame_bytes: 33554432, max_message_bytes: 33554432 } }
+    match try http.WsConn.connect("ws://127.0.0.1:${lines[0].trim()}${lines[1].trim()}", [], .None, config) {
+        .Ok(c) => {
+            keep_conn(mut g, move c)
+            g.state = .On
+        }
+        .Err(_) => if now_ms() - g.since > 12000 { g.state = .Missing }
+    }
+}
+
+priv fn keep_conn(mut g: Stage, move c: http.WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let old = std.mem.replace(mut g.conn, .Some(move c))
+    if move old is .Some(x) { x.abort() }
+}
+
+/// Sends without waiting for the answer. Returns the number of the request, or 0 when it couldn't be sent.
+priv fn send_cdp(mut g: Stage, cdp: str, method: str, params: str) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let id = g.next
+    g.next += 1
+    let of = if cdp.is_empty() { "" } else { ",\"sessionId\":\"$cdp\"" }
+    let held = std.mem.replace(mut g.conn, .None)
+    let .Some(c) = move held else { return 0 }
+    match try c.send_text("{\"id\":$id,\"method\":\"$method\",\"params\":${if params.is_empty() { "{}" } else { params }}$of}", soon(4000)) {
+        .Ok(_) => {
+            keep_conn(mut g, move c)
+            id
+        }
+        .Err(_) => {
+            c.abort()
+            g.state = .Off
+            0
+        }
+    }
+}
+
+/// The next message, or nothing when none comes in time.
+priv fn hear(mut g: Stage, ms: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let held = std.mem.replace(mut g.conn, .None)
+    let .Some(c) = move held else { return .None }
+    let until = soon(ms)
+    let got: Option<str> = .None
+    let gone = false
+    match try c.next_event(until) {
+        .Ok(ev) => match ev {
+            .Some(.Message(.Text(t))) => got = .Some(t.clone())
+            .Some(.Closed(_)) | .None => gone = true
+            _ => ()
+        }
+        // Nothing came in time, which is what usually happens.
+        .Err(.Transport(_)) => gone = !(c.phase() is .Open)
+        .Err(_) => gone = true
+    }
+    if gone {
+        c.abort()
+        g.state = .Off
+        g.lives.clear()
+    } else {
+        keep_conn(mut g, move c)
+    }
+    got
+}
+
+/// Sends and waits for the answer. What else comes is kept for later.
+priv fn ask_cdp(mut g: Stage, cdp: str, method: str, params: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let id = send_cdp(mut g, cdp, method, params)
+    if id == 0 { return "" }
+    let until = now_ms() + 4000
+    while now_ms() < until {
+        let .Some(t) = hear(mut g, 200) else {
+            if g.conn is .None { return "" }
+            continue
+        }
+        if t.starts_with("{\"id\":$id,") { return t }
+        g.late.push(t)
+    }
+    ""
+}
+
+priv fn metrics(w: f32, h: f32) -> str { "{\"width\":${w.to_i64()},\"height\":${h.to_i64()},\"deviceScaleFactor\":1,\"mobile\":false}" }
+
+/// Opens a page that isn't there yet.
+priv fn open_page(mut g: Stage, p: Page_) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let made = std.json.decode<TargetReply>(ask_cdp(mut g, "", "Target.createTarget", "{\"url\":\"about:blank\",\"newWindow\":true,\"width\":${p.w.to_i64()},\"height\":${p.h.to_i64()}}")) catch { std.json.Bad { .. } => TargetReply {} }
+    let target = made.result.targetId
+    if target.is_empty() { return }
+    let attached = std.json.decode<AttachReply>(ask_cdp(mut g, "", "Target.attachToTarget", "{\"targetId\":\"$target\",\"flatten\":true}")) catch { std.json.Bad { .. } => AttachReply {} }
+    let cdp = attached.result.sessionId
+    if cdp.is_empty() { return }
+    let _ = send_cdp(mut g, cdp, "Page.enable", "")
+    let _ = send_cdp(mut g, cdp, "Emulation.setDeviceMetricsOverride", metrics(p.w, p.h))
+    let _ = send_cdp(mut g, cdp, "Emulation.setFocusEmulationEnabled", "{\"enabled\":true}")
+    if !p.plugin.is_empty() {
+        let _ = send_cdp(mut g, cdp, "Runtime.enable", "")
+        let _ = send_cdp(mut g, cdp, "Runtime.addBinding", "{\"name\":\"ichorHost\"}")
+    }
+    let tree = std.json.decode<FrameTreeReply>(ask_cdp(mut g, cdp, "Page.getFrameTree", "")) catch { std.json.Bad { .. } => FrameTreeReply {} }
+    let _ = ask_cdp(mut g, cdp, "Page.setDocumentContent", "{\"frameId\":\"${tree.result.frameTree.frame.id}\",\"html\":${std.json.encode(p.html)}}")
+    // From here on every request stops before it leaves, and nothing lets it go on. So a page can't turn into another.
+    let _ = send_cdp(mut g, cdp, "Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*\"}]}")
+    let h = p.h
+    if p.fit {
+        let tall = std.json.decode<NumberReply>(ask_cdp(mut g, cdp, "Runtime.evaluate", "{\"expression\":\"Math.ceil(Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0))\",\"returnByValue\":true}")) catch { std.json.Bad { .. } => NumberReply {} }
+        let want = tall.result.result.value.to_f32()
+        if want > h + 1.0 {
+            h = if want > 900.0 { 900.0 } else { want }
+            let _ = send_cdp(mut g, cdp, "Emulation.setDeviceMetricsOverride", metrics(p.w, h))
+        }
+    }
+    let _ = send_cdp(mut g, cdp, "Page.startScreencast", "{\"format\":\"png\",\"everyNthFrame\":1}")
+    g.lives.push(Live { key: p.key.clone(), cdp, target, w: p.w, h, fit: p.fit, plugin: p.plugin.clone(), session: p.session.clone() })
+}
+
+/// Brings the stage in line with what should be on it, and takes in what the pages did. Returns whether something
+/// changed that is worth drawing.
+pub fn Stage.turn(mut g: Stage, want: Vec<Page_>, mut todo: Vec<StageDo>, mut shots: Vec<Shot>, mut asks: Vec<StageAsk>, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { std.sys.Host, http.HostLookup, tls.Tls, ui.WindowHost } {
+    if want.is_empty() {
+        todo.clear()
+        if g.state == .On || g.state == .Starting {
+            for l in g.lives { let _ = send_cdp(mut g, "", "Target.closeTarget", "{\"targetId\":\"${l.target}\"}") }
+            g.lives.clear()
+            drop_shots(mut shots, [], mut r)
+            // It stays for a while, as starting takes longer than keeping it.
+            if g.idle == 0 { g.idle = now_ms() }
+            if now_ms() - g.idle > 60000 { g.stop() }
+        }
+        return false
+    }
+    g.idle = 0
+    if g.state == .Off { launch(mut g) }
+    if g.state == .Starting { connect(mut g) }
+    if g.state != .On { return false }
+
+    // What is gone, and what changed its width.
+    let stay: Vec<Live> = []
+    for l in g.lives {
+        let found = false
+        for p in want { found = found || (p.key == l.key && p.w == l.w && (p.fit || p.h == l.h)) }
+        if found { stay.push(l.clone()) } else if want.any(|p| p.key == l.key && !p.fit) {
+            // A page of a given size goes on at its new size.
+            for p in want {
+                if p.key != l.key { continue }
+                let _ = send_cdp(mut g, l.cdp, "Emulation.setDeviceMetricsOverride", metrics(p.w, p.h))
+                let moved = l.clone()
+                moved.w = p.w
+                moved.h = p.h
+                stay.push(moved)
+            }
+        } else {
+            let _ = send_cdp(mut g, "", "Target.closeTarget", "{\"targetId\":\"${l.target}\"}")
+        }
+    }
+    g.lives = stay
+    for p in want {
+        if g.state == .On && !g.lives.any(|l| l.key == p.key) { open_page(mut g, p) }
+    }
+    let keys: Vec<str> = []
+    for p in want { keys.push(p.key.clone()) }
+    drop_shots(mut shots, keys, mut r)
+
+    for d in todo {
+        for l in g.lives {
+            if l.key == d.key { let _ = send_cdp(mut g, l.cdp, d.method, d.params) }
+        }
+    }
+    todo.clear()
+
+    let heard = std.mem.replace(mut g.late, [])
+    for _ in 0..60u64 {
+        let .Some(t) = hear(mut g, 1) else { break }
+        heard.push(t)
+    }
+    let changed = false
+    // Of several pictures of a page only the last one counts.
+    let done: Vec<str> = []
+    let at = heard.len()
+    while at > 0 {
+        at -= 1
+        let t = heard[at]
+        if t.starts_with("{\"method\":\"Page.screencastFrame\"") {
+            let ev = std.json.decode<CastEvent>(t) catch { std.json.Bad { .. } => continue }
+            let _ = send_cdp(mut g, ev.sessionId, "Page.screencastFrameAck", "{\"sessionId\":${ev.params.sessionId}}")
+            if done.contains(ev.sessionId) { continue }
+            done.push(ev.sessionId.clone())
+            for l in g.lives {
+                if l.cdp == ev.sessionId && show(mut shots, l, ev.params.data, mut r) { changed = true }
+            }
+        }
+    }
+    for t in heard {
+        if t.starts_with("{\"method\":\"Runtime.bindingCalled\"") {
+            let ev = std.json.decode<CallEvent>(t) catch { std.json.Bad { .. } => continue }
+            for l in g.lives {
+                if l.cdp != ev.sessionId || l.plugin.is_empty() || ev.params.name != "ichorHost" { continue }
+                let cur = std.json.Cursor.new(std.bytes.of_str(ev.params.payload))
+                let n = (cur.opt_i64("n") catch { std.json.Bad { .. } => .None }) ?? 0
+                let op = (cur.opt_str("op") catch { std.json.Bad { .. } => .None }) ?? ""
+                let args = (cur.opt_str("args") catch { std.json.Bad { .. } => .None }) ?? "[]"
+                asks.push(StageAsk { key: l.key.clone(), plugin: l.plugin.clone(), session: l.session.clone(), n, op, args })
+            }
+        }
+    }
+    changed || !asks.is_empty()
+}
+
+/// Puts a picture in place of the last one of its page.
+priv fn show(mut shots: Vec<Shot>, l: Live, data: str, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost } {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) catch { _ => return false }
+    let pic = image.decode(bytes.view_of(), image.Caps {}) catch { _ => return false }
+    let at: Option<u64> = .None
+    for i in 0..shots.len() { if shots[i].key == l.key { at = .Some(i) } }
+    let old = if at is .Some(i) { shots[i].image } else { ui.ImageId.none() }
+    let new = ui.ImageId.none()
+    let _ = r.with_window(ui.app.MAIN) { mut win => new = win.replace_image(old, pic.pixels.view_of(), pic.w.to_u64(), pic.h.to_u64()) }
+    if new.is_none() { return false }
+    let shot = Shot { key: l.key.clone(), image: new, w: l.w, h: l.h }
+    if at is .Some(i) { shots[i] = shot } else { shots.push(shot) }
+    true
+}
+
+priv fn drop_shots(mut shots: Vec<Shot>, keep: Vec<str>, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    let stay: Vec<Shot> = []
+    for s in shots {
+        if keep.contains(s.key) { stay.push(s.clone()) } else {
+            let id = s.image
+            let _ = r.with_window(ui.app.MAIN) { mut win => win.release_image(id) }
+        }
+    }
+    shots = stay
+}
+
+/// The same for good, when the app closes.
+pub fn Stage.finish(move g: Stage) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    g.stop()
+    let held = std.mem.replace(mut g.conn, .None)
+    if move held is .Some(c) { c.abort() }
+    let Stage { conn, .. } = move g
+    if move conn is .Some(c) { c.abort() }
+}
+
+/// Lets the browser go. Its folder is deleted by the script that started it.
+pub fn Stage.stop(mut g: Stage) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let held = std.mem.replace(mut g.conn, .None)
+    if move held is .Some(c) { c.abort() }
+    if !g.dir.is_empty() { let _ = try std.sys.write_text(std.path.join(g.dir, "stop"), "") }
+    g.dir = ""
+    g.lives.clear()
+    g.late.clear()
+    g.state = .Off
+    g.idle = 0
+}

@@ -66,6 +66,9 @@ priv const ROUTE_PLUGIN_INSTALL: u32 = 54
 priv const ROUTE_PLUGIN_ENABLE: u32 = 55
 priv const ROUTE_PLUGIN_REMOVE: u32 = 56
 priv const ROUTE_DOCUMENTS: u32 = 57
+priv const ROUTE_ARTIFACTS: u32 = 160
+priv const ROUTE_ARTIFACT: u32 = 161
+priv const ROUTE_ARTIFACT_REMOVE: u32 = 162
 priv const ROUTE_DOCUMENT: u32 = 58
 priv const ROUTE_DOCUMENT_WRITE: u32 = 59
 priv const ROUTE_DOCUMENT_DELETE: u32 = 60
@@ -949,6 +952,17 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     if rid == ROUTE_PLUGINS_ALL {
         return .Reply(http.Response.json(200, all_plugins()?))
     }
+    if rid == ROUTE_ARTIFACTS {
+        return .Reply(http.Response.json(200, list_artifacts(actor)?))
+    }
+    if rid == ROUTE_ARTIFACT {
+        return .Reply(http.Response.json(200, read_artifact(actor, req.param(0) ?? "", req.param(1) ?? "")?))
+    }
+    if rid == ROUTE_ARTIFACT_REMOVE {
+        require_write(actor)?
+        remove_artifact(actor, req.param(0) ?? "", req.param(1) ?? "")?
+        return .Reply(http.Response.json(200, "ok"))
+    }
     if rid == ROUTE_PANEL {
         return .Reply(http.Response.text(200, panel_page(req.param(0) ?? "")?))
     }
@@ -1080,6 +1094,9 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Post, "/api/sessions/{id}/limits", ROUTE_CAPTAIN_LIMITS)?
         b.add(.Get, "/api/sessions/{id}/copy", ROUTE_COPY_WORK)?
         b.add(.Post, "/api/sessions/{id}/copy", ROUTE_COPY_BRING)?
+        b.add(.Get, "/api/artifacts", ROUTE_ARTIFACTS)?
+        b.add(.Get, "/api/sessions/{id}/artifacts/{artifact}", ROUTE_ARTIFACT)?
+        b.add(.Delete, "/api/sessions/{id}/artifacts/{artifact}", ROUTE_ARTIFACT_REMOVE)?
         b.add(.Get, "/api/automations", ROUTE_AUTOMATIONS)?
         b.add(.Get, "/api/automations/presets", ROUTE_AUTOMATION_PRESETS)?
         b.add(.Get, "/api/sessions/{id}/suggestion", ROUTE_SUGGESTION)?

@@ -97,7 +97,7 @@ pub fn ago(iso: str, now: i64) -> str {
 pub fn menu_on(mut v: ui.View<Msg>, id: str) {
     v.on_input { move ev =>
         if ev.kind is .Down { button, .. } {
-            if button == .Right { return .Send(.OpenMenu { id: id.clone(), x: ev.x, y: ev.y }) }
+            if button == .Right { return .Send(.OpenMenu { id: id.clone(), x: ev.rect.x + ev.x, y: ev.rect.y + ev.y }) }
         }
         .Pass
     }
@@ -199,6 +199,19 @@ pub fn menu_overlay(s: App, mut v: ui.View<Msg>) {
                     v.row("h", ui.Box { pad: ui.Insets.xy(9.0, 6.0) }) { mut v => v.text("t", "Join the crew of", head) }
                     for c in captains_of(s) {
                         if c.id != id { item(mut v, "c${c.id}", s.icons.crown, short(title_of(c), 24), .Do { id: id.clone(), act: .Join { captain: c.id.clone() } }) }
+                    }
+                    return
+                }
+                if s.menu.page == "tools" {
+                    for p in s.plugins {
+                        if p.enabled && p.panel { item(mut v, "p${p.id}", plugin_icon(s, p.id), p.title, .OpenPanel { id: if s.panel == p.id { "" } else { p.id.clone() } }, false, if s.panel == p.id { s.icons.check } else { ui.ImageId.none() }) }
+                    }
+                    let any = false
+                    for a in s.artifacts {
+                        if a.session_id != id { continue }
+                        if !any { gap_line(mut v, "ga") }
+                        any = true
+                        item(mut v, "a${a.id}", s.icons.shapes_m, short(if a.title.is_empty() { "Untitled" } else { a.title }, 26), .OpenArtifact { session: id.clone(), id: a.id.clone() })
                     }
                     return
                 }

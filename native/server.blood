@@ -54,6 +54,20 @@ pub struct Block {
     /// The words of `text` in parts, when some are bold (`b`), code (`c`) or a link (`a:` and its address).
     pub runs: Vec<Piece> = []
     pub items: Vec<str> = []
+    pub calls: Vec<Call> = []
+}
+
+/// What a tool call did.
+@derive(std.Json, Eq, Show)
+pub struct Call {
+    pub tool: str = ""
+    pub about: str = ""
+    /// `failed` or empty.
+    pub state: str = ""
+    pub out: str = ""
+    /// Lines that start with + or -.
+    pub diff: str = ""
+    pub ms: i64 = 0
 }
 
 @derive(std.Json, Eq, Show)
@@ -891,3 +905,150 @@ pub fn claim(base: str, secret: str) -> str needs { http.Client } fails { Troubl
     let claimed = std.json.decode<Claimed>(got) catch { std.json.Bad { .. } => fail Trouble { say: "Ichor didn't accept the sign-in." } }
     claimed.key
 }
+
+// ---- Artifacts, plugins, and what their pages share ----
+
+@derive(std.Json, Eq, Show)
+pub struct ArtifactInfo {
+    pub session_id: str = ""
+    pub id: str = ""
+    pub title: str = ""
+    pub kind: str = ""
+    pub updated_at: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ArtifactView {
+    pub session_id: str = ""
+    pub id: str = ""
+    pub title: str = ""
+    pub kind: str = ""
+    pub content: str = ""
+    pub blocks: Vec<Block> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PluginSetting {
+    pub key: str = ""
+    pub label: str = ""
+    /// `text`, `secret`, `toggle` or `select`.
+    pub kind: str = "text"
+    pub description: str = ""
+    pub placeholder: str = ""
+    pub default_value: str = ""
+    pub options: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PluginInfo {
+    pub id: str = ""
+    pub title: str = ""
+    pub description: str = ""
+    pub version: str = ""
+    pub needs: Vec<str> = []
+    pub settings: Vec<PluginSetting> = []
+    pub mcp: Vec<str> = []
+    pub app: bool = false
+    pub panel: bool = false
+    pub guide: bool = false
+    pub examples: Vec<str> = []
+    pub code: bool = false
+    pub enabled: bool = true
+    pub removable: bool = false
+    pub source: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FetchedPlugin {
+    /// `working`, `ready` or `failed`.
+    pub status: str = ""
+    pub error: str = ""
+    pub id: str = ""
+    pub title: str = ""
+    pub description: str = ""
+    pub needs: Vec<str> = []
+    pub app: bool = false
+    pub panel: bool = false
+    pub guide: bool = false
+    pub code: bool = false
+    pub mcp: Vec<str> = []
+    pub commands: Vec<str> = []
+    pub files: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct AppPage { id: str = "", html_view: str = "" }
+
+@derive(std.Json, Eq, Show)
+pub struct ChordObject {
+    pub id: str = ""
+    pub kind: str = ""
+    pub title: str = ""
+    pub data_json: str = "{}"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DocumentInfo {
+    pub plugin: str = ""
+    pub name: str = ""
+    pub version: i64 = 0
+    pub updated_by: str = ""
+}
+
+@derive(std.Json)
+struct FileBody { path: str, text: str, replace: bool }
+@derive(std.Json)
+struct SourceBody { source: str }
+@derive(std.Json)
+struct InstallBody { allow_code: bool }
+
+pub fn raw_get(base: str, key: str, path: str) -> str needs { http.Client } fails { Trouble } { call(http.ClientRequest.get("$base$path").with_max_response_bytes(33554432), key)? }
+
+pub fn raw_post(base: str, key: str, path: str, body: str) -> str needs { http.Client } fails { Trouble } {
+    let req = http.ClientRequest.post("$base$path").with_text_body(body).with_header("content-type", "application/json") catch { _ => fail Trouble { say: "That could not be sent." } }
+    call(req, key)?
+}
+
+pub fn raw_delete(base: str, key: str, path: str) needs { http.Client } fails { Trouble } { let _ = call(http.ClientRequest.delete("$base$path"), key)? }
+
+pub fn artifacts(base: str, key: str) -> Vec<ArtifactInfo> needs { http.Client } fails { Trouble } { read<Vec<ArtifactInfo>>(base, "/api/artifacts", key)? }
+
+pub fn artifact(base: str, key: str, session: str, id: str) -> ArtifactView needs { http.Client } fails { Trouble } { read<ArtifactView>(base, "/api/sessions/$session/artifacts/${url_encode(id)}", key)? }
+
+pub fn remove_artifact(base: str, key: str, session: str, id: str) needs { http.Client } fails { Trouble } { raw_delete(base, key, "/api/sessions/$session/artifacts/${url_encode(id)}")? }
+
+pub fn save_file(base: str, key: str, session: str, path: str, text: str, replace: bool) needs { http.Client } fails { Trouble } {
+    let _ = send<FileBody>(base, "/api/sessions/$session/file", key, FileBody { path: path.clone(), text: text.clone(), replace })?
+}
+
+pub fn plugins(base: str, key: str) -> Vec<PluginInfo> needs { http.Client } fails { Trouble } { read<Vec<PluginInfo>>(base, "/api/plugins/all", key)? }
+
+/// The HTML of a plugin's own page.
+pub fn app_html(base: str, key: str, id: str) -> str needs { http.Client } fails { Trouble } {
+    for p in read<Vec<AppPage>>(base, "/api/plugins", key)? { if p.id == id { return p.html_view.clone() } }
+    fail Trouble { say: "This plugin has no page, or it is turned off." }
+}
+
+pub fn panel_html(base: str, key: str, id: str) -> str needs { http.Client } fails { Trouble } { raw_get(base, key, "/api/plugins/${url_encode(id)}/panel")? }
+
+pub fn enable_plugin(base: str, key: str, id: str, on: bool) needs { http.Client } fails { Trouble } { let _ = send<OnBody>(base, "/api/plugins/${url_encode(id)}/enabled", key, OnBody { on })? }
+
+pub fn fetch_plugin(base: str, key: str, source: str) -> str needs { http.Client } fails { Trouble } {
+    let token = send<SourceBody>(base, "/api/plugin-downloads", key, SourceBody { source: source.clone() })?
+    std.json.decode<str>(token) catch { std.json.Bad { .. } => fail Trouble { say: "Ichor didn't start the download." } }
+}
+
+pub fn fetched(base: str, key: str, token: str) -> FetchedPlugin needs { http.Client } fails { Trouble } { read<FetchedPlugin>(base, "/api/plugin-downloads/$token", key)? }
+
+pub fn install_plugin(base: str, key: str, token: str, allow_code: bool) needs { http.Client } fails { Trouble } { let _ = send<InstallBody>(base, "/api/plugin-downloads/$token/install", key, InstallBody { allow_code })? }
+
+pub fn objects(base: str, key: str, kind: str) -> Vec<ChordObject> needs { http.Client } fails { Trouble } { read<Vec<ChordObject>>(base, "/api/objects${if kind.is_empty() { "" } else { "?kind=${url_encode(kind)}" }}", key)? }
+
+pub fn save_object(base: str, key: str, id: str, kind: str, title: str, data: str) -> ChordObject needs { http.Client } fails { Trouble } {
+    let made = raw_post(base, key, "/api/objects", "{\"id\":${std.json.encode(id)},\"kind\":${std.json.encode(kind)},\"title\":${std.json.encode(title)},\"data_json\":${std.json.encode(data)}}")?
+    std.json.decode<ChordObject>(made) catch { std.json.Bad { .. } => fail Trouble { say: "Ichor could not save that." } }
+}
+
+pub fn remove_object(base: str, key: str, id: str) needs { http.Client } fails { Trouble } { raw_delete(base, key, "/api/objects/${url_encode(id)}")? }
+
+pub fn documents(base: str, key: str, session: str) -> Vec<DocumentInfo> needs { http.Client } fails { Trouble } { read<Vec<DocumentInfo>>(base, "/api/sessions/$session/documents", key)? }

@@ -468,3 +468,54 @@ test "the side chat lets its agent read the thread, and keeps its words to itsel
         assert s.copy == "Because a b." && s.open == "s1"
     }
 }
+
+test "a page on stage gets presses, and then what is typed" {
+    provide { http.Client.Stub(.empty()) } {
+        let card = r#"{"kind":"html","title":"T","data":{"html":"<b>x</b>","height":200}}"#
+        let s = sample()
+        s.open = "s1"
+        s.page = .Thread
+        s.view = ThreadView { rev: "1", blocks: [Block { kind: "widget", mark: "html", text: card }] }
+        let want = wanted(s, 1280.0, 820.0)
+        assert want.len() == 1 && want[0].w == 738.0 && want[0].plugin.is_empty()
+        s.on_stage = [want[0].key.clone()]
+        s.shots = [Shot { key: want[0].key.clone(), w: 738.0, h: 200.0 }]
+        let w = ui.Scene.open<Msg>(2048, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let page = ui.key("frame").child("root").child("main").child("view").child("log").child("middle").child("lines").child("b0").child("widget").child("page")
+        let (x, y) = middle(w, page)
+        feed(mut w, mut s, [.Down { x, y }, .Up { x, y }, .Commit { text: "hi" }])
+        let sent: Vec<str> = []
+        for d in s.stage_do { sent.push("${d.method} ${d.params}") }
+        let all = std.text.join(sent, "\n")
+        assert all.contains("mousePressed") && all.contains("\"x\":369,\"y\":100") && all.contains("mouseReleased") && all.contains("Input.insertText {\"text\":\"hi\"}")
+        assert s.draft.is_empty() && !s.stage_down
+    }
+}
+
+test "choices are answered once, and plugins open their pages" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/api/plugins/all", 200, r#"[{"id":"inbox","title":"Inbox","app":true,"enabled":true},{"id":"notes","title":"Notes","panel":true,"enabled":true}]"#)
+        http.ClientStubCtrl.on_get("/api/plugins/notes/panel", 200, "<p>n</p>")
+        http.ClientStubCtrl.on_get("/api/plugins", 200, r#"[{"id":"inbox","html_view":"<p>i</p>"}]"#)
+        http.ClientStubCtrl.on_get("/api/sessions/s1/documents", 200, "[]")
+        let s = sample()
+        s.open = "s1"
+        s.page = .Thread
+        let card = Block { kind: "widget", mark: "choices", text: r#"{"kind":"choices","data":{"options":[{"label":"Go","reply":"Go on."}]}}"# }
+        s.view = ThreadView { rev: "1", blocks: [card.clone()] }
+        let lines = ui.key("frame").child("root").child("main").child("view").child("log").child("middle").child("lines")
+        assert pressed(s, lines.child("b0").child("widget").child("o").child("c0"))[0] is .QuickReply { text: "Go on." }
+        s.view.blocks.push(Block { kind: "you", text: "Go on." })
+        assert pressed(s, lines.child("b0").child("widget").child("o").child("c0"))[0] is .Nothing
+        act(mut s, .Nav { page: .Plugins })?
+        act(mut s, .OpenApp { id: "inbox" })?
+        let app = wanted(s, 1280.0, 820.0)
+        assert app.len() == 1 && app[0].plugin == "inbox" && app[0].html.contains("<p>i</p>") && app[0].html.contains("ichorHost") && !app[0].fit
+        s.page = .Thread
+        act(mut s, .OpenPanel { id: "notes" })?
+        let beside = wanted(s, 1280.0, 820.0)
+        assert beside.len() == 1 && beside[0].session == "s1" && panel_width(s) > 500.0
+    }
+}

@@ -1,0 +1,126 @@
+namespace ichor
+
+// What a tool call did, for a person to look at: what went in, what came out, and what changed.
+
+/// How much of an output is kept. Its start says what it is, and its end how it went.
+priv const KEPT_START: u64 = 1600
+priv const KEPT_END: u64 = 2200
+/// How much of an input is kept with a thread, such as all of a file that was written.
+priv const KEPT_INPUT: u64 = 24000
+priv const DIFF_LINES: u64 = 80
+
+@derive(std.Json, Eq, Show)
+pub struct ToolCall {
+    pub tool: str
+    /// The path, command or search it is about.
+    pub about: str = ""
+    /// `running`, `failed` or empty.
+    pub state: str = ""
+    pub out: str = ""
+    /// Lines that start with + or - when it changed a file.
+    pub diff: str = ""
+    pub ms: i64 = 0
+}
+
+/// Cuts the middle out of a long output.
+pub fn kept(text: str) -> str {
+    let t = text.trim_end()
+    if t.len() <= KEPT_START + KEPT_END + 200 { return t.clone() }
+    let a = t.floor_char_boundary(KEPT_START)
+    let b = t.floor_char_boundary(t.len() - KEPT_END)
+    "${t[0..a].trim_end()}\n\n… ${b - a} characters left out …\n\n${t[b..t.len()].trim_start()}"
+}
+
+/// A tool's input as it is kept: whole, or only what it is about when it is long.
+pub fn kept_input(raw: str) -> str {
+    if !raw.starts_with("{") || raw == "{}" { return "" }
+    if raw.len() <= KEPT_INPUT { return raw.clone() }
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    "{\"path\":${std.json.encode("${json_str(cur, "file_path")}${json_str(cur, "path")}")},\"command\":${std.json.encode(kept(json_str(cur, "command")))}}"
+}
+
+/// The text of a result: a string, or a list of parts as agents send them.
+pub fn result_text(content: std.json.Cursor) -> str {
+    let raw = raw_str(content)
+    if raw.starts_with("\"") { return std.json.decode<str>(raw) catch { std.json.Bad { .. } => "" } }
+    let out: Vec<str> = []
+    let c = content
+    while true {
+        let .Some(part) = (c.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+        let text = json_str(part, "text")
+        if text.is_empty() {
+            // An ACP part wraps what it has.
+            if field(part, "content") is .Some(inner) { text = json_str(inner, "text") }
+        }
+        if !text.is_empty() { out.push(text) }
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn add_lines(mut out: Vec<str>, sign: str, text: str) {
+    if text.is_empty() { return }
+    for line in text.split("\n") {
+        if out.len() == DIFF_LINES { out.push(" …") }
+        if out.len() > DIFF_LINES { return }
+        out.push("$sign$line")
+    }
+}
+
+/// What a call to edit or write a file changes, as lines with + and -.
+pub fn call_diff(args: std.json.Cursor) -> str {
+    let out: Vec<str> = []
+    if field(args, "edits") is .Some(list) {
+        let c = list
+        while true {
+            let .Some(e) = (c.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+            if !out.is_empty() { out.push(" …") }
+            add_lines(mut out, "-", "${json_str(e, "oldText")}${json_str(e, "old_string")}")
+            add_lines(mut out, "+", "${json_str(e, "newText")}${json_str(e, "new_string")}")
+        }
+    } else {
+        add_lines(mut out, "-", "${json_str(args, "oldText")}${json_str(args, "old_string")}")
+        add_lines(mut out, "+", "${json_str(args, "newText")}${json_str(args, "new_string")}")
+        if out.is_empty() && !json_str(args, "content").is_empty() && !"${json_str(args, "path")}${json_str(args, "file_path")}".is_empty() { add_lines(mut out, "+", json_str(args, "content")) }
+    }
+    std.text.join(out, "\n")
+}
+
+/// The changes in an ACP result.
+pub fn result_diff(content: std.json.Cursor) -> str {
+    let out: Vec<str> = []
+    let c = content
+    while true {
+        let .Some(part) = (c.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+        if json_str(part, "type") != "diff" { continue }
+        add_lines(mut out, "-", json_str(part, "oldText"))
+        add_lines(mut out, "+", json_str(part, "newText"))
+    }
+    std.text.join(out, "\n")
+}
+
+/// A call as an agent's message has it.
+pub fn call_of(part: std.json.Cursor) -> ToolCall {
+    let tool = json_str(part, "name").replace(OWN_TOOLS, "")
+    let args = field(part, "arguments")
+    let about = call_subject(args)
+    let diff = json_str(part, "diff")
+    if args is .Some(a) {
+        if about == tool { about = "" }
+        if diff.is_empty() { diff = call_diff(a) }
+    }
+    ToolCall { tool, about, state: if json_bool(part, "isError", false) { "failed" } else { "" }, out: kept(json_str(part, "output")), diff }
+}
+
+test "a call keeps what went in, came out and changed" {
+    let edit = call_of(std.json.Cursor.new(std.bytes.of_str(r#"{"name":"Edit","arguments":{"file_path":"/a/b.rs","old_string":"x\ny","new_string":"z"}}"#)))
+    assert edit.tool == "Edit" && edit.about == "/a/b.rs" && edit.diff == "-x\n-y\n+z"
+    let bash = call_of(std.json.Cursor.new(std.bytes.of_str(r#"{"name":"bash","isError":true,"output":"no such file\n","arguments":{"command":"cat q"}}"#)))
+    assert bash.state == "failed" && bash.out == "no such file" && bash.diff.is_empty()
+    let long = ""
+    for i in 0..2000u64 { long.push("line $i\n") }
+    assert kept(long).len() < 4200 && kept(long).starts_with("line 0") && kept(long).ends_with("line 1999")
+    assert result_text(std.json.Cursor.new(std.bytes.of_str(r#"[{"type":"text","text":"a"},{"type":"content","content":{"type":"text","text":"b"}}]"#))) == "a\nb"
+    assert result_text(std.json.Cursor.new(std.bytes.of_str(r#""plain""#))) == "plain"
+    assert result_diff(std.json.Cursor.new(std.bytes.of_str(r#"[{"type":"diff","path":"p","oldText":"1","newText":"2"}]"#))) == "-1\n+2"
+    assert kept_input("{}").is_empty() && kept_input(r#"{"command":"ls"}"#) == r#"{"command":"ls"}"#
+}

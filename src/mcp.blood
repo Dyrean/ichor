@@ -42,7 +42,7 @@ priv struct PlanRow {
     plan_json: str
 }
 
-priv fn sanitize_artifact_id(raw: str) -> str {
+pub fn sanitize_artifact_id(raw: str) -> str {
     let out = ""
     let count: u64 = 0
     for c in raw.trim().chars() {

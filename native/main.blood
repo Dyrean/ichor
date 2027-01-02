@@ -10,6 +10,10 @@ pub enum Page {
     Automations
     Usage
     Settings
+    Artifacts
+    Plugins
+    /// The page of one plugin.
+    Plugin
 }
 
 @derive(Eq, Copy)
@@ -132,6 +136,25 @@ pub enum Msg {
     /// The pointer came to a button with a hint, or left it.
     HintAt { text: str, x: f32, y: f32 }
     HintOpen { text: str }
+    /// The stage is looked after many times a second while something moves on it.
+    StageTick
+    StageIn { key: str, method: str, params: str }
+    WakeCard { key: str }
+    OpenCard { text: str }
+    OpenArtifact { session: str, id: str }
+    OpenArtOutside
+    SaveArtifact
+    DeleteArtifact
+    OpenApp { id: str }
+    OpenPanel { id: str }
+    EnablePlugin { id: str, on: bool }
+    RemovePlugin { id: str }
+    PluginIdea { change: ui.FieldChange }
+    MakePlugin
+    /// Puts a request in the message box of a new thread.
+    Idea { text: str }
+    OpenTools
+    SheetField { at: u64, change: ui.FieldChange }
     Dismiss
 }
 
@@ -170,6 +193,35 @@ pub struct App {
     pub view: ThreadView = ThreadView { rev: "" }
     pub draft: Area = Area {}
     pub menu: Menu = Menu {}
+    pub artifacts: Vec<ArtifactInfo> = []
+    /// The artifact that is open.
+    pub art: ArtifactView = ArtifactView {}
+    pub plugins: Vec<PluginInfo> = []
+    pub plugin_idea: ui.TextField = ui.TextField {}
+    /// The plugin whose removal was asked for once.
+    pub sure_of: str = ""
+    /// The plugin whose page is open, and the one whose panel is beside the thread.
+    pub app_open: str = ""
+    pub panel: str = ""
+    /// The HTML of plugins' pages, by plugin.
+    pub pages: Vec<(str, str)> = []
+    pub objects_rev: str = ""
+    pub docs: Vec<DocumentInfo> = []
+    /// Notices in the Inbox that nobody read.
+    pub unread: u64 = 0
+    /// What is on stage: see `stage.blood`.
+    pub shots: Vec<Shot> = []
+    pub on_stage: Vec<str> = []
+    pub stage_do: Vec<StageDo> = []
+    pub stage_ask: Vec<StageAsk> = []
+    pub stage_state: StageState = .Off
+    pub stage_down: bool = false
+    /// Until when pages are looked at many times a second.
+    pub stage_hot: i64 = 0
+    /// Older cards that someone wants to see again.
+    pub awake: Vec<str> = []
+    /// A page to open in the browser next, sealed.
+    pub outside: str = ""
     pub hint: Hint = Hint {}
     pub sheet: Sheet = Sheet {}
     pub kits: Vec<CaptainKit> = []
@@ -434,8 +486,37 @@ fn load_page_data(mut s: App, page: Page) needs { http.Client } fails { Trouble 
             s.mcp_servers = (try mcp_hub(s.base, s.key)).ok() ?? s.mcp_servers
             s.skills = (try skills_hub(s.base, s.key, s.folder, "")).ok() ?? s.skills
         }
-        .Thread => ()
+        .Artifacts => {
+            s.art = ArtifactView {}
+            s.artifacts = artifacts(s.base, s.key)?
+        }
+        .Plugins => s.plugins = plugins(s.base, s.key)?
+        .Plugin | .Thread => ()
     }
+}
+
+/// Counts the notices that nobody read.
+priv fn count_unread(mut s: App) needs { http.Client } {
+    if !s.plugins.any(|p| p.id == "inbox" && p.enabled) {
+        s.unread = 0
+        return
+    }
+    let all = (try objects(s.base, s.key, "inbox")).ok() ?? []
+    let n: u64 = 0
+    for o in all { if !o.data_json.contains("\"read\":true") { n += 1 } }
+    s.unread = n
+}
+
+/// Gets a plugin's HTML once. It is asked for again when the plugin is opened again.
+priv fn load_page(mut s: App, id: str, panel: bool) needs { http.Client } fails { Trouble } {
+    let html = if panel { panel_html(s.base, s.key, id)? } else { app_html(s.base, s.key, id)? }
+    let kept: Vec<(str, str)> = []
+    for p in s.pages {
+        let (of, _) = p
+        if of != id { kept.push(p.clone()) }
+    }
+    kept.push((id.clone(), html))
+    s.pages = kept
 }
 
 /// The model used last, or the first agent there is.
@@ -469,6 +550,15 @@ fn tick(mut s: App) needs { http.Client } fails { Trouble } {
     }
     if s.ticks % 3 == 0 && s.catalog.harnesses.any(|h| h.scanning) {
         s.catalog = catalog(s.base, s.key)?
+    }
+    if s.ticks % 5 == 0 { news_for_pages(mut s) }
+    if s.sheet.kind == .AddPlugin && s.sheet.found.status == "working" && !s.sheet.token.is_empty() {
+        s.sheet.found = fetched(s.base, s.key, s.sheet.token)?
+    }
+    if s.ticks % 40 == 0 {
+        s.plugins = (try plugins(s.base, s.key)).ok() ?? s.plugins
+        s.artifacts = (try artifacts(s.base, s.key)).ok() ?? s.artifacts
+        count_unread(mut s)
     }
     if s.ticks % 20 == 0 {
         s.threads = threads(s.base, s.key)?
@@ -636,6 +726,7 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         }
         .ToggleChanges => {
             s.show_changes = !s.show_changes
+            s.panel = ""
             if s.show_changes {
                 s.show_sidechat = false
                 if !s.open.is_empty() { load_changes(mut s)? }
@@ -645,6 +736,7 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         }
         .ToggleSideChat => {
             s.show_sidechat = !s.show_sidechat
+            s.panel = ""
             s.side_typing = s.show_sidechat
             s.side_end = true
             if s.show_sidechat {
@@ -654,7 +746,7 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             }
         }
         .ToggleWide => {
-            if s.show_changes || s.show_sidechat {
+            if s.show_changes || s.show_sidechat || !s.panel.is_empty() {
                 s.panel_wide = !s.panel_wide
             }
         }
@@ -937,6 +1029,99 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         }
         .ToggleHistory { name } => s.history_open = if s.history_open == name { "" } else { name }
         .ChartAt { slot } => s.chart_at = slot
+        .StageTick => ()
+        .StageIn { key, method, params } => {
+            if params.contains("\"mousePressed\"") { s.stage_down = true }
+            if params.contains("\"mouseReleased\"") { s.stage_down = false }
+            s.stage_hot = s.now + 2
+            s.stage_do.push(StageDo { key, method, params })
+        }
+        .WakeCard { key } => s.awake.push(key)
+        .OpenCard { text } => {
+            if card_page(text, 900.0) is .Some(p) { s.outside = p.html }
+        }
+        .OpenArtifact { session, id } => {
+            s.art = artifact(s.base, s.key, session, id)?
+            s.page = .Artifacts
+            s.menu = Menu {}
+            s.overlay = .None
+            s.confirm_delete = false
+        }
+        .OpenArtOutside => s.outside = sealed(s.art.content, s.art.kind, false, "")
+        .SaveArtifact => {
+            let end = if s.art.kind == "markdown" { "md" } else { s.art.kind.clone() }
+            let name = s.art.title.lower().replace(" ", "-").replace("/", "-")
+            let (session, text) = (s.art.session_id.clone(), s.art.content.clone())
+            open_save(mut s, session, "${if name.is_empty() { "page" } else { name }}.$end", text)
+        }
+        .DeleteArtifact => {
+            if !s.confirm_delete {
+                s.confirm_delete = true
+                return
+            }
+            s.confirm_delete = false
+            remove_artifact(s.base, s.key, s.art.session_id, s.art.id)?
+            load_page_data(mut s, .Artifacts)?
+        }
+        .OpenApp { id } => {
+            load_page(mut s, id, false)?
+            s.app_open = id
+            s.page = .Plugin
+            s.overlay = .None
+            s.objects_rev = ""
+        }
+        .OpenPanel { id } => {
+            s.menu = Menu {}
+            s.panel_wide = false
+            if id.is_empty() {
+                s.panel = ""
+                return
+            }
+            // Panels stand beside a thread: the one that is open, or the last one.
+            if s.page != .Thread || s.open.is_empty() {
+                let last = ""
+                for t in s.threads { if last.is_empty() && current(s, t) { last = t.id.clone() } }
+                if last.is_empty() { fail Trouble { say: "Start a thread first. This opens beside it." } }
+                open_thread(mut s, last)?
+            }
+            load_page(mut s, id, true)?
+            s.docs = (try documents(s.base, s.key, s.open)).ok() ?? []
+            s.panel = id
+            s.show_changes = false
+            s.show_sidechat = false
+        }
+        .EnablePlugin { id, on } => {
+            enable_plugin(s.base, s.key, id, on)?
+            s.plugins = plugins(s.base, s.key)?
+            if !on && s.panel == id { s.panel = "" }
+        }
+        .RemovePlugin { id } => {
+            if s.sure_of != id {
+                s.sure_of = id
+                return
+            }
+            s.sure_of = ""
+            raw_delete(s.base, s.key, "/api/plugins/${url_encode(id)}")?
+            s.plugins = plugins(s.base, s.key)?
+        }
+        .PluginIdea { change } => {
+            let _ = s.plugin_idea.apply_change(change)
+        }
+        .MakePlugin => {
+            let idea = s.plugin_idea.value.trim().clone()
+            if idea.is_empty() { fail Trouble { say: "Say what the plugin should do." } }
+            s.plugin_idea.set("")
+            act_new(mut s, "", false)
+            s.draft.set("Make me a plugin for Ichor: $idea\n\nRead Ichor's plugin docs first. Give it a guide.md, so that you and other agents can use it too, and tell me where to open it.")
+        }
+        .Idea { text } => {
+            act_new(mut s, "", false)
+            s.draft.set(text)
+        }
+        .OpenTools => s.menu = Menu { id: s.open.clone(), x: 100000.0, y: 52.0, page: "tools" }
+        .SheetField { at, change } => {
+            if at < s.sheet.fields.len() { let _ = s.sheet.fields[at].apply_change(change) }
+        }
         .HintAt { text, x, y } => s.hint = Hint { text, x, y }
         .HintOpen { text } => s.hint.open = s.hint.text == text
         .Dismiss => {
@@ -1059,7 +1244,7 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
     let proj_fg = v.style(words(FG, font(13.0, ui.FACE_SEMIBOLD)))
     let nav_fg = v.style(words(FG, font(13.0)))
     let nav_muted = v.style(words(MUTED, font(12.0)))
-    let new_btn = v.style(ui.Style { bg: .Some(ink(RAISE)), hover_bg: .Some(ink(HOVER)), border: .Some(ink(LINE)), border_w: 1.0, radius: 9.0, pad: ui.Insets.xy(10.0, 7.5), animate: true })
+    let new_btn = v.style(ui.Style { bg: .Some(ink(if s.page == .Home { CHOSEN } else { RAISE })), hover_bg: .Some(ink(if s.page == .Home { CHOSEN } else { HOVER })), border: .Some(ink(if s.page == .Home { 0x4a4a58 } else { LINE })), border_w: 1.0, radius: 9.0, pad: ui.Insets.xy(10.0, 7.5), animate: true })
     let plus = button_style(mut v, false)
     v.col("side", ui.Box { style: side, w: .Fixed { pt: 268.0 }, h: .Fill, gap: 8.0 }) { mut v =>
         v.row("brand", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(6.0, 2.0) }) { mut v =>
@@ -1182,107 +1367,36 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
         update_card(s, mut v)
         divider(mut v, "nav_div")
         // Bottom navigation with crisp icons
-        let nav_active = v.style(words(FG, font(13.0, ui.FACE_MEDIUM)))
-        let nav_soft = v.style(words(SOFT, font(13.0)))
-        v.col("nav", ui.Box { gap: 2.0, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-            let b_home = button_style(mut v, s.page == .Home)
-            v.row("nhome", ui.Box { style: b_home, align: .Center, gap: 9.0 }) { mut v =>
-                v.on_click(.Nav { page: .Home })
-                draw_ui_icon(mut v, "ic", if s.page == .Home { s.icons.home_a } else { s.icons.home_m }, 15.0)
-                v.text("t", "Home", if s.page == .Home { nav_active } else { nav_soft })
+        v.col("nav", ui.Box { gap: 1.0, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            if s.plugins.any(|p| p.id == "inbox" && p.enabled) {
+                let on = s.page == .Plugin && s.app_open == "inbox"
+                nav_row(mut v, "ninbox", "Inbox", on, if on || s.unread > 0 { s.icons.inbox_a } else { s.icons.inbox }, if s.unread > 0 { "${s.unread}" } else { "" }, .OpenApp { id: "inbox" })
             }
-            let b_auto = button_style(mut v, s.page == .Automations)
-            v.row("nauto", ui.Box { style: b_auto, align: .Center, gap: 9.0 }) { mut v =>
-                v.on_click(.Nav { page: .Automations })
-                draw_ui_icon(mut v, "ic", if s.page == .Automations { s.icons.auto_a } else { s.icons.auto_m }, 15.0)
-                v.text("t", "Automations", if s.page == .Automations { nav_active } else { nav_soft })
-            }
-            let b_use = button_style(mut v, s.page == .Usage)
-            v.row("nusage", ui.Box { style: b_use, align: .Center, gap: 9.0 }) { mut v =>
-                v.on_click(.Nav { page: .Usage })
-                draw_ui_icon(mut v, "ic", if s.page == .Usage { s.icons.usage_a } else { s.icons.usage_m }, 15.0)
-                v.text("t", "Usage", if s.page == .Usage { nav_active } else { nav_soft })
-            }
-            let b_set = button_style(mut v, s.page == .Settings)
-            v.row("nsettings", ui.Box { style: b_set, align: .Center, justify: .SpaceBetween }) { mut v =>
-                v.on_click(.Nav { page: .Settings })
-                v.row("l", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
-                    draw_ui_icon(mut v, "ic", if s.page == .Settings { s.icons.settings_a } else { s.icons.settings_m }, 15.0)
-                    v.text("t", "Settings", if s.page == .Settings { nav_active } else { nav_soft })
-                }
-                v.text("k", "Ctrl+,", nav_muted)
-            }
+            nav_row(mut v, "nart", "Artifacts", s.page == .Artifacts, if s.page == .Artifacts { s.icons.shapes_a } else { s.icons.shapes_m }, "", .Nav { page: .Artifacts })
+            nav_row(mut v, "nauto", "Automations", s.page == .Automations, if s.page == .Automations { s.icons.auto_a } else { s.icons.auto_m }, "", .Nav { page: .Automations })
+            let plug = s.page == .Plugins || (s.page == .Plugin && s.app_open != "inbox")
+            nav_row(mut v, "nplug", "Plugins", plug, if plug { s.icons.mcp_a } else { s.icons.mcp_m }, "", .Nav { page: .Plugins })
+            nav_row(mut v, "nusage", "Usage", s.page == .Usage, if s.page == .Usage { s.icons.usage_a } else { s.icons.usage_m }, "", .Nav { page: .Usage })
+            nav_row(mut v, "nsettings", "Settings", s.page == .Settings, if s.page == .Settings { s.icons.settings_a } else { s.icons.settings_m }, "", .Nav { page: .Settings })
         }
     }
 }
 
-/// Cuts lines that are longer than `most`, and puts spaces for tabs.
-pub fn wrapped(lines: Vec<Vec<Piece>>, most: u64) -> Vec<Vec<Piece>> {
-    let out: Vec<Vec<Piece>> = []
-    for line in lines {
-        let now: Vec<Piece> = []
-        let used: u64 = 0
-        for p in line {
-            let part = ""
-            for c in p.t.chars() {
-                if used == most {
-                    if !part.is_empty() {
-                        now.push(Piece { k: p.k.clone(), t: std.mem.replace(mut part, "") })
-                    }
-                    out.push(std.mem.replace(mut now, []))
-                    used = 0
-                }
-                if c == '\t' {
-                    part.push("    ")
-                    used = if used + 4 > most { most } else { used + 4 }
-                } else {
-                    part.push_char(c)
-                    used += 1
-                }
-            }
-            if !part.is_empty() {
-                now.push(Piece { k: p.k.clone(), t: part })
-            }
+priv fn nav_row(mut v: ui.View<Msg>, key: str, name: str, on: bool, icon: ui.ImageId, more: str, move msg: Msg) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0), radius: 8.0, bg: if on { .Some(ink(CHOSEN)) } else { .None }, hover_bg: .Some(ink(if on { CHOSEN } else { HOVER })), animate: true })
+    v.row(key, ui.Box { style: st, h: .Fixed { pt: 29.0 }, align: .Center, gap: 9.0 }) { mut v =>
+        v.on_click(move msg)
+        draw_ui_icon(mut v, "ic", icon, 15.0)
+        v.text_box("t", name, .Fill, .Hug, v.style(words(if on { FG } else { SOFT }, font(13.0, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }))))
+        if !more.is_empty() {
+            v.row("n", ui.Box { style: v.style(ui.Style { bg: .Some(ink(BLOOD)), corners: .Capsule, pad: ui.Insets.xy(6.0, 0.5) }), w: .Hug }) { mut v => v.text("t", more, v.style(words(0x190506, font(11.0, ui.FACE_SEMIBOLD)))) }
         }
-        out.push(now)
     }
-    out
-}
-
-pub fn toggle_open_step(mut list: Vec<u64>, index: u64) {
-    let found: Option<u64> = .None
-    for i in 0..list.len() {
-        if list[i] == index { found = .Some(i); break }
-    }
-    if found is .Some(ix) {
-        let next: Vec<u64> = []
-        for i in 0..list.len() {
-            if i != ix { next.push(list[i]) }
-        }
-        list = next
-    } else {
-        list.push(index)
-    }
-}
-
-pub fn is_step_open(list: Vec<u64>, index: u64) -> bool {
-    for item in list {
-        if item == index { return true }
-    }
-    false
-}
-
-/// Formats elapsed ticks (120ms/tick while busy) as `14s` or `1m 22s`.
-pub fn elapsed_label(busy_ticks: u64) -> str {
-    let secs = (busy_ticks * 120) / 1000
-    if secs < 60 { "${secs}s" } else { "${secs / 60}m ${secs % 60}s" }
 }
 
 /// The room that the page has beside the sidebar and an open panel.
 pub fn main_width(s: App, mut v: ui.View<Msg>) -> f32 {
-    let side = if s.sidebar_open { 269.0 } else { 0.0 }
-    let panel = if s.page != .Thread { 0.0 } else if s.show_changes { 421.0 } else if s.show_sidechat { 401.0 } else { 0.0 }
-    v.width() - side - panel
+    v.width() - (if s.sidebar_open { 269.0 } else { 0.0 }) - panel_width(s)
 }
 
 /// Where messages are written, with what they go to: on Home larger, and with the project.
@@ -1443,7 +1557,7 @@ fn draw(s: App, mut v: ui.View<Msg>) {
         v.row("root", ui.Box { h: .Fill }) { mut v =>
             sidebar(s, mut v)
             if s.sidebar_open { vdivider(mut v, "side_div") }
-            let hide_main = s.page == .Thread && s.panel_wide && (s.show_changes || s.show_sidechat)
+            let hide_main = s.page == .Thread && s.panel_wide && (s.show_changes || s.show_sidechat || !s.panel.is_empty())
             if !hide_main {
                 v.col("main", ui.Box { h: .Fill }) { mut v =>
                     match s.page {
@@ -1451,6 +1565,9 @@ fn draw(s: App, mut v: ui.View<Msg>) {
                         .Automations => automations_view(s, mut v)
                         .Usage => usage_view(s, mut v)
                         .Settings => settings_view(s, mut v)
+                        .Artifacts => artifacts_view(s, mut v)
+                        .Plugins => plugins_view(s, mut v)
+                        .Plugin => plugin_page(s, mut v)
                         .Thread => {
                             // With a panel beside it there is room for the buttons' icons only.
                             let room = main_width(s, mut v)
@@ -1491,6 +1608,14 @@ fn draw(s: App, mut v: ui.View<Msg>) {
                                     }
                                     hint_on(s, mut v, "Changes  Ctrl+Shift+G")
                                     let x = (if s.sidebar_open { 269.0 } else { 0.0 }) + room - 250.0
+                                    if s.plugins.any(|p| p.enabled && p.panel) || s.artifacts.any(|a| a.session_id == s.open) {
+                                        v.row("tools", ui.Box { style: pill_style(mut v, !s.panel.is_empty()), w: .Hug, align: .Center }) { mut v =>
+                                            v.on_click(.OpenTools)
+                                            v.describe_click_label("Panels and artifacts")
+                                            draw_ui_icon(mut v, "ic", if s.panel.is_empty() { s.icons.shapes_m } else { s.icons.shapes_a }, 14.0)
+                                        }
+                                        hint_on(s, mut v, "Panels and artifacts")
+                                    }
                                     v.row("more", ui.Box { style: button_style(mut v, !s.menu.id.is_empty() && s.menu.id == s.open), w: .Hug }) { mut v =>
                                         v.on_click(.OpenMenu { id: s.open.clone(), x, y: 52.0 })
                                         v.describe_click_label("More")
@@ -1512,6 +1637,9 @@ fn draw(s: App, mut v: ui.View<Msg>) {
             } else if s.page == .Thread && s.show_sidechat {
                 if !hide_main { vdivider(mut v, "sc_div") }
                 sidechat_panel(s, mut v)
+            } else if s.page == .Thread && !s.panel.is_empty() {
+                if !hide_main { vdivider(mut v, "pl_div") }
+                plugin_panel(s, mut v)
             }
         }
         if s.pick.open && (s.page == .Home || s.page == .Thread) {
@@ -1638,6 +1766,33 @@ fn copy_text(text: str) needs { std.sys.Process } fails { std.sys.IoError } {
     let _ = std.sys.Process.run_status(cmd)?
 }
 
+/// How large the inside of the window is.
+fn window_size(mut r: ui.app.Runner<ui.app.Main, Msg>) -> (f32, f32) {
+    let size: (f32, f32) = (1280.0, 820.0)
+    if r.find_slot(ui.app.MAIN) is .Some(ix) {
+        let leased = r.take_slot(ix)
+        if move leased is .Some(slot) {
+            defer r.restore_slot(ix, move slot)
+            if slot.session.scene.slab.shown.find(ui.key("frame")) is .Some(at) {
+                let b = slot.session.scene.slab.shown.presented[at]
+                size = (b.w, b.h)
+            }
+        }
+    }
+    size
+}
+
+/// Opens a sealed page in the person's own browser. It gets a file of its own, which only they can read.
+fn open_outside(home: str, html: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(home, ".ichor/pages")
+    std.sys.Fs.make_dir_all(dir)?
+    let path = std.path.join(dir, "${hash_of(html)}.html")
+    std.sys.write_text(path, html)?
+    let cmd = std.sys.command("sh")
+    for a in ["-c", r#"chmod 600 "$1"; if command -v xdg-open >/dev/null 2>&1; then xdg-open "$1"; else open "$1"; fi >/dev/null 2>&1 </dev/null &"#, "sh", path] { cmd.args.push(a.clone()) }
+    let _ = std.sys.Process.run_status(cmd)?
+}
+
 /// Opens a page in the browser.
 fn open_url(url: str) needs { std.sys.Process } fails { std.sys.IoError } {
     if !url.starts_with("https://") && !url.starts_with("http://") { return }
@@ -1724,12 +1879,14 @@ pub fn main() -> u8 {
                 let end: f32 = 0.0
                 let pins: u64 = 0
                 let side_pins: u64 = 0
+                let stage = Stage {}
                 let r = ui.app.Runner.open<ui.app.Main, Msg>()
                 defer r.close()
                 while r.next(mut s,
                     { s, mut sh =>
                         sh.window(ui.app.MAIN, "Ichor", 1280.0, 820.0)
                         sh.every("tick", std.time.millis(if s.view.busy { 120 } else { 400 }), .Tick)
+                        if stage_busy(s) { sh.every("stage", std.time.millis(33), .StageTick) }
                     },
                     { _, s, mut v => draw(s, mut v) },
                     { mut s, move msg, mut cmds =>
@@ -1742,7 +1899,7 @@ pub fn main() -> u8 {
                         // A hint opens after a moment, and goes as soon as anything else is done.
                         if msg is .HintAt { text, .. } {
                             if !text.is_empty() { cmds.after(std.time.millis(420), .HintOpen { text: text.clone() }) }
-                        } else if !(msg is .Tick | .HintOpen { .. } | .FocusField | .ChartAt { .. }) { s.hint = Hint {} }
+                        } else if !(msg is .Tick | .StageTick | .HintOpen { .. } | .FocusField | .ChartAt { .. }) { s.hint = Hint {} }
                         if msg is .New | .NewScratch | .NewIn { .. } | .Open { .. } | .Dismiss { cmds.after(std.time.millis(30), .FocusField) }
                         match try act(mut s, move msg) {
                             .Ok(_) => ()
@@ -1764,6 +1921,10 @@ pub fn main() -> u8 {
                         if !s.copy.is_empty() {
                             let _ = try copy_text(s.copy)
                             s.copy = ""
+                        }
+                        if !s.outside.is_empty() {
+                            let page = std.mem.replace(mut s.outside, "")
+                            if (try open_outside(home, page)).is_err() { tell(mut s, "No browser opened it.") }
                         }
                         if !s.url.is_empty() {
                             let _ = try open_url(s.url)
@@ -1791,6 +1952,23 @@ pub fn main() -> u8 {
                         side_pins -= 1
                         let _ = to_newest(mut r, mut s, beside)
                     }
+                    let (wide, tall) = window_size(mut r)
+                    let want = wanted(s, wide, tall)
+                    let keys: Vec<str> = []
+                    for p in want { keys.push(p.key.clone()) }
+                    if keys != s.on_stage {
+                        s.on_stage = keys
+                        s.stage_hot = s.now + 3
+                    }
+                    let moved = stage.turn(want, mut s.stage_do, mut s.shots, mut s.stage_ask, mut r)
+                    if !s.stage_ask.is_empty() {
+                        answer_pages(mut s)
+                        s.stage_hot = s.now + 2
+                    }
+                    if moved || stage.state != s.stage_state {
+                        s.stage_state = stage.state
+                        r.invalidate(ui.app.MAIN)
+                    }
                     // What lies over the thread takes the wheel, so it waits until that is closed.
                     let covered = s.pick.open || s.overlay != .None || s.sheet.kind != .None || !s.menu.id.is_empty()
                     if covered {
@@ -1810,6 +1988,7 @@ pub fn main() -> u8 {
                         r.invalidate(ui.app.MAIN)
                     }
                 }
+                stage.finish()
             }
         }
         0

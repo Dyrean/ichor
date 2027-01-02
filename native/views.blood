@@ -442,7 +442,7 @@ pub fn usage_view(s: App, mut v: ui.View<Msg>) {
                             v.on_input { move ev =>
                                 match ev.kind {
                                     .Move => {
-                                        let at = ((ev.x - ev.rect.x) / ev.rect.w * count).to_i64()
+                                        let at = (ev.x / ev.rect.w * count).to_i64()
                                         if at == now_at { .Take } else { .Send(.ChartAt { slot: at }) }
                                     }
                                     .Leave => .Send(.ChartAt { slot: -1 })
@@ -703,36 +703,6 @@ priv struct ChoicesData {
     options: Vec<ChoiceOpt> = []
 }
 
-@derive(std.Json)
-priv struct WidgetHeader {
-    kind: str = ""
-    title: str = ""
-}
-
-@derive(std.Json)
-priv struct MetricsWidget {
-    title: str = ""
-    data: MetricsData = MetricsData {}
-}
-
-@derive(std.Json)
-priv struct ChartWidget {
-    title: str = ""
-    data: ChartData = ChartData {}
-}
-
-@derive(std.Json)
-priv struct TableWidget {
-    title: str = ""
-    data: TableData = TableData {}
-}
-
-@derive(std.Json)
-priv struct ChoicesWidget {
-    title: str = ""
-    data: ChoicesData = ChoicesData {}
-}
-
 priv fn split_md_row(line: str) -> Vec<str> {
     let s = line.trim()
     if s.starts_with("|") { s = s[1..s.len()].clone() }
@@ -756,7 +726,7 @@ priv fn is_md_sep(line: str) -> bool {
 }
 
 /// Renders a styled native table from either a markdown table or a widget table.
-priv fn draw_table_rows(key: str, title_text: str, cols: Vec<str>, rows: Vec<Vec<str>>, mut v: ui.View<Msg>) {
+pub fn draw_table_rows(key: str, title_text: str, cols: Vec<str>, rows: Vec<Vec<str>>, mut v: ui.View<Msg>) {
     let box = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(14.0, 10.0) })
     let hdr_bg = v.style(ui.Style { bg: .Some(ink(RAISE)), radius: 6.0, pad: ui.Insets.xy(8.0, 6.0) })
     let row_pad = v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0) })
@@ -809,90 +779,4 @@ pub fn table_block(key: str, raw: str, mut v: ui.View<Msg>) {
         li += 1
     }
     draw_table_rows(key, "", cols, rows, mut v)
-}
-
-/// Renders a rich in-thread widget (`metrics`, `chart`, `table`, `choices`, `html`/`svg` summary).
-pub fn widget_block(key: str, raw_json: str, w: f32, mut v: ui.View<Msg>) {
-    let room = w
-    let hdr = (try std.json.decode<WidgetHeader>(raw_json)).ok() ?? WidgetHeader {}
-    let card = card_style(mut v)
-    let tile_st = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(LINE)), border_w: 1.0, radius: 9.0, pad: ui.Insets.xy(12.0, 10.0) })
-    let title_st = v.style(words(FG, font(13.5, ui.FACE_SEMIBOLD)))
-    let muted = v.style(words(MUTED, font(11.5)))
-    let fg = v.style(words(FG, font(13.5)))
-    let val_fg = v.style(words(FG, font(18.0, ui.FACE_SEMIBOLD)))
-    let val_good = v.style(words(0x9ccc8f, font(18.0, ui.FACE_SEMIBOLD)))
-    let val_bad = v.style(words(BLOOD, font(18.0, ui.FACE_SEMIBOLD)))
-
-    if hdr.kind == "metrics" {
-        if (try std.json.decode<MetricsWidget>(raw_json)).ok() is .Some(w) {
-            v.col(key, ui.Box { style: card, gap: 10.0 }) { mut v =>
-                if !w.title.is_empty() { v.text("wt", w.title, title_st) }
-                v.row("mrow", ui.Box { gap: 10.0 }) { mut v =>
-                    let mi: u64 = 0
-                    for item in w.data.items {
-                        let vst = if item.tone == "good" { val_good } else if item.tone == "bad" { val_bad } else { val_fg }
-                        v.col("m$mi", ui.Box { style: tile_st, gap: 3.0 }) { mut v =>
-                            v.text("l", item.label, muted)
-                            v.text("v", item.value, vst)
-                            if !item.sub.is_empty() { v.text("s", item.sub, muted) }
-                        }
-                        mi += 1
-                    }
-                }
-            }
-            return
-        }
-    } else if hdr.kind == "chart" {
-        if (try std.json.decode<ChartWidget>(raw_json)).ok() is .Some(w) {
-            let vals: Vec<f64> = []
-            for p in w.data.items { vals.push(p.value) }
-            v.col(key, ui.Box { style: card, gap: 10.0 }) { mut v =>
-                v.row("ch", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
-                    v.text("wt", if w.title.is_empty() { "Chart" } else { w.title.clone() }, title_st)
-                    if !w.data.unit.is_empty() { v.text("u", w.data.unit, muted) }
-                }
-                widget_chart(mut v, "wc", room - 34.0, 170.0, w.data.type == "line", vals)
-                v.row("clabs", ui.Box { justify: .SpaceBetween, gap: 6.0 }) { mut v =>
-                    let ci: u64 = 0
-                    for p in w.data.items {
-                        if ci < 10 {
-                            v.text("cl$ci", short(p.label, 12), muted)
-                        }
-                        ci += 1
-                    }
-                }
-            }
-            return
-        }
-    } else if hdr.kind == "table" {
-        if (try std.json.decode<TableWidget>(raw_json)).ok() is .Some(w) {
-            draw_table_rows(key, w.title, w.data.columns, w.data.rows, mut v)
-            return
-        }
-    } else if hdr.kind == "choices" {
-        if (try std.json.decode<ChoicesWidget>(raw_json)).ok() is .Some(w) {
-            v.col(key, ui.Box { style: card, gap: 10.0 }) { mut v =>
-                if !w.title.is_empty() { v.text("wt", w.title, title_st) }
-                if !w.data.prompt.is_empty() { v.text("pr", w.data.prompt, fg) }
-                let oi: u64 = 0
-                for opt in w.data.options {
-                    let btn = button_style(mut v, false)
-                    v.col("opt_$oi", ui.Box { style: btn, gap: 2.0 }) { mut v =>
-                        v.on_click(.QuickReply { text: if opt.reply.is_empty() { opt.label.clone() } else { opt.reply.clone() } })
-                        v.text("l", opt.label, title_st)
-                        if !opt.description.is_empty() { v.text("d", opt.description, muted) }
-                    }
-                    oi += 1
-                }
-            }
-            return
-        }
-    }
-
-    // Fallback for html/svg or unknown widget
-    v.col(key, ui.Box { style: card, gap: 4.0 }) { mut v =>
-        v.text("wt", if hdr.title.is_empty() { "Visual card" } else { hdr.title.clone() }, title_st)
-        v.text("wd", "Interactive ${hdr.kind} card", muted)
-    }
 }
