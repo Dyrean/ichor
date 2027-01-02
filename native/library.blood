@@ -82,7 +82,7 @@ priv fn artifact_page(s: App, mut v: ui.View<Msg>) {
         v.spacer("g", .Fill, .Fixed { pt: 1.0 })
         if s.art.kind != "markdown" { icon_button(s, mut v, "out", s.icons.open, "Open in the browser", .OpenArtOutside) } else { icon_button(s, mut v, "copy", s.icons.copy, "Copy", .CopyText { text: s.art.content.clone() }) }
         icon_button(s, mut v, "save", s.icons.folder, "Save to the project", .SaveArtifact)
-        if !s.art.id.starts_with("card.") { icon_button(s, mut v, "del", if s.confirm_delete { s.icons.trash_a } else { s.icons.trash_m }, if s.confirm_delete { "Press again to delete" } else { "Delete" }, .DeleteArtifact) }
+        if !s.art.id.starts_with("card.") { icon_button(s, mut v, "del", s.icons.trash_m, "Delete", .DeleteArtifact) }
     }
     divider(mut v, "l")
     if s.art.kind == "markdown" {
@@ -148,7 +148,7 @@ priv fn plugin_row(s: App, p: PluginInfo, mut v: ui.View<Msg>) {
             }
             if p.enabled && (p.app || p.panel) { quiet(mut v, "open", if p.app { "Open" } else { "Open beside a thread" }, if p.app { .OpenApp { id: p.id.clone() } } else { .OpenPanel { id: p.id.clone() } }) }
             if p.enabled && !p.settings.is_empty() { icon_button(s, mut v, "set", s.icons.tune_m, "Settings", .OpenSheet { kind: .PluginSettings, id: p.id.clone() }) }
-            if p.removable || !p.source.is_empty() { icon_button(s, mut v, "del", if s.sure_of == p.id { s.icons.trash_a } else { s.icons.trash_m }, if s.sure_of == p.id { "Press again to remove" } else { "Remove" }, .RemovePlugin { id: p.id.clone() }) }
+            if p.removable || !p.source.is_empty() { icon_button(s, mut v, "del", s.icons.trash_m, "Remove", .RemovePlugin { id: p.id.clone() }) }
             switch(mut v, "on", p.enabled, .EnablePlugin { id: p.id.clone(), on: !p.enabled })
         }
         if !p.description.is_empty() { v.text_box("d", p.description, .Fill, .Hug, text) }

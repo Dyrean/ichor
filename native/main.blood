@@ -220,6 +220,9 @@ pub enum Msg {
     Resize { side: bool, to: i64 }
     SetTheme { id: str }
     SetNotes { on: bool }
+    /// Goes on with what the dialog asked about.
+    Yes
+    CopyReport
     SetStill { on: bool }
     LiquidTick
     RunChecks
@@ -284,7 +287,9 @@ pub struct App {
     pub plugins: Vec<PluginInfo> = []
     pub plugin_idea: ui.TextField = ui.TextField {}
     /// The plugin whose removal was asked for once.
-    pub sure_of: str = ""
+    /// The dialog that asks first, and whether someone just said yes.
+    pub sure: Option<Sure> = .None
+    pub yes: bool = false
     /// The plugin whose page is open, and the one whose panel is beside the thread.
     pub app_open: str = ""
     pub panel: str = ""
@@ -342,7 +347,6 @@ pub struct App {
     pub hub: Hub = Hub {}
     pub known_skills: Vec<SkillItem> = []
     pub skills_of: str = ""
-    pub sure_device: str = ""
     /// The folder that a file dialog writes into, while one is open.
     pub pick_dir: str = ""
     pub want_pick: bool = false
@@ -363,7 +367,6 @@ pub struct App {
     pub left_out: Vec<str> = []
     /// Projects that show all their threads.
     pub older: Vec<str> = []
-    pub sure_archive: bool = false
     /// Where one has been, and which of these places one is at.
     pub been: Vec<Place> = []
     pub been_at: u64 = 0
@@ -401,7 +404,6 @@ pub struct App {
     pub show_changes: bool = false
     pub show_sidechat: bool = false
     pub panel_wide: bool = false
-    pub confirm_delete: bool = false
     pub sidechat_id: str = ""
     pub sidechat_view: ThreadView = ThreadView { rev: "" }
     pub sidechat_draft: Area = Area {}
@@ -562,7 +564,6 @@ pub fn open_thread(mut s: App, id: str) needs { http.Client } fails { Trouble } 
     s.sidechat_id = ""
     s.sidechat_view = ThreadView { rev: "" }
     s.sidechat_draft.set("")
-    s.confirm_delete = false
     s.side_typing = false
     s.away = false
     s.diff = GitDiff {}
@@ -803,11 +804,13 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         }
         .Open { id } => open_thread(mut s, id)?
         .DeleteThread { id } => {
-            if !s.confirm_delete {
-                s.confirm_delete = true
+            if !s.yes {
+                let (title, text) = thread_loss(s, id)
+                let _ = is_sure(mut s, title, text, "Delete", .DeleteThread { id: id.clone() })
+                let away = if thread_of(s, id) is .Some(t) { t.archived != 0 } else { true }
+                if s.sure is .Some(k) && !away { s.sure = .Some(Sure { title: k.title.clone(), text: k.text.clone(), go: k.go.clone(), then: k.then.clone(), other: .Some(.Do { id: id.clone(), act: .Archive }), other_name: "Archive instead" }) }
                 return
             }
-            s.confirm_delete = false
             s.menu = Menu {}
             delete_thread(s.base, s.key, id)?
             if s.open == id {
@@ -1144,6 +1147,9 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             s.mcp_servers = toggle_mcp_hub(s.base, s.key, id, enabled)?
         }
         .DeleteMcp { id } => {
+            let name = id.clone()
+            for x in s.mcp_servers { if x.id == id { name = x.name.clone() } }
+            if !is_sure(mut s, "Remove $name?", "No agent can use this MCP server any more. What you entered for it is forgotten.", "Remove", .DeleteMcp { id: id.clone() }) { return }
             s.mcp_servers = delete_mcp_hub(s.base, s.key, id)?
             s.mcp_note = "Removed"
         }
@@ -1219,7 +1225,6 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         .OpenMenu { id, x, y } => {
             s.menu = Menu { id, x, y }
             s.pick.open = false
-            s.confirm_delete = false
         }
         .OpenMeter { right, top } => {
             s.menu = Menu { id: "meter", x: right, y: top, page: "meter" }
@@ -1227,7 +1232,10 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             s.limits = (try limits(s.base, s.key)).ok() ?? s.limits
         }
         .MenuPage { page } => s.menu.page = page
-        .Do { id, act } => do_act(mut s, id, act)?
+        .Do { id, act } => {
+            s.sure = .None
+            do_act(mut s, id, act)?
+        }
         .OpenSheet { kind, id } => open_sheet(mut s, kind, id)?
         .SetSheet { what, value } => set_sheet(mut s, what, value)
         .SheetLine { which, change } => {
@@ -1248,10 +1256,7 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         }
         .SaveSheet => save_sheet(mut s)?
         .DeleteSheet => {
-            if !s.sheet.sure {
-                s.sheet.sure = true
-                return
-            }
+            if !is_sure(mut s, "Delete “${short(s.sheet.name.value, 40)}”?", if s.sheet.kind == .Agent { "Ichor forgets how to start it. Threads that used it stay, and go on with another agent." } else { "It doesn't start any more. Threads that it made stay." }, "Delete", .DeleteSheet) { return }
             if s.sheet.kind == .Agent {
                 raw_delete(s.base, s.key, "/api/providers/${url_encode(s.sheet.id)}")?
                 s.sheet = Sheet {}
@@ -1264,6 +1269,11 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         }
         .LaunchGoal { goal } => open_launch(mut s, goal)
         .GoalAct { goal, action } => {
+            if action == "delete" {
+                let title = ""
+                for g in s.goals.goals { if g.id == goal { title = g.title.clone() } }
+                if !is_sure(mut s, "Delete the goal “${short(title, 40)}”?", "The Captain stops working towards it, and how far it got is forgotten.", "Delete", .GoalAct { goal, action: action.clone() }) { return }
+            }
             act_on_goal(s.base, s.key, s.open, goal, action, .None)?
             s.goals = goals(s.base, s.key, s.open)?
         }
@@ -1285,7 +1295,6 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             s.page = .Artifacts
             s.menu = Menu {}
             s.overlay = .None
-            s.confirm_delete = false
         }
         .OpenArtOutside => s.outside = sealed(s.art.content, s.art.kind, false, "", s.prefs.theme)
         .SaveArtifact => {
@@ -1295,11 +1304,7 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             open_save(mut s, session, "${if name.is_empty() { "page" } else { name }}.$end", text)
         }
         .DeleteArtifact => {
-            if !s.confirm_delete {
-                s.confirm_delete = true
-                return
-            }
-            s.confirm_delete = false
+            if !is_sure(mut s, "Delete “${short(s.art.title, 40)}”?", "The artifact is deleted for good. What was said about it stays in its thread.", "Delete", .DeleteArtifact) { return }
             remove_artifact(s.base, s.key, s.art.session_id, s.art.id)?
             load_page_data(mut s, .Artifacts)?
         }
@@ -1336,11 +1341,7 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             if !on && s.panel == id { s.panel = "" }
         }
         .RemovePlugin { id } => {
-            if s.sure_of != id {
-                s.sure_of = id
-                return
-            }
-            s.sure_of = ""
+            if !is_sure(mut s, "Remove ${plugin_title(s, id)}?", "Its files are deleted from Ichor. What you kept with it, such as cards and notes, stays.", "Remove", .RemovePlugin { id: id.clone() }) { return }
             raw_delete(s.base, s.key, "/api/plugins/${url_encode(id)}")?
             s.plugins = plugins(s.base, s.key)?
         }
@@ -1468,11 +1469,12 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         } else { s.left_out.push(path) }
         .AskPull => s.draft.set("Open a pull request for this work. If it isn't on a branch of its own yet, make one. Commit only what belongs to it, push the branch, and use gh pr create with a short title, what changed and how you checked it. Then call watch_pull_request with its address.")
         .ArchiveSettled => {
-            if !s.sure_archive {
-                s.sure_archive = true
+            let done: u64 = 0
+            for t in s.threads { if t.settled != 0 && t.archived == 0 { done += 1 } }
+            if !s.yes {
+                let _ = is_sure(mut s, if done == 1 { "Archive the settled thread?" } else { "Archive all $done settled threads?" }, "They move to Archive, where you can restore them. Those with unfinished work or an open pull request stay.", "Archive", .ArchiveSettled)
                 return
             }
-            s.sure_archive = false
             let ids: Vec<str> = []
             for t in s.threads { if t.settled != 0 && t.archived == 0 { ids.push(t.id.clone()) } }
             let n = archive_settled(s.base, s.key, ids)?
@@ -1558,17 +1560,30 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         }
         .LiquidTick => ()
         .SetStill { on } => s.prefs.still = on
+        .Yes => {
+            let asked = std.mem.replace(mut s.sure, .None)
+            if move asked is .Some(k) {
+                let Sure { then, .. } = move k
+                s.yes = true
+                let went = try act_on(mut s, move then)
+                s.yes = false
+                went?
+            }
+        }
+        .CopyReport => {
+            s.copy = "# ${s.sheet.name.value.trim()}\n\n${report_text(s)}"
+            tell(mut s, "Copied the report.")
+        }
         .SetNotes { on } => s.prefs.quiet = !on
         .LinkDevice => {
             s.copy = "${s.base}/#join=${device_link(s.base, s.key)?}"
             s.pair_note = "The link is on your clipboard. It signs in one device with full access, once, in the next 10 minutes."
         }
         .RemoveDevice { id } => {
-            if s.sure_device != id {
-                s.sure_device = id
-                return
-            }
-            s.sure_device = ""
+            let named = ("This device", false)
+            for d in s.access.devices { if d.id == id { named = (d.name.clone(), d.here == 1) } }
+            let (name, here) = named
+            if !is_sure(mut s, if here { "Sign out this app?" } else { "Remove $name?" }, if here { "You have to sign in again to use Ichor here." } else { "It is signed out at once, and has to be let in again." }, if here { "Sign out" } else { "Remove" }, .RemoveDevice { id: id.clone() }) { return }
             raw_delete(s.base, s.key, "/api/devices/$id")?
             s.access = access(s.base, s.key)?
         }
@@ -1579,17 +1594,20 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         .HintAt { text, x, y } => s.hint = Hint { text, x, y }
         .HintOpen { text } => s.hint.open = s.hint.text == text
         .Dismiss => {
+            // Only the question goes, and not what it was asked from.
+            if s.sure is .Some(_) {
+                s.sure = .None
+                return
+            }
             // First only the list over the message box goes.
             if !s.options.is_empty() {
                 s.options = []
                 return
             }
-            s.sure_archive = false
             s.picture = ""
             s.menu = Menu {}
             s.sheet = Sheet {}
             s.pick.open = false
-            s.confirm_delete = false
             s.overlay = .None
             if s.draft.is_empty() { s.suggestion = "" }
         }
@@ -1827,6 +1845,7 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
             let plug = s.page == .Plugins || (s.page == .Plugin && s.app_open != "inbox")
             nav_button(s, mut v, "nplug", "Plugins", plug, if plug { s.icons.mcp_a } else { s.icons.mcp_m }, .Nav { page: .Plugins })
             nav_button(s, mut v, "nusage", "Usage", s.page == .Usage, if s.page == .Usage { s.icons.usage_a } else { s.icons.usage_m }, .Nav { page: .Usage })
+            nav_button(s, mut v, "nreport", "Report a problem or an idea", s.sheet.kind == .Report, s.icons.report, .OpenSheet { kind: .Report, id: "" })
             nav_button(s, mut v, "nsettings", "Settings  Ctrl+,", s.page == .Settings, if s.page == .Settings { s.icons.settings_a } else { s.icons.settings_m }, .Nav { page: .Settings })
         }
     }
@@ -1861,12 +1880,7 @@ priv fn history_lists(s: App, mut v: ui.View<Msg>) {
                     draw_ui_icon(mut v, "ch", if open { s.icons.chevron } else { s.icons.next }, 12.0)
                 }
                 if open && name == "settled" && !list.is_empty() {
-                    if s.sure_archive {
-                        v.row("sure", ui.Box { style: pill_style(mut v, true), w: .Hug }) { mut v =>
-                            v.on_click(.ArchiveSettled)
-                            v.text("t", "Archive all?", soft)
-                        }
-                    } else { icon_button(s, mut v, "all", s.icons.archive, "Archive all of these", .ArchiveSettled) }
+                    icon_button(s, mut v, "all", s.icons.archive, "Archive all of these", .ArchiveSettled)
                 }
             }
             if !open { continue }
@@ -1886,7 +1900,9 @@ priv fn history_lists(s: App, mut v: ui.View<Msg>) {
 /// A page's sign at the lower edge of the sidebar. Its name shows when the pointer rests on it.
 priv fn nav_button(s: App, mut v: ui.View<Msg>, key: str, name: str, on: bool, icon: ui.ImageId, move msg: Msg) {
     let st = v.style(ui.Style { radius: 9.0, bg: if on { .Some(ink(CHOSEN)) } else { .None }, hover_bg: .Some(ink(if on { CHOSEN } else { HOVER })) })
-    v.row(key, ui.Box { style: st, w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center }) { mut v =>
+    let each = (s.prefs.side_w.to_f32() - 20.0) / 8.0
+    let wide = if each > 36.0 { 36.0 } else { each }
+    v.row(key, ui.Box { style: st, w: .Fixed { pt: wide }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center }) { mut v =>
         v.on_click(move msg)
         v.describe_click_label(name)
         draw_ui_icon(mut v, "ic", icon, 17.0)
@@ -2160,6 +2176,7 @@ fn draw(s: App, mut v: ui.View<Msg>) {
         if s.sheet.kind != .None { sheet_overlay(s, mut v) }
         if s.menu.page == "meter" { meter_card(s, mut v) } else if s.menu.page == "mode" { mode_menu(s, mut v) } else if !s.menu.id.is_empty() { menu_overlay(s, mut v) }
         if !s.picture.is_empty() { picture_overlay(s, mut v) }
+        sure_overlay(s, mut v)
         toast(s, mut v)
         hint_overlay(s, mut v)
         rail_card(s, mut v)

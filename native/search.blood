@@ -10,6 +10,7 @@ pub enum Found {
     Captain
     Automation
     Side
+    Report
     Thread { id: str }
     Said { id: str, text: str }
 }
@@ -51,6 +52,7 @@ pub fn found(s: App) -> Vec<Hit> {
         Hit { group: "Go to", title: "Plugins", what: .Page { page: .Plugins } }
         Hit { group: "Go to", title: "Issues and pull requests", what: .Page { page: .Hub } }
         Hit { group: "Go to", title: "Old sessions", what: .Page { page: .Past } }
+        Hit { group: "Actions", title: "Report a problem or an idea", what: .Report }
         Hit { group: "Go to", title: "Usage and limits", what: .Page { page: .Usage } }
         Hit { group: "Go to", title: "Settings", more: "Ctrl+,", what: .Page { page: .Settings } }
     ]
@@ -73,6 +75,7 @@ pub fn go_to(what: Found) -> Msg {
         .Captain => .OpenSheet { kind: .Captain, id: "" }
         .Automation => .OpenSheet { kind: .Automation, id: "" }
         .Side => .ToggleSidebar
+        .Report => .OpenSheet { kind: .Report, id: "" }
         .Thread { id } | .Said { id, .. } => .Open { id: id.clone() }
     }
 }
@@ -88,6 +91,7 @@ priv fn icon_of(s: App, what: Found, mut v: ui.View<Msg>) {
         .Captain => draw_ui_icon(mut v, "mark", s.icons.crown_a, 15.0)
         .Automation => draw_ui_icon(mut v, "mark", s.icons.auto_m, 15.0)
         .Side => draw_ui_icon(mut v, "mark", s.icons.layers, 15.0)
+        .Report => draw_ui_icon(mut v, "mark", s.icons.report, 15.0)
     }
 }
 

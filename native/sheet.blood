@@ -21,6 +21,8 @@ pub enum SheetKind {
     Agent
     /// A pull request to be woken by.
     Watch
+    /// A problem or an idea, for the makers of Ichor.
+    Report
 }
 
 @derive(Eq, Copy)
@@ -57,7 +59,6 @@ pub struct Sheet {
     pub day: i64 = 1
     pub mode: str = "edit"
     pub single: bool = false
-    pub sure: bool = false
     /// What goes into a file that is saved.
     pub body: str = ""
     /// A plugin that is being looked at before it is added.
@@ -268,6 +269,10 @@ pub fn open_sheet(mut s: App, kind: SheetKind, id: str) needs { http.Client } fa
             k.body = std.text.join(a.command, " ")
         }
         .SaveFile | .AddPlugin | .Branch | .Undo | .None => ()
+        .Report => {
+            k.single = true
+            k.when = "bug"
+        }
         .Watch => if t is .Some(x) { k.name.set(x.pull_url) }
     }
     s.sheet = move k
@@ -361,6 +366,10 @@ pub fn save_sheet(mut s: App) needs { http.Client } fails { Trouble } {
             if name.is_empty() { fail Trouble { say: "Give the project a name." } }
             promote_thread(base, key, id, name)?
             tell(mut s, "Made a project. The files stayed where they are.")
+        }
+        .Report => {
+            if name.is_empty() { fail Trouble { say: "Say in a few words what it is." } }
+            s.url = report_url(s)
         }
         .Watch => {
             watch_pull(base, key, id, name)?
@@ -531,7 +540,7 @@ priv fn save_captain(mut s: App, name: str) needs { http.Client } fails { Troubl
 
 const SHEET_W: f32 = 600.0
 
-priv fn label(mut v: ui.View<Msg>, key: str, name: str, hint: str, body: |mut ui.View<Msg>| -> ()) {
+pub fn label(mut v: ui.View<Msg>, key: str, name: str, hint: str, body: |mut ui.View<Msg>| -> ()) {
     let head = v.style(words(SOFT, font(12.5, ui.FACE_MEDIUM)))
     let muted = v.style(words(MUTED, font(12.0)))
     v.col(key, ui.Box { gap: 6.0 }) { mut v =>
@@ -547,13 +556,13 @@ pub fn field_style(mut v: ui.View<Msg>) -> ui.StyleId {
     v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(11.0, 7.0), font: font(13.5) })
 }
 
-priv fn line(mut v: ui.View<Msg>, key: str, hint: str, f: ui.TextField, which: Line) {
+pub fn line(mut v: ui.View<Msg>, key: str, hint: str, f: ui.TextField, which: Line) {
     let st = field_style(mut v)
     v.text_field(key, hint, f, ui.FieldSpec { style: st }) { move change => .SheetLine { which, change: move change } }
     v.on_key(.Enter, ui.Mods {}, .SaveSheet)
 }
 
-priv fn words_box(mut v: ui.View<Msg>, key: str, hint: str, a: Area, which: Words, least: u64) {
+pub fn words_box(mut v: ui.View<Msg>, key: str, hint: str, a: Area, which: Words, least: u64) {
     let st = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(4.0, 1.0) })
     v.col(key, ui.Box { style: st }) { mut v =>
         area_field(a, mut v, "a", hint, SHEET_W - 54.0, least, 9, { move change => .SheetWords { which, change: move change } }) { mut v =>
@@ -598,7 +607,7 @@ priv fn folders_row(s: App, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn tick_line(s: App, mut v: ui.View<Msg>, key: str, text: str, hint: str, on: bool) {
+pub fn tick_line(s: App, mut v: ui.View<Msg>, key: str, text: str, hint: str, on: bool) {
     let fg = v.style(words(FG, font(13.0)))
     let muted = v.style(words(MUTED, font(12.0)))
     let _ = s
@@ -647,6 +656,7 @@ pub fn sheet_overlay(s: App, mut v: ui.View<Msg>) {
         .AddPlugin => if k.found.status == "ready" { (k.found.title.clone(), k.found.description.clone(), "Add") } else { ("Add a plugin", "From a Git repository or a folder on this computer. You see what is in it before anything of it is used.", "Look inside") }
         .PluginSettings => (plugin_title(s, k.id), "", "Save")
         .Undo => ("Take this message back?", "It and everything after it leave the conversation, and your words go back into the message box. You can put it all back until you send something new.", "Take it back")
+        .Report => ("Report a problem or an idea", "It opens on GitHub with everything filled in, and is sent there.", "Open on GitHub")
         .Watch => ("Watch a pull request", "The thread goes on when its checks fail or pass, when someone reviews or comments, and when it no longer merges. Leave it empty to stop.", "Save")
         .Project => ("Project settings", "For every agent that works in this folder. They are kept in Ichor, not in the project.", "Save")
         .Agent => (if k.id.is_empty() { "Add an agent" } else { "Set up ${harness_name(s, k.id)}" }, if k.id.is_empty() { "Any agent that speaks ACP." } else { "Leave things empty to start it as usual." }, "Save")
@@ -689,6 +699,7 @@ pub fn sheet_overlay(s: App, mut v: ui.View<Msg>) {
                     .AddPlugin => add_plugin_body(s, mut v)
                     .PluginSettings => plugin_settings_body(s, mut v)
                     .Undo => undo_body(s, mut v)
+                    .Report => report_body(s, mut v)
                     .Watch => label(mut v, "name", "Address", "") { mut v => line(mut v, "f", "https://github.com/owner/repo/pull/12", k.name, .Name) }
                     .Project => {
                         label(mut v, "memory", "Notes for agents", "How tests and builds run, quirks, conventions") { mut v => words_box(mut v, "b", "Run the tests with: make check", k.plan, .Plan, 5) }
@@ -709,7 +720,8 @@ pub fn sheet_overlay(s: App, mut v: ui.View<Msg>) {
             }
             divider(mut v, "fl")
             v.row("foot", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
-                if (k.kind == .Automation && !k.id.is_empty()) || (k.kind == .Agent && k.when == "own") { quiet(mut v, "del", if k.sure { "Press again to delete" } else { "Delete" }, .DeleteSheet) }
+                if (k.kind == .Automation && !k.id.is_empty()) || (k.kind == .Agent && k.when == "own") { quiet(mut v, "del", "Delete…", .DeleteSheet) }
+                if k.kind == .Report { quiet(mut v, "copy", "Copy the report", .CopyReport) }
                 v.spacer("grow", .Fill, .Fixed { pt: 1.0 })
                 quiet(mut v, "no", "Cancel", .Dismiss)
                 primary(mut v, "yes", go, .SaveSheet)

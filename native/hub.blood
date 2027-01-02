@@ -86,7 +86,6 @@ pub struct Hub {
     pub to: str = ""
     pub title: ui.TextField = ui.TextField {}
     pub making: bool = false
-    pub sure: str = ""
     pub loading: bool = false
     pub trouble: str = ""
 }
@@ -173,7 +172,6 @@ pub fn open_hub(mut s: App, number: i64) needs { http.Client } fails { Trouble }
     s.hub.shown = []
     s.hub.tab = "talk"
     s.hub.to = ""
-    s.hub.sure = ""
     s.hub.words = Area.new("hubwords", "", s.now.to_u64() * 16)
     read_item(mut s)?
 }
@@ -323,12 +321,17 @@ pub fn act_hub(mut s: App, what: str, value: str) needs { http.Client } fails { 
             s.hub.words.set("")
         }
         "merge" | "close" | "reopen" => {
-            // These change what everyone sees, so they take a second press.
-            if s.hub.sure != "$what$value" {
-                s.hub.sure = "$what$value"
+            // These change what everyone sees.
+            let n = s.hub.open
+            let kind = if s.hub.kind == "pull" { "pull request" } else { "issue" }
+            let bad: u64 = 0
+            for c in s.hub.item.checks { if c.s != "passed" { bad += 1 } }
+            let warn = "${if bad == 0 { "" } else if bad == 1 { " One check has not passed." } else { " $bad checks have not passed." }}${if s.hub.item.decision == .Some("CHANGES_REQUESTED") { " Someone asked for changes." } else { "" }}"
+            let (title, text, go) = if what == "merge" { ("Merge #$n into ${s.hub.item.base}?", "${s.hub.item.title}.$warn", match value { "squash" => "Squash and merge", "rebase" => "Rebase and merge", _ => "Merge" }) } else if what == "close" { ("Close $kind #$n?", "Everyone who follows it hears about it. It can be opened again.", "Close it") } else { ("Open $kind #$n again?", "Everyone who follows it hears about it.", "Open it") }
+            if !is_sure(mut s, title, text, go, .Hub { what: what.clone(), value: value.clone() }) {
+                if s.sure is .Some(k) { s.sure = .Some(Sure { title: k.title.clone(), text: k.text.clone(), go: k.go.clone(), then: k.then.clone(), loss: what == "close" }) }
                 return
             }
-            s.hub.sure = ""
             let ask = about(s, what)
             ask.method = value.clone()
             ask.head = s.hub.item.head.clone()
@@ -563,11 +566,11 @@ priv fn writer(s: App, w: f32, mut v: ui.View<Msg>) {
     v.row("do", ui.Box { gap: 7.0, align: .Center }) { mut v =>
         if pull && i.state == "OPEN" && to.is_empty() {
             for m in s.hub.repo.methods {
-                quiet(mut v, "m$m", if s.hub.sure == "merge$m" { "Press again to merge" } else { match m { "squash" => "Squash and merge", "rebase" => "Rebase and merge", _ => "Merge" } }, .Hub { what: "merge", value: m.clone() })
+                quiet(mut v, "m$m", match m { "squash" => "Squash and merge…", "rebase" => "Rebase and merge…", _ => "Merge…" }, .Hub { what: "merge", value: m.clone() })
             }
         }
-        if i.state == "OPEN" && to.is_empty() { quiet(mut v, "close", if s.hub.sure == "close" { "Press again to close" } else { "Close" }, .Hub { what: "close", value: "" }) }
-        if i.state == "CLOSED" { quiet(mut v, "reopen", if s.hub.sure == "reopen" { "Press again" } else { "Open again" }, .Hub { what: "reopen", value: "" }) }
+        if i.state == "OPEN" && to.is_empty() { quiet(mut v, "close", "Close…", .Hub { what: "close", value: "" }) }
+        if i.state == "CLOSED" { quiet(mut v, "reopen", "Open again…", .Hub { what: "reopen", value: "" }) }
         v.spacer("g", .Fill, .Fixed { pt: 1.0 })
         if !to.is_empty() { quiet(mut v, "no", "Cancel", .Hub { what: "to", value: "" }) }
         if pull && i.state == "OPEN" && to.is_empty() {

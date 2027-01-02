@@ -252,9 +252,16 @@ test "ichor:// deeplinks and side chat fullscreen toggles work" {
         http.ClientStubCtrl.on_delete("/api/sessions/s1", 200, "true")
         http.ClientStubCtrl.on_get("/api/sessions", 200, "[]")
         act(mut s, .DeleteThread { id: "s1" })?
-        assert s.confirm_delete && s.open == "s1"
+        // A dialog asks first. Escape leaves everything as it is.
+        let dialog = ui.key("frame").child("sure").child("pane").child("do")
+        assert s.sure is .Some(k) && k.title == "Delete “One”?" && k.text.contains("project stay") && s.open == "s1"
+        assert pressed(s, dialog.child("no"))[0] is .Dismiss && pressed(s, dialog.child("other"))[0] is .Do { id: "s1", act: .Archive }
+        act(mut s, .Dismiss)?
+        assert s.sure is .None && s.threads.len() == 2
         act(mut s, .DeleteThread { id: "s1" })?
-        assert !s.confirm_delete && s.open.is_empty() && s.page == .Home && s.threads.is_empty()
+        assert pressed(s, dialog.child("yes"))[0] is .Yes
+        act(mut s, .Yes)?
+        assert s.sure is .None && !s.yes && s.open.is_empty() && s.page == .Home && s.threads.is_empty()
     }
 }
 
@@ -301,7 +308,7 @@ test "the picker searches, moves, keeps favorites and remembers efforts" {
     }
 }
 
-test "a thread's menu pins, makes Captains and crews, and deletes after a second press" {
+test "a thread's menu pins, makes Captains and crews, and asks before it deletes" {
     let s = sample()
     s.threads.push(Thread { id: "c1", title: "Mobile", cwd: "/x/site", is_lead: 1, about: "The app" })
     s.threads.push(Thread { id: "h1", title: "Helper", cwd: "/x/site", parent_id: "c1" })
@@ -321,7 +328,7 @@ test "a thread's menu pins, makes Captains and crews, and deletes after a second
         assert s.menu.id.is_empty() && crew_of(s, "c1").len() == 1
         act(mut s, .OpenMenu { id: "s1", x: 90.0, y: 200.0 })?
         act(mut s, .DeleteThread { id: "s1" })?
-        assert s.confirm_delete && s.threads.len() == 2
+        assert s.sure is .Some(_) && s.menu.id.is_empty() && s.threads.len() == 2
     }
 }
 
@@ -640,9 +647,9 @@ test "older threads open on a press, and finished ones have a place of their own
         act(mut s, .ToggleHistory { name: "settled" })?
         assert pressed(s, side.child("history").child("h_settled").child("all"))[0] is .ArchiveSettled
         act(mut s, .ArchiveSettled)?
-        assert s.sure_archive
-        act(mut s, .ArchiveSettled)?
-        assert !s.sure_archive && s.notice == "Archived 1 thread."
+        assert s.sure is .Some(k) && k.title == "Archive the settled thread?"
+        act(mut s, .Yes)?
+        assert s.sure is .None && s.notice == "Archived 1 thread."
     }
 }
 

@@ -252,7 +252,7 @@ pub fn menu_overlay(s: App, mut v: ui.View<Msg>) {
                 item(mut v, "copydir", s.icons.copy, "Copy folder path", .Do { id: id.clone(), act: .CopyFolder })
                 gap_line(mut v, "g3")
                 item(mut v, "archive", if t.archived != 0 { s.icons.restore } else { s.icons.archive }, if t.archived != 0 { "Restore" } else { "Archive" }, .Do { id: id.clone(), act: if t.archived != 0 { .Restore } else { .Archive } })
-                item(mut v, "delete", s.icons.trash_a, if s.confirm_delete { "Press again to delete" } else { "Delete…" }, .DeleteThread { id: id.clone() }, true)
+                item(mut v, "delete", s.icons.trash_a, "Delete…", .DeleteThread { id: id.clone() }, true)
             }
         }
     }

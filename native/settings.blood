@@ -85,6 +85,12 @@ priv fn general(s: App, mut v: ui.View<Msg>) {
             if !s.update.latest.is_empty() && (s.update.state.is_empty() || s.update.state == "failed") { primary(mut v, "go", "Update", .UpdateIchor) }
         }
     }
+    block_of(mut v, "help", "Help", "") { mut v =>
+        setting(mut v, "r", true) { mut v =>
+            names(mut v, "Something is wrong, or missing?", "", "Tell the people who make Ichor. You see everything before it is sent.")
+            quiet(mut v, "go", "Report it…", .OpenSheet { kind: .Report, id: "" })
+        }
+    }
     block_of(mut v, "keys", "Keyboard", "") { mut v =>
         let first = true
         for (name, keys) in [
@@ -235,7 +241,7 @@ priv fn devices_page(s: App, mut v: ui.View<Msg>) {
                 names(mut v, d.name, if d.here == 1 { "this app" } else { "" }, "")
                 let at = ago(d.seen_at, s.now)
                 v.text("st", if d.online == 1 { "Online" } else if at.is_empty() { "Paired" } else if at == "now" { "Seen just now" } else { "Seen $at ago" }, if d.online == 1 { ok } else { muted })
-                quiet(mut v, "rm", if s.sure_device == d.id { if d.here == 1 { "Sign out?" } else { "Press again" } } else { "Remove" }, .RemoveDevice { id: d.id.clone() })
+                quiet(mut v, "rm", if d.here == 1 { "Sign out…" } else { "Remove…" }, .RemoveDevice { id: d.id.clone() })
             }
             first = false
         }

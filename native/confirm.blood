@@ -1,0 +1,109 @@
+namespace native
+
+// The dialog before something that can't be taken back, or that others see at once. What was asked for is kept, and done
+// only once someone says yes.
+
+pub struct Sure {
+    pub title: str
+    pub text: str
+    /// What the button that goes on says.
+    pub go: str
+    /// What happens then.
+    pub then: Msg
+    /// A milder way, such as the archive, and what it is called.
+    pub other: Option<Msg> = .None
+    pub other_name: str = ""
+    /// Merging is no loss, so its button isn't a warning.
+    pub loss: bool = true
+}
+
+/// Whether `then` may go on now. If not, the dialog opens, and the same message comes again after a yes.
+pub fn is_sure(mut s: App, title: str, text: str, go: str, then: Msg) -> bool {
+    if s.yes { return true }
+    s.menu = Menu {}
+    s.sure = .Some(Sure { title: title.clone(), text: text.clone(), go: go.clone(), then: then.clone() })
+    false
+}
+
+/// What is lost with a thread.
+pub fn thread_loss(s: App, id: str) -> (str, str) {
+    let .Some(t) = thread_of(s, id) else { return ("Delete this thread?", "It is deleted for good.") }
+    let out = "The conversation is deleted for good, with the pictures and files that were sent in it."
+    if t.scratch != 0 { out.push(" It has no project, so its folder is deleted too, unless another thread uses it.") } else { out.push(" The files of the project stay as they are.") }
+    if !t.parent_id.is_empty() { out.push(" If it worked in a copy of its own, changes that were not brought into the project are lost.") }
+    let crew = crew_of(s, id).len()
+    if t.is_lead != 0 && crew > 0 { out.push(" ${if crew == 1 { "The thread" } else { "The $crew threads" }} in its crew ${if crew == 1 { "stays" } else { "stay" }}.") }
+    if works(s, t) { out.push(" Its agent still works, and is stopped.") }
+    ("Delete “${short(title_of(t), 40)}”?", out)
+}
+
+pub fn sure_overlay(s: App, mut v: ui.View<Msg>) {
+    let .Some(k) = s.sure else { return }
+    let dim = ui.Color.from_rgb(0x000000, 0.6)
+    let back = v.style(ui.Style { overlay: true, bg: .Some(dim), hover_bg: .Some(dim), pressed_bg: .Some(dim), fade_enter: true })
+    let pane = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(PANEL)), pressed_bg: .Some(ink(PANEL)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 14.0, pad: ui.Insets { left: 22.0, top: 20.0, right: 16.0, bottom: 16.0 }, shadow_blur: 34.0, shadow_dy: 14.0, shadow_alpha: 0.45 })
+    let tile = v.style(ui.Style { bg: .Some(if k.loss { ink_a(BLOOD, 0.16) } else { ink(CHOSEN) }), radius: 10.0 })
+    v.col("sure", ui.Box { style: back, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(.Dismiss)
+        v.col("pane", ui.Box { style: pane, w: .Fixed { pt: 440.0 }, gap: 18.0 }) { mut v =>
+            v.on_click(.Nothing)
+            v.row("what", ui.Box { gap: 14.0, align: .Start }) { mut v =>
+                v.row("i", ui.Box { style: tile, w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center }) { mut v => draw_ui_icon(mut v, "i", if k.loss { s.icons.trash_a } else { s.icons.pull }, 17.0) }
+                v.col("t", ui.Box { gap: 6.0 }) { mut v =>
+                    v.text_box("h", k.title, .Fill, .Hug, v.style(words(FG, font(16.0, ui.FACE_SEMIBOLD, 22.0))))
+                    v.text_box("d", k.text, .Fill, .Hug, v.style(words(SOFT, font(13.0, ui.FACE_REGULAR, 19.5))))
+                }
+            }
+            v.row("do", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.spacer("g", .Fill, .Fixed { pt: 1.0 })
+                quiet(mut v, "no", "Cancel", .Dismiss)
+                if k.other is .Some(m) { quiet(mut v, "other", k.other_name, m.clone()) }
+                primary(mut v, "yes", k.go, .Yes)
+            }
+        }
+    }
+}
+
+// ---- Telling the makers of Ichor ----
+
+/// What may go along with a report: nothing of what was said, no names and no paths.
+pub fn diagnostics(s: App) -> str {
+    let page = match s.page { .Home => "New thread", .Thread => "Thread", .Automations => "Automations", .Usage => "Usage", .Settings => "Settings", .Artifacts => "Artifacts", .Plugins | .Plugin => "Plugins", .Past => "Old sessions", .Hub => "Issues and pull requests" }
+    let model = if chosen(s) is .Some(e) { e.model.id.clone() } else if s.page == .Thread { s.view.model.clone() } else { "" }
+    "- Ichor: ${if s.update.version.is_empty() { "unknown" } else { s.update.version }}, native app\n- Page: $page\n- Agent: ${agent_of(s)}${if model.is_empty() { "" } else { ", $model" }}\n- Theme: ${theme_of(s.prefs.theme).name}"
+}
+
+pub fn report_text(s: App) -> str {
+    let said = s.sheet.about.text().trim().clone()
+    if s.sheet.single { "$said\n\n### Diagnostics\n${diagnostics(s)}" } else { said }
+}
+
+/// The page on GitHub where it is sent, with everything filled in. Nothing is sent before someone does so there.
+pub fn report_url(s: App) -> str {
+    let body = report_text(s)
+    let body = if body.len() > 6000 { body[0..body.floor_char_boundary(6000)].clone() } else { body }
+    "https://github.com/Dyrean/ichor/issues/new?labels=${if s.sheet.when == "idea" { "enhancement" } else { "bug" }}&title=${url_encode(s.sheet.name.value.trim())}&body=${url_encode(body)}"
+}
+
+pub fn report_body(s: App, mut v: ui.View<Msg>) {
+    let k = s.sheet
+    segments(mut v, "kind", [("bug", "Something is wrong"), ("idea", "An idea")], if k.when == "idea" { "idea" } else { "bug" }) { id => .SetSheet { what: "when", value: id.clone() } }
+    label(mut v, "name", "In a few words", "") { mut v => line(mut v, "f", if k.when == "idea" { "What should be there" } else { "What is wrong" }, k.name, .Name) }
+    label(mut v, "about", "Details", "") { mut v => words_box(mut v, "b", if k.when == "idea" { "What would be better, and when you would use it." } else { "What you did, what happened, and what you expected." }, k.about, .About, 5) }
+    tick_line(s, mut v, "single", "Add what helps to find it", "Nothing of what you or agents wrote, and no names of projects.", k.single)
+    if k.single {
+        let well = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(LINE)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(12.0, 8.0) })
+        v.col("diag", ui.Box { style: well }) { mut v => v.text_box("t", diagnostics(s), .Fill, .Hug, v.style(words(MUTED, font(12.0, ui.FACE_MONO, 18.0)))) }
+    }
+    v.text_box("shot", "You can paste a screenshot on GitHub with Ctrl+V. Everyone can read what you send there.", .Fill, .Hug, v.style(words(MUTED, font(12.5, ui.FACE_REGULAR, 18.0))))
+}
+
+test "reports have what was written, and nothing private" {
+    let s = App { base: "", key: "", folder: "/home/me/secret-project" }
+    s.sheet = Sheet { kind: .Report, when: "idea", single: true }
+    s.sheet.name.set("More & better")
+    s.sheet.about = Area.new("r", "Please\nadd it")
+    let url = report_url(s)
+    assert url.starts_with("https://github.com/Dyrean/ichor/issues/new?labels=enhancement&title=More%20%26%20better&body=Please%0Aadd%20it%0A%0A%23%23%23%20Diagnostics")
+    assert !url.contains("secret-project") && !url.contains("home")
+}
