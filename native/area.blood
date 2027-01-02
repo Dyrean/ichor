@@ -16,6 +16,8 @@ priv const WINDOW: u64 = 1
 pub fn Area.new(name: str, text: str = "", made: u64 = 0) -> Area {
     let .Some(doc) = ui.SharedDocument.new(ui.key("area").child(name).index(made), text.clone(), ui.doc.HistoryLimit {}, 1) else { return Area { name: name.clone(), made } }
     let pane = doc.mount(ui.key("pane").child(name).index(made), WINDOW)
+    // One goes on after the words that are there.
+    if pane is .Some(p) { let _ = doc.position(p, 0, ui.doc.Selection { anchor: text.len(), caret: text.len() }, 0.0) }
     Area { name: name.clone(), doc: .Some(move doc), pane, made }
 }
 

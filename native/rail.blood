@@ -1,0 +1,124 @@
+namespace native
+
+// The marks at the left of a thread: one for each message of the person. They show where one is, what was said
+// there, and go to it.
+
+pub struct Turn {
+    pub block: u64
+    pub asked: str
+    pub answer: str
+}
+
+/// Marks that fit; of a longer thread, the last ones.
+priv const MOST: u64 = 100
+
+/// What the person said, and how the answer to it begins. The answer after the tools says more than what came before.
+pub fn turns_of(blocks: Vec<Block>) -> Vec<Turn> {
+    let out: Vec<Turn> = []
+    let fresh = true
+    for i in 0..blocks.len() {
+        let b = blocks[i]
+        if b.kind == "you" {
+            out.push(Turn { block: i, asked: one_line(b.text, 200), answer: "" })
+            fresh = true
+        } else if b.kind == "steps" {
+            fresh = true
+        } else if !out.is_empty() && (b.kind == "text" || b.kind.is_empty() || b.kind == "heading" || b.kind == "item" || b.kind == "quote") {
+            let at = out.len() - 1
+            if fresh { out[at].answer = "" }
+            fresh = false
+            if out[at].answer.len() < 300 { out[at].answer = one_line("${out[at].answer} ${b.text}", 400) }
+        }
+    }
+    if out.len() > MOST { out = out[out.len() - MOST..out.len()].to_vec() }
+    out
+}
+
+priv fn one_line(text: str, most: u64) -> str {
+    let out: Vec<str> = []
+    for w in text.replace("\n", " ").split(" ") { if !w.is_empty() { out.push(w.clone()) } }
+    short(std.text.join(out, " "), most)
+}
+
+priv fn step_h(n: u64) -> f32 {
+    let h = 380.0 / n.to_f32()
+    if h > 9.0 { 9.0 } else { h }
+}
+
+pub fn turn_rail(s: App, mut v: ui.View<Msg>) {
+    let turns = turns_of(s.view.blocks)
+    let n = turns.len()
+    // Only beside the words, never over them.
+    if n < 2 || main_width(s, mut v) < 740.0 + 2.0 * 52.0 { return }
+    let gap = step_h(n)
+    let tall = gap * n.to_f32()
+    let at = s.rail_at
+    let here: i64 = -1
+    for i in 0..n { if turns[i].block.to_i64() == s.turn_now { here = i.to_i64() } }
+    v.col("rail", ui.Box { w: .Fixed { pt: 46.0 }, h: .Fill, justify: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.canvas_static("marks", ui.Size { w: 34.0, h: tall }) { mut c =>
+            for i in 0..n {
+                let y = gap * (i.to_f32() + 0.5)
+                let far = if at < 0 { 9 } else if i.to_i64() > at { i.to_i64() - at } else { at - i.to_i64() }
+                let long: f32 = if far == 0 { 24.0 } else if far == 1 { 16.0 } else if far == 2 { 12.0 } else { 8.0 }
+                let color = if far == 0 || (at < 0 && i.to_i64() == here) { FG } else if i.to_i64() == here { SOFT } else { 0x4a4a58 }
+                c.line(ui.canvas.Pt.new(1.0, y), ui.canvas.Pt.new(1.0 + long, y), ui.canvas.StrokeStyle { width: 1.6, ink: ink(color), caps: 3u32 })
+            }
+        }
+        v.cursor(.Pointer)
+        v.on_input { move ev =>
+            let i = (ev.y / gap).to_i64()
+            let i = if i < 0 { 0 } else if i >= n.to_i64() { n.to_i64() - 1 } else { i }
+            match ev.kind {
+                .Move => if i == at { .Take } else { .Send(.RailAt { at: i, x: ev.rect.x + ev.rect.w, y: ev.rect.y + gap * (i.to_f32() + 0.5) }) }
+                .Leave => .Send(.RailAt { at: -1, x: 0.0, y: 0.0 })
+                .Down { button, .. } => if button == .Left { .Send(.JumpTo { block: turns[i.to_u64()].block }) } else { .Pass }
+                _ => .Pass
+            }
+        }
+    }
+}
+
+/// What was said at the mark under the pointer.
+pub fn rail_card(s: App, mut v: ui.View<Msg>) {
+    if s.rail_at < 0 || s.page != .Thread { return }
+    let turns = turns_of(s.view.blocks)
+    if s.rail_at >= turns.len().to_i64() { return }
+    let t = turns[s.rail_at.to_u64()]
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    let box = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(14.0, 11.0), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.4, fade_enter: true })
+    let w: f32 = 320.0
+    let f = font(13.0, ui.FACE_REGULAR, 19.0)
+    let lines = lay_out([Piece { t: t.answer.clone() }], mut v, 13.0, w - 34.0)
+    let rows = if t.answer.is_empty() { 0 } else if lines.len() > 3 { 3 } else { lines.len() }
+    let tall = 46.0 + 19.0 * rows.to_f32()
+    let y = s.rail_y - tall * 0.5
+    let y = if y < 62.0 { 62.0 } else if y + tall > v.height() - 12.0 { v.height() - 12.0 - tall } else { y }
+    v.col("railcard", ui.Box { style: over, w: .Fill, h: .Fill, pad: ui.Insets { left: s.rail_x + 6.0, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("b", ui.Box { style: box, w: .Fixed { pt: w }, gap: 4.0 }) { mut v =>
+            v.text("q", fitted(t.asked, mut v, font(13.5, ui.FACE_SEMIBOLD), w - 34.0), v.style(words(FG, font(13.5, ui.FACE_SEMIBOLD))))
+            for i in 0..rows {
+                let row = ""
+                for g in lines[i].segs { row.push(g.t) }
+                if i == 2 && lines.len() > 3 { row = fitted("$row ${lines[3].segs[0].t}", mut v, f, w - 34.0) }
+                v.text("a$i", row, v.style(words(SOFT, f)))
+            }
+        }
+    }
+}
+
+/// As much of a text as fits in `w`, with dots when that isn't all.
+priv fn fitted(text: str, mut v: ui.View<Msg>, f: ui.Font, w: f32) -> str {
+    if v.measure_text(text, f) <= w { return text.clone() }
+    let out = text.clone()
+    while out.len() > 1 && v.measure_text("$out…", f) > w { out = out[0..out.floor_char_boundary(out.len() - 1)].clone() }
+    "${out.trim_end()}…"
+}
+
+test "turns take the answer after the tools" {
+    let t = turns_of([
+        Block { kind: "text", text: "old" }, Block { kind: "you", text: "Fix\nit" }, Block { kind: "text", text: "Looking." }, Block { kind: "steps" }
+        Block { kind: "heading", text: "Done" }, Block { kind: "text", text: "It works." }, Block { kind: "you", text: "Thanks" }
+    ])
+    assert t.len() == 2 && t[0].block == 1 && t[0].asked == "Fix it" && t[0].answer == "Done It works." && t[1].answer.is_empty()
+}

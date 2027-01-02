@@ -74,6 +74,15 @@ pub enum Msg {
     SideAsk { text: str }
     StopSide
     CopyText { text: str }
+    /// Words were pressed, at a point from their corner; the corner is at `ox`, `oy` in the window.
+    SelDown { side: bool, block: u64, x: f32, y: f32, ox: f32, oy: f32, h: f32, clicks: u32 }
+    SelMove { x: f32, y: f32 }
+    SelUp
+    /// Puts words into the message box, or that of the side chat, as a quote.
+    Cite { text: str, side: bool }
+    AskAside { text: str }
+    RailAt { at: i64, x: f32, y: f32 }
+    JumpTo { block: u64 }
     /// The answer that ends at block `to`.
     CopyAnswer { side: bool, to: u64 }
     OpenUrl { url: str }
@@ -225,6 +234,15 @@ pub struct App {
     /// A page to open in the browser next, sealed.
     pub outside: str = ""
     pub hint: Hint = Hint {}
+    /// Words that are marked.
+    pub sel: Sel = Sel {}
+    /// The mark under the pointer at the left of the thread, and where it is.
+    pub rail_at: i64 = -1
+    pub rail_x: f32 = 0.0
+    pub rail_y: f32 = 0.0
+    /// The block of the message that the thread is scrolled to.
+    pub turn_now: i64 = -1
+    pub jump: Option<u64> = .None
     pub sheet: Sheet = Sheet {}
     pub kits: Vec<CaptainKit> = []
     /// Of the open thread, when it is a Captain.
@@ -601,6 +619,8 @@ fn choose(mut s: App, key: str) {
 }
 
 fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
+    // Words stay marked until something else is done.
+    if s.sel.on && !(msg is .Tick | .StageTick | .SelDown { .. } | .SelMove { .. } | .SelUp | .HintAt { .. } | .HintOpen { .. } | .RailAt { .. } | .FocusField | .ChartAt { .. } | .Nothing) { s.sel = Sel {} }
     match move msg {
         .Tick => tick(mut s)?
         .Nav { page } => {
@@ -671,6 +691,39 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             s.copy = text
             tell(mut s, "Copied.")
         }
+        .SelDown { side, block, x, y, ox, oy, h, clicks } => {
+            s.sel = Sel { on: true, held: true, side, block, clicks, ax: x, ay: y, bx: x, by: y, ox, oy }
+            // Pressing three times takes all of it.
+            if clicks > 2 {
+                s.sel.ay = -1.0
+                s.sel.by = h + 1.0
+            }
+        }
+        .SelMove { x, y } => if s.sel.clicks == 1 {
+            s.sel.bx = x
+            s.sel.by = y
+        }
+        .SelUp => {
+            s.sel.held = false
+            if s.sel.clicks == 1 && std.f32.abs(s.sel.ax - s.sel.bx) < 2.0 && std.f32.abs(s.sel.ay - s.sel.by) < 4.0 { s.sel = Sel {} }
+        }
+        .Cite { text, side } => if side {
+            s.sidechat_draft.set(quoted(s.sidechat_draft.text(), text))
+            s.side_typing = true
+        } else {
+            s.draft.set(quoted(s.draft.text(), text))
+            s.side_typing = false
+        }
+        .AskAside { text } => {
+            if !s.show_sidechat { act(mut s, .ToggleSideChat)? }
+            act(mut s, .Cite { text, side: true })?
+        }
+        .RailAt { at, x, y } => {
+            s.rail_at = at
+            s.rail_x = x
+            s.rail_y = y
+        }
+        .JumpTo { block } => s.jump = .Some(block)
         .CopyAnswer { side, to } => {
             s.copy = if side { answer_text(s.sidechat_view.blocks, to) } else { answer_text(s.view.blocks, to) }
             tell(mut s, "Copied the answer.")
@@ -687,6 +740,7 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         .Picking => {
             s.pick = Pick { open: !s.pick.open, first: agent_of(s) }
             s.overlay = .None
+            if s.pick.open { s.limits = (try limits(s.base, s.key)).ok() ?? s.limits }
             if s.pick.open && s.prices.is_empty() {
                 s.prices = (try prices(s.base, s.key)).ok() ?? []
             }
@@ -1537,6 +1591,7 @@ fn draw(s: App, mut v: ui.View<Msg>) {
     let where_ = v.style(words(MUTED, font(13.0)))
     let fg = v.style(words(FG, font(12.5)))
 
+    let picked = ""
     v.stack("frame", ui.Box { style: page_st, h: .Fill }) { mut v =>
         v.row("root", ui.Box { h: .Fill }) { mut v =>
             sidebar(s, mut v)
@@ -1638,8 +1693,13 @@ fn draw(s: App, mut v: ui.View<Msg>) {
         if s.menu.page == "meter" { meter_card(s, mut v) } else if !s.menu.id.is_empty() { menu_overlay(s, mut v) }
         toast(s, mut v)
         hint_overlay(s, mut v)
+        rail_card(s, mut v)
+        let marked = marked_text(s, mut v)
+        mark_menu(s, marked, mut v)
+        picked = marked
     }
     v.key(.Escape, ui.Mods {}, .Dismiss)
+    if !picked.is_empty() { v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .CopyText { text: picked }) }
     v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .New)
     v.key(.Char { ch: 'n' }, ui.Mods { cmd: true, shift: true }, .NewScratch)
     v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .OpenSearch)
@@ -1785,6 +1845,70 @@ fn open_url(url: str) needs { std.sys.Process } fails { std.sys.IoError } {
     let _ = std.sys.Process.run_status(cmd)?
 }
 
+/// Where things are on the screen, which only is known once they are drawn: the words around those that are marked, and
+/// the message that the thread is scrolled to.
+fn look(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, log: ui.Id) {
+    if s.page != .Thread { return }
+    let changed = false
+    if r.find_slot(ui.app.MAIN) is .Some(ix) {
+        let leased = r.take_slot(ix)
+        if move leased is .Some(slot) {
+            defer r.restore_slot(ix, move slot)
+            changed = look_at(mut s, slot.session.scene, log)
+        }
+    }
+    if changed { r.invalidate(ui.app.MAIN) }
+}
+
+pub fn look_at(mut s: App, w: ui.Scene<Msg>, log: ui.Id) -> bool {
+    let changed = false
+    if s.sel.on {
+        let blocks = if s.sel.side { s.sidechat_view.blocks.clone() } else { s.view.blocks.clone() }
+        let lines = lines_id(s.sel.side)
+        if s.sel.block < blocks.len() {
+            if w.rect_of(words_id(lines, blocks[s.sel.block].kind, s.sel.block)) is .Some(o) {
+                let spots: Vec<Spot> = []
+                for i in 0..blocks.len() {
+                    if w.rect_of(words_id(lines, blocks[i].kind, i)) is .Some(b) { spots.push(Spot { block: i, x: b.x - o.x, y: b.y - o.y }) }
+                }
+                if spots.len() != s.sel.spots.len() || std.f32.abs(o.x - s.sel.ox) > 0.4 || std.f32.abs(o.y - s.sel.oy) > 0.4 { changed = true }
+                s.sel.spots = spots
+                s.sel.ox = o.x
+                s.sel.oy = o.y
+            }
+        }
+    }
+    if w.rect_of(log) is .Some(area) {
+        let now: i64 = -1
+        for i in 0..s.view.blocks.len() {
+            if s.view.blocks[i].kind != "you" { continue }
+            if w.rect_of(lines_id(false).child("b$i")) is .Some(b) {
+                if now < 0 || b.y < area.y + area.h * 0.4 { now = i.to_i64() }
+            }
+        }
+        if now != s.turn_now {
+            s.turn_now = now
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Scrolls `log` until `what` is at its top.
+fn scroll_to(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, log: ui.Id, what: ui.Id) {
+    if r.find_slot(ui.app.MAIN) is .Some(ix) {
+        let leased = r.take_slot(ix)
+        if move leased is .Some(slot) {
+            defer r.restore_slot(ix, move slot)
+            let .Some(area) = slot.session.scene.rect_of(log) else { return }
+            let .Some(b) = slot.session.scene.rect_of(what) else { return }
+            let (x, y) = (area.x + area.w * 0.5, area.y + area.h * 0.5)
+            slot.session.scene.input_with(mut s, .Wheel { x, y, dy: b.y - area.y - 8.0 }, draw, { mut _s, move _m, move c => move c })
+        }
+    }
+    r.invalidate(ui.app.MAIN)
+}
+
 /// Scrolls `log` to its end the way a wheel does, and returns where that is.
 fn to_newest(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, log: ui.Id) -> f32 {
     let at: f32 = 0.0
@@ -1883,8 +2007,8 @@ pub fn main() -> u8 {
                         // A hint opens after a moment, and goes as soon as anything else is done.
                         if msg is .HintAt { text, .. } {
                             if !text.is_empty() { cmds.after(std.time.millis(420), .HintOpen { text: text.clone() }) }
-                        } else if !(msg is .Tick | .StageTick | .HintOpen { .. } | .FocusField | .ChartAt { .. }) { s.hint = Hint {} }
-                        if msg is .New | .NewScratch | .NewIn { .. } | .Open { .. } | .Dismiss { cmds.after(std.time.millis(30), .FocusField) }
+                        } else if !(msg is .Tick | .StageTick | .HintOpen { .. } | .FocusField | .ChartAt { .. } | .RailAt { .. }) { s.hint = Hint {} }
+                        if msg is .New | .NewScratch | .NewIn { .. } | .Open { .. } | .Dismiss | .SelUp | .Cite { .. } | .AskAside { .. } { cmds.after(std.time.millis(30), .FocusField) }
                         match try act(mut s, move msg) {
                             .Ok(_) => ()
                             .Err(t) => {
@@ -1957,6 +2081,13 @@ pub fn main() -> u8 {
                     let covered = s.pick.open || s.overlay != .None || s.sheet.kind != .None || !s.menu.id.is_empty()
                     if covered {
                         continue
+                    }
+                    look(mut r, mut s, log)
+                    if s.jump is .Some(block) {
+                        s.jump = .None
+                        pins = 0
+                        s.follow = false
+                        scroll_to(mut r, mut s, log, lines_id(false).child("b$block"))
                     }
                     if s.follow || s.to_end {
                         if s.to_end || scrolled(mut r, log) >= end - 60.0 { pins = 3 }

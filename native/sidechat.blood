@@ -15,14 +15,18 @@ priv fn tool_button(s: App, mut v: ui.View<Msg>, key: str, icon: ui.ImageId, nam
     hint_on(s, mut v, name)
 }
 
+/// The room for words in the side chat.
+pub fn side_width(s: App, mut v: ui.View<Msg>) -> f32 {
+    (if s.panel_wide { v.width() - (if s.sidebar_open { 269.0 } else { 0.0 }) } else { 400.0 }) - 32.0
+}
+
 pub fn sidechat_panel(s: App, mut v: ui.View<Msg>) {
     let pane = v.style(ui.Style { bg: .Some(ink(PANEL)) })
     let head = v.style(words(FG, font(14.0, ui.FACE_SEMIBOLD)))
     let muted = v.style(words(MUTED, font(12.5)))
     let soft = v.style(words(SOFT, font(13.0)))
     let harness = if !s.sidechat_view.harness.is_empty() && !s.sidechat_id.is_empty() { s.sidechat_view.harness.clone() } else { agent_of(s) }
-    let whole = if s.panel_wide { v.width() - (if s.sidebar_open { 269.0 } else { 0.0 }) } else { 400.0 }
-    let w = if whole - 32.0 > 740.0 { 740.0 } else { whole - 32.0 }
+    let w = if side_width(s, mut v) > 740.0 { 740.0 } else { side_width(s, mut v) }
     let empty = s.sidechat_view.blocks.is_empty() && !s.sidechat_view.busy
     v.col("sidechat", ui.Box { style: pane, w: if s.panel_wide { .Fill } else { .Fixed { pt: 400.0 } }, h: .Fill }) { mut v =>
         v.row("head", ui.Box { align: .Center, gap: 2.0, h: .Fixed { pt: 54.0 }, pad: ui.Insets { left: 16.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>

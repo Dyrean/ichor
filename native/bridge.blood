@@ -21,7 +21,7 @@ pub fn sealed(html: str, kind: str, bridge: bool, agent: str) -> str {
     let colors = "--bg:#0e0e11;--fg:#ededf2;--muted:#8a8a98;--line:#2c2c36;--panel:#19191f;--accent:#e4505a;--on-accent:#190506"
     let inner = if kind == "svg" { "<div style=\"display:grid;place-items:center;min-height:100vh;box-sizing:border-box;padding:14px\">$html</div>" } else { html.clone() }
     let script = if bridge { "<script>${BRIDGE.replace("AGENT", std.json.encode(agent))}</script>" } else { "" }
-    "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline';img-src data: blob:;font-src data:;media-src data: blob:;form-action 'none'\"><style>:root{color-scheme:dark;$colors}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}</style>$script$inner"
+    "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline';img-src data: blob:;font-src data:;media-src data: blob:;form-action 'none'\"><style>:root{color-scheme:dark;$colors}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 sans-serif}button,input,select,textarea{font-family:inherit}</style>$script$inner"
 }
 
 /// One of the arguments, as JSON.

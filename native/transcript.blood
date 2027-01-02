@@ -5,107 +5,44 @@ namespace native
 /// Steps and long messages of the side chat are told from those of the thread by this.
 pub const SIDE: u64 = 1000000
 
-/// A piece of a line, and how wide it is.
-struct Bit {
-    k: str
-    t: str
-    w: f32
-}
-
-priv fn face_of(k: str, size: f32) -> ui.Font {
-    if k == "b" { font(size, ui.FACE_SEMIBOLD) } else if k == "c" { font(size - 1.5, ui.FACE_MONO) } else { font(size) }
-}
-
-/// Breaks words of several kinds into lines that fit in `w`.
-priv fn lay_out(runs: Vec<Piece>, mut v: ui.View<Msg>, size: f32, w: f32) -> Vec<Vec<Bit>> {
-    let out: Vec<Vec<Bit>> = []
-    let line: Vec<Bit> = []
-    let x: f32 = 0.0
-    let space = v.measure_text("a b", font(size)) - v.measure_text("ab", font(size))
-    for r in runs {
-        let f = face_of(r.k, size)
-        // Code has room around it, and stays together while it fits.
-        let extra: f32 = if r.k == "c" { 9.0 } else { 0.0 }
-        let whole = v.measure_text(r.t, f) + extra
-        let words: Vec<str> = if r.k == "c" && whole <= w { [r.t.clone()] } else { r.t.split(" ") }
-        for i in 0..words.len() {
-            // Between two words there was a space.
-            if i > 0 && !line.is_empty() {
-                line.push(Bit { k: " ", t: "", w: space })
-                x += space
-            }
-            let word = words[i].clone()
-            if word.is_empty() { continue }
-            let wide = v.measure_text(word, f) + extra
-            if x + wide > w && !line.is_empty() {
-                out.push(std.mem.replace(mut line, []))
-                x = 0.0
-            }
-            // What is longer than a whole line, such as an address, is cut.
-            while wide > w && word.len() > 4 {
-                let fits = ((word.len().to_f32() * w / wide) * 0.95).to_u64()
-                let cut = word.floor_char_boundary(if fits < 1 { 1 } else { fits })
-                if cut == 0 { break }
-                out.push([Bit { k: r.k.clone(), t: word[0..cut].clone(), w }])
-                word = word[cut..word.len()].clone()
-                wide = v.measure_text(word, f) + extra
-            }
-            line.push(Bit { k: r.k.clone(), t: word, w: wide })
-            x += wide
-        }
-    }
-    if !line.is_empty() { out.push(line) }
-    out
-}
-
-/// Words with bold, code and links in them. Plain words are one text, which costs less.
-pub fn rich(mut v: ui.View<Msg>, key: str, b: Block, w: f32, size: f32, line: f32, color: u32) {
-    if b.runs.is_empty() {
-        v.text_box(key, b.text, .Fill, .Hug, v.style(words(color, font(size, ui.FACE_REGULAR, line))))
-        return
-    }
-    // A little less than there is: each text takes whole points.
-    let rows = lay_out(b.runs, mut v, size, w - 8.0)
+/// Words with bold, code and links in them, which can be marked. `i` is the number of their block.
+pub fn rich(s: App, side: bool, i: u64, mut v: ui.View<Msg>, key: str, ws: Prose, color: u32, hug: bool = false) {
+    let size = ws.size
     let code = v.style(ui.Style { bg: .Some(ink(CHOSEN)), radius: 5.0, pad: ui.Insets.xy(4.5, 0.0) })
     let inside = v.style(words(0xe6c9cc, font(size - 1.5, ui.FACE_MONO)))
     let strong = v.style(words(FG, font(size, ui.FACE_SEMIBOLD)))
     let link = v.style(ui.Style { color: .Some(ink(0x8ab8f0)), hover_color: .Some(ink(0xb9d6f8)), font: font(size) })
     let plain = v.style(words(color, font(size)))
     let bare = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()) })
-    v.col(key, ui.Box {}) { mut v =>
-        for n in 0..rows.len() {
-            v.row("l$n", ui.Box { h: .Fixed { pt: line }, align: .Center }) { mut v =>
-                let row = rows[n]
-                let i: u64 = 0
-                while i < row.len() {
-                    let at = i
-                    let k = row[i].k.clone()
-                    if k == " " {
-                        v.spacer("s$at", .Fixed { pt: row[i].w }, .Fixed { pt: 1.0 })
-                        i += 1
-                        continue
-                    }
-                    // Words of one kind in a row are one text.
-                    let text = row[i].t.clone()
-                    i += 1
-                    while k != "c" && i + 1 < row.len() && row[i].k == " " && row[i + 1].k == k {
-                        text.push(" ${row[i + 1].t}")
-                        i += 2
-                    }
-                    if k == "c" {
-                        v.row("c$at", ui.Box { style: code, w: .Hug, h: .Fixed { pt: line - 3.0 }, align: .Center }) { mut v => v.text("t", text, inside) }
-                    } else if k.starts_with("a:") {
-                        v.row("a$at", ui.Box { style: bare, w: .Hug }) { mut v =>
-                            v.on_click(.OpenUrl { url: k[2..k.len()].clone() })
-                            v.text("t", text, link)
+    let wide: ui.Sizing = if hug { .Hug } else { .Fill }
+    v.col(key, ui.Box { w: wide }) { mut v =>
+        for n in 0..ws.lines.len() {
+            let on = mark_on(s, side, i, ws, n, mut v)
+            v.stack("l$n", ui.Box { w: wide, h: .Fixed { pt: ws.line } }) { mut v =>
+                if on is .Some((x1, x2)) { mark(mut v, x1, x2, ws.line) }
+                v.row("r", ui.Box { w: wide, h: .Fixed { pt: ws.line }, align: .Center }) { mut v =>
+                    let at: u64 = 0
+                    for g in ws.lines[n].segs {
+                        if g.t == " " {
+                            v.spacer("s$at", .Fixed { pt: g.w }, .Fixed { pt: 1.0 })
+                        } else if g.k == "c" {
+                            v.row("c$at", ui.Box { style: code, w: .Hug, h: .Fixed { pt: ws.line - 3.0 }, align: .Center }) { mut v => v.text("t", g.t, inside) }
+                        } else if g.k.starts_with("a:") {
+                            v.row("a$at", ui.Box { style: bare, w: .Hug }) { mut v =>
+                                v.on_click(.OpenUrl { url: g.k[2..g.k.len()].clone() })
+                                v.cursor(.Pointer)
+                                v.text("t", g.t, link)
+                            }
+                        } else {
+                            v.text("t$at", g.t, if g.k == "b" { strong } else { plain })
                         }
-                    } else {
-                        v.text("t$at", text, if k == "b" { strong } else { plain })
+                        at += 1
                     }
                 }
             }
         }
     }
+    markable(s, side, i, mut v)
 }
 
 // ---- Steps ----
@@ -178,6 +115,8 @@ pub fn step_of(s: App, text: str) -> (ui.ImageId, str, str) {
     let at = (try line.find(" ")).ok() ?? line.len()
     let tool = line[0..at].lower()
     let about = line[at..line.len()].trim().clone()
+    // Antigravity says it ran these.
+    if about.starts_with("MCP Tool ") { return step_of(s, about[9..about.len()]) }
     match tool {
         "read" | "view" | "cat" => (s.icons.instructions_m, "Read", about)
         "edit" | "multiedit" | "apply_patch" | "patch" | "str_replace" => (s.icons.pen, "Edited", about)
@@ -267,19 +206,22 @@ pub fn took(ms: i64) -> str {
 /// By which a call in a group is opened and closed.
 pub fn call_index(n: u64, at: u64) -> u64 { 10000000000 + n * 1000 + at }
 
+/// Letters of what a call was about that fit in its line.
+priv fn about_room(w: f32) -> u64 { ((w - 190.0) / 7.3).to_u64() }
+
 priv fn call_line(s: App, c: Call, n: u64, running: bool, w: f32, mut v: ui.View<Msg>) {
     let did = v.style(words(if c.state == "failed" { BLOOD_HI } else { SOFT }, font(13.0, ui.FACE_MEDIUM)))
     let what = v.style(words(MUTED, font(12.0, ui.FACE_MONO)))
     let muted = v.style(words(MUTED, font(12.0)))
     let (icon, name, about) = step_of(s, "${c.tool} ${c.about}")
-    let more = !c.out.is_empty() || !c.diff.is_empty() || c.about.str_width() > ((w - 190.0) / 7.3).to_u64()
+    let more = !c.out.is_empty() || !c.diff.is_empty() || about.str_width() > about_room(w) || about.contains("\n")
     let open = more && is_step_open(s.open_steps, n)
     let st = v.style(ui.Style { pad: ui.Insets.xy(13.0, 0.0), hover_bg: if more { .Some(ink(RAISE)) } else { .None }, animate: true })
     v.row("call", ui.Box { style: st, h: .Fixed { pt: 34.0 }, align: .Center, gap: 10.0 }) { mut v =>
         v.on_click(if more { .ToggleStep { index: n } } else { .Nothing })
         if running { spinner(mut v, "i", 14.0) } else { draw_ui_icon(mut v, "i", if c.state == "failed" { s.icons.cross } else { icon }, 14.0) }
         v.text("n", if running { now_of(name) } else { name }, did)
-        v.text_box("a", short(about, ((w - 190.0) / 7.3).to_u64()), .Fill, .Hug, what)
+        v.text_box("a", short(about, about_room(w)), .Fill, .Hug, what)
         if c.state == "failed" { v.text("f", "failed", v.style(words(BLOOD_HI, font(12.0)))) }
         let time = took(c.ms)
         if !time.is_empty() { v.text("t", time, muted) }
@@ -294,6 +236,14 @@ priv fn call_detail(s: App, c: Call, did: str, about: str, n: u64, w: f32, mut v
     let most = ((w - 64.0) / 7.3).to_u64()
     v.col("more", ui.Box { pad: ui.Insets { left: 13.0, top: 2.0, right: 13.0, bottom: 11.0 } }) { mut v =>
         v.col("well", ui.Box { style: well }) { mut v =>
+            // What didn't fit in the line above is here in full.
+            if did != "Ran" && !about.is_empty() && (about.str_width() > about_room(w) || (c.out.is_empty() && c.diff.is_empty())) {
+                v.row("about", ui.Box { gap: 8.0, pad: ui.Insets { left: 12.0, top: 8.0, right: 6.0, bottom: 8.0 } }) { mut v =>
+                    v.text_box("c", about, .Fill, .Hug, v.style(words(0xe0e0e6, f)))
+                    copy_button(s, mut v, "copy", "", .CopyText { text: about.clone() })
+                }
+                if !c.out.is_empty() || !c.diff.is_empty() { divider(mut v, "la") }
+            }
             if did == "Ran" {
                 v.row("cmd", ui.Box { gap: 8.0, pad: ui.Insets { left: 12.0, top: 8.0, right: 6.0, bottom: 6.0 } }) { mut v =>
                     v.text("p", "$$", v.style(words(BLOOD_HI, f)))
@@ -411,9 +361,9 @@ pub fn code_width(w: f32) -> u64 {
     if w < 200.0 { 22 } else { ((w - 28.0) / 7.7).to_u64() }
 }
 
-priv const LONG_CODE: u64 = 28
+pub const LONG_CODE: u64 = 28
 
-priv fn code(s: App, b: Block, n: u64, w: f32, mut v: ui.View<Msg>) {
+priv fn code(s: App, b: Block, side: bool, i: u64, n: u64, w: f32, mut v: ui.View<Msg>) {
     let box = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, radius: 10.0 })
     let muted = v.style(words(MUTED, font(12.0)))
     let f = font(12.5, ui.FACE_MONO, 18.5)
@@ -432,18 +382,25 @@ priv fn code(s: App, b: Block, n: u64, w: f32, mut v: ui.View<Msg>) {
             copy_button(s, mut v, "copy", "Copy", .CopyText { text: b.text.clone() })
         }
         divider(mut v, "l")
+        // Where its letters are is only worth knowing once some of them are marked.
+        let ws = if s.sel.on && s.sel.side == side { words_in(s, b, n, w, 0.0, mut v) } else { Prose {} }
         v.col("t", ui.Box { pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
-            for i in 0..shown {
-                v.row("l$i", ui.Box { h: .Fixed { pt: 18.5 } }) { mut v =>
-                    let j: u64 = 0
-                    for p in rows[i] {
-                        let color = if p.k.starts_with("#") { 0xd0d0d0 } else { code_color(p.k) }
-                        v.text("p$j", p.t, v.style(words(color, f)))
-                        j += 1
+            for at in 0..shown {
+                let on: Option<(f32, f32)> = if at < ws.lines.len() { mark_on(s, side, i, ws, at, mut v) } else { .None }
+                v.stack("l$at", ui.Box { h: .Fixed { pt: 18.5 } }) { mut v =>
+                    if on is .Some((x1, x2)) { mark(mut v, x1, x2, 18.5) }
+                    v.row("r", ui.Box { h: .Fixed { pt: 18.5 } }) { mut v =>
+                        let j: u64 = 0
+                        for p in rows[at] {
+                            let color = if p.k.starts_with("#") { 0xd0d0d0 } else { code_color(p.k) }
+                            v.text("p$j", p.t, v.style(words(color, f)))
+                            j += 1
+                        }
                     }
                 }
             }
         }
+        markable(s, side, i, mut v)
         if rows.len() > shown || (open && rows.len() > LONG_CODE + 6) {
             divider(mut v, "l2")
             v.row("more", ui.Box { style: v.style(ui.Style { hover_bg: .Some(ink(RAISE)), radius: 9.0 }), h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
@@ -472,23 +429,21 @@ pub fn start_of(text: str) -> Option<str> {
     .Some(std.text.join(out, "\n").trim_end().clone())
 }
 
-priv fn yours(s: App, b: Block, n: u64, w: f32, size: f32, mut v: ui.View<Msg>) {
+priv fn yours(s: App, b: Block, side: bool, i: u64, n: u64, w: f32, size: f32, mut v: ui.View<Msg>) {
     let bubble = v.style(ui.Style { bg: .Some(ink(CHOSEN)), radii: .Some(ui.CornerRadii { tl: 15.0, tr: 15.0, br: 5.0, bl: 15.0 }), pad: ui.Insets.xy(15.0, 10.0) })
-    let said = v.style(words(FG, font(size, ui.FACE_REGULAR, size * 1.48)))
     let muted = v.style(words(SOFT, font(12.5, ui.FACE_MEDIUM)))
     let open = is_step_open(s.open_steps, n)
     v.row("you", ui.Box { justify: .End, pad: ui.Insets { left: 0.0, top: if n % SIDE == 0 { 0.0 } else { 20.0 }, right: 0.0, bottom: 8.0 } }) { mut v =>
         v.col("bubble", ui.Box { style: bubble, w: .Hug, max_w: w * 0.82, gap: 6.0 }) { mut v =>
-            if start_of(b.text) is .Some(start) {
-                v.text("t", if open { b.text.clone() } else { start }, said)
+            let ws = words_in(s, b, n, w, size, mut v)
+            rich(s, side, i, mut v, "t", ws, FG, true)
+            if start_of(b.text) is .Some(_) {
                 let bare = v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(0.0, 2.0), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()) })
                 v.row("more", ui.Box { style: bare, w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
                     v.on_click(.ToggleStep { index: n })
                     v.text("t", if open { "Show less" } else { "Show all" }, muted)
                     draw_ui_icon(mut v, "i", if open { s.icons.restore } else { s.icons.chevron }, 11.0)
                 }
-            } else {
-                v.text("t", b.text, said)
             }
         }
     }
@@ -509,16 +464,14 @@ priv fn artifact_card(s: App, b: Block, mut v: ui.View<Msg>) {
 }
 
 /// One block. `w` is the room it has, and `n` its number, by which it is opened and closed.
-priv fn block(s: App, b: Block, n: u64, last: bool, reply: str, w: f32, size: f32, mut v: ui.View<Msg>) {
+priv fn block(s: App, b: Block, side: bool, i: u64, n: u64, last: bool, reply: str, w: f32, size: f32, mut v: ui.View<Msg>) {
     let line = size * 1.55
     match b.kind {
-        "you" => yours(s, b, n, w, size, mut v)
+        "you" => yours(s, b, side, i, n, w, size, mut v)
         "heading" => {
-            let big = if b.level == 1 { size + 5.5 } else if b.level == 2 { size + 2.5 } else { size + 0.5 }
-            let strong: Vec<Piece> = []
-            for r in b.runs { strong.push(Piece { k: if r.k.is_empty() { "b" } else { r.k.clone() }, t: r.t.clone() }) }
             v.col("h", ui.Box { pad: ui.Insets { left: 0.0, top: if b.level < 3 { 12.0 } else { 6.0 }, right: 0.0, bottom: 0.0 } }) { mut v =>
-                rich(mut v, "t", Block { kind: "", text: b.text.clone(), runs: if strong.is_empty() { [Piece { k: "b", t: b.text.clone() }] } else { strong } }, w, big, big * 1.4, FG)
+                let ws = words_in(s, b, n, w, size, mut v)
+                rich(s, side, i, mut v, "t", ws, FG)
             }
         }
         "item" => {
@@ -530,18 +483,22 @@ priv fn block(s: App, b: Block, n: u64, last: bool, reply: str, w: f32, size: f3
                         v.rect("d", ui.Box { style: v.style(ui.Style { bg: .Some(ink(if b.level > 1 { EDGE } else { 0x6a6a78 })), corners: .Circle }), w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 } })
                     }
                 }
-                rich(mut v, "t", b, w - left - (if number { 25.0 } else { 18.0 }), size, line, FG)
+                let ws = words_in(s, b, n, w, size, mut v)
+                rich(s, side, i, mut v, "t", ws, FG)
             }
         }
         "table" => table_block("table", b.text, mut v)
         "widget" => widget_block(s, "widget", b.text, w, reply, mut v)
         "artifact" => artifact_card(s, b, mut v)
-        "code" => code(s, b, n, w, mut v)
+        "code" => code(s, b, side, i, n, w, mut v)
         "rule" => v.col("rule", ui.Box { pad: ui.Insets.xy(0.0, 8.0) }) { mut v => divider(mut v, "l") }
         "steps" => steps(s, b, n, last, w, mut v)
         "quote" => {
             let bar = v.style(ui.Style { border: .Some(ink(LINE)), border_w: 1.0, radius: 10.0, bg: .Some(ink(PANEL)), pad: ui.Insets.xy(14.0, 9.0) })
-            v.col("q", ui.Box { style: bar }) { mut v => rich(mut v, "t", b, w - 28.0, size, line, SOFT) }
+            v.col("q", ui.Box { style: bar }) { mut v =>
+                let ws = words_in(s, b, n, w, size, mut v)
+                rich(s, side, i, mut v, "t", ws, SOFT)
+            }
         }
         "error" => {
             let card = v.style(ui.Style { bg: .Some(ink(0x221317)), border: .Some(ink(0x55262d)), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(13.0, 10.0) })
@@ -557,7 +514,10 @@ priv fn block(s: App, b: Block, n: u64, last: bool, reply: str, w: f32, size: f3
                 divider(mut v, "b")
             }
         }
-        _ => rich(mut v, "t", b, w, size, line, FG)
+        _ => {
+            let ws = words_in(s, b, n, w, size, mut v)
+            rich(s, side, i, mut v, "t", ws, FG)
+        }
     }
 }
 
@@ -615,7 +575,7 @@ pub fn transcript_of(s: App, view: ThreadView, side: bool, w: f32, mut v: ui.Vie
                 }
             }
         }
-        v.col("b$i", ui.Box {}) { mut v => block(s, b, base + i, view.busy && i + 1 == n, reply, w, size, mut v) }
+        v.col("b$i", ui.Box {}) { mut v => block(s, b, side, i, base + i, view.busy && i + 1 == n, reply, w, size, mut v) }
         // An answer ends before the next message, or at the end when nobody works on it.
         let ends = b.kind != "you" && b.kind != "note" && !view.rev.is_empty() && (if i + 1 == n { !view.busy } else { view.blocks[i + 1].kind == "you" }) && (b.kind != "steps" || (i > 0 && view.blocks[i - 1].kind != "you"))
         if ends {
@@ -650,6 +610,7 @@ pub fn transcript(s: App, mut v: ui.View<Msg>) {
                 }
             }
         }
+        turn_rail(s, mut v)
         if s.away {
             let pill = v.style(ui.Style { bg: .Some(ink(CHOSEN)), hover_bg: .Some(ink(EDGE)), border: .Some(ink(0x4a4a58)), border_w: 1.0, corners: .Capsule, pad: ui.Insets.xy(13.0, 6.0), shadow_blur: 16.0, shadow_dy: 5.0, shadow_alpha: 0.35, animate: true })
             v.col("newest", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 10.0 } }) { mut v =>

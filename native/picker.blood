@@ -467,7 +467,7 @@ priv fn level_at(e: Entry, i: i64) -> Msg {
     .Level { key: e.key.clone(), level: e.model.levels[i.to_u64()].clone() }
 }
 
-/// A bar that blood fills up to the level. Drag it, press it, or use the arrow keys.
+/// A bar that fills up to the level. Drag it, press it, or use the arrow keys.
 priv fn effort(s: App, e: Entry, level: str, mut v: ui.View<Msg>) {
     let _ = s
     let muted = v.style(words(MUTED, font(13.0)))
@@ -485,9 +485,8 @@ priv fn effort(s: App, e: Entry, level: str, mut v: ui.View<Msg>) {
             v.text("n", "Effort", muted)
             v.text("v", level_name(level), fg)
         }
-        let tube = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 8.0, clip_children: true })
         let x = v.spring("x", 2.0 + gap * (if at > 0 { at.to_f32() } else { 0.0 }), motion.SETTLE)
-        v.stack("bar", ui.Box { style: tube, w: .Fixed { pt: w }, h: .Fixed { pt: 30.0 } }) { mut v =>
+        v.stack("bar", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 24.0 } }) { mut v =>
             let hold = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()) })
             v.button_box("hold", "Effort: ${level_name(level)}", .Fill, .Fill, hold, level_at(e, at + 1))
             v.on_drag { ev =>
@@ -500,16 +499,18 @@ priv fn effort(s: App, e: Entry, level: str, mut v: ui.View<Msg>) {
             v.on_key(.Left, ui.Mods {}, level_at(e, at - 1))
             v.stack("art", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 v.decorative()
-                blood(mut v, "blood", w, 30.0, if at < 0 { 0.0 } else { x + knob * 0.5 })
-                v.canvas_static("stops", ui.Size { w, h: 30.0 }) { mut c =>
+                v.canvas_static("track", ui.Size { w, h: 24.0 }) { mut c =>
+                    let from = 2.0 + knob * 0.5
+                    c.line(ui.canvas.Pt.new(4.0, 12.0), ui.canvas.Pt.new(w - 4.0, 12.0), ui.canvas.StrokeStyle { width: 6.0, ink: ink(CHOSEN), caps: 3u32 })
+                    if at >= 0 { c.line(ui.canvas.Pt.new(4.0, 12.0), ui.canvas.Pt.new(x + knob * 0.5, 12.0), ui.canvas.StrokeStyle { width: 6.0, ink: ink(BLOOD), caps: 3u32 }) }
                     for i in 0..n {
-                        let sx = 2.0 + knob * 0.5 + gap * i.to_f32()
-                        c.line(ui.canvas.Pt.new(sx, 11.0), ui.canvas.Pt.new(sx, 19.0), ui.canvas.StrokeStyle { width: 1.0, ink: ink_a(0xffffff, 0.3) })
+                        let sx = from + gap * i.to_f32()
+                        c.line(ui.canvas.Pt.new(sx, 12.0), ui.canvas.Pt.new(sx + 0.1, 12.0), ui.canvas.StrokeStyle { width: 2.6, ink: ink_a(0xffffff, if i.to_i64() <= at { 0.55 } else { 0.28 }), caps: 3u32 })
                     }
                 }
-                let grip = v.style(ui.Style { bg: .Some(ink_a(0xffffff, if at < 0 { 0.45 } else { 1.0 })), radius: 5.0, shadow_blur: 4.0, shadow_dy: 1.0, shadow_alpha: 0.4 })
+                let grip = v.style(ui.Style { bg: .Some(ink_a(0xffffff, if at < 0 { 0.45 } else { 1.0 })), corners: .Circle, shadow_blur: 5.0, shadow_dy: 1.0, shadow_alpha: 0.45 })
                 v.row("knob_row", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-                    v.rect("knob", ui.Box { style: grip, w: .Fixed { pt: knob }, h: .Fixed { pt: 24.0 } })
+                    v.rect("knob", ui.Box { style: grip, w: .Fixed { pt: knob }, h: .Fixed { pt: knob } })
                 }
             }
         }

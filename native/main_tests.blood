@@ -539,3 +539,79 @@ test "the ring shows what is left, and opens the card about it" {
         assert left_color(73) == SOFT && left_color(10) == BLOOD && left_color(20) != SOFT
     }
 }
+
+test "words are marked with the pointer, and copied, cited or asked about" {
+    provide { http.Client.Stub(.empty()) } {
+        let s = sample()
+        s.open = "s1"
+        s.page = .Thread
+        s.view = ThreadView { rev: "1", blocks: [
+            Block { kind: "you", text: "Why is it slow?" }
+            Block { kind: "text", text: "Three things look off here.", runs: [Piece { t: "Three " }, Piece { k: "b", t: "things" }, Piece { t: " look " }, Piece { k: "a:https://x.y", t: "off" }, Piece { t: " here." }] }
+            Block { kind: "steps", items: ["bash ls"] }
+            Block { kind: "item", mark: "•", level: 1, text: "First point" }
+            Block { kind: "code", mark: "sh", text: "ls -la\ncat x" }
+        ] }
+        let w = ui.Scene.open<Msg>(4096, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let log = ui.key("frame").child("root").child("main").child("view").child("log")
+        let nowhere = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        let one = w.rect_of(words_id(lines_id(false), "text", 1)) ?? nowhere
+        let two = w.rect_of(words_id(lines_id(false), "code", 4)) ?? nowhere
+        assert one.w > 100.0 && two.w > 100.0
+        // From before the first word down into the second line of the code.
+        feed(mut w, mut s, [.Down { x: one.x + 1.0, y: one.y + 8.0 }])
+        assert s.sel.on && s.sel.held
+        let _ = look_at(mut s, w, log)
+        feed(mut w, mut s, [.Move { x: two.x + 700.0, y: two.y + 10.0 + 18.5 + 6.0 }, .Up { x: two.x + 700.0, y: two.y + 34.5 }])
+        assert s.sel.on && !s.sel.held && s.sel.spots.len() == 4
+        let menu = ui.key("frame").child("marked").child("b")
+        let heard = pressed(s, menu.child("copy"))
+        assert heard[0] is .CopyText { text } && text == "Three things look off here.\n\n- First point\n\nls -la\ncat x"
+        act(mut s, .Cite { text: "a\nb", side: false })?
+        assert !s.sel.on && s.draft.text() == "> a\n> b\n\n"
+        act(mut s, .AskAside { text: "c" })?
+        assert s.show_sidechat && s.side_typing && s.sidechat_draft.text() == "> c\n\n"
+        act(mut s, .ToggleSideChat)?
+        // Two presses take a word, and one that doesn't move takes nothing. Links still open.
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        feed(mut w, mut s, [.Down { x: one.x + 60.0, y: one.y + 8.0 }, .Up { x: one.x + 60.0, y: one.y + 8.0 }])
+        assert !s.sel.on
+        let (bold, _) = middle(w, words_id(lines_id(false), "text", 1).child("l0").child("r").child("t1"))
+        act(mut s, .SelDown { side: false, block: 1, x: bold - one.x, y: 8.0, ox: one.x, oy: one.y, h: one.h, clicks: 2 })?
+        act(mut s, .SelUp)?
+        let cited = ""
+        for m in pressed(s, menu.child("cite")) { if m is .Cite { text, .. } { cited = text.clone() } }
+        assert cited == "things"
+        s.sel = Sel {}
+        let link = words_id(lines_id(false), "text", 1).child("l0").child("r").child("a3")
+        let (x, y) = middle(w, link)
+        feed(mut w, mut s, [.Down { x, y }, .Up { x, y }])
+        assert s.url == "https://x.y"
+    }
+}
+
+test "the marks beside a thread go to its messages, and another agent's model has its own limits" {
+    provide { http.Client.Stub(.empty()) } {
+        let s = sample()
+        s.open = "s1"
+        s.page = .Thread
+        s.view = ThreadView { rev: "1", blocks: [Block { kind: "you", text: "One" }, Block { kind: "text", text: "First answer" }, Block { kind: "you", text: "Two" }, Block { kind: "text", text: "Second answer" }] }
+        let w = ui.Scene.open<Msg>(4096, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let marks = ui.key("frame").child("root").child("main").child("view").child("rail").child("marks")
+        let (x, y) = middle(w, marks)
+        feed(mut w, mut s, [.Move { x, y: y + 4.0 }])
+        assert s.rail_at == 1
+        assert w.rect_of(ui.key("frame").child("railcard").child("b")) is .Some(_)
+        feed(mut w, mut s, [.Down { x, y: y + 4.0 }, .Up { x, y: y + 4.0 }])
+        assert s.jump == .Some(2)
+        s.view.limit = .Some(Limit { name: "Week", used: 100 })
+        s.limits = [PlanLimits { id: "codex", limits: [PlanLimitItem { name: "Week", used: 30 }] }]
+        assert plan_left(s) == 0
+        s.choice = Choice { harness: "codex", model: Model { provider: "codex", id: "astra" } }
+        assert plan_left(s) == 70
+    }
+}

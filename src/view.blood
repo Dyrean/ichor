@@ -542,14 +542,14 @@ pub fn message_blocks(msgs: Vec<Message>) -> Vec<Block> {
 }
 
 /// The thread, or only its `rev` when that is the one the client has.
-pub fn thread_view(actor: Participant, session_id: str, have: str) -> str needs { sql.Db, PiRpc, std.sys.Env, std.sys.Fs } fails { RoamError } {
+pub fn thread_view(actor: Participant, session_id: str, have: str) -> str needs { std.sys.Clock, sql.Db, PiRpc, std.sys.Env, std.sys.Fs } fails { RoamError } {
     let session = get_session(actor, session_id)?
     let usage = thread_usage(session_id, session.harness)?
     let live = PiRpc.live(session_id)
     let msgs = list_messages(session_id)?
     let newest: i64 = if msgs.is_empty() { 0 } else { msgs[msgs.len() - 1].id }
     // What is left of a plan belongs to whoever can use it.
-    let limit: Option<Limit> = if participant_role(actor).can_write() { tightest(plan_limits()?, session.harness, live.model) } else { .None }
+    let limit: Option<Limit> = if participant_role(actor).can_write() { tightest(plan_limits()?, session.harness, live.model, now_iso()) } else { .None }
     let left = match limit {
         .Some(l) => l.used
         .None => -1

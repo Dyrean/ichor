@@ -258,28 +258,41 @@ pub fn plan_limits() -> Vec<PlanLimits> needs { sql.Db, std.sys.Env, std.sys.Fs 
     out
 }
 
-/// The limit that will stop `model` first, of the plan that `harness` runs on.
-pub fn tightest(plans: Vec<PlanLimits>, harness: str, model: str) -> Option<Limit> {
+/// The words of a model's name without its version, as plans leave that out: `gemini-4-neon` is `Gemini Neon` there.
+priv fn name_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in text.lower().chars() {
+        if c >= 'a' && c <= 'z' { word.push_char(c) } else if !word.is_empty() { out.push(std.mem.replace(mut word, "")) }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+/// Whether a limit's list, such as `Models within this group: Gemini Neon, Gemini Helium`, has the model.
+pub fn covers(list: str, model: str) -> bool {
+    let own = name_words(model.split("/")[model.split("/").len() - 1])
+    if own.is_empty() { return false }
+    let parts = list.split(": ")
+    for name in parts[parts.len() - 1].split(",") { if name_words(name) == own { return true } }
+    false
+}
+
+/// The limit that will stop `model` first, of the plan that `harness` runs on. What reset before `now` doesn't count.
+pub fn tightest(plans: Vec<PlanLimits>, harness: str, model: str, now: str = "") -> Option<Limit> {
     let best: Option<Limit> = .None
     for p in plans {
-        if p.id != harness {
-            continue
-        }
-        let grouped = false
+        if p.id != harness || p.limits.is_empty() { continue }
+        // Another group's limit says nothing about this model. Without a match the first group is the plan's own.
+        let group = p.limits[0].group.clone()
+        for l in p.limits { if covers(l.models, model) { group = l.group.clone() } }
         for l in p.limits {
-            grouped = grouped || (!model.is_empty() && l.models.contains(model))
-        }
-        for l in p.limits {
-            if grouped && !l.models.contains(model) {
-                continue
-            }
+            if l.group != group || (!l.resets.is_empty() && l.resets < now) { continue }
             let worse = match best {
                 .Some(b) => l.used > b.used
                 .None => true
             }
-            if worse {
-                best = .Some(l.clone())
-            }
+            if worse { best = .Some(l.clone()) }
         }
     }
     best
@@ -314,6 +327,14 @@ test "limits of Claude, Codex and Antigravity" {
     assert (tightest(plans, "antigravity", "") ?? Limit { name: "", used: -1 }).used == 33
     assert (tightest(plans, "claude", "Opus") ?? Limit { name: "", used: -1 }).name == "Week"
     assert tightest(plans, "codex", "") is .None
+    // A used-up group of other models is not this model's.
+    let two: Vec<PlanLimits> = [PlanLimits { id: "a", name: "A", limits: [
+        Limit { group: "Gemini", models: "Models within this group: Gemini Neon, Orchestrator (Neon)", name: "Week", used: 27 }
+        Limit { group: "Claude", models: "Models within this group: Claude Opus 5.5", name: "Week", used: 100, resets: "2027-01-06T19:11:22Z" }
+    ] }]
+    assert (tightest(two, "a", "gemini-4-neon") ?? Limit { name: "", used: -1 }).used == 27
+    assert (tightest(two, "a", "google/claude-opus-5-5", "2027-01-02T00:00:00Z") ?? Limit { name: "", used: -1 }).used == 100
+    assert tightest(two, "a", "Claude Opus 5.5", "2027-01-07T00:00:00Z") is .None
     assert agy_limits("not json").is_empty()
 }
 

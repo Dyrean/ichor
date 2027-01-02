@@ -67,6 +67,7 @@ pub struct Stage {
     pub state: StageState = .Off
     priv conn: Option<http.WsConn> = .None
     priv dir: str = ""
+    priv font: str = ""
     priv since: i64 = 0
     priv idle: i64 = 0
     priv next: i64 = 1
@@ -126,6 +127,7 @@ app=$PPID
   sleep 1
   rm -rf "$d"
 ) </dev/null >/dev/null 2>&1 &
+fc-match -f "%{family[0]}" sans-serif > "$d/font" 2>/dev/null
 printf %s "$d"
 "#
 
@@ -159,6 +161,7 @@ priv fn connect(mut g: Stage) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std
     match try http.WsConn.connect("ws://127.0.0.1:${lines[0].trim()}${lines[1].trim()}", [], .None, config) {
         .Ok(c) => {
             keep_conn(mut g, move c)
+            g.font = (std.sys.Fs.read_text(std.path.join(g.dir, "font")) catch { _ => "" }).trim().clone()
             g.state = .On
         }
         .Err(_) => if now_ms() - g.since > 12000 { g.state = .Missing }
@@ -233,7 +236,8 @@ priv fn ask_cdp(mut g: Stage, cdp: str, method: str, params: str) -> str needs {
     ""
 }
 
-priv fn metrics(w: f32, h: f32) -> str { "{\"width\":${w.to_i64()},\"height\":${h.to_i64()},\"deviceScaleFactor\":1,\"mobile\":false}" }
+/// Pages are drawn twice as large as they are shown, which keeps small words sharp on any screen.
+priv fn metrics(w: f32, h: f32) -> str { "{\"width\":${w.to_i64()},\"height\":${h.to_i64()},\"deviceScaleFactor\":2,\"mobile\":false}" }
 
 /// Opens a page that isn't there yet.
 priv fn open_page(mut g: Stage, p: Page_) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
@@ -244,6 +248,8 @@ priv fn open_page(mut g: Stage, p: Page_) needs { std.sys.Net, std.sys.Poll, std
     let cdp = attached.result.sessionId
     if cdp.is_empty() { return }
     let _ = send_cdp(mut g, cdp, "Page.enable", "")
+    // The words of a page look like those around it, unless it asks for a font that is here.
+    if !g.font.is_empty() { let _ = send_cdp(mut g, cdp, "Page.setFontFamilies", "{\"fontFamilies\":{\"standard\":${std.json.encode(g.font)},\"sansSerif\":${std.json.encode(g.font)}}}") }
     let _ = send_cdp(mut g, cdp, "Emulation.setDeviceMetricsOverride", metrics(p.w, p.h))
     let _ = send_cdp(mut g, cdp, "Emulation.setFocusEmulationEnabled", "{\"enabled\":true}")
     if !p.plugin.is_empty() {

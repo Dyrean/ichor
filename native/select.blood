@@ -1,0 +1,396 @@
+namespace native
+
+// Prose in a thread that are marked with the pointer, and what can be done with them: copy them, cite them in the
+// message box, or ask about them in the side chat. The toolkit marks text in fields only, so lines are laid out here.
+
+/// A piece of a line of one kind, and how wide it is.
+pub struct Seg {
+    pub k: str
+    pub t: str
+    pub w: f32
+}
+
+pub struct TextLine {
+    pub segs: Vec<Seg> = []
+    /// What comes before it: nothing when a long word was cut, a space when it was broken, or a new line.
+    pub before: str = "\n"
+}
+
+/// The words of a block as they are drawn.
+pub struct Prose {
+    pub lines: Vec<TextLine> = []
+    pub size: f32 = 14.5
+    pub line: f32 = 22.0
+    pub mono: bool = false
+    /// Room around them, inside what takes the pointer.
+    pub px: f32 = 0.0
+    pub py: f32 = 0.0
+}
+
+/// Where the words of a block are, from the corner of those that were pressed first.
+pub struct Spot {
+    pub block: u64
+    pub y: f32
+    pub x: f32
+}
+
+/// What is marked: from `a` to `b`, in points from the corner of the block that was pressed first. So scrolling changes
+/// nothing about it.
+pub struct Sel {
+    pub on: bool = false
+    pub held: bool = false
+    pub side: bool = false
+    pub block: u64 = 0
+    pub clicks: u32 = 1
+    pub ax: f32 = 0.0
+    pub ay: f32 = 0.0
+    pub bx: f32 = 0.0
+    pub by: f32 = 0.0
+    /// Where that corner is in the window now.
+    pub ox: f32 = 0.0
+    pub oy: f32 = 0.0
+    pub spots: Vec<Spot> = []
+}
+
+pub fn seg_font(k: str, size: f32, mono: bool) -> ui.Font {
+    if mono { font(12.5, ui.FACE_MONO) } else if k == "b" { font(size, ui.FACE_SEMIBOLD) } else if k == "c" { font(size - 1.5, ui.FACE_MONO) } else { font(size) }
+}
+
+/// Puts a word into a line, together with what is before it when that is of the same kind.
+priv fn add(mut line: TextLine, k: str, t: str, w: f32) {
+    let n = line.segs.len()
+    if n > 0 && k != "c" && line.segs[n - 1].k == k {
+        line.segs[n - 1].t.push(t)
+        line.segs[n - 1].w += w
+        return
+    }
+    line.segs.push(Seg { k: k.clone(), t: t.clone(), w })
+}
+
+/// Breaks words of several kinds into lines that fit in `w`.
+pub fn lay_out(runs: Vec<Piece>, mut v: ui.View<Msg>, size: f32, w: f32) -> Vec<TextLine> {
+    let out: Vec<TextLine> = []
+    let line = TextLine {}
+    let x: f32 = 0.0
+    let space = v.measure_text("a b", font(size)) - v.measure_text("ab", font(size))
+    for r in runs {
+        let f = seg_font(r.k, size, false)
+        // Code has room around it, and stays together while it fits.
+        let extra: f32 = if r.k == "c" { 9.0 } else { 0.0 }
+        let first = true
+        for part in r.t.split("\n") {
+            if !first {
+                out.push(std.mem.replace(mut line, TextLine {}))
+                x = 0.0
+            }
+            first = false
+            let list: Vec<str> = if r.k == "c" && v.measure_text(part, f) + extra <= w { [part.clone()] } else { part.split(" ") }
+            for i in 0..list.len() {
+                // Between two words there was a space.
+                let gap = i > 0 && x > 0.0
+                let word = list[i].clone()
+                if word.is_empty() {
+                    if gap {
+                        add(mut line, if r.k == "c" { "" } else { r.k }, " ", space)
+                        x += space
+                    }
+                    continue
+                }
+                let wide = v.measure_text(word, f) + extra
+                if x > 0.0 && x + (if gap { space } else { 0.0 }) + wide > w {
+                    out.push(std.mem.replace(mut line, TextLine { before: " " }))
+                    x = 0.0
+                } else if gap {
+                    add(mut line, if r.k == "c" { "" } else { r.k }, " ", space)
+                    x += space
+                }
+                // What is longer than a whole line, such as an address, is cut.
+                while wide > w && word.len() > 4 {
+                    let fits = ((word.len().to_f32() * w / wide) * 0.95).to_u64()
+                    let cut = word.floor_char_boundary(if fits < 1 { 1 } else { fits })
+                    if cut == 0 { break }
+                    add(mut line, r.k, word[0..cut].clone(), w)
+                    out.push(std.mem.replace(mut line, TextLine { before: "" }))
+                    word = word[cut..word.len()].clone()
+                    wide = v.measure_text(word, f) + extra
+                }
+                add(mut line, r.k, word, wide)
+                x += wide
+            }
+        }
+    }
+    out.push(line)
+    out
+}
+
+/// The same as `wrapped`, for code: which lines go on from the one before.
+priv fn code_lines(b: Block, mut v: ui.View<Msg>, most: u64, shown: u64) -> Vec<TextLine> {
+    let all: Vec<Vec<Piece>> = []
+    if b.lines.is_empty() { for l in b.text.split("\n") { all.push([Piece { t: l.clone() }]) } } else { for l in b.lines { all.push(l.clone()) } }
+    let f = seg_font("", 0.0, true)
+    let out: Vec<TextLine> = []
+    for l in all {
+        let first = true
+        for row in wrapped([l.clone()], most) {
+            if out.len() >= shown { return out }
+            let line = TextLine { before: if first { "\n" } else { "" } }
+            for p in row { line.segs.push(Seg { k: "", t: p.t.clone(), w: v.measure_text(p.t, f) }) }
+            out.push(line)
+            first = false
+        }
+    }
+    out
+}
+
+/// The words of a block that can be marked. `n` is its number and `w` the room it has, as for `block`.
+pub fn words_in(s: App, b: Block, n: u64, w: f32, size: f32, mut v: ui.View<Msg>) -> Prose {
+    let runs: Vec<Piece> = if b.runs.is_empty() { [Piece { t: b.text.clone() }] } else { b.runs.clone() }
+    let line = size * 1.55
+    // A little less than there is: each text takes whole points.
+    match b.kind {
+        "heading" => {
+            let big = if b.level == 1 { size + 5.5 } else if b.level == 2 { size + 2.5 } else { size + 0.5 }
+            for i in 0..runs.len() { if runs[i].k.is_empty() { runs[i].k = "b" } }
+            Prose { lines: lay_out(runs, mut v, big, w - 8.0), size: big, line: big * 1.4 }
+        }
+        "item" => Prose { lines: lay_out(runs, mut v, size, w - 20.0 * (b.level - 1).to_f32() - (if b.mark != "•" { 29.0 } else { 22.0 }) - 8.0), size, line }
+        "quote" => Prose { lines: lay_out(runs, mut v, size, w - 36.0), size, line }
+        "you" => {
+            let text = if start_of(b.text) is .Some(start) { if is_step_open(s.open_steps, n) { b.text.clone() } else { start } } else { b.text.clone() }
+            Prose { lines: lay_out([Piece { t: text }], mut v, size, w * 0.82 - 34.0), size, line: size * 1.48 }
+        }
+        "code" => {
+            let rows = code_lines(b, mut v, code_width(w), 1000000)
+            if !is_step_open(s.open_steps, n) && rows.len() > LONG_CODE + 6 { rows = code_lines(b, mut v, code_width(w), LONG_CODE) }
+            Prose { lines: rows, size: 12.5, line: 18.5, mono: true, px: 14.0, py: 10.0 }
+        }
+        "table" | "widget" | "artifact" | "rule" | "steps" | "error" | "note" => Prose {}
+        _ => Prose { lines: lay_out(runs, mut v, size, w - 8.0), size, line }
+    }
+}
+
+/// The node that has a block's words, in the one that has all blocks.
+pub fn words_id(lines: ui.Id, kind: str, i: u64) -> ui.Id {
+    let b = lines.child("b$i")
+    match kind {
+        "you" => b.child("you").child("bubble").child("t")
+        "heading" => b.child("h").child("t")
+        "item" => b.child("i").child("t")
+        "quote" => b.child("q").child("t")
+        "code" => b.child("code").child("t")
+        _ => b.child("t")
+    }
+}
+
+pub fn lines_id(side: bool) -> ui.Id {
+    let root = ui.key("frame").child("root")
+    (if side { root.child("sidechat") } else { root.child("main").child("view") }).child("log").child("middle").child("lines")
+}
+
+priv fn spot_of(sel: Sel, side: bool, i: u64) -> Option<Spot> {
+    if !sel.on || sel.side != side { return .None }
+    for p in sel.spots { if p.block == i { return .Some(p.clone()) } }
+    if sel.block == i { .Some(Spot { block: i, x: 0.0, y: 0.0 }) } else { .None }
+}
+
+/// -1 over the line from `y` down to `y + h`, 0 in it, 1 under it.
+priv fn side_of(at: f32, y: f32, h: f32) -> i64 { if at < y { -1 } else if at >= y + h { 1 } else { 0 } }
+
+/// Which part of the line from `y` down to `y + h` is marked. Whole lines reach from 0 to a million.
+priv fn span_of(sel: Sel, x: f32, y: f32, h: f32) -> Option<(f32, f32)> {
+    let (a, b) = (side_of(sel.ay, y, h), side_of(sel.by, y, h))
+    let (ax, bx) = (sel.ax - x, sel.bx - x)
+    if a == b && a != 0 { return .None }
+    if a == 0 && b == 0 { return .Some(if ax < bx { (ax, bx) } else { (bx, ax) }) }
+    let (in_x, other) = if a == 0 { (ax, b) } else { (bx, a) }
+    if a != 0 && b != 0 { .Some((0.0, 1000000.0)) } else if other < 0 { .Some((0.0, in_x)) } else { .Some((in_x, 1000000.0)) }
+}
+
+priv fn nearest(cuts: Vec<(u64, f32)>, to: f32) -> u64 {
+    let best: u64 = 0
+    for k in 0..cuts.len() {
+        let (_, x) = cuts[k]
+        let (_, was) = cuts[best]
+        if std.f32.abs(x - to) < std.f32.abs(was - to) { best = k }
+    }
+    best
+}
+
+/// The marked part of a line: from where to where, and its words. Ends go to the nearest letter, or round whole words.
+priv fn part_of(l: TextLine, mut v: ui.View<Msg>, size: f32, mono: bool, from: f32, to: f32, whole: bool) -> (f32, f32, str) {
+    let (x1, x2): (f32, f32) = (-1.0, 0.0)
+    let text = ""
+    let x: f32 = 0.0
+    for g in l.segs {
+        let end = x + g.w
+        if end <= from || x >= to {
+            x = end
+            continue
+        }
+        let f = seg_font(g.k, size, mono)
+        let pad: f32 = if g.k == "c" && !mono { 4.5 } else { 0.0 }
+        let (i, j) = (0u64, g.t.len())
+        let (gx, gend) = (x, end)
+        if from > x || to < end {
+            // The edges between letters, and the one that is nearest to each end.
+            let cuts: Vec<(u64, f32)> = [(0, x + pad)]
+            let at: u64 = 0
+            for c in g.t.chars() {
+                let letter = ""
+                letter.push_char(c)
+                at += letter.len()
+                cuts.push((at, x + pad + v.measure_text(g.t[0..at], f)))
+            }
+            let (ci, cj) = (nearest(cuts, from), nearest(cuts, to))
+            if whole {
+                let (pressed, _) = cuts[ci]
+                i = pressed
+                j = pressed
+                while i > 0 && !is_gap(g.t, i - 1) { i -= 1 }
+                while j < g.t.len() && !is_gap(g.t, j) { j += 1 }
+                for (b, cx) in cuts {
+                    if b == i { gx = cx }
+                    if b == j { gend = cx }
+                }
+            } else {
+                if from > x {
+                    let (b, cx) = cuts[ci]
+                    i = b
+                    gx = cx
+                }
+                if to < end {
+                    let (b, cx) = cuts[cj]
+                    j = b
+                    gend = cx
+                }
+            }
+        }
+        if j > i {
+            text.push(g.t[i..j])
+            if x1 < 0.0 { x1 = gx }
+            x2 = gend
+        }
+        x = end
+    }
+    (if x1 < 0.0 { 0.0 } else { x1 }, x2, text)
+}
+
+priv fn is_gap(t: str, at: u64) -> bool {
+    let b = std.bytes.of_str(t)[at]
+    b < 48u8 || (b > 57u8 && b < 65u8) || (b > 90u8 && b < 97u8 && b != 95u8) || (b > 122u8 && b < 128u8)
+}
+
+/// Where a line of block `i` is marked, in points from its start.
+pub fn mark_on(s: App, side: bool, i: u64, ws: Prose, nth: u64, mut v: ui.View<Msg>) -> Option<(f32, f32)> {
+    let p = spot_of(s.sel, side, i)?
+    let (from, to) = span_of(s.sel, p.x + ws.px, p.y + ws.py + ws.line * nth.to_f32(), ws.line)?
+    let word = s.sel.clicks == 2
+    let (x1, x2, text) = part_of(ws.lines[nth], mut v, ws.size, ws.mono, from, if word && to < from + 1.0 { from + 1.0 } else { to }, word)
+    if text.is_empty() { .None } else { .Some((x1, x2)) }
+}
+
+/// Draws the mark behind a line.
+pub fn mark(mut v: ui.View<Msg>, x1: f32, x2: f32, h: f32) {
+    v.row("mark", ui.Box { w: .Hug, pad: ui.Insets { left: x1, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.rect("m", ui.Box { style: v.style(ui.Style { bg: .Some(ink(0x31456e)) }), w: .Fixed { pt: x2 - x1 }, h: .Fixed { pt: h } })
+    }
+}
+
+/// Lets the words that were just drawn be marked.
+pub fn markable(s: App, side: bool, i: u64, mut v: ui.View<Msg>) {
+    let held = s.sel.on && s.sel.held && s.sel.side == side && s.sel.block == i
+    v.cursor(.Text)
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { button, clicks } => if button == .Left { .Send(.SelDown { side, block: i, x: ev.x, y: ev.y, ox: ev.rect.x, oy: ev.rect.y, h: ev.rect.h, clicks }) } else { .Pass }
+            .Move => if held { .Send(.SelMove { x: ev.x, y: ev.y }) } else { .Pass }
+            .Up { .. } | .Cancel => if held { .Send(.SelUp) } else { .Pass }
+            _ => .Pass
+        }
+    }
+}
+
+/// How much room the thread, or the side chat, gives its words, and how large they are.
+priv fn room_of(s: App, side: bool, mut v: ui.View<Msg>) -> (f32, f32) {
+    let w = if side { side_width(s, mut v) } else { main_width(s, mut v) - 48.0 }
+    (if w > 740.0 { 740.0 } else { w }, if side { 13.5 } else { 14.5 })
+}
+
+/// The words that are marked.
+pub fn marked_text(s: App, mut v: ui.View<Msg>) -> str {
+    if !s.sel.on { return "" }
+    let side = s.sel.side
+    let (w, size) = room_of(s, side, mut v)
+    let view = if side { s.sidechat_view.blocks.clone() } else { s.view.blocks.clone() }
+    let out = ""
+    let was = ""
+    for i in 0..view.len() {
+        let .Some(p) = spot_of(s.sel, side, i) else { continue }
+        let b = view[i]
+        let ws = words_in(s, b, (if side { SIDE } else { 0 }) + i, w, size, mut v)
+        let text = ""
+        let from_start = false
+        for n in 0..ws.lines.len() {
+            let .Some((from, to)) = span_of(s.sel, p.x + ws.px, p.y + ws.py + ws.line * n.to_f32(), ws.line) else { continue }
+            let word = s.sel.clicks == 2
+            let (x1, _, t) = part_of(ws.lines[n], mut v, ws.size, ws.mono, from, if word && to < from + 1.0 { from + 1.0 } else { to }, word)
+            if n == 0 && x1 < 1.0 && !t.is_empty() { from_start = true }
+            if !text.is_empty() { text.push(ws.lines[n].before) }
+            text.push(t)
+        }
+        if text.trim().is_empty() { continue }
+        if !out.is_empty() { out.push(if b.kind == "item" && was == "item" { "\n" } else { "\n\n" }) }
+        if b.kind == "item" && from_start { out.push("${if b.mark == "•" { "-" } else { b.mark }} ") }
+        was = b.kind.clone()
+        out.push(text)
+    }
+    out.trim_end().clone()
+}
+
+/// The words as a quote, with room to write under them.
+pub fn quoted(before: str, text: str) -> str {
+    let out = if before.trim().is_empty() { "" } else { "${before.trim_end()}\n\n" }
+    for l in text.split("\n") { out.push(if l.is_empty() { ">\n" } else { "> $l\n" }) }
+    out.push("\n")
+    out
+}
+
+/// What can be done with the marked words, over them.
+pub fn mark_menu(s: App, text: str, mut v: ui.View<Msg>) {
+    if text.is_empty() || s.sel.held { return }
+    let (top, x) = if s.sel.ay <= s.sel.by { (s.sel.ay, s.sel.ax) } else { (s.sel.by, s.sel.bx) }
+    let low = if s.sel.ay <= s.sel.by { s.sel.by } else { s.sel.ay }
+    let y = s.sel.oy + top - 56.0
+    // Under the words when there is no room over them. It goes with them when they are scrolled away.
+    let y = if y < 58.0 { s.sel.oy + low + 22.0 } else { y }
+    if y < 58.0 || y > v.height() - 90.0 { return }
+    let w: f32 = if s.sel.side { 176.0 } else { 312.0 }
+    let x = s.sel.ox + x - 40.0
+    let x = if x + w > v.width() - 8.0 { v.width() - 8.0 - w } else if x < 8.0 { 8.0 } else { x }
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    let box = v.style(ui.Style { bg: .Some(ink(0x26262f)), border: .Some(ink(0x484856)), border_w: 1.0, radius: 10.0, pad: ui.Insets.all(3.0), shadow_blur: 20.0, shadow_dy: 6.0, shadow_alpha: 0.4, fade_enter: true })
+    v.col("marked", ui.Box { style: over, w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.row("b", ui.Box { style: box, w: .Hug, align: .Center }) { mut v =>
+            choice(mut v, "copy", s.icons.copy_s, "Copy", .CopyText { text: text.clone() })
+            choice(mut v, "cite", s.icons.quote, "Cite", .Cite { text: text.clone(), side: s.sel.side })
+            if !s.sel.side { choice(mut v, "ask", s.icons.sidechat_s, "Ask in side chat", .AskAside { text: text.clone() }) }
+        }
+    }
+}
+
+priv fn choice(mut v: ui.View<Msg>, key: str, icon: ui.ImageId, name: str, move msg: Msg) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), radius: 7.0, hover_bg: .Some(ink(0x383845)), animate: true })
+    v.row(key, ui.Box { style: st, w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+        v.on_click(move msg)
+        draw_ui_icon(mut v, "i", icon, 14.0)
+        v.text("t", name, v.style(words(FG, font(13.0, ui.FACE_MEDIUM))))
+    }
+}
+
+test "a mark covers the lines between its ends" {
+    let sel = Sel { on: true, ax: 50.0, ay: 30.0, bx: 20.0, by: 5.0 }
+    assert span_of(sel, 0.0, 0.0, 10.0) == .Some((20.0, 1000000.0)) && span_of(sel, 0.0, 10.0, 10.0) == .Some((0.0, 1000000.0))
+    assert span_of(sel, 0.0, 30.0, 10.0) == .Some((0.0, 50.0)) && span_of(sel, 0.0, 40.0, 10.0) is .None
+    assert span_of(Sel { on: true, ax: 50.0, ay: 3.0, bx: 20.0, by: 5.0 }, 0.0, 0.0, 10.0) == .Some((20.0, 50.0))
+    assert quoted("", "a\n\nb") == "> a\n>\n> b\n\n" && quoted("Hi ", "a") == "Hi\n\n> a\n\n"
+}

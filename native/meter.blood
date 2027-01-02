@@ -8,29 +8,52 @@ pub fn left_color(left: i64) -> u32 {
     if left <= 10 { BLOOD } else if left <= 25 { 0xe5a86b } else { SOFT }
 }
 
-/// The limits that count for the model in use: those of its group, or all when the plan has no groups.
-pub fn limits_now(s: App) -> Vec<PlanLimitItem> {
-    let model = if chosen(s) is .Some(e) { e.model.id.clone() } else { "" }
-    let model = if model.is_empty() && s.page == .Thread { s.view.model.clone() } else { model }
-    let all: Vec<PlanLimitItem> = []
-    let mine: Vec<PlanLimitItem> = []
-    for p in s.limits {
-        if p.id != agent_of(s) { continue }
-        for l in p.limits {
-            all.push(l.clone())
-            if !model.is_empty() && l.models.contains(model) { mine.push(l.clone()) }
-        }
+/// The words of a model's name without its version, as plans leave that out: `gemini-4-neon` is `Gemini Neon` there.
+priv fn name_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in text.lower().chars() {
+        if c >= 'a' && c <= 'z' { word.push_char(c) } else if !word.is_empty() { out.push(std.mem.replace(mut word, "")) }
     }
-    if mine.is_empty() { all } else { mine }
+    if !word.is_empty() { out.push(word) }
+    out
 }
 
-/// What is left of the limit that ends first, 0 to 100, or -1 when the agent doesn't say.
+/// Whether a limit's list, such as `Models within this group: Gemini Neon, Gemini Helium`, has the model.
+pub fn covers(list: str, model: str) -> bool {
+    let own = name_words(model.split("/")[model.split("/").len() - 1])
+    if own.is_empty() { return false }
+    let parts = list.split(": ")
+    for name in parts[parts.len() - 1].split(",") { if name_words(name) == own { return true } }
+    false
+}
+
+/// The limits that count for the model in use: those of its group. A plan without groups has one.
+pub fn limits_now(s: App) -> Vec<PlanLimitItem> {
+    let model = if chosen(s) is .Some(e) { e.model.id.clone() } else { "" }
+    let model = if model.is_empty() && s.page == .Thread && agent_of(s) == s.view.harness { s.view.model.clone() } else { model }
+    let out: Vec<PlanLimitItem> = []
+    for p in s.limits {
+        if p.id != agent_of(s) || p.limits.is_empty() { continue }
+        let group = p.limits[0].group.clone()
+        for l in p.limits { if covers(l.models, model) { group = l.group.clone() } }
+        for l in p.limits { if l.group == group { out.push(l.clone()) } }
+    }
+    out
+}
+
+/// What is left of the limit that ends first, 0 to 100, or -1 when that isn't known.
 pub fn plan_left(s: App) -> i64 {
     let used: i64 = -1
-    if s.page == .Thread {
+    // The server knows the thread's own model best. Another one that was picked may run on another plan.
+    if s.page == .Thread && s.choice.model.id.is_empty() {
         if s.view.limit is .Some(l) { used = l.used }
     } else {
-        for l in limits_now(s) { if l.used > used { used = l.used } }
+        for l in limits_now(s) {
+            // What was read before a reset says nothing about now.
+            let old = !l.resets.is_empty() && s.now > 0 && time_left(l.resets, s.now).is_empty()
+            if !old && l.used > used { used = l.used }
+        }
     }
     if used < 0 { -1 } else if used >= 100 { 0 } else { 100 - used }
 }
