@@ -717,6 +717,9 @@ test "answers that take a while are fetched, and a message is taken back" {
         s.open = "s1"
         s.page = .Thread
         s.view = ThreadView { rev: "1", blocks: [Block { kind: "you", text: "Do it", mark: "run1" }] }
+        let log = ui.key("frame").child("root").child("main").child("view").child("log").child("middle").child("lines")
+        s.view.blocks.push(Block { kind: "text", text: "Done" })
+        assert pressed(s, log.child("end1").child("undo"))[0] is .UndoMessage { run, .. } && run == "run1"
         act(mut s, .UndoMessage { run: "run1", text: "Do it" })?
         act(mut s, .AskTick)?
         assert s.sheet.kind == .Undo && s.sheet.single && s.undoing.look.files[0].edited && s.asked.is_empty()

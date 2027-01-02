@@ -263,22 +263,37 @@ pub fn note_after(run_id: str, tree: str) -> Option<bool> needs { sql.Db } fails
     }
 }
 
+@derive(sql.Row)
+priv struct FirstRun {
+    run_id: str
+}
+
+/// The run that files go back to. For a message without one that is the first run after it.
+priv fn first_run(session_id: str, run_id: str) -> str needs { sql.Db } fails { RoamError } {
+    let old = old_message(run_id)
+    if old == 0 { return run_id.clone() }
+    let row = sql.query_opt<FirstRun>("SELECT f.run_id FROM file_trees f JOIN run_messages r ON r.run_id = f.run_id WHERE f.session_id = ? AND r.message_id >= ? ORDER BY f.rowid LIMIT 1", [sql.text(session_id), sql.int(old)]) catch { err => fail map_sql_err(err) }
+    match row { .Some(r) => r.run_id.clone(), .None => run_id.clone() }
+}
+
 /// The files of a run and all that came after it, except what was taken back already.
 pub fn runs_since(session_id: str, run_id: str) -> Vec<RunFiles> needs { sql.Db } fails { RoamError } {
+    let first = first_run(session_id, run_id)?
     sql.query_as<RunFiles>(
         "SELECT before_tree AS before, after_tree AS after FROM file_trees WHERE session_id = ?1 AND undone = 0 AND before_tree <> '' AND rowid >= (SELECT rowid FROM file_trees WHERE run_id = ?2 AND session_id = ?1) ORDER BY rowid",
-        [sql.text(session_id), sql.text(run_id)],
+        [sql.text(session_id), sql.text(first)],
     ) catch { err => fail map_sql_err(err) }
 }
 
 /// Notes that a message and what followed were taken back. Returns the event that hides them.
 pub fn note_undone(session_id: str, run_id: str, now: str, files: Vec<BackFile>) -> str needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    let first = first_run(session_id, run_id)?
     let paths: Vec<str> = []
     for f in files {
         paths.push(f.path.clone())
     }
     let at = now_iso()
-    let _ = sql.exec("UPDATE file_trees SET undone = 1 WHERE session_id = ?1 AND undone = 0 AND rowid >= (SELECT rowid FROM file_trees WHERE run_id = ?2 AND session_id = ?1)", [sql.text(session_id), sql.text(run_id)]) catch { err => fail map_sql_err(err) }
+    let _ = sql.exec("UPDATE file_trees SET undone = 1 WHERE session_id = ?1 AND undone = 0 AND rowid >= (SELECT rowid FROM file_trees WHERE run_id = ?2 AND session_id = ?1)", [sql.text(session_id), sql.text(first)]) catch { err => fail map_sql_err(err) }
     // Only the newest can be put back.
     let _ = sql.exec("UPDATE undos SET state = 'told' WHERE session_id = ? AND state = 'undone'", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     let _ = sql.exec("INSERT INTO undos(session_id, run_id, now_tree, paths_json, state) VALUES(?, ?, ?, ?, 'undone')", [sql.text(session_id), sql.text(run_id), sql.text(now), sql.text(std.json.encode(paths))]) catch { err => fail map_sql_err(err) }
@@ -293,8 +308,9 @@ pub fn last_undone(session_id: str) -> Option<UndoRow> needs { sql.Db } fails { 
 
 /// Notes that an undo was put back. Returns the event that shows its messages again.
 pub fn note_redone(session_id: str, u: UndoRow) -> str needs { sql.Db } fails { RoamError } {
+    let first = first_run(session_id, u.run_id)?
     let _ = sql.exec("UPDATE undos SET state = 'redone' WHERE id = ?", [sql.int(u.id)]) catch { err => fail map_sql_err(err) }
-    let _ = sql.exec("UPDATE file_trees SET undone = 0 WHERE session_id = ?1 AND rowid >= (SELECT rowid FROM file_trees WHERE run_id = ?2 AND session_id = ?1)", [sql.text(session_id), sql.text(u.run_id)]) catch { err => fail map_sql_err(err) }
+    let _ = sql.exec("UPDATE file_trees SET undone = 0 WHERE session_id = ?1 AND rowid >= (SELECT rowid FROM file_trees WHERE run_id = ?2 AND session_id = ?1)", [sql.text(session_id), sql.text(first)]) catch { err => fail map_sql_err(err) }
     "{\"type\":\"redone\",\"undoId\":${FIRST_UNDO + u.id}}"
 }
 
@@ -307,7 +323,7 @@ priv struct TakenBack {
 pub fn undo_note(session_id: str) -> str needs { sql.Db } fails { RoamError } {
     let u = last_undone(session_id)? ?? return ""
     let _ = sql.exec("UPDATE undos SET state = 'told' WHERE session_id = ? AND state = 'undone'", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
-    let row = sql.query_opt<TakenBack>("SELECT prompt FROM agent_runs WHERE id = ?", [sql.text(u.run_id)]) catch { err => fail map_sql_err(err) }
+    let row = sql.query_opt<TakenBack>("SELECT prompt FROM agent_runs WHERE id = ?1 UNION ALL SELECT body AS prompt FROM messages WHERE id = ?2 AND session_id = ?3", [sql.text(u.run_id), sql.int(old_message(u.run_id)), sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     let what = match row { .Some(r) => r.prompt.clone(), .None => "" }
     if what.len() > 200 {
         what = "${what[0..what.floor_char_boundary(200)]}…"

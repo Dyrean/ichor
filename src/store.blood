@@ -873,6 +873,15 @@ pub fn link_run(run: AgentRun) needs { sql.Db } fails { RoamError } {
     ) catch { err => fail map_sql_err(err) }
 }
 
+/// How a message without a run is named where the name of a run is asked for, before its number.
+pub const OLD_MESSAGE: str = "message:"
+
+/// The number of such a message, or 0 for a run.
+pub fn old_message(run_id: str) -> i64 {
+    if !run_id.starts_with(OLD_MESSAGE) { return 0 }
+    (try std.num.parse_i64(run_id[OLD_MESSAGE.len()..run_id.len()])).ok() ?? 0
+}
+
 /// Hides an undone message and everything after it. `at` is when it was undone, so hearing about it
 /// again after a restart can't hide anything newer.
 pub fn hide_messages(session_id: str, run_id: str, undo_id: i64, at: str) needs { sql.Db } fails { RoamError } {
@@ -880,9 +889,9 @@ pub fn hide_messages(session_id: str, run_id: str, undo_id: i64, at: str) needs 
         """
         INSERT OR IGNORE INTO undone_messages(message_id, session_id, undo_id)
         SELECT m.id, m.session_id, ? FROM messages m
-        WHERE m.session_id = ? AND m.created_at <= ? AND m.id >= (SELECT r.message_id FROM run_messages r WHERE r.run_id = ?)
+        WHERE m.session_id = ? AND m.created_at <= ? AND m.id >= COALESCE((SELECT r.message_id FROM run_messages r WHERE r.run_id = ?), (SELECT o.id FROM messages o WHERE o.id = ? AND o.session_id = m.session_id))
         """,
-        [sql.int(undo_id), sql.text(session_id), sql.text(at), sql.text(run_id)],
+        [sql.int(undo_id), sql.text(session_id), sql.text(at), sql.text(run_id), sql.int(old_message(run_id))],
     ) catch { err => fail map_sql_err(err) }
 }
 

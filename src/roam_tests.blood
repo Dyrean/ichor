@@ -210,6 +210,21 @@ test "undone messages are hidden until they are put back" {
         assert list_messages("sess_welcome")?.len() == 2
         show_messages("sess_welcome", 40)?
         assert list_messages("sess_welcome")?.len() == 3
+
+        // One from an old session has no run, and takes the files of the runs after it along.
+        let old = "$OLD_MESSAGE${all[0].id}"
+        assert old_message(old) == all[0].id && old_message(two.id) == 0
+        note_before("sess_welcome", two.id, "t1")?
+        let _ = note_after(two.id, "t2")?
+        assert runs_since("sess_welcome", old)?.len() == 1
+        let _ = note_undone("sess_welcome", old, "t2", [])?
+        assert runs_since("sess_welcome", old)?.is_empty()
+        hide_messages("sess_welcome", old, 41, "9999-01-01T00:00:00Z")?
+        assert list_messages("sess_welcome")?.is_empty() && undo_note("sess_welcome")?.contains("\"first\"")
+        show_messages("sess_welcome", 41)?
+        // A message of another thread hides nothing.
+        hide_messages("sess_welcome", "${OLD_MESSAGE}999999", 42, "9999-01-01T00:00:00Z")?
+        assert list_messages("sess_welcome")?.len() == 3
     }
 }
 

@@ -438,6 +438,11 @@ priv fn yours(s: App, b: Block, side: bool, i: u64, n: u64, w: f32, size: f32, m
     // What can be done with it shows while the pointer is there.
     let row = v.scope_id().child("you")
     let near = v.hover_within(row)
+    // With the last message they are always there, so that one knows of them.
+    if !side && !near {
+        near = true
+        for k in (i + 1)..s.view.blocks.len() { if s.view.blocks[k].kind == "you" { near = false; break } }
+    }
     v.row("you", ui.Box { justify: .End, align: .Center, gap: 2.0, pad: ui.Insets { left: 0.0, top: if n % SIDE == 0 { 0.0 } else { 20.0 }, right: 0.0, bottom: 8.0 } }) { mut v =>
         if near {
             icon_button(s, mut v, "copy", s.icons.copy, "Copy", .CopyText { text: b.text.clone() })
@@ -607,7 +612,16 @@ pub fn transcript_of(s: App, view: ThreadView, side: bool, w: f32, mut v: ui.Vie
         // An answer ends before the next message, or at the end when nobody works on it.
         let ends = b.kind != "you" && b.kind != "note" && !view.rev.is_empty() && (if i + 1 == n { !view.busy } else { view.blocks[i + 1].kind == "you" }) && (b.kind != "steps" || (i > 0 && view.blocks[i - 1].kind != "you"))
         if ends {
-            v.row("end$i", ui.Box { gap: 2.0, align: .Center }) { mut v => copy_button(s, mut v, "copy", "Copy", .CopyAnswer { side, to: i }) }
+            v.row("end$i", ui.Box { gap: 2.0, align: .Center }) { mut v =>
+                copy_button(s, mut v, "copy", "Copy", .CopyAnswer { side, to: i })
+                // Under the last answer, for the message itself is often far up by then.
+                if !side && i + 1 == n {
+                    let k = i
+                    while k > 0 && view.blocks[k].kind != "you" { k -= 1 }
+                    let asked = view.blocks[k]
+                    if asked.kind == "you" && !asked.mark.is_empty() { icon_button(s, mut v, "undo", s.icons.restore, "Take your last message back", .UndoMessage { run: asked.mark.clone(), text: asked.text.clone() }) }
+                }
+            }
         }
     }
     if view.busy {

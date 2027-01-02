@@ -710,12 +710,21 @@ pub fn thread_view(actor: Participant, session_id: str, have: str) -> str needs 
     }
     let blocks: Vec<Block> = []
     let kept_ones = list_session_artifacts(session_id)?
+    let ran: i64 = 0
+    for m in msgs { if !m.run_id.is_empty() { ran = m.id; break } }
     for b in message_blocks(shown) {
         // An artifact that someone deleted can't be opened any more.
         if b.kind == "artifact" {
             let is = false
             for a in kept_ones { is = is || a.id == b.mark }
             if !is { continue }
+        }
+        // What was said before Ichor ran the thread, as in an old session, has no run. Pi can only go back to a run.
+        if b.kind == "you" && b.mark.is_empty() && session.harness != "pi" && b.level > 0 && (ran == 0 || b.level < ran) {
+            let old = b.clone()
+            old.mark = "$OLD_MESSAGE${b.level}"
+            blocks.push(old)
+            continue
         }
         blocks.push(b.clone())
     }
