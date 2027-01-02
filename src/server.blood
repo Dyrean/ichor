@@ -29,6 +29,17 @@ priv const ROUTE_SUGGESTION: u32 = 139
 priv const ROUTE_AUTOMATION_PRESETS: u32 = 140
 priv const ROUTE_INSTRUCTIONS: u32 = 136
 priv const ROUTE_INSTRUCTIONS_SAVE: u32 = 137
+priv const ROUTE_MCP_HUB_LIST: u32 = 141
+priv const ROUTE_MCP_HUB_SAVE: u32 = 142
+priv const ROUTE_MCP_HUB_TOGGLE: u32 = 143
+priv const ROUTE_MCP_HUB_DELETE: u32 = 144
+priv const ROUTE_SKILLS_LIST: u32 = 145
+priv const ROUTE_SKILLS_READ: u32 = 146
+priv const ROUTE_SKILLS_SAVE: u32 = 147
+priv const ROUTE_SKILLS_DELETE: u32 = 148
+priv const ROUTE_RUNTIME: u32 = 149
+priv const ROUTE_RUNTIME_KILL: u32 = 150
+priv const ROUTE_RUNTIME_DOCKER: u32 = 151
 priv const ROUTE_AGENT_DEFAULT: u32 = 134
 priv const ROUTE_AGENT_DEFAULT_SET: u32 = 135
 priv const ROUTE_MODE: u32 = 32
@@ -762,6 +773,63 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
         save_instructions(actor, body)?
         return .Reply(http.Response.json(200, instruction_settings(actor, body.session)?))
     }
+    if rid == ROUTE_MCP_HUB_LIST {
+        return .Reply(http.Response.json(200, list_mcp_hub(actor.workspace_id)?))
+    }
+    if rid == ROUTE_MCP_HUB_SAVE {
+        let body = decode_json_body<McpHubSave>(req)?
+        let saved = save_mcp_hub(actor, body)?
+        publish_sync(actor.workspace_id, "mcp_hub.updated")
+        return .Reply(http.Response.json(200, saved))
+    }
+    if rid == ROUTE_MCP_HUB_TOGGLE {
+        let body = decode_json_body<McpHubToggle>(req)?
+        let all = toggle_mcp_hub(actor, body)?
+        publish_sync(actor.workspace_id, "mcp_hub.updated")
+        return .Reply(http.Response.json(200, all))
+    }
+    if rid == ROUTE_MCP_HUB_DELETE {
+        let id = req.param(0) ?? fail .BadRequest { message: "missing mcp id" }
+        let all = delete_mcp_hub(actor, id)?
+        publish_sync(actor.workspace_id, "mcp_hub.updated")
+        return .Reply(http.Response.json(200, all))
+    }
+    if rid == ROUTE_SKILLS_LIST {
+        let cwd = query_param(req, "cwd") ?? ""
+        let q = query_param(req, "q") ?? ""
+        return .Reply(http.Response.json(200, list_skills_hub(cwd, q)))
+    }
+    if rid == ROUTE_SKILLS_READ {
+        let path = query_param(req, "path") ?? fail .BadRequest { message: "missing path" }
+        let cwd = query_param(req, "cwd") ?? ""
+        return .Reply(http.Response.json(200, read_skill_hub(path, cwd)?))
+    }
+    if rid == ROUTE_SKILLS_SAVE {
+        let body = decode_json_body<SkillSave>(req)?
+        let saved = save_skill_hub(actor, body)?
+        publish_sync(actor.workspace_id, "skills.updated")
+        return .Reply(http.Response.json(200, saved))
+    }
+    if rid == ROUTE_SKILLS_DELETE {
+        let path = query_param(req, "path") ?? fail .BadRequest { message: "missing path" }
+        let cwd = query_param(req, "cwd") ?? ""
+        delete_skill_hub(actor, path, cwd)?
+        publish_sync(actor.workspace_id, "skills.updated")
+        return .Reply(http.Response.json(200, "ok"))
+    }
+    if rid == ROUTE_RUNTIME {
+        return .Reply(http.Response.json(200, runtime_snapshot()))
+    }
+    if rid == ROUTE_RUNTIME_KILL {
+        let body = decode_json_body<KillPidBody>(req)?
+        kill_dev_server(actor, body.pid)?
+        return .Reply(http.Response.json(200, runtime_snapshot()))
+    }
+    if rid == ROUTE_RUNTIME_DOCKER {
+        let body = decode_json_body<DockerActBody>(req)?
+        act_docker_container(actor, body)?
+        return .Reply(http.Response.json(200, runtime_snapshot()))
+    }
     if rid == ROUTE_AGENT_DEFAULT {
         return .Reply(http.Response.json(200, agent_default(actor)?))
     }
@@ -974,6 +1042,17 @@ pub layer RoamExchange: http.Exchange needs { Page, sql.Db, std.sys.Stdio, std.s
         b.add(.Post, "/api/highlight", ROUTE_HIGHLIGHT)?
         b.add(.Get, "/api/instructions", ROUTE_INSTRUCTIONS)?
         b.add(.Post, "/api/instructions", ROUTE_INSTRUCTIONS_SAVE)?
+        b.add(.Get, "/api/mcp-hub", ROUTE_MCP_HUB_LIST)?
+        b.add(.Post, "/api/mcp-hub", ROUTE_MCP_HUB_SAVE)?
+        b.add(.Post, "/api/mcp-hub/toggle", ROUTE_MCP_HUB_TOGGLE)?
+        b.add(.Delete, "/api/mcp-hub/{id}", ROUTE_MCP_HUB_DELETE)?
+        b.add(.Get, "/api/skills", ROUTE_SKILLS_LIST)?
+        b.add(.Get, "/api/skills/read", ROUTE_SKILLS_READ)?
+        b.add(.Post, "/api/skills", ROUTE_SKILLS_SAVE)?
+        b.add(.Delete, "/api/skills", ROUTE_SKILLS_DELETE)?
+        b.add(.Get, "/api/runtime", ROUTE_RUNTIME)?
+        b.add(.Post, "/api/runtime/kill", ROUTE_RUNTIME_KILL)?
+        b.add(.Post, "/api/runtime/docker", ROUTE_RUNTIME_DOCKER)?
         b.add(.Get, "/api/default-mode", ROUTE_AGENT_DEFAULT)?
         b.add(.Post, "/api/default-mode", ROUTE_AGENT_DEFAULT_SET)?
         b.add(.Post, "/api/sessions/{id}/mode", ROUTE_MODE)?

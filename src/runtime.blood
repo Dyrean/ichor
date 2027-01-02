@@ -1,0 +1,183 @@
+namespace ichor
+
+// Runtime inspector for Arch/Linux: lists active local dev servers (via `ss -tlnpH`)
+// and Docker containers (via `docker ps`), plus safe stop/start/restart actions.
+
+@derive(std.Json, Eq, Show)
+pub struct DevServer {
+    pub pid: i64
+    pub port: i64
+    pub process: str
+    pub addr: str
+    pub url: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ContainerItem {
+    pub id: str
+    pub name: str
+    pub image: str
+    pub status: str
+    pub ports: str
+    pub running: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RuntimeSnapshot {
+    pub servers: Vec<DevServer> = []
+    pub containers: Vec<ContainerItem> = []
+}
+
+@derive(std.Json)
+pub struct KillPidBody {
+    pub pid: i64
+}
+
+@derive(std.Json)
+pub struct DockerActBody {
+    pub id: str
+    pub action: str
+}
+
+priv fn extract_after(hay: str, needle: str, stop: str) -> str {
+    let idx = (try hay.find(needle)).ok()
+    match idx {
+        .None => ""
+        .Some(pos) => {
+            let start = pos + needle.len()
+            let rest = hay[start..hay.len()]
+            match (try rest.find(stop)).ok() {
+                .Some(end) => rest[0..end].clone()
+                .None => rest.clone()
+            }
+        }
+    }
+}
+
+priv fn parse_ss_line(line: str) -> Option<DevServer> {
+    let parts: Vec<str> = []
+    for tok in line.split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() { parts.push(t.clone()) }
+    }
+    if parts.len() < 4 { return .None }
+    let local = parts[3]
+    // Find last ':' to extract port.
+    let colon: Option<u64> = .None
+    let i: u64 = 0
+    while i < local.len() {
+        if local.byte(i) == 58u8 { colon = .Some(i) }
+        i += 1
+    }
+    let .Some(cpos) = colon else { return .None }
+    let port_str = local[cpos + 1..local.len()]
+    let port = std.num.parse_i64(port_str) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if port <= 0 || port == 7777 { return .None }
+    let pid_str = extract_after(line, "pid=", ",")
+    let pid = std.num.parse_i64(pid_str) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    if pid <= 1 { return .None }
+    let proc = extract_after(line, "users:((\"", "\"")
+    if proc.is_empty() { proc = "process" }
+    .Some(DevServer {
+        pid
+        port
+        process: proc
+        addr: local.clone()
+        url: "http://127.0.0.1:$port"
+    })
+}
+
+priv fn list_dev_servers() -> Vec<DevServer> needs { std.sys.Process } {
+    let cmd = std.sys.command("ss")
+    cmd.args = ["-tlnpH"]
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return [] }
+    if !(out.status is .Code { code: 0 }) { return [] }
+    let text = out.stdout
+    let servers: Vec<DevServer> = []
+    let seen_ports: Vec<i64> = []
+    for line in text.split("\n") {
+        if parse_ss_line(line) is .Some(s) {
+            if !seen_ports.contains(s.port) {
+                seen_ports.push(s.port)
+                servers.push(s)
+            }
+        }
+    }
+    servers
+}
+
+priv fn list_docker_containers() -> Vec<ContainerItem> needs { std.sys.Process } {
+    let cmd = std.sys.command("docker")
+    cmd.args = ["ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"]
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return [] }
+    if !(out.status is .Code { code: 0 }) { return [] }
+    let text = out.stdout
+    let items: Vec<ContainerItem> = []
+    for line in text.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let cols = trimmed.split("\t")
+        if cols.len() < 4 { continue }
+        let status = cols[3].clone()
+        let ports = if cols.len() >= 5 { cols[4].clone() } else { "" }
+        items.push(ContainerItem {
+            id: cols[0].clone()
+            name: cols[1].clone()
+            image: cols[2].clone()
+            status: status.clone()
+            ports
+            running: status.starts_with("Up")
+        })
+    }
+    items
+}
+
+/// Returns current local listening dev servers and Docker containers.
+pub fn runtime_snapshot() -> RuntimeSnapshot needs { std.sys.Process } {
+    RuntimeSnapshot {
+        servers: list_dev_servers()
+        containers: list_docker_containers()
+    }
+}
+
+/// Sends SIGTERM to a local dev server PID.
+pub fn kill_dev_server(actor: Participant, pid: i64) needs { std.sys.Process } fails { RoamError } {
+    if !participant_role(actor).can_admin() {
+        fail .Forbidden { message: "Only owners can stop local processes." }
+    }
+    if pid <= 1 {
+        fail .BadRequest { message: "Invalid PID." }
+    }
+    std.sys.Process.kill(pid.to_u64(), 15) catch {
+        std.os.Errno { .. } => fail .BadRequest { message: "Process $pid could not be stopped." }
+    }
+}
+
+/// Runs start/stop/restart on a Docker container.
+pub fn act_docker_container(actor: Participant, body: DockerActBody) needs { std.sys.Process } fails { RoamError } {
+    if !participant_role(actor).can_admin() {
+        fail .Forbidden { message: "Only owners can control Docker containers." }
+    }
+    let action = body.action.trim()
+    if action != "start" && action != "stop" && action != "restart" {
+        fail .BadRequest { message: "Action must be start, stop, or restart." }
+    }
+    let id = body.id.trim()
+    if id.is_empty() || id.len() > 64 {
+        fail .BadRequest { message: "Invalid container id." }
+    }
+    let cmd = std.sys.command("docker")
+    cmd.args = [action.clone(), id.clone()]
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail .Storage { message: "Docker command failed." }
+    }
+    if !(out.status is .Code { code: 0 }) {
+        fail .BadRequest { message: "Docker $action failed for $id." }
+    }
+}
+
+test "parse_ss_line parses standard ss -tlnpH output" {
+    let line = "LISTEN 0 511 127.0.0.1:5173 0.0.0.0:* users:((\"node\",pid=4242,fd=21))"
+    let parsed = parse_ss_line(line)
+    assert parsed is .Some(s) && s.port == 5173 && s.pid == 4242 && s.process == "node"
+}

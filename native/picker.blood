@@ -1,0 +1,518 @@
+namespace native
+
+// The model picker: which models there are, what is known about one, and the three panes that float over the
+// message box. An agent's rail, the list, and the details with the effort.
+
+/// One line of the picker. Without an `id` it is an agent that hasn't said which models it has.
+@derive(Eq)
+pub struct Entry {
+    pub key: str
+    pub harness: str
+    pub harness_name: str
+    pub model: Model
+    pub scanning: bool = false
+    pub error: str = ""
+}
+
+/// What is open in the picker right now.
+pub struct Pick {
+    pub open: bool = false
+    /// "all", "favorites", or an agent's ID.
+    pub filter: str = "all"
+    pub query: ui.TextField = ui.TextField {}
+    /// Where the arrow keys are, or empty.
+    pub at: str = ""
+    /// The agent whose models come first. It stays the same while the picker is open, so that nothing jumps.
+    pub first: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UsualLevel {
+    pub key: str = ""
+    pub level: str = ""
+}
+
+/// What this window remembers between starts, in `~/.ichor/native.json`.
+@derive(std.Json, Eq, Show)
+pub struct Prefs {
+    pub favorites: Vec<str> = []
+    pub levels: Vec<UsualLevel> = []
+    pub last: str = ""
+    pub by_vendor: bool = false
+}
+
+pub fn prefs_path(home: str) -> str { std.path.join(home, ".ichor/native.json") }
+
+pub fn model_key(harness: str, m: Model) -> str {
+    "$harness:${if m.provider.is_empty() { harness } else { m.provider }}/${m.id}"
+}
+
+pub fn entries(c: Catalog) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for h in c.harnesses {
+        if !h.available { continue }
+        for m in h.models {
+            out.push(Entry { key: model_key(h.id, m), harness: h.id.clone(), harness_name: h.name.clone(), model: m.clone(), scanning: h.scanning })
+        }
+        if h.models.is_empty() {
+            out.push(Entry { key: "${h.id}:", harness: h.id.clone(), harness_name: h.name.clone(), model: Model { id: "", name: "Default model" }, scanning: h.scanning, error: h.error.clone() })
+        }
+    }
+    out
+}
+
+pub fn entry_of(c: Catalog, key: str) -> Option<Entry> {
+    for e in entries(c) {
+        if e.key == key { return .Some(e.clone()) }
+    }
+    .None
+}
+
+priv fn digits(s: str) -> bool {
+    if s.is_empty() || s.len() > 2 { return false }
+    for b in std.bytes.of_str(s) {
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+/// A model's name with the version its ID names, where the agent left that out: "Opus" is "Claude Opus 5.6".
+pub fn model_label(m: Model) -> str {
+    let name = if m.name.is_empty() { m.id.clone() } else { m.name.clone() }
+    for c in name.chars() {
+        if c >= '0' && c <= '9' { return name }
+    }
+    let path = m.id.lower().split("/")
+    let parts = path[path.len() - 1].split("-")
+    let at: u64 = 1
+    while at < parts.len() && !digits(parts[at]) { at += 1 }
+    if at >= parts.len() { return name }
+    let version = if at + 1 < parts.len() && digits(parts[at + 1]) { "${parts[at]}.${parts[at + 1]}" } else { parts[at].clone() }
+    if parts[0] == "claude" {
+        let family = parts[1]
+        if at == 2 && (name.lower() == family || name.lower() == "claude $family") {
+            return "Claude ${family[0..1].upper()}${family[1..family.len()]} $version"
+        }
+        return name
+    }
+    // "Gemini Neon" of gemini-4-neon: only when the words around the version are the same.
+    let said = name.split(" ")
+    if said.len() < at { return name }
+    let out: Vec<str> = []
+    for i in 0..said.len() {
+        if i < at && said[i].lower() != parts[i] { return name }
+        if i == at { out.push(version.clone()) }
+        out.push(said[i].clone())
+    }
+    if said.len() == at { out.push(version) }
+    std.text.join(out, " ")
+}
+
+/// Who made a model: the name, and whose mark to draw.
+pub fn vendor_of(e: Entry) -> (str, str) {
+    let text = if e.harness == "pi" { "${e.model.provider} ${e.harness}".lower() } else { "${e.model.id} ${e.model.name} ${e.harness}".lower() }
+    if text.contains("claude") || text.contains("anthropic") { return ("Anthropic", "claude") }
+    if text.contains("gpt") || text.contains("codex") || text.contains("openai") { return ("OpenAI", "codex") }
+    if text.contains("gemini") || text.contains("google") || text.contains("antigravity") { return ("Google", "gemini") }
+    if text.contains("grok") || text.contains("xai") { return ("xAI", "grok") }
+    if text.contains("muse") { return ("Meta", "muse") }
+    (e.harness_name.clone(), e.harness.clone())
+}
+
+priv fn usd(n: f64) -> str {
+    let s = "$n"
+    if s.ends_with(".0") { s[0..s.len() - 2].clone() } else { s }
+}
+
+/// What a model costs through its maker's API, or empty when that isn't known.
+pub fn price_label(prices: Vec<ModelPrice>, e: Entry) -> str {
+    let who = match e.model.provider {
+        "codex" | "openai-codex" => "openai"
+        "claude" => "anthropic"
+        "gemini" => "google"
+        "grok" => "xai"
+        "muse" => "meta"
+        _ => e.model.provider.clone()
+    }
+    let id = e.model.id.split("[")[0].split("-tiered")[0].replace("-thinking", "")
+    for p in prices {
+        if p.id == id && (p.provider == who || e.harness == "antigravity") {
+            return "$$${usd(p.price.usual.input)} in  ·  $$${usd(p.price.usual.output)} out per 1M tokens"
+        }
+    }
+    ""
+}
+
+pub fn context_label(n: i64) -> str {
+    if n <= 0 { return "" }
+    if n >= 1000000 {
+        let tenths = n / 100000
+        return if tenths % 10 == 0 { "${tenths / 10}M" } else { "${tenths / 10}.${tenths % 10}M" }
+    }
+    "${(n + 500) / 1000}K"
+}
+
+pub fn has(list: Vec<str>, what: str) -> bool { list.any(|x| x == what) }
+
+pub fn usual_level(p: Prefs, e: Entry) -> str {
+    for l in p.levels {
+        if l.key == e.key && has(e.model.levels, l.level) { return l.level.clone() }
+    }
+    ""
+}
+
+/// What is picked now: for the next message, in this thread, or by the agent itself.
+pub fn chosen(s: App) -> Option<Entry> {
+    if !s.choice.model.id.is_empty() {
+        return entry_of(s.catalog, model_key(s.choice.harness, s.choice.model))
+    }
+    let in_thread = s.page == .Thread && !s.open.is_empty()
+    let harness = agent_of(s)
+    for h in s.catalog.harnesses {
+        if h.id != harness { continue }
+        if h.models.is_empty() { return entry_of(s.catalog, "$harness:") }
+        for m in h.models {
+            let is = if in_thread {
+                // An agent that hasn't said which model this thread has: nothing is marked.
+                s.view.model == m.name || s.view.model == m.id || s.view.model == "${m.provider}/${m.id}" || s.view.model == model_label(m)
+            } else {
+                m.is_default || m.is_initial
+            }
+            if is { return entry_of(s.catalog, model_key(h.id, m)) }
+        }
+    }
+    .None
+}
+
+/// The effort that goes with `chosen`.
+pub fn chosen_level(s: App) -> str {
+    if !s.choice.model.id.is_empty() || s.page != .Thread { s.choice.level.clone() } else { s.view.level.clone() }
+}
+
+priv fn group_name(s: App, e: Entry) -> str {
+    if s.prefs.by_vendor { let (name, _) = vendor_of(e); name } else { e.harness_name.clone() }
+}
+
+/// The models that the filter and the search leave, in the order they are shown: group by group.
+pub fn shown(s: App) -> Vec<Entry> {
+    let words: Vec<str> = []
+    for w in s.pick.query.value.lower().split(" ") {
+        if !w.trim().is_empty() { words.push(w.trim().clone()) }
+    }
+    let found: Vec<Entry> = []
+    let groups: Vec<str> = []
+    for early in [true, false] {
+        for e in entries(s.catalog) {
+            if (e.harness == s.pick.first) != early { continue }
+            let fits = if s.pick.filter == "all" { true } else if s.pick.filter == "favorites" { has(s.prefs.favorites, e.key) } else { e.harness == s.pick.filter }
+            if !fits { continue }
+            let (vendor, _) = vendor_of(e)
+            let hay = "${model_label(e.model)} ${e.model.id} ${e.model.provider} ${e.harness_name} $vendor".lower()
+            if !words.all(|w| hay.contains(w)) { continue }
+            let g = group_name(s, e)
+            if !has(groups, g) { groups.push(g) }
+            found.push(e.clone())
+        }
+    }
+    let out: Vec<Entry> = []
+    for g in groups {
+        for e in found {
+            if group_name(s, e) == g { out.push(e.clone()) }
+        }
+    }
+    out
+}
+
+/// Moves the arrow keys' place by one, round the ends.
+pub fn pick_step(mut s: App, by: i64) {
+    let list = shown(s)
+    if list.is_empty() { return }
+    let now = if !s.pick.at.is_empty() { s.pick.at.clone() } else if chosen(s) is .Some(e) { e.key } else { "" }
+    let at: i64 = if by > 0 { -1 } else { 0 }
+    for i in 0..list.len() {
+        if list[i].key == now { at = i.to_i64() }
+    }
+    let n = list.len().to_i64()
+    s.pick.at = list[((at + by + n) % n).to_u64()].key.clone()
+}
+
+pub fn toggle_favorite(mut p: Prefs, key: str) {
+    let kept: Vec<str> = []
+    for k in p.favorites {
+        if k != key { kept.push(k.clone()) }
+    }
+    if kept.len() == p.favorites.len() { kept.push(key.clone()) }
+    p.favorites = kept
+}
+
+pub fn remember_level(mut p: Prefs, key: str, level: str) {
+    let kept: Vec<UsualLevel> = []
+    for l in p.levels {
+        if l.key != key { kept.push(l.clone()) }
+    }
+    kept.push(UsualLevel { key: key.clone(), level: level.clone() })
+    p.levels = kept
+}
+
+// ---- What it looks like ----
+
+const PICK_LIST_W: f32 = 400.0
+const PICK_SIDE_W: f32 = 272.0
+
+priv fn pane_style(mut v: ui.View<Msg>, pad: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ink(RAISE)), hover_bg: .Some(ink(RAISE)), pressed_bg: .Some(ink(RAISE)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.all(pad), shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: 0.34 })
+}
+
+/// The panes over the message box, and under them a layer that closes them.
+pub fn picker_overlay(s: App, mut v: ui.View<Msg>) {
+    let back = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()) })
+    // It stands on the button it belongs to, which is at the left end of the message box.
+    let left = if s.sidebar_open { 269.0 } else { 0.0 }
+    let right = if s.page != .Thread { 0.0 } else if s.show_changes { 421.0 } else if s.show_sidechat { 401.0 } else { 0.0 }
+    let room = v.width() - left - right - 48.0
+    let whole = 46.0 + 6.0 + PICK_LIST_W + 6.0 + PICK_SIDE_W
+    let at = left + 24.0 + (if room > 740.0 { (room - 740.0) * 0.5 } else { 0.0 })
+    let most = v.width() - whole - 8.0
+    let x = if at < most { at } else if most > 8.0 { most } else { 8.0 }
+    let tall = if v.height() - 120.0 < 430.0 { v.height() - 120.0 } else { 430.0 }
+    v.col("pick", ui.Box { style: back, w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 52.0 } }) { mut v =>
+        v.on_click(.Dismiss)
+        v.row("panes", ui.Box { w: .Hug, h: .Fixed { pt: tall }, gap: 6.0 }) { mut v =>
+            rail(s, mut v)
+            let list = shown(s)
+            model_list(s, list, mut v)
+            // The model under the pointer, else where the arrow keys are, else the one in use.
+            let now = chosen(s)
+            let look = now.clone()
+            if !s.pick.at.is_empty() {
+                if entry_of(s.catalog, s.pick.at) is .Some(e) { look = .Some(e.clone()) }
+            }
+            let rows = ui.key("frame").child("pick").child("panes").child("main").child("list")
+            for e in list {
+                if v.hover_within(rows.child("m${e.key}")) { look = .Some(e.clone()) }
+            }
+            if look is .None && !list.is_empty() { look = .Some(list[0].clone()) }
+            if look is .Some(e) { details(s, e, now is .Some(n) && n.key == e.key, mut v) }
+        }
+    }
+}
+
+priv fn rail_button(mut v: ui.View<Msg>, key: str, on: bool, move msg: Msg, draw: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { radius: 8.0, bg: .Some(if on { ink(CHOSEN) } else { ink(RAISE) }), hover_bg: .Some(ink(if on { CHOSEN } else { HOVER })), animate: true })
+    v.row(key, ui.Box { style: st, w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        draw(mut v)
+    }
+}
+
+priv fn rail(s: App, mut v: ui.View<Msg>) {
+    v.col("rail", ui.Box { style: pane_style(mut v, 6.0), w: .Fixed { pt: 46.0 }, h: .Fill, gap: 3.0 }) { mut v =>
+        v.on_click(.Nothing)
+        let all = s.pick.filter == "all"
+        rail_button(mut v, "f_all", all, .PickFilter { filter: "all" }) { mut v => draw_ui_icon(mut v, "i", if all { s.icons.grid_a } else { s.icons.grid_m }, 15.0) }
+        let fav = s.pick.filter == "favorites"
+        rail_button(mut v, "f_favorites", fav, .PickFilter { filter: "favorites" }) { mut v => draw_ui_icon(mut v, "i", if fav { s.icons.star_a } else { s.icons.star_m }, 15.0) }
+        let looking = false
+        for h in s.catalog.harnesses {
+            looking = looking || h.scanning
+            if !h.available { continue }
+            rail_button(mut v, "f_${h.id}", s.pick.filter == h.id, .PickFilter { filter: h.id.clone() }) { mut v => draw_brand(s, mut v, "i", h.id, 16.0) }
+        }
+        v.spacer("grow", .Fill, .Fill)
+        rail_button(mut v, "scan", looking, .ScanModels { harness: "" }) { mut v =>
+            if looking { spinner(mut v, "i", 15.0) } else { draw_ui_icon(mut v, "i", s.icons.refresh, 15.0) }
+        }
+    }
+}
+
+priv fn model_list(s: App, list: Vec<Entry>, mut v: ui.View<Msg>) {
+    let muted = v.style(words(MUTED, font(12.0)))
+    let head = v.style(words(MUTED, font(12.0, ui.FACE_MEDIUM)))
+    let name = v.style(words(FG, font(13.5)))
+    let strong = v.style(words(FG, font(13.5, ui.FACE_MEDIUM)))
+    let field = v.style(ui.Style { bg: .Some(ink(RAISE)), font: font(13.5), pad: ui.Insets.xy(6.0, 5.0) })
+    let now = chosen(s)
+    v.col("main", ui.Box { style: pane_style(mut v, 1.0), w: .Fixed { pt: PICK_LIST_W }, h: .Fill }) { mut v =>
+        v.on_click(.Nothing)
+        v.row("head", ui.Box { align: .Center, gap: 4.0, pad: ui.Insets { left: 12.0, top: 6.0, right: 6.0, bottom: 6.0 } }) { mut v =>
+            draw_ui_icon(mut v, "ic", s.icons.search_m, 14.0)
+            v.text_field("query", "Search models", s.pick.query, ui.FieldSpec { style: field }) { move change => .PickSearch { change: move change } }
+            v.on_key(.Enter, ui.Mods {}, .PickEnter)
+            v.on_key(.Down, ui.Mods {}, .PickMove { by: 1 })
+            v.on_key(.Up, ui.Mods {}, .PickMove { by: -1 })
+            v.row("group", ui.Box { style: button_style(mut v, false), w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.on_click(.PickGroup)
+                draw_ui_icon(mut v, "ic", s.icons.layers, 13.0)
+                v.text("t", if s.prefs.by_vendor { "By maker" } else { "By agent" }, muted)
+            }
+        }
+        divider(mut v, "line")
+        if list.is_empty() {
+            let (title, text) = if !s.pick.query.value.trim().is_empty() { ("No match", "Try another name.") }
+                else if s.pick.filter == "favorites" { ("No favorites yet", "Star the models you use most, and find them here.") }
+                else { ("No models yet", "They show up once an agent is installed and signed in.") }
+            v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+                draw_ui_icon(mut v, "ic", if s.pick.filter == "favorites" { s.icons.star_m } else { s.icons.search_m }, 20.0)
+                v.text("t", title, strong)
+                v.text("d", text, muted)
+            }
+            return
+        }
+        v.scroll("list", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets { left: 5.0, top: 2.0, right: 5.0, bottom: 6.0 } }) { mut v =>
+            let last = ""
+            for e in list {
+                let g = group_name(s, e)
+                let (_, mark) = vendor_of(e)
+                if g != last {
+                    if !last.is_empty() { v.col("gl$g", ui.Box { pad: ui.Insets.xy(0.0, 4.0) }) { mut v => divider(mut v, "l") } }
+                    v.row("g$g", ui.Box { align: .Center, gap: 7.0, pad: ui.Insets { left: 9.0, top: 7.0, right: 9.0, bottom: 4.0 } }) { mut v =>
+                        draw_brand(s, mut v, "ic", if s.prefs.by_vendor { mark } else { e.harness }, 13.0)
+                        v.text("n", g, head)
+                    }
+                    last = g
+                }
+                let on = now is .Some(n) && n.key == e.key
+                let here = s.pick.at == e.key
+                let st = v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0), radius: 7.0, bg: if here { .Some(ink(HOVER)) } else if on { .Some(ink(CHOSEN)) } else { .None }, hover_bg: .Some(ink(if on { CHOSEN } else { HOVER })) })
+                v.row("m${e.key}", ui.Box { style: st, h: .Fixed { pt: 32.0 }, align: .Center, gap: 9.0 }) { mut v =>
+                    v.on_click(.Choose { key: e.key.clone() })
+                    draw_brand(s, mut v, "ic", if e.harness == "pi" { "pi" } else { mark }, 15.0)
+                    v.text_box("n", short(model_label(e.model), 34), .Fill, .Hug, if on { strong } else { name })
+                    if e.scanning { spinner(mut v, "sp", 12.0) }
+                    if e.model.is_default { v.text("def", "Default", muted) }
+                    if s.prefs.by_vendor { v.text("in", e.harness_name, muted) }
+                    if has(s.prefs.favorites, e.key) { draw_ui_icon(mut v, "fav", s.icons.starred, 12.0) }
+                    if on { draw_ui_icon(mut v, "on", s.icons.check, 14.0) }
+                }
+            }
+        }
+    }
+}
+
+priv fn fact(mut v: ui.View<Msg>, name: str, value: str) {
+    let muted = v.style(words(MUTED, font(13.0)))
+    let fg = v.style(words(FG, font(13.0, ui.FACE_MEDIUM)))
+    v.row("fact_$name", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.text("n", name, muted)
+        v.text("v", value, fg)
+    }
+}
+
+priv fn details(s: App, e: Entry, current: bool, mut v: ui.View<Msg>) {
+    let title = v.style(words(FG, font(14.5, ui.FACE_SEMIBOLD)))
+    let muted = v.style(words(MUTED, font(12.0, ui.FACE_REGULAR, 17.0)))
+    let bad = v.style(words(BLOOD, font(12.0, ui.FACE_REGULAR, 17.0)))
+    let fg = v.style(words(FG, font(13.0, ui.FACE_MEDIUM)))
+    let (vendor, mark) = vendor_of(e)
+    v.col("about", ui.Box { style: pane_style(mut v, 14.0), w: .Fixed { pt: PICK_SIDE_W }, gap: 12.0 }) { mut v =>
+        v.on_click(.Nothing)
+        v.row("who", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            draw_brand(s, mut v, "ic", if e.harness == "pi" { "pi" } else { mark }, 20.0)
+            v.col("t", ui.Box { gap: 1.0 }) { mut v =>
+                v.text("n", model_label(e.model), title)
+                if !e.model.id.is_empty() { v.text("id", short(e.model.id, 34), muted) }
+            }
+        }
+        if e.model.id.is_empty() {
+            v.text_box("note", if e.scanning { "Asking ${e.harness_name} which models it has…" } else if !e.error.is_empty() { "Couldn't list its models. ${short(e.error, 120)}" } else { "${e.harness_name} picks the model. Look for its models to choose one yourself." }, .Fill, .Hug, if e.error.is_empty() { muted } else { bad })
+        } else {
+            let price = price_label(s.prices, e)
+            v.text_box("price", if price.is_empty() { "API price unknown" } else { price }, .Fill, .Hug, muted)
+            if !e.model.description.is_empty() { v.text_box("note", short(e.model.description, 160), .Fill, .Hug, muted) }
+        }
+        divider(mut v, "l1")
+        v.col("facts", ui.Box { gap: 8.0 }) { mut v =>
+            fact(mut v, "Runs in", e.harness_name)
+            if !e.model.id.is_empty() {
+                if e.harness == "pi" { fact(mut v, "Provider", e.model.provider) } else { fact(mut v, "Made by", vendor) }
+            }
+            if e.model.context_window > 0 { fact(mut v, "Context", context_label(e.model.context_window)) }
+        }
+        if s.page == .Thread && !s.open.is_empty() && e.harness != s.view.harness {
+            v.text_box("joins", "Picking it continues this thread in ${e.harness_name}, with what was said so far.", .Fill, .Hug, muted)
+        }
+        if e.model.levels.len() > 1 {
+            divider(mut v, "l2")
+            effort(s, e, if current { chosen_level(s) } else { usual_level(s.prefs, e) }, mut v)
+        }
+        let act = v.style(ui.Style { bg: .Some(ink(CHOSEN)), hover_bg: .Some(ink(EDGE)), radius: 8.0, animate: true })
+        if e.model.id.is_empty() {
+            v.row("look", ui.Box { style: act, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+                v.on_click(.ScanModels { harness: e.harness.clone() })
+                if e.scanning { spinner(mut v, "ic", 13.0) } else { draw_ui_icon(mut v, "ic", s.icons.refresh, 13.0) }
+                v.text("t", if e.scanning { "Looking…" } else if e.error.is_empty() { "Look for models" } else { "Try again" }, fg)
+            }
+        } else {
+            let fav = has(s.prefs.favorites, e.key)
+            v.row("fav", ui.Box { style: act, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+                v.on_click(.ToggleFavorite { key: e.key.clone() })
+                draw_ui_icon(mut v, "ic", if fav { s.icons.starred } else { s.icons.star_m }, 13.0)
+                v.text("t", if fav { "In favorites" } else { "Add to favorites" }, fg)
+            }
+        }
+    }
+}
+
+priv fn level_at(e: Entry, i: i64) -> Msg {
+    let n = e.model.levels.len().to_i64()
+    let i = if i < 0 { 0 } else if i >= n { n - 1 } else { i }
+    .Level { key: e.key.clone(), level: e.model.levels[i.to_u64()].clone() }
+}
+
+/// A bar that blood fills up to the level. Drag it, press it, or use the arrow keys.
+priv fn effort(s: App, e: Entry, level: str, mut v: ui.View<Msg>) {
+    let _ = s
+    let muted = v.style(words(MUTED, font(13.0)))
+    let fg = v.style(words(FG, font(13.0, ui.FACE_SEMIBOLD)))
+    let n = e.model.levels.len()
+    let at: i64 = -1
+    for i in 0..n {
+        if e.model.levels[i] == level { at = i.to_i64() }
+    }
+    let w = PICK_SIDE_W - 28.0
+    let knob: f32 = 18.0
+    let gap = (w - knob - 4.0) / (n - 1).to_f32()
+    v.col("effort", ui.Box { gap: 9.0 }) { mut v =>
+        v.row("name", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("n", "Effort", muted)
+            v.text("v", level_name(level), fg)
+        }
+        let tube = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 8.0, clip_children: true })
+        let x = v.spring("x", 2.0 + gap * (if at > 0 { at.to_f32() } else { 0.0 }), motion.SETTLE)
+        v.stack("bar", ui.Box { style: tube, w: .Fixed { pt: w }, h: .Fixed { pt: 30.0 } }) { mut v =>
+            let hold = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()) })
+            v.button_box("hold", "Effort: ${level_name(level)}", .Fill, .Fill, hold, level_at(e, at + 1))
+            v.on_drag { ev =>
+                if ev.kind is .Cancel { return .None }
+                let i = std.f32.round((ev.x - ev.rect.x - 2.0 - knob * 0.5) / gap).to_i64()
+                let i = if i < 0 { 0 } else if i >= n.to_i64() { n.to_i64() - 1 } else { i }
+                if i == at { .None } else { .Some(level_at(e, i)) }
+            }
+            v.on_key(.Right, ui.Mods {}, level_at(e, at + 1))
+            v.on_key(.Left, ui.Mods {}, level_at(e, at - 1))
+            v.stack("art", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.decorative()
+                blood(mut v, "blood", w, 30.0, if at < 0 { 0.0 } else { x + knob * 0.5 })
+                v.canvas_static("stops", ui.Size { w, h: 30.0 }) { mut c =>
+                    for i in 0..n {
+                        let sx = 2.0 + knob * 0.5 + gap * i.to_f32()
+                        c.line(ui.canvas.Pt.new(sx, 11.0), ui.canvas.Pt.new(sx, 19.0), ui.canvas.StrokeStyle { width: 1.0, ink: ink_a(0xffffff, 0.3) })
+                    }
+                }
+                let grip = v.style(ui.Style { bg: .Some(ink_a(0xffffff, if at < 0 { 0.45 } else { 1.0 })), radius: 5.0, shadow_blur: 4.0, shadow_dy: 1.0, shadow_alpha: 0.4 })
+                v.row("knob_row", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    v.rect("knob", ui.Box { style: grip, w: .Fixed { pt: knob }, h: .Fixed { pt: 24.0 } })
+                }
+            }
+        }
+    }
+}
+
+test "models get the version their ID names" {
+    assert model_label(Model { id: "claude-opus-5-6", name: "Opus" }) == "Claude Opus 5.6"
+    assert model_label(Model { id: "claude-haiku-5", name: "Haiku" }) == "Claude Haiku 5"
+    assert model_label(Model { id: "gemini-4-neon", name: "Gemini Neon" }) == "Gemini 4 Neon"
+    assert model_label(Model { id: "gemini-helium", name: "Gemini Helium" }) == "Gemini Helium"
+    assert model_label(Model { id: "gpt-6.3-astra", name: "GPT-6.3-Astra" }) == "GPT-6.3-Astra"
+    assert context_label(272000) == "272K" && context_label(1000000) == "1M" && context_label(1500000) == "1.5M"
+}

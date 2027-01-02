@@ -41,12 +41,16 @@ test "threads, nav, picker and permission answers can be pressed" {
     s.open = "s1"
     s.page = .Thread
     s.view = ThreadView { rev: "1", busy: true, asks: [Ask { id: 7, text: "bash rm x" }] }
-    s.picking = true
     let foot = root.child("main").child("foot").child("composer")
     assert pressed(s, foot.child("ask7").child("no"))[0] is .Answer { id: 7, allow: false }
     assert pressed(s, foot.child("box").child("stop"))[0] is .Stop
-    let row = foot.child("picker").child("models").child("mcodex/astra")
-    assert pressed(s, row)[0] is .Choose { harness: "codex", model: "astra" }
+    // The picker lies over the rest and keeps presses to itself.
+    s.pick.open = true
+    let panes = ui.key("frame").child("pick").child("panes")
+    assert pressed(s, panes.child("main").child("list").child("mcodex:codex/astra"))[0] is .Choose { key: "codex:codex/astra" }
+    assert pressed(s, panes.child("rail").child("f_codex"))[0] is .PickFilter { filter: "codex" }
+    assert pressed(s, panes.child("about"))[0] is .Nothing
+    assert pressed(s, ui.key("frame").child("pick"))[0] is .Dismiss
 }
 
 test "picking another agent's model moves the thread there before the message" {
@@ -59,8 +63,8 @@ test "picking another agent's model moves the thread there before the message" {
         s.open = "s1"
         s.page = .Thread
         s.view = ThreadView { rev: "1" }
-        act(mut s, .Choose { harness: "codex", model: "astra" })?
-        act(mut s, .Level { level: "high" })?
+        act(mut s, .Choose { key: "codex:codex/astra" })?
+        act(mut s, .Level { key: "codex:codex/astra", level: "high" })?
         s.draft.set("  hi ")
         act(mut s, .Send)?
         assert s.draft.value.is_empty() && s.view.busy && s.to_end
@@ -247,5 +251,48 @@ test "ichor:// deeplinks and side chat fullscreen toggles work" {
         assert s.confirm_delete && s.open == "s1"
         act(mut s, .DeleteThread { id: "s1" })?
         assert !s.confirm_delete && s.open.is_empty() && s.page == .Home && s.threads.is_empty()
+    }
+}
+
+test "the picker searches, moves, keeps favorites and remembers efforts" {
+    let s = sample()
+    s.catalog.harnesses.push(Harness { id: "claude", name: "Claude Code", available: true, models: [
+        Model { provider: "claude", id: "claude-opus-5-6", name: "Opus", levels: ["low", "high"], is_default: true }
+        Model { provider: "claude", id: "claude-haiku-5-5", name: "Haiku" }
+    ] })
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/api/prices", 200, r#"[{"provider":"anthropic","id":"claude-opus-5-6","price":{"usual":{"input":5.0,"output":25.0,"cached":0.5,"written":6.25},"above":0}}]"#)
+        s.choice = Choice { harness: "claude" }
+        act(mut s, .Picking)?
+        s.open = "s1"
+        s.page = .Thread
+        s.view = ThreadView { rev: "1", harness: "claude" }
+        assert chosen(s) is .None
+        s.view.model = "Haiku"
+        assert chosen(s) is .Some(e) && e.model.id == "claude-haiku-5-5"
+        s.open = ""
+        s.page = .Home
+        assert s.pick.open && s.pick.first == "claude" && shown(s)[0].key == "claude:claude/claude-opus-5-6"
+        assert chosen(s) is .Some(e) && price_label(s.prices, e).contains("$$5 in") && vendor_of(e) == ("Anthropic", "claude")
+        act(mut s, .PickMove { by: 1 })?
+        assert s.pick.at == "claude:claude/claude-haiku-5-5"
+        act(mut s, .PickMove { by: -1 })?
+        act(mut s, .PickMove { by: -1 })?
+        assert s.pick.at == shown(s)[shown(s).len() - 1].key
+        act(mut s, .Level { key: "claude:claude/claude-opus-5-6", level: "high" })?
+        act(mut s, .Choose { key: "codex:codex/astra" })?
+        assert s.choice.harness == "codex" && s.choice.level.is_empty() && s.pick.open
+        act(mut s, .Choose { key: "claude:claude/claude-opus-5-6" })?
+        assert s.choice.level == "high" && new_choice(s.catalog, s.prefs) == s.choice
+        act(mut s, .Choose { key: "claude:claude/claude-opus-5-6" })?
+        assert !s.pick.open
+        act(mut s, .ToggleFavorite { key: "codex:codex/astra" })?
+        act(mut s, .PickFilter { filter: "favorites" })?
+        assert shown(s).len() == 1
+        act(mut s, .ToggleFavorite { key: "codex:codex/astra" })?
+        assert shown(s).is_empty()
+        s.pick.filter = "all"
+        s.pick.query.set("anthropic hai")
+        assert shown(s).len() == 1 && shown(s)[0].model.id == "claude-haiku-5-5"
     }
 }

@@ -250,6 +250,7 @@ pub struct HarnessInfo {
     pub available: bool = false
     pub binary: str = ""
     pub description: str = ""
+    pub install_hint: str = ""
     pub installed: bool = false
     pub enabled: bool = true
     pub version: str = ""
@@ -295,6 +296,10 @@ pub struct Model {
     pub id: str
     pub name: str = ""
     pub levels: Vec<str> = []
+    pub context_window: i64 = 0
+    pub is_default: bool = false
+    pub is_initial: bool = false
+    pub description: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -302,12 +307,33 @@ pub struct Harness {
     pub id: str
     pub name: str
     pub available: bool = false
+    pub scanning: bool = false
+    pub error: str = ""
     pub models: Vec<Model> = []
 }
 
 @derive(std.Json, Eq, Show)
 pub struct Catalog {
     pub harnesses: Vec<Harness> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Rate {
+    pub input: f64 = 0.0
+    pub output: f64 = 0.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Rates {
+    pub usual: Rate = Rate {}
+}
+
+/// `GET /api/prices`: what a model costs through its maker's API, in dollars per million tokens.
+@derive(std.Json, Eq, Show)
+pub struct ModelPrice {
+    pub provider: str = ""
+    pub id: str = ""
+    pub price: Rates = Rates {}
 }
 
 @derive(std.Json)
@@ -429,6 +455,17 @@ pub fn threads(base: str, key: str) -> Vec<Thread> needs { http.Client } fails {
 
 pub fn catalog(base: str, key: str) -> Catalog needs { http.Client } fails { Trouble } {
     read<Catalog>(base, "/api/catalog", key)?
+}
+
+/// Asks an agent which models it has, or all of them. It answers at once, with `scanning` on those still busy.
+pub fn scan_models(base: str, key: str, harness: str) -> Catalog needs { http.Client } fails { Trouble } {
+    let only = if harness.is_empty() { "" } else { "?harness=${url_encode(harness)}" }
+    let got = call(http.ClientRequest.post("$base/api/catalog/refresh$only"), key)?
+    std.json.decode<Catalog>(got) catch { std.json.Bad { .. } => fail Trouble { say: "Could not read the models." } }
+}
+
+pub fn prices(base: str, key: str) -> Vec<ModelPrice> needs { http.Client } fails { Trouble } {
+    read<Vec<ModelPrice>>(base, "/api/prices", key)?
 }
 
 pub fn thread_view(base: str, key: str, id: str, rev: str) -> ThreadView needs { http.Client } fails { Trouble } {
@@ -568,6 +605,105 @@ pub fn access(base: str, key: str) -> AccessView needs { http.Client } fails { T
 pub fn approve_device(base: str, key: str, code: str) -> str needs { http.Client } fails { Trouble } {
     let got = send<ApproveReq>(base, "/api/devices/approve", key, ApproveReq { code: code.clone() })?
     got.replace("\"", "")
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpPair {
+    pub key: str = ""
+    pub value: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpHubServer {
+    pub id: str = ""
+    pub name: str = ""
+    pub transport: str = "stdio"
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub url: str = ""
+    pub scope: str = ""
+    pub enabled: bool = true
+}
+
+@derive(std.Json)
+struct McpHubSaveReq {
+    name: str
+    transport: str = "stdio"
+    command: str = ""
+    args: Vec<str> = []
+    url: str = ""
+    enabled: bool = true
+}
+
+@derive(std.Json)
+struct McpHubToggleReq {
+    id: str
+    enabled: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SkillItem {
+    pub name: str = ""
+    pub description: str = ""
+    pub source: str = "agents"
+    pub path: str = ""
+    pub reference: str = ""
+    pub tokens: i64 = 0
+}
+
+@derive(std.Json)
+struct SkillSaveReq {
+    name: str
+    description: str = ""
+    body: str = ""
+    scope: str = "global"
+    cwd: str = ""
+    sync_harnesses: bool = true
+}
+
+pub fn mcp_hub(base: str, key: str) -> Vec<McpHubServer> needs { http.Client } fails { Trouble } {
+    read<Vec<McpHubServer>>(base, "/api/mcp-hub", key)?
+}
+
+pub fn add_mcp_hub(base: str, key: str, name: str, raw_target: str) needs { http.Client } fails { Trouble } {
+    let target = raw_target.trim().clone()
+    let req = if target.starts_with("http://") || target.starts_with("https://") {
+        McpHubSaveReq { name: name.clone(), transport: "http", url: target }
+    } else {
+        let parts: Vec<str> = []
+        for tok in target.split(" ") {
+            let t = tok.trim()
+            if !t.is_empty() { parts.push(t.clone()) }
+        }
+        let cmd = if parts.is_empty() { "" } else { parts[0].clone() }
+        let args: Vec<str> = []
+        let i: u64 = 1
+        while i < parts.len() {
+            args.push(parts[i].clone())
+            i += 1
+        }
+        McpHubSaveReq { name: name.clone(), transport: "stdio", command: cmd, args }
+    }
+    let _ = send<McpHubSaveReq>(base, "/api/mcp-hub", key, req)?
+}
+
+pub fn toggle_mcp_hub(base: str, key: str, id: str, enabled: bool) -> Vec<McpHubServer> needs { http.Client } fails { Trouble } {
+    let got = send<McpHubToggleReq>(base, "/api/mcp-hub/toggle", key, McpHubToggleReq { id: id.clone(), enabled })?
+    std.json.decode<Vec<McpHubServer>>(got) catch { std.json.Bad { .. } => fail Trouble { say: "Could not read MCP servers." } }
+}
+
+pub fn delete_mcp_hub(base: str, key: str, id: str) -> Vec<McpHubServer> needs { http.Client } fails { Trouble } {
+    let got = call(http.ClientRequest.delete("$base/api/mcp-hub/$id"), key)?
+    std.json.decode<Vec<McpHubServer>>(got) catch { std.json.Bad { .. } => fail Trouble { say: "Could not read MCP servers." } }
+}
+
+pub fn skills_hub(base: str, key: str, cwd: str, q: str) -> Vec<SkillItem> needs { http.Client } fails { Trouble } {
+    read<Vec<SkillItem>>(base, "/api/skills?cwd=${url_encode(cwd)}&q=${url_encode(q)}", key)?
+}
+
+pub fn add_skill_hub(base: str, key: str, name: str, description: str) needs { http.Client } fails { Trouble } {
+    let body = "# $name\n\n$description"
+    let _ = send<SkillSaveReq>(base, "/api/skills", key, SkillSaveReq { name: name.clone(), description: description.clone(), body })?
 }
 
 /// Turns the secret of a sign-in link into this app's own key.

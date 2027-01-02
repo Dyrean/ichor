@@ -174,7 +174,45 @@ priv fn plain(line: str) -> str {
         rest = tail[end + 1..tail.len()].clone()
     }
     out.push(rest)
+    unstarred(out)
+}
+
+priv fn wordy(c: std.text.Char) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '*' || c == '/'
+}
+
+/// Takes out the stars of `*words*`. One in the middle of a word or with space around it, as in `2 * 3`, stays.
+priv fn unstarred(text: str) -> str {
+    if !text.contains("*") { return text.clone() }
+    let all: Vec<std.text.Char> = []
+    for c in text.chars() { all.push(c) }
+    let gone: Vec<bool> = []
+    for _ in all { gone.push(false) }
+    let open: Option<u64> = .None
+    for i in 0..all.len() {
+        if all[i] != '*' { continue }
+        let before = if i == 0 { std.text.Char(' ') } else { all[i - 1] }
+        let after = if i + 1 == all.len() { std.text.Char(' ') } else { all[i + 1] }
+        if open is .Some(from) {
+            if before != ' ' && !wordy(after) {
+                gone[from] = true
+                gone[i] = true
+                open = .None
+                continue
+            }
+        }
+        if after != ' ' && !wordy(before) { open = .Some(i) }
+    }
+    let out = ""
+    for i in 0..all.len() {
+        if !gone[i] { out.push_char(all[i]) }
+    }
     out
+}
+
+test "stars around words go, other stars stay" {
+    assert plain("*(dates move)* and **bold** `x`") == "(dates move) and bold x"
+    assert plain("2 * 3 * 4, a*b*c, src/*.blood and lib/*.js") == "2 * 3 * 4, a*b*c, src/*.blood and lib/*.js"
 }
 
 /// A list line's depth, mark and words.
@@ -235,12 +273,11 @@ pub fn markdown_blocks(text: str) -> Vec<Block> {
         }
         if bare.starts_with("|") {
             end_paragraph(mut words, mut out)
-            // Tables keep their columns as they were written.
             let last = out.len()
-            if last > 0 && out[last - 1].mark == "table" {
+            if last > 0 && out[last - 1].kind == "table" {
                 out[last - 1].text.push("\n$bare")
             } else {
-                out.push(Block { kind: "code", mark: "table", text: bare.clone() })
+                out.push(Block { kind: "table", text: bare.clone() })
             }
             continue
         }
@@ -318,7 +355,7 @@ pub fn message_blocks(msgs: Vec<Message>) -> Vec<Block> {
             out.push(Block { kind: "error", text: m.body.clone() })
         } else if m.author_kind == "widget" {
             let card = std.json.Cursor.new(std.bytes.of_str(m.body))
-            out.push(Block { kind: "note", text: "[Card: ${json_str(card, "title")}]" })
+            out.push(Block { kind: "widget", mark: json_str(card, "kind"), text: m.body.clone() })
         } else if m.author_kind == "switch" || m.author_kind == "output" {
             out.push(Block { kind: "note", text: m.body.clone() })
         } else if m.author_kind == "report" {

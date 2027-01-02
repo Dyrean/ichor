@@ -573,6 +573,9 @@ priv fn ensure_proc(mut pool: PiPool, config: PiConfig, req: AgentTurnRequest) -
     let seed_path = std.path.join(config.durable_dir, "${req.session_id}.seed.json")
     let (trusted, changed) = approved_code()?
     let servers = plugin_servers(trusted, config.home, config.program, config.db_path, req.cwd)
+    for hs in hub_mcp_as_plugin_servers(req.workspace_id, req.cwd)? {
+        servers.push(hs.clone())
+    }
     // Pi extensions mean nothing to other agents.
     let held_back: Vec<str> = []
     for p in changed {

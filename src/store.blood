@@ -361,6 +361,20 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
         path TEXT PRIMARY KEY,
         text TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS mcp_hub_servers (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        transport TEXT NOT NULL DEFAULT 'stdio',
+        command TEXT NOT NULL DEFAULT '',
+        args_json TEXT NOT NULL DEFAULT '[]',
+        url TEXT NOT NULL DEFAULT '',
+        headers_json TEXT NOT NULL DEFAULT '[]',
+        env_json TEXT NOT NULL DEFAULT '[]',
+        scope TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL
+    );
     DELETE FROM pi_index WHERE path NOT IN (SELECT path FROM pi_text);
     CREATE INDEX IF NOT EXISTS runs_by_session ON agent_runs(session_id, created_at);
     CREATE INDEX IF NOT EXISTS messages_by_session ON messages(session_id, id);

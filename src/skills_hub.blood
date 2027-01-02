@@ -1,0 +1,247 @@
+namespace ichor
+
+// Unified Skills Hub: discovers SKILL.md files across ~/.agents, ~/.claude, ~/.codex, ~/.cursor,
+// and the active project, lets you create/edit/delete skills in one canonical location, and
+// mirrors them across harnesses.
+
+@derive(std.Json, Eq, Show)
+pub struct SkillItem {
+    pub name: str
+    pub description: str = ""
+    pub source: str = "agents"
+    pub path: str = ""
+    pub reference: str = ""
+    pub tokens: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SkillDetail {
+    pub name: str
+    pub description: str = ""
+    pub source: str = "agents"
+    pub path: str = ""
+    pub content: str = ""
+}
+
+@derive(std.Json)
+pub struct SkillSave {
+    pub name: str
+    pub description: str = ""
+    pub body: str = ""
+    pub scope: str = "global"
+    pub cwd: str = ""
+    pub sync_harnesses: bool = true
+}
+
+priv struct SkillRoot {
+    source: str
+    dir: str
+}
+
+priv fn skill_roots(home: str, cwd: str) -> Vec<SkillRoot> {
+    let out: Vec<SkillRoot> = [
+        SkillRoot { source: "agents", dir: std.path.join(home.clone(), ".agents/skills") }
+        SkillRoot { source: "claude", dir: std.path.join(home.clone(), ".claude/skills") }
+        SkillRoot { source: "codex", dir: std.path.join(home.clone(), ".codex/skills") }
+        SkillRoot { source: "cursor", dir: std.path.join(home.clone(), ".cursor/skills") }
+    ]
+    if !cwd.trim().is_empty() {
+        out.push(SkillRoot { source: "project", dir: std.path.join(cwd.clone(), ".agents/skills") })
+        out.push(SkillRoot { source: "project-claude", dir: std.path.join(cwd.clone(), ".claude/skills") })
+    }
+    out
+}
+
+/// Parses YAML frontmatter `name:` and `description:` (including `>` / `|` multiline blocks) from a SKILL.md document.
+pub fn parse_skill_frontmatter(raw: str, fallback_name: str) -> (str, str) {
+    let name = fallback_name.clone()
+    let desc = ""
+    let trimmed = raw.trim_start()
+    if !trimmed.starts_with("---") {
+        return (name, desc)
+    }
+    let lines = trimmed.split("\n")
+    let i: u64 = 1
+    while i < lines.len() {
+        let raw_line = lines[i]
+        let line = raw_line.trim()
+        if line == "---" { break }
+        if line.starts_with("name:") {
+            let v = line[5..line.len()].trim().trim_matches("\"").trim_matches("'")
+            if !v.is_empty() { name = v.clone() }
+        } else if line.starts_with("description:") {
+            let v = line[12..line.len()].trim()
+            if v == ">" || v == ">-" || v == "|" || v == "|-" {
+                let parts: Vec<str> = []
+                while i + 1 < lines.len() {
+                    let next = lines[i + 1]
+                    if next.starts_with(" ") || next.starts_with("\t") {
+                        let piece = next.trim()
+                        if !piece.is_empty() { parts.push(piece.clone()) }
+                        i += 1
+                    } else if next.trim().is_empty() {
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                desc = std.text.join(parts, " ")
+            } else {
+                let clean = v.trim_matches("\"").trim_matches("'")
+                if !clean.is_empty() { desc = clean.clone() }
+            }
+        }
+        i += 1
+    }
+    (name, desc)
+}
+
+priv fn estimate_skill_tokens(name: str, desc: str) -> i64 {
+    let chars = (name.len() + desc.len()).to_i64()
+    (chars / 4) + 12
+}
+
+/// Lists discovered skills across all harnesses and optional project `cwd`, filtered by `query`.
+pub fn list_skills_hub(cwd: str, query: str) -> Vec<SkillItem> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let roots = skill_roots(home, cwd)
+    let q = query.trim().lower()
+    let out: Vec<SkillItem> = []
+    let seen_paths: Vec<str> = []
+    for root in roots {
+        let entries = std.sys.Fs.list(root.dir.clone()) catch { std.sys.IoError { .. } => [] }
+        for e in entries {
+            let skill_file = std.path.join(std.path.join(root.dir.clone(), e.name.clone()), "SKILL.md")
+            let exists = std.sys.Fs.exists(skill_file.clone()) catch { std.sys.IoError { .. } => false }
+            if !exists { continue }
+            let real = std.sys.Fs.resolve(skill_file.clone()) catch { std.sys.IoError { .. } => skill_file.clone() }
+            if seen_paths.contains(real) { continue }
+            seen_paths.push(real)
+            let raw = std.sys.Fs.read_text(skill_file.clone()) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+            let (name, desc) = parse_skill_frontmatter(raw, e.name.clone())
+            if !q.is_empty() {
+                let hay = "${name.lower()} ${desc.lower()} ${root.source}"
+                if !hay.contains(q) { continue }
+            }
+            out.push(SkillItem {
+                name: name.clone()
+                description: desc.clone()
+                source: root.source.clone()
+                path: skill_file
+                reference: "/$name"
+                tokens: estimate_skill_tokens(name, desc)
+            })
+        }
+    }
+    out
+}
+
+priv fn is_allowed_skill_path(path: str, home: str, cwd: str) -> bool {
+    if !path.ends_with("/SKILL.md") || path.contains("..") {
+        return false
+    }
+    for root in skill_roots(home, cwd) {
+        if path.starts_with("${root.dir}/") {
+            return true
+        }
+    }
+    false
+}
+
+/// Reads the full SKILL.md content of a discovered skill.
+pub fn read_skill_hub(path: str, cwd: str) -> SkillDetail needs { std.sys.Env, std.sys.Fs } fails { RoamError } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    if !is_allowed_skill_path(path, home, cwd) {
+        fail .Forbidden { message: "Path is outside allowed skill folders." }
+    }
+    let content = std.sys.Fs.read_text(path.clone()) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail .NotFound { message: "Skill file not found." }
+    }
+    let (name, desc) = parse_skill_frontmatter(content, "skill")
+    SkillDetail { name, description: desc, source: "agents", path: path.clone(), content }
+}
+
+/// Creates or updates a skill in ~/.agents/skills/<slug>/SKILL.md (or project .agents/skills)
+/// and optionally mirrors it into Claude Code and Codex skill folders.
+pub fn save_skill_hub(actor: Participant, body: SkillSave) -> SkillItem needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { RoamError } {
+    if !participant_role(actor).can_admin() {
+        fail .Forbidden { message: "Only owners can save skills." }
+    }
+    let slug = mcp_slug(body.name)
+    if slug.is_empty() {
+        fail .BadRequest { message: "Skill needs a name." }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    let base_dir = if body.scope == "project" && !body.cwd.trim().is_empty() {
+        std.path.join(body.cwd.trim().clone(), ".agents/skills")
+    } else {
+        std.path.join(home.clone(), ".agents/skills")
+    }
+    let skill_dir = std.path.join(base_dir.clone(), slug.clone())
+    std.sys.Fs.make_dir_all(skill_dir.clone()) catch {
+        std.sys.IoError { .. } => fail .Storage { message: "Could not create $skill_dir" }
+    }
+    let skill_file = std.path.join(skill_dir.clone(), "SKILL.md")
+    let desc = body.description.trim().clone()
+    let md = if body.body.trim_start().starts_with("---") {
+        body.body.clone()
+    } else {
+        "---\nname: $slug\ndescription: $desc\n---\n\n${body.body}\n"
+    }
+    std.sys.write_text(skill_file.clone(), md) catch {
+        std.sys.IoError { .. } => fail .Storage { message: "Could not write $skill_file" }
+    }
+    // Mirror symlink into Claude Code and Codex skill roots for global skills when requested.
+    if body.sync_harnesses && body.scope != "project" {
+        for target_root in [std.path.join(home.clone(), ".claude/skills"), std.path.join(home.clone(), ".codex/skills")] {
+            let _ = std.sys.Fs.make_dir_all(target_root.clone()) catch { std.sys.IoError { .. } => () }
+            let link_path = std.path.join(target_root, slug.clone())
+            let exists = std.sys.Fs.exists(link_path.clone()) catch { std.sys.IoError { .. } => false }
+            if !exists {
+                let cmd = std.sys.command("ln")
+                cmd.args = ["-s", skill_dir.clone(), link_path]
+                let _ = try std.sys.Process.run_status(cmd)
+            }
+        }
+    }
+    SkillItem {
+        name: slug.clone()
+        description: desc.clone()
+        source: if body.scope == "project" { "project" } else { "agents" }
+        path: skill_file
+        reference: "/$slug"
+        tokens: estimate_skill_tokens(slug, desc)
+    }
+}
+
+/// Removes a skill folder (only within allowed skill roots).
+pub fn delete_skill_hub(actor: Participant, path: str, cwd: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { RoamError } {
+    if !participant_role(actor).can_admin() {
+        fail .Forbidden { message: "Only owners can delete skills." }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    if !is_allowed_skill_path(path, home, cwd) {
+        fail .Forbidden { message: "Path is outside allowed skill folders." }
+    }
+    let dir = path[0..path.len() - 9].clone()
+    let cmd = std.sys.command("rm")
+    cmd.args = ["-rf", dir]
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail .Storage { message: "Could not remove skill folder." }
+    }
+    if !(out.status is .Code { code: 0 }) {
+        fail .Storage { message: "Could not remove skill folder." }
+    }
+}
+
+test "parse_skill_frontmatter extracts name and description" {
+    let raw = "---\nname: arch-helper\ndescription: Helps with Arch Linux\n---\n\nBody"
+    let (n, d) = parse_skill_frontmatter(raw, "fallback")
+    assert n == "arch-helper"
+    assert d == "Helps with Arch Linux"
+
+    let folded = "---\nname: ponytail\ndescription: >\n  Clean up legacy code\n  and simplify modules.\n---\n"
+    let (n2, d2) = parse_skill_frontmatter(folded, "fallback")
+    assert n2 == "ponytail"
+    assert d2 == "Clean up legacy code and simplify modules."
+}

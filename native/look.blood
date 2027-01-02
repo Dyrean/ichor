@@ -1,18 +1,27 @@
 namespace native
 
-// Colours and small drawing helpers. The colours are those of Ichor's dark theme.
+// Colours, smooth GPU vector icons, and animated liquid blood indicators.
 
 pub fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
-pub const BG: u32 = 0x121212
-pub const PANEL: u32 = 0x171717
-pub const RAISE: u32 = 0x1c1c1c
-pub const HOVER: u32 = 0x232323
-pub const CHOSEN: u32 = 0x2a2a2a
-pub const LINE: u32 = 0x2b2b2b
-pub const FG: u32 = 0xeaeaea
-pub const SOFT: u32 = 0xb9b9b9
-pub const MUTED: u32 = 0x8a8a8a
+pub fn ink_a(rgb: u32, a: f32) -> ui.Color { ui.Color.from_rgb(rgb, a) }
+pub const BG: u32 = 0x0e0e11
+pub const PANEL: u32 = 0x131317
+pub const RAISE: u32 = 0x19191f
+pub const HOVER: u32 = 0x22222a
+pub const CHOSEN: u32 = 0x272731
+pub const LINE: u32 = 0x25252e
+/// The rim of what floats over the rest, and of fields.
+pub const EDGE: u32 = 0x343440
+pub const GOOD: u32 = 0x9ccc8f
+pub const FG: u32 = 0xededf2
+pub const SOFT: u32 = 0xb4b4c0
+pub const MUTED: u32 = 0x7e7e8c
 pub const BLOOD: u32 = 0xe4505a
+pub const BLOOD_HI: u32 = 0xf57c84
+pub const BLOOD_DEEP: u32 = 0x9e2630
+
+priv const PI: f32 = 3.14159265
+priv const TAU: f32 = 6.2831853
 
 pub fn font(size: f32, face: u8 = ui.FACE_REGULAR, line: f32 = 0.0) -> ui.Font {
     ui.Font { size_pt: size, face, explicit_face: true, line_height: line }
@@ -38,34 +47,413 @@ pub fn code_color(kind: str) -> u32 {
     }
 }
 
-/// Widths of a drop of blood, row by row.
-priv const DROP: [f32; 13] = [2.0, 2.0, 4.0, 4.0, 6.0, 8.0, 8.0, 10.0, 10.0, 10.0, 8.0, 6.0, 2.0]
+/// Accent colour for each agent harness.
+pub fn provider_color(harness: str) -> u32 {
+    match harness {
+        "claude" | "claude-code" => 0xe5a86b
+        "codex" => 0x9ccc8f
+        "antigravity" | "gemini" => 0x8ab8f0
+        "pi" => 0xd8a0c8
+        "opencode" => 0x8fc3cf
+        "grok" | "grok-build" => 0xe8c07d
+        "muse" | "muse-code" => 0xb0a8ff
+        _ => 0x9a9a9a
+    }
+}
 
-/// Ichor's drop in pixels of `px` points.
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
+priv fn stroke(color: u32, width: f32, alpha: f32 = 1.0) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width, ink: ink_a(color, alpha), caps: 3u32 }
+}
+
+/// Smooth GPU-rendered vector Ichor blood drop (no blocky pixels).
+priv fn paint_drop(mut c: ui.canvas.Ctx, cx: f32, top: f32, h: f32, color: u32) {
+    let r = h * 0.34
+    let cy = top + h - r
+    let tip = pt(cx, top)
+    let center = pt(cx, cy)
+    let fill = ink(color)
+
+    // Upper teardrop cone (smooth Bezier sides triangulated from center)
+    let lx0 = cx
+    let ly0 = top
+    let steps: i32 = 10
+    let prev_l = tip
+    let prev_r = tip
+    for i in 1..(steps + 1) {
+        let u = i.to_f32() / steps.to_f32()
+        let mu = 1.0 - u
+        // Left cubic Bezier from tip -> (cx - r, cy)
+        let lx = mu * mu * mu * lx0 + 3.0 * mu * mu * u * (cx - r * 0.35) + 3.0 * mu * u * u * (cx - r * 1.04) + u * u * u * (cx - r)
+        let ly = mu * mu * mu * ly0 + 3.0 * mu * mu * u * (top + h * 0.32) + 3.0 * mu * u * u * (cy - r * 0.48) + u * u * u * cy
+        let pl = pt(lx, ly)
+        let pr = pt(cx + (cx - lx), ly)
+        c.tri_solid(center, prev_l, pl, fill, 0u32)
+        c.tri_solid(center, pr, prev_r, fill, 0u32)
+        prev_l = pl
+        prev_r = pr
+    }
+
+    // Lower smooth semicircular bowl
+    let arc_steps: i32 = 14
+    let prev = pt(cx - r, cy)
+    for i in 1..(arc_steps + 1) {
+        let a = PI - (i.to_f32() / arc_steps.to_f32()) * PI
+        let nx = cx + r * std.f32.cos(a)
+        let ny = cy + r * std.f32.sin(a)
+        let cur = pt(nx, ny)
+        c.tri_solid(center, prev, cur, fill, 0u32)
+        prev = cur
+    }
+
+    // Subtle specular reflection arc inside the left curve
+    c.quad_bezier(
+        pt(cx - r * 0.42, cy - r * 0.25),
+        pt(cx - r * 0.56, cy + r * 0.12),
+        pt(cx - r * 0.24, cy + r * 0.45),
+        stroke(0xffcdd1, h * 0.065, 0.55),
+    )
+}
+
+/// Crisp static vector Ichor drop scaled by `px` (compatible with existing callers).
 pub fn drop(mut v: ui.View<Msg>, key: str, px: f32, color: u32) {
-    let fill = v.style(ui.Style { bg: .Some(ink(color)) })
-    v.col(key, ui.Box { w: .Fixed { pt: 10.0 * px }, align: .Center }) { mut v =>
-        for i in 0..DROP.len() {
-            v.rect("r$i", ui.Box { style: fill, w: .Fixed { pt: DROP[i] * px }, h: .Fixed { pt: px } })
+    let h = 13.0 * px
+    let w = 11.0 * px
+    v.canvas_static(key, ui.Size { w, h }) { mut c =>
+        paint_drop(mut c, w * 0.5, h * 0.06, h * 0.88, color)
+    }
+}
+
+/// Blood that fills its box from the left up to `front`, in big pixels like Ichor's drops. Slow currents move in it
+/// and its front ripples. The box it is in gives it its shape.
+pub fn blood(mut v: ui.View<Msg>, key: str, w: f32, h: f32, front: f32) {
+    v.canvas(key, ui.Size { w, h }) { mut c, time =>
+        if front <= 0.5 { return }
+        let t = time.cycle_ms(628318u64) * 628.318
+        let whole = front >= w - 0.5
+        let rows = (h / 2.0).to_u64()
+        let shades: [u32; 5] = [0xffb3b0, 0xf0686f, BLOOD, 0xbd3d48, 0x962f39]
+        for row in 0..rows {
+            let y = row.to_f32()
+            let at = y * 2.0 + 1.0
+            let deep = y / rows.to_f32() * 0.8 - 0.1
+            let ripple = std.f32.sin(y / 1.5 + t * 2.6) * 2.0 + std.f32.sin(y / 0.9 - t * 1.7) * 0.9
+            let end = if whole { w } else { std.f32.round((front + ripple) / 2.0) * 2.0 }
+            let end = if end > w { w } else { end }
+            let from: f32 = 0.0
+            let now: u64 = 9
+            let x: f32 = 0.0
+            while x < end {
+                let p = x / 2.0
+                let current = std.f32.sin(p / 12.0 - t * 0.9 + std.f32.sin(y / 2.4 + t * 0.7) * 1.1) + std.f32.sin(p / 5.1 + y / 1.9 - t * 1.5) * 0.45
+                let dark = current * 0.42 + deep
+                let shade: u64 = if row == 1 && std.f32.sin(p / 9.0 - t * 0.55) + std.f32.sin(p / 23.0 + t * 0.3) > 1.0 { 0 } else if dark > 0.78 { 4 } else if dark > 0.34 { 3 } else if dark < -0.3 { 1 } else { 2 }
+                if shade != now {
+                    if now < 5 { c.line(pt(from, at), pt(x, at), ui.canvas.StrokeStyle { width: 2.6, ink: ink(shades[now]) }) }
+                    from = x
+                    now = shade
+                }
+                x += 4.0
+            }
+            if now < 5 { c.line(pt(from, at), pt(end, at), ui.canvas.StrokeStyle { width: 2.6, ink: ink(shades[now]) }) }
+            if !whole && end > 3.0 { c.line(pt(end - 2.0, at), pt(end, at), ui.canvas.StrokeStyle { width: 2.6, ink: ink(shades[0]) }) }
         }
     }
 }
 
-/// A glass tube with `left` percent of its blood in it.
-pub fn vial(mut v: ui.View<Msg>, left: i64) {
-    let glass = v.style(ui.Style { border: .Some(ink(0x5a5a5a)), border_w: 1.0, radius: 3.0, pad: ui.Insets.all(2.0) })
-    let blood = v.style(ui.Style { bg: .Some(ink(BLOOD)), radius: 1.5 })
-    v.row("vial", ui.Box { style: glass, w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 9.0 } }) { mut v =>
-        if left > 0 {
-            v.rect("blood", ui.Box { style: blood, w: .Fixed { pt: 30.0 * left.to_f32() / 100.0 }, h: .Fixed { pt: 5.0 } })
+/// A glass tube with `left` percent of its blood in it. `even_pct` marks where it would be if it ran out just in time.
+pub fn liquid_bar(mut v: ui.View<Msg>, key: str, w: f32, h: f32, left: i64, even_pct: i64 = -1) {
+    let share = if left <= 0 { 0.0 } else if left >= 100 { 1.0 } else { left.to_f32() / 100.0 }
+    let tube = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(if left <= 15 { BLOOD_DEEP } else { EDGE })), border_w: 1.0, corners: .Capsule, clip_children: true })
+    v.stack(key, ui.Box { style: tube, w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        blood(mut v, "b", w, h, v.spring("s", share, motion.REFLOW) * w)
+        if even_pct > 0 && even_pct < 100 {
+            v.canvas_static("even", ui.Size { w, h }) { mut c =>
+                let x = w * even_pct.to_f32() / 100.0
+                c.line(pt(x, 0.0), pt(x, h), ui.canvas.StrokeStyle { width: 1.5, ink: ink_a(0xffffff, 0.8) })
+            }
         }
     }
+}
+
+/// A plain bar for a share of something, 0 to 100.
+pub fn flat_bar(mut v: ui.View<Msg>, key: str, w: f32, share: i64, color: u32) {
+    let track = v.style(ui.Style { bg: .Some(ink(CHOSEN)), corners: .Capsule, clip_children: true })
+    let fill = v.style(ui.Style { bg: .Some(ink(color)), corners: .Capsule })
+    v.row(key, ui.Box { style: track, w: .Fixed { pt: w }, h: .Fixed { pt: 5.0 } }) { mut v =>
+        v.rect("f", ui.Box { style: fill, w: .Fixed { pt: w * share.to_f32() / 100.0 }, h: .Fill })
+    }
+}
+
+/// A turning arc for what is still being looked up.
+pub fn spinner(mut v: ui.View<Msg>, key: str, size: f32) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, t =>
+        let a = t.cycle_ms(900u64) * TAU
+        c.arc(pt(size * 0.5, size * 0.5), size * 0.5 - 1.5, a, a + 4.4, stroke(SOFT, 1.6))
+    }
+}
+
+/// A switch: green and to the right when it is on.
+pub fn switch(mut v: ui.View<Msg>, key: str, on: bool, move msg: Msg) {
+    let x = v.spring("switch$key", if on { 18.0 } else { 2.0 }, motion.SNAP)
+    let track = v.style(ui.Style { bg: .Some(ink(if on { 0x4f8a52 } else { CHOSEN })), hover_bg: .Some(ink(if on { 0x5a9a5d } else { EDGE })), corners: .Capsule, animate: true })
+    let knob = v.style(ui.Style { bg: .Some(ink(if on { 0xffffff } else { SOFT })), corners: .Circle })
+    v.row(key, ui.Box { style: track, w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 20.0 }, align: .Center, pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.on_click(move msg)
+        v.rect("k", ui.Box { style: knob, w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 } })
+    }
+}
+
+/// What holds choices of which one is on.
+pub fn segments_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, radius: 9.0, pad: ui.Insets.all(3.0) })
+}
+
+pub fn segment(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let box = v.style(ui.Style { bg: if on { .Some(ink(CHOSEN)) } else { .None }, hover_bg: .Some(ink(if on { CHOSEN } else { HOVER })), radius: 6.0, pad: ui.Insets.xy(11.0, 4.5), animate: true })
+    let text = v.style(words(if on { FG } else { MUTED }, font(12.5, ui.FACE_MEDIUM)))
+    v.row(key, ui.Box { style: box, w: .Hug }) { mut v =>
+        v.on_click(move msg)
+        v.text("t", label, text)
+    }
+}
+
+priv fn digits_at(b: [u8], from: u64, n: u64) -> i64 {
+    let sum: i64 = 0
+    for i in from..(from + n) { sum = sum * 10 + b[i].to_i64() - 48 }
+    sum
+}
+
+/// Seconds since 1970 of a time like `2027-01-02T02:02:41Z`, or 0.
+pub fn epoch(iso: str) -> i64 {
+    let b = std.bytes.of_str(iso.trim())
+    if b.len() < 19 { return 0 }
+    let (y, m, d) = (digits_at(b, 0, 4), digits_at(b, 5, 2), digits_at(b, 8, 2))
+    let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) }
+    let era = y / 400
+    let yoe = y - era * 400
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + (153 * m + 2) / 5 + d - 1
+    (era * 146097 + doe - 719468) * 86400 + digits_at(b, 11, 2) * 3600 + digits_at(b, 14, 2) * 60 + digits_at(b, 17, 2)
+}
+
+/// How long until `iso`, such as `2h 14m`, or empty once it has passed.
+pub fn time_left(iso: str, now: i64) -> str {
+    let left = epoch(iso) - now
+    if iso.is_empty() || now == 0 || left <= 0 { return "" }
+    let mins = left / 60
+    if mins < 60 { return "${if mins < 1 { 1 } else { mins }}m" }
+    if mins < 1440 { return "${mins / 60}h ${mins % 60}m" }
+    "${mins / 1440}d ${(mins % 1440) / 60}h"
+}
+
+/// How much of a limit would be left now if it were used evenly until it resets, or -1 when that isn't known.
+pub fn even_left(name: str, iso: str, now: i64) -> i64 {
+    let span: i64 = match name { "5 hours" => 5, "Day" => 24, "Week" => 168, "Month" => 720, _ => 0 }
+    let left = epoch(iso) - now
+    if span == 0 || now == 0 || left <= 0 || left > span * 3600 { return -1 }
+    left * 100 / (span * 3600)
+}
+
+test "when a limit is full again" {
+    assert epoch("1970-01-02T00:00:01Z") == 86401 && epoch("2027-01-02T02:02:41Z") == 1798855361
+    assert time_left("2027-01-02T02:02:41Z", 1798855361 - 8040) == "2h 14m"
+    assert time_left("2027-01-02T02:02:41Z", 1798855361).is_empty()
+    assert even_left("5 hours", "2027-01-02T02:02:41Z", 1798855361 - 9000) == 50
+}
+
+/// Compact animated liquid vial (used in tight rows & headers).
+pub fn vial(mut v: ui.View<Msg>, left: i64) {
+    liquid_bar(mut v, "vial", 52.0, 11.0, left)
+}
+
+/// Hairline horizontal divider.
+pub fn divider(mut v: ui.View<Msg>, key: str) {
+    let line = v.style(ui.Style { bg: .Some(ink(LINE)) })
+    v.rect(key, ui.Box { style: line, w: .Fill, h: .Fixed { pt: 1.0 } })
+}
+
+/// Hairline vertical divider.
+pub fn vdivider(mut v: ui.View<Msg>, key: str) {
+    let line = v.style(ui.Style { bg: .Some(ink(LINE)) })
+    v.rect(key, ui.Box { style: line, w: .Fixed { pt: 1.0 }, h: .Fill })
+}
+
+priv fn fill_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, col: ui.Color) {
+    let a = pt(x, y)
+    let b = pt(x + w, y)
+    let d = pt(x + w, y + h)
+    let e = pt(x, y + h)
+    c.tri_solid(a, b, d, col, 0u32)
+    c.tri_solid(a, d, e, col, 0u32)
+}
+
+/// Stacked multi-agent time-series column chart rendered on GPU canvas.
+/// Each slot holds stacked values `[claude, antigravity, pi, codex, opencode]`.
+pub struct ChartSlot {
+    pub label: str = ""
+    pub claude: i64 = 0
+    pub antigravity: i64 = 0
+    pub pi: i64 = 0
+    pub codex: i64 = 0
+    pub opencode: i64 = 0
+}
+
+pub fn usage_chart(mut v: ui.View<Msg>, key: str, w: f32, h: f32, slots: Vec<ChartSlot>) {
+    v.canvas_static(key, ui.Size { w, h }) { mut c =>
+        let pad_top: f32 = 10.0
+        let pad_bot: f32 = 8.0
+        let plot_h = h - pad_top - pad_bot
+        let max_v: i64 = 1
+        for sl in slots {
+            let tot = sl.claude + sl.antigravity + sl.pi + sl.codex + sl.opencode
+            if tot > max_v { max_v = tot }
+        }
+        // Subtle horizontal gridlines
+        for g in 0..4 {
+            let gy = pad_top + plot_h * (g.to_f32() / 3.0)
+            c.line(pt(0.0, gy), pt(w, gy), stroke(LINE, 1.0, if g == 3 { 0.9 } else { 0.45 }))
+        }
+        let n = slots.len()
+        if n > 0 {
+            let band = w / n.to_f32()
+            let bar_w = if band - 3.0 > 22.0 { 22.0 } else if band - 3.0 < 3.0 { 3.0 } else { band - 3.0 }
+            let cols: [u32; 5] = [0xe5a86b, 0x8ab8f0, 0xd8a0c8, 0x9ccc8f, 0x8fc3cf]
+            let idx: u64 = 0
+            for sl in slots {
+                let vals: [i64; 5] = [sl.claude, sl.antigravity, sl.pi, sl.codex, sl.opencode]
+                let x = idx.to_f32() * band + (band - bar_w) * 0.5
+                let base_y = pad_top + plot_h
+                for k in 0..5 {
+                    let val = vals[k]
+                    if val <= 0 { continue }
+                    let seg_h = (val.to_f32() / max_v.to_f32()) * plot_h
+                    let draw_h = if seg_h < 2.0 { 2.0 } else { seg_h }
+                    let top_y = base_y - draw_h
+                    // Lines: a canvas holds 256 of them, but only 128 triangles, and drops the rest.
+                    c.line(pt(x + bar_w * 0.5, top_y + 0.8), pt(x + bar_w * 0.5, base_y), ui.canvas.StrokeStyle { width: bar_w, ink: ink(cols[k]) })
+                    base_y = top_y
+                }
+                idx += 1
+            }
+        }
+    }
+}
+
+/// Horizontal segmented bar showing Input / Cached / Written / Output shares.
+pub fn kinds_bar(mut v: ui.View<Msg>, key: str, w: f32, h: f32, v_in: i64, v_cached: i64, v_written: i64, v_out: i64) {
+    v.canvas_static(key, ui.Size { w, h }) { mut c =>
+        let total = v_in + v_cached + v_written + v_out
+        if total <= 0 {
+            fill_rect(mut c, 0.0, 0.0, w, h, ink(RAISE))
+            return
+        }
+        let vals: [i64; 4] = [v_in, v_cached, v_written, v_out]
+        let cols: [u32; 4] = [0x8ab8f0, 0x9ccc8f, 0xe5a86b, BLOOD]
+        let x: f32 = 0.0
+        for i in 0..4 {
+            if vals[i] <= 0 { continue }
+            let seg = (vals[i].to_f32() / total.to_f32()) * w
+            let draw = if seg < 2.0 { 2.0 } else { seg }
+            fill_rect(mut c, x, 0.0, draw - 1.5, h, ink(cols[i]))
+            x += draw
+        }
+    }
+}
+
+/// GPU-rendered in-thread bar or line chart for `render_widget(kind: "chart")`.
+pub fn widget_chart(mut v: ui.View<Msg>, key: str, w: f32, h: f32, is_line: bool, vals: Vec<f64>) {
+    v.canvas_static(key, ui.Size { w, h }) { mut c =>
+        let pad_top: f32 = 12.0
+        let pad_bot: f32 = 10.0
+        let plot_h = h - pad_top - pad_bot
+        let max_v: f64 = 0.0001
+        let min_v: f64 = 0.0
+        for val in vals {
+            if val > max_v { max_v = val }
+            if val < min_v { min_v = val }
+        }
+        let span = if max_v - min_v > 0.0001 { max_v - min_v } else { 1.0 }
+
+        // Subtle horizontal gridlines
+        for g in 0..4 {
+            let gy = pad_top + plot_h * (g.to_f32() / 3.0)
+            c.line(pt(0.0, gy), pt(w, gy), stroke(LINE, 1.0, if g == 3 { 0.9 } else { 0.45 }))
+        }
+
+        let n = vals.len()
+        if n == 0 { return }
+
+        if is_line {
+            let step = if n > 1 { w / (n - 1).to_f32() } else { w }
+            let prev = pt(0.0, pad_top + plot_h)
+            let i: u64 = 0
+            for val in vals {
+                let x = if n > 1 { i.to_f32() * step } else { w * 0.5 }
+                let norm = ((val - min_v) / span).to_f32()
+                let y = pad_top + plot_h * (1.0 - norm)
+                let cur = pt(x, y)
+                if i > 0 {
+                    // Subtle crimson area fill under segment
+                    let b0 = pt(prev.x, pad_top + plot_h)
+                    let b1 = pt(cur.x, pad_top + plot_h)
+                    c.tri_solid(prev, cur, b1, ink_a(BLOOD, 0.14), 0u32)
+                    c.tri_solid(prev, b1, b0, ink_a(BLOOD, 0.14), 0u32)
+                    c.line(prev, cur, stroke(BLOOD, 2.2))
+                }
+                c.ring(cur, 3.0, 0.0, TAU, 1.0, stroke(BLOOD_HI, 2.0))
+                prev = cur
+                i += 1
+            }
+        } else {
+            let band = w / n.to_f32()
+            let bar_w = if band - 8.0 > 38.0 { 38.0 } else if band - 6.0 < 6.0 { 6.0 } else { band - 6.0 }
+            let i: u64 = 0
+            for val in vals {
+                let norm = ((val - min_v) / span).to_f32()
+                let bh = norm * plot_h
+                let draw_h = if bh < 3.0 && val > 0.0 { 3.0 } else { bh }
+                let x = i.to_f32() * band + (band - bar_w) * 0.5
+                let y = pad_top + plot_h - draw_h
+                fill_rect(mut c, x, y, bar_w, draw_h, ink(BLOOD))
+                if draw_h > 4.0 {
+                    fill_rect(mut c, x, y, bar_w, 2.0, ink_a(BLOOD_HI, 0.7))
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+/// Formats an ISO reset timestamp like `2027-01-02T02:02:41Z` into `Jan 2 · 02:02 UTC`.
+pub fn format_reset(iso: str) -> str {
+    let s = iso.trim()
+    if s.len() < 16 || !s.contains("T") { return s.clone() }
+    let month = match s[5..7] {
+        "01" => "Jan"
+        "02" => "Feb"
+        "03" => "Mar"
+        "04" => "Apr"
+        "05" => "May"
+        "06" => "Jun"
+        "07" => "Jul"
+        "08" => "Aug"
+        "09" => "Sep"
+        "10" => "Oct"
+        "11" => "Nov"
+        "12" => "Dec"
+        _ => s[5..7].clone()
+    }
+    let day = s[8..10]
+    let day_clean = if day.starts_with("0") { day[1..2].clone() } else { day.clone() }
+    let hm = s[11..16]
+    "$month $day_clean · $hm UTC"
 }
 
 /// `1234` as `1.2K`.
 pub fn short_count(n: i64) -> str {
     if n < 1000 { return "$n" }
-    let (unit, name): (i64, str) = if n < 1000000 { (1000, "K") } else { (1000000, "M") }
+    let (unit, name): (i64, str) = if n < 1000000 { (1000, "K") } else if n < 1000000000 { (1000000, "M") } else { (1000000000, "B") }
     let tenths = (n * 10 + unit / 2) / unit
     if tenths >= 100 { return "${(n + unit / 2) / unit}$name" }
     if tenths % 10 == 0 { "${tenths / 10}$name" } else { "${tenths / 10}.${tenths % 10}$name" }
@@ -120,35 +508,39 @@ pub fn letters(name: str) -> str {
     out.upper()
 }
 
-/// At most `most` letters of a text, for places with room for one line.
+/// `text` trimmed to at most `most` cells, with `…` if cut.
 pub fn short(text: str, most: u64) -> str {
-    let out = ""
-    let n: u64 = 0
-    for c in text.chars() {
-        if n == most {
-            return "${out.trim()}…"
-        }
-        if c == '\n' { out.push(" ") } else { out.push_char(c) }
-        n += 1
+    let one = text.trim().replace("\n", " ")
+    if one.str_width() <= most {
+        return one
     }
-    out
+    let out = ""
+    for c in one.chars() {
+        if out.str_width() + 1 >= most {
+            break
+        }
+        out.push_char(c)
+    }
+    "${out.trim_end()}…"
 }
 
-/// The last part of a path.
+/// The last name of a path, or the whole path when it is the root.
 pub fn folder_name(path: str) -> str {
-    let name = ""
-    for part in path.split("/") {
-        if !part.is_empty() {
-            name = part.clone()
-        }
+    let trimmed = path.clone()
+    while trimmed.len() > 1 && trimmed.ends_with("/") {
+        trimmed = trimmed[0..trimmed.len() - 1].clone()
     }
-    if name.is_empty() { "Ichor" } else { name }
+    if trimmed.is_empty() { return "/" }
+    let parts = trimmed.split("/")
+    let last = parts[parts.len() - 1]
+    if last.is_empty() { trimmed.clone() } else { last.clone() }
 }
 
 test "names of projects" {
-    assert folder_name("/home/x/evlog-rust/") == "evlog-rust"
-    assert folder_name("") == "Ichor"
-    assert short("abc def", 4) == "abc…" && short("ab", 4) == "ab"
-    assert short_count(412000) == "412K" && money(370000) == "$$0.37"
-    assert letters("evlog-rust") == "ER" && letters("site") == "SI"
+    assert letters("ichor") == "IC"
+    assert letters("blood-lang") == "BL"
+    assert folder_name("/home/me/ichor/") == "ichor"
+    assert format_reset("2027-01-02T02:02:41Z") == "Jan 2 · 02:02 UTC"
+    assert short_count(1250) == "1.3K"
+    assert money(1500000) == "$1.50"
 }

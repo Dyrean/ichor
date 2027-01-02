@@ -7,12 +7,18 @@ namespace ichor
 // What it starts is `ichor job-mcp`, which looks once more whether the files are those the owner approved, and hands
 // over the plugin's settings. Those never become arguments, which every user of this computer can list.
 
-/// An MCP server of a plugin, as an agent is to start it.
+/// An MCP server of a plugin or the unified MCP Hub, as an agent is to start or connect to it.
 @derive(std.Json, Eq, Show)
 pub struct PluginServer {
     pub name: str
-    pub command: str
-    pub args: Vec<str>
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub transport: str = "stdio"
+    pub url: str = ""
+    pub env_json: str = "{}"
+    pub headers_json: str = "{}"
+    pub acp_env_json: str = "[]"
+    pub acp_headers_json: str = "[]"
 }
 
 /// How agents start the servers of `plugins`. `home` is Ichor's folder, which is where plugins are found.
@@ -35,7 +41,13 @@ pub fn plugin_servers(plugins: Vec<Plugin>, home: str, program: str, db_path: st
 pub fn plugin_servers_members(servers: Vec<PluginServer>) -> str {
     let out = ""
     for s in servers {
-        out.push(",${std.json.encode(s.name)}:{\"command\":${std.json.encode(s.command)},\"args\":${std.json.encode(s.args)}}")
+        if s.transport == "http" && !s.url.is_empty() {
+            let hdr = if !s.headers_json.is_empty() && s.headers_json != "{}" { ",\"headers\":${s.headers_json}" } else { "" }
+            out.push(",${std.json.encode(s.name)}:{\"type\":\"http\",\"url\":${std.json.encode(s.url)}$hdr}")
+        } else {
+            let env = if !s.env_json.is_empty() && s.env_json != "{}" { ",\"env\":${s.env_json}" } else { "" }
+            out.push(",${std.json.encode(s.name)}:{\"command\":${std.json.encode(s.command)},\"args\":${std.json.encode(s.args)}$env}")
+        }
     }
     out
 }

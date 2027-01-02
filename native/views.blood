@@ -3,90 +3,150 @@ namespace native
 // Views for Home, Changes/Diff, Usage & Limits, Settings, Search, and Folder Picker.
 
 pub fn card_style(mut v: ui.View<Msg>) -> ui.StyleId {
-    v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(LINE)), border_w: 1.0, radius: 11.0, pad: ui.Insets.xy(15.0, 12.0) })
+    v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(16.0, 14.0) })
 }
 
 pub fn pill_style(mut v: ui.View<Msg>, active: bool) -> ui.StyleId {
     v.style(ui.Style {
-        pad: ui.Insets.xy(10.0, 5.0)
-        radius: 7.0
-        bg: if active { .Some(ink(CHOSEN)) } else { .Some(ink(RAISE)) }
-        hover_bg: .Some(ink(HOVER))
-        border: .Some(ink(if active { BLOOD } else { LINE }))
+        pad: ui.Insets.xy(11.0, 5.5)
+        radius: 8.0
+        bg: if active { .Some(ink_a(BLOOD, 0.16)) } else { .Some(ink(RAISE)) }
+        hover_bg: .Some(if active { ink_a(BLOOD, 0.24) } else { ink(HOVER) })
+        border: .Some(if active { ink_a(BLOOD, 0.48) } else { ink(LINE) })
         border_w: 1.0
+        animate: true
     })
 }
 
-/// Home screen: hero prompt header, active threads, plan limits vials, and clickable folder chip.
+/// Home screen: animated crimson drop hero, active provider liquid quota, working & recent threads.
 pub fn home_view(s: App, mut v: ui.View<Msg>) {
     let big = v.style(words(FG, font(26.0, ui.FACE_LIGHT)))
-    let head = v.style(words(MUTED, font(12.0, ui.FACE_SEMIBOLD)))
+    let head = v.style(words(MUTED, font(11.5, ui.FACE_SEMIBOLD)))
     let fg = v.style(words(FG, font(13.5)))
-    let muted = v.style(words(MUTED, font(12.5)))
+    let soft = v.style(words(SOFT, font(12.5)))
+    let muted = v.style(words(MUTED, font(12.0)))
     let live = v.style(words(BLOOD, font(12.0, ui.FACE_MEDIUM)))
     let folder_btn = pill_style(mut v, false)
     let card = card_style(mut v)
 
     v.scroll("home", ui.Box { h: .Fill }) { mut v =>
-        v.row("center", ui.Box { justify: .Center, pad: ui.Insets.xy(24.0, 32.0) }) { mut v =>
-            v.col("inner", ui.Box { max_w: 740.0, gap: 20.0 }) { mut v =>
-                // Hero
-                v.col("hero", ui.Box { align: .Center, gap: 10.0, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
-                    drop(mut v, "drop", 3.4, BLOOD)
+        v.row("center", ui.Box { justify: .Center, pad: ui.Insets.xy(28.0, 36.0) }) { mut v =>
+            v.col("inner", ui.Box { max_w: 720.0, gap: 22.0 }) { mut v =>
+                // Hero with official Ichor folded-silk logo
+                v.col("hero", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
+                    draw_ichor_logo(s, mut v, "drop", 52.0)
                     v.text("ask", "What should ${harness_name(s, s.choice.harness)} work on?", big)
-                    v.row("folder", ui.Box { style: folder_btn, w: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                        v.on_click(.OpenFolders)
-                        let loc = if s.scratch { "No project (scratch folder)" } else { "In ${short(s.folder, 52)}" }
-                        v.text("where", "$loc  ▾", muted)
+                    v.row("meta", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.row("folder", ui.Box { style: folder_btn, w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            v.on_click(.OpenFolders)
+                            let loc = if s.scratch { "No project (scratch folder)" } else { short(s.folder, 48) }
+                            draw_ui_icon(mut v, "ic", s.icons.folder, 13.0)
+                            v.text("where", loc, soft)
+                            draw_ui_icon(mut v, "ch", s.icons.chevron, 12.0)
+                        }
+                        // Active provider animated liquid quota pill (clickable -> Usage)
+                        for p in s.limits {
+                            if p.id == s.choice.harness && !p.limits.is_empty() {
+                                let worst_used: i64 = 0
+                                for l in p.limits {
+                                    if l.used > worst_used { worst_used = l.used }
+                                }
+                                let left = if worst_used >= 100 { 0 } else { 100 - worst_used }
+                                let q_pill = pill_style(mut v, worst_used >= 85)
+                                v.row("quota_pill", ui.Box { style: q_pill, w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                    v.on_click(.Nav { page: .Usage })
+                                    draw_brand(s, mut v, "pi", p.id, 14.0)
+                                    liquid_bar(mut v, "qbar", 68.0, 11.0, left)
+                                    v.text("pct", "$left% left", if worst_used >= 85 { live } else { muted })
+                                }
+                                break
+                            }
+                        }
                     }
                 }
 
-                // Active threads ("Working now")
+                // Active threads ("Working now" with live timer) & attention states ("Needs you")
+                let needs_list: Vec<Thread> = []
                 let working_list: Vec<Thread> = []
                 for t in s.threads {
-                    if t.archived == 0 && t.run_status == "running" {
+                    if t.archived != 0 { continue }
+                    if t.run_status == "failed" || t.run_status == "interrupted" {
+                        needs_list.push(t.clone())
+                    } else if t.run_status == "running" {
                         working_list.push(t.clone())
                     }
                 }
-                if !working_list.is_empty() {
-                    v.col("working", ui.Box { style: card, gap: 8.0 }) { mut v =>
-                        v.text("h", "WORKING NOW (${working_list.len()})", head)
-                        for t in working_list {
+                if !needs_list.is_empty() {
+                    v.col("needs", ui.Box { style: card, gap: 6.0 }) { mut v =>
+                        v.text("h", "NEEDS ATTENTION (${needs_list.len()})", head)
+                        let ni: u64 = 0
+                        for t in needs_list {
+                            if ni > 0 { divider(mut v, "nd_$ni") }
                             let row = button_style(mut v, false)
-                            v.row("w${t.id}", ui.Box { style: row, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                            v.row("n${t.id}", ui.Box { style: row, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
                                 v.on_click(.Open { id: t.id.clone() })
-                                v.row("left", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                                    tag(mut v, folder_name(t.cwd))
-                                    v.text("title", if t.title.is_empty() { "New thread" } else { short(t.title, 48) }, fg)
+                                v.row("left", ui.Box { gap: 9.0, align: .Center }) { mut v =>
+                                    draw_brand(s, mut v, "pi", t.harness, 15.0)
+                                    v.text("title", if t.title.is_empty() { "New thread" } else { short(t.title, 46) }, fg)
                                 }
-                                v.text("st", "${harness_name(s, t.harness)} · working", live)
+                                v.text("st", if t.run_status == "failed" { "Failed" } else { "Interrupted" }, live)
                             }
+                            ni += 1
+                        }
+                    }
+                }
+                if !working_list.is_empty() {
+                    v.col("working", ui.Box { style: card, gap: 6.0 }) { mut v =>
+                        v.text("h", "WORKING NOW (${working_list.len()})", head)
+                        let wi: u64 = 0
+                        for t in working_list {
+                            if wi > 0 { divider(mut v, "wd_$wi") }
+                            let row = button_style(mut v, false)
+                            v.row("w${t.id}", ui.Box { style: row, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                                v.on_click(.Open { id: t.id.clone() })
+                                v.row("left", ui.Box { gap: 9.0, align: .Center }) { mut v =>
+                                    draw_brand(s, mut v, "pi", t.harness, 15.0)
+                                    v.text("title", if t.title.is_empty() { "New thread" } else { short(t.title, 46) }, fg)
+                                }
+                                let badge = if t.id == s.open && s.busy_ticks > 0 { "● working · ${elapsed_label(s.busy_ticks)}" } else { "● working" }
+                                v.text("st", badge, live)
+                            }
+                            wi += 1
                         }
                     }
                 }
 
-                // Plan limits summary
-                if !s.limits.is_empty() {
-                    v.col("limits", ui.Box { style: card, gap: 10.0 }) { mut v =>
-                        v.row("lh", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
-                            v.text("h", "PLAN LIMITS", head)
+                // Recent threads ("Continue")
+                let recent: Vec<Thread> = []
+                for t in s.threads {
+                    if t.archived == 0 && t.run_status != "running" && t.run_status != "failed" && t.run_status != "interrupted" && t.parent_id.is_empty() && recent.len() < 6 {
+                        recent.push(t.clone())
+                    }
+                }
+                if !recent.is_empty() {
+                    v.col("recent", ui.Box { style: card, gap: 6.0 }) { mut v =>
+                        v.row("rh", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("h", "CONTINUE", head)
                             let link = button_style(mut v, false)
                             v.row("more", ui.Box { style: link, w: .Hug }) { mut v =>
                                 v.on_click(.Nav { page: .Usage })
-                                v.text("t", "Open Usage →", muted)
+                                v.text("t", "Usage & Limits →", muted)
                             }
                         }
-                        for p in s.limits {
-                            for l in p.limits {
-                                let left = if l.used >= 100 { 0 } else { 100 - l.used }
-                                v.row("lim_${p.id}_${l.name}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
-                                    v.text("n", "${p.name} · ${l.name}", fg)
-                                    v.row("r", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                                        vial(mut v, left)
-                                        v.text("pct", "$left% left", if l.used >= 85 { live } else { muted })
-                                    }
+                        let ri: u64 = 0
+                        for t in recent {
+                            if ri > 0 { divider(mut v, "rd_$ri") }
+                            let row = button_style(mut v, false)
+                            v.row("r${t.id}", ui.Box { style: row, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                                v.on_click(.Open { id: t.id.clone() })
+                                v.row("left", ui.Box { gap: 9.0, align: .Center }) { mut v =>
+                                    draw_brand(s, mut v, "pi", t.harness, 15.0)
+                                    v.text("title", if t.title.is_empty() { "New thread" } else { short(t.title, 48) }, fg)
                                 }
+                                let loc = if t.scratch != 0 { "No project" } else if !t.project_name.is_empty() { t.project_name.clone() } else { folder_name(t.cwd) }
+                                v.text("loc", short(loc, 20), muted)
                             }
+                            ri += 1
                         }
                     }
                 }
@@ -97,7 +157,7 @@ pub fn home_view(s: App, mut v: ui.View<Msg>) {
 
 /// Side panel showing modified git files, syntax-colored diff, and a commit box.
 pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
-    let pane = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, pad: ui.Insets.xy(12.0, 12.0) })
+    let pane = v.style(ui.Style { bg: .Some(ink(PANEL)), pad: ui.Insets.xy(14.0, 12.0) })
     let head = v.style(words(FG, font(13.5, ui.FACE_SEMIBOLD)))
     let muted = v.style(words(MUTED, font(12.0)))
     let fg = v.style(words(FG, font(12.5)))
@@ -105,8 +165,8 @@ pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
     let del_st = v.style(words(0xf07178, font(12.0, ui.FACE_MONO)))
     let hunk_st = v.style(words(0x8fc3cf, font(12.0, ui.FACE_MONO)))
     let ctx_st = v.style(words(SOFT, font(12.0, ui.FACE_MONO)))
-    let field_st = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(LINE)), border_w: 1.0, radius: 7.0, pad: ui.Insets.xy(8.0, 5.0), font: font(13.0) })
-    let commit_btn = v.style(ui.Style { bg: .Some(ink(BLOOD)), hover_bg: .Some(ink(0xf0666f)), radius: 7.0, pad: ui.Insets.xy(10.0, 6.0) })
+    let field_st = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(LINE)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(9.0, 6.0), font: font(13.0) })
+    let commit_btn = v.style(ui.Style { bg: .Some(ink(BLOOD)), hover_bg: .Some(ink(0xf0666f)), radius: 8.0, pad: ui.Insets.xy(12.0, 6.0), animate: true })
     let dark = v.style(words(0x190506, font(12.5, ui.FACE_SEMIBOLD)))
 
     let line_cap: u64 = if s.panel_wide { 140 } else { 58 }
@@ -117,24 +177,28 @@ pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
         if f.del is .Some(d) { total_del += d }
     }
 
-    v.col("changes", ui.Box { style: pane, w: if s.panel_wide { .Fill } else { .Fixed { pt: 400.0 } }, h: .Fill, gap: 10.0 }) { mut v =>
+    v.col("changes", ui.Box { style: pane, w: if s.panel_wide { .Fill } else { .Fixed { pt: 420.0 } }, h: .Fill, gap: 10.0 }) { mut v =>
         v.row("ch_head", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
             v.row("left", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                let title = if s.changes.branch.is_empty() { "Changes" } else { "Changes · ${s.changes.branch}" }
-                v.text("t", title, head)
+                draw_ui_icon(mut v, "ic", s.icons.changes_a, 15.0)
+                v.text("t", "Changes", head)
                 if total_add > 0 { v.text("ta", "+$total_add", add_st) }
                 if total_del > 0 { v.text("td", "-$total_del", del_st) }
             }
-            v.row("acts", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+            v.row("acts", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                v.row("split", ui.Box { style: segments_style(mut v), w: .Hug }) { mut v =>
+                    segment(mut v, "one", "Unified", !s.diff_split, if s.diff_split { .ToggleDiffSplit } else { .Nothing })
+                    segment(mut v, "two", "Split", s.diff_split, if s.diff_split { .Nothing } else { .ToggleDiffSplit })
+                }
                 let wide_btn = button_style(mut v, s.panel_wide)
                 v.row("wide", ui.Box { style: wide_btn, w: .Hug }) { mut v =>
                     v.on_click(.ToggleWide)
-                    v.text("t", if s.panel_wide { "↙" } else { "⤢" }, muted)
+                    draw_ui_icon(mut v, "t", if s.panel_wide { s.icons.shrink } else { s.icons.expand }, 13.0)
                 }
                 let close = button_style(mut v, false)
                 v.row("x", ui.Box { style: close, w: .Hug }) { mut v =>
                     v.on_click(.ToggleChanges)
-                    v.text("t", "×", muted)
+                    draw_ui_icon(mut v, "t", s.icons.close, 14.0)
                 }
             }
         }
@@ -164,11 +228,38 @@ pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
                 }
             }
 
-            // Diff preview
+            // Diff preview (Unified or Split; click any line to attach a review comment chip to composer)
             let diff_box = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(LINE)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(8.0, 8.0) })
             v.scroll("ch_diff", ui.Box { style: diff_box, h: .Fill, gap: 1.0 }) { mut v =>
                 if s.diff.diff.is_empty() {
                     v.text("empty", "Select a file to inspect its diff.", muted)
+                } else if s.diff_split {
+                    let half_cap: u64 = if s.panel_wide { 64 } else { 26 }
+                    let n: u64 = 0
+                    for line in s.diff.diff.split("\n") {
+                        if n >= 260 { break }
+                        let is_add = line.starts_with("+") && !line.starts_with("+++")
+                        let is_del = line.starts_with("-") && !line.starts_with("---")
+                        let is_hunk = line.starts_with("@@")
+                        let picked = !s.review_line.is_empty() && s.review_line == line
+                        let r_st = v.style(ui.Style { bg: if picked { .Some(ink_a(BLOOD, 0.14)) } else { .None }, hover_bg: .Some(ink(HOVER)), radius: 3.0 })
+                        v.row("dl$n", ui.Box { style: r_st, gap: 8.0 }) { mut v =>
+                            v.on_click(.PickDiffLine { line: line.clone() })
+                            if is_hunk {
+                                v.text_box("h", short(line, line_cap), .Fill, .Fixed { pt: 16.5 }, hunk_st)
+                            } else if is_del {
+                                v.text_box("l", short(line, half_cap), .Fill, .Fixed { pt: 16.5 }, del_st)
+                                v.text_box("r", "", .Fill, .Fixed { pt: 16.5 }, ctx_st)
+                            } else if is_add {
+                                v.text_box("l", "", .Fill, .Fixed { pt: 16.5 }, ctx_st)
+                                v.text_box("r", short(line, half_cap), .Fill, .Fixed { pt: 16.5 }, add_st)
+                            } else {
+                                v.text_box("l", short(line, half_cap), .Fill, .Fixed { pt: 16.5 }, ctx_st)
+                                v.text_box("r", short(line, half_cap), .Fill, .Fixed { pt: 16.5 }, ctx_st)
+                            }
+                        }
+                        n += 1
+                    }
                 } else {
                     let n: u64 = 0
                     for line in s.diff.diff.split("\n") {
@@ -182,15 +273,34 @@ pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
                         } else {
                             ctx_st
                         }
-                        v.text_box("dl$n", short(line, line_cap), .Fill, .Fixed { pt: 16.5 }, st)
+                        let picked = !s.review_line.is_empty() && s.review_line == line
+                        let r_st = v.style(ui.Style { bg: if picked { .Some(ink_a(BLOOD, 0.14)) } else { .None }, hover_bg: .Some(ink(HOVER)), radius: 3.0 })
+                        v.row("dl$n", ui.Box { style: r_st }) { mut v =>
+                            v.on_click(.PickDiffLine { line: line.clone() })
+                            v.text_box("t", short(line, line_cap), .Fill, .Fixed { pt: 16.5 }, st)
+                        }
                         n += 1
+                    }
+                }
+            }
+
+            // Inline review comment bar (attaches as context chip to composer)
+            if !s.diff.path.is_empty() {
+                v.row("ch_rev", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    let hint = if s.review_line.is_empty() { "Comment on ${folder_name(s.diff.path)}…" } else { "Comment on selected line…" }
+                    v.text_field("rev_in", hint, s.review_draft, ui.FieldSpec { style: field_st }) { move change => .ReviewDraft { change: move change } }
+                    v.on_key(.Enter, ui.Mods {}, .AddReviewNote)
+                    let add_r = pill_style(mut v, !s.review_draft.value.trim().is_empty())
+                    v.row("rev_go", ui.Box { style: add_r, w: .Hug }) { mut v =>
+                        v.on_click(.AddReviewNote)
+                        v.text("t", "Add note", fg)
                     }
                 }
             }
 
             // Commit bar
             v.row("ch_commit", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                v.text_field("cmsg", "Commit message…", s.commit_msg, ui.FieldSpec { style: field_st }) { move change => .CommitDraft { change: move change } }
+                v.text_field("cmsg", if s.changes.branch.is_empty() { "Commit message…" } else { "Commit to ${short(s.changes.branch, 24)}…" }, s.commit_msg, ui.FieldSpec { style: field_st }) { move change => .CommitDraft { change: move change } }
                 v.on_key(.Enter, ui.Mods {}, .CommitAll)
                 v.row("go", ui.Box { style: commit_btn, w: .Hug }) { mut v =>
                     v.on_click(.CommitAll)
@@ -206,18 +316,21 @@ pub fn changes_panel(s: App, mut v: ui.View<Msg>) {
 
 /// Side Chat right panel for asking quick follow-up tangents without leaving the main thread.
 pub fn sidechat_panel(s: App, mut v: ui.View<Msg>) {
-    let pane = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, pad: ui.Insets.xy(12.0, 12.0) })
+    let pane = v.style(ui.Style { bg: .Some(ink(PANEL)), pad: ui.Insets.xy(14.0, 12.0) })
     let head = v.style(words(FG, font(13.5, ui.FACE_SEMIBOLD)))
     let muted = v.style(words(MUTED, font(12.0)))
     let fg = v.style(words(FG, font(13.0, ui.FACE_REGULAR, 19.5)))
-    let you_box = v.style(ui.Style { bg: .Some(ink(CHOSEN)), radius: 9.0, pad: ui.Insets.xy(10.0, 7.0) })
-    let field_st = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(LINE)), border_w: 1.0, radius: 7.0, pad: ui.Insets.xy(8.0, 6.0), font: font(13.0) })
-    let send_btn = v.style(ui.Style { bg: .Some(ink(BLOOD)), hover_bg: .Some(ink(0xf0666f)), radius: 7.0, pad: ui.Insets.xy(10.0, 6.0) })
+    let you_box = v.style(ui.Style { bg: .Some(ink(CHOSEN)), radius: 10.0, pad: ui.Insets.xy(11.0, 7.5) })
+    let field_st = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(LINE)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(9.0, 6.5), font: font(13.0) })
+    let send_btn = v.style(ui.Style { bg: .Some(ink(BLOOD)), hover_bg: .Some(ink(0xf0666f)), radius: 8.0, pad: ui.Insets.xy(12.0, 6.5), animate: true })
     let dark = v.style(words(0x190506, font(12.5, ui.FACE_SEMIBOLD)))
 
     v.col("sidechat", ui.Box { style: pane, w: if s.panel_wide { .Fill } else { .Fixed { pt: 400.0 } }, h: .Fill, gap: 10.0 }) { mut v =>
         v.row("sc_head", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
-            v.text("t", "Side chat", head)
+            v.row("scl", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                draw_ui_icon(mut v, "ic", s.icons.sidechat_a, 15.0)
+                v.text("t", "Side chat", head)
+            }
             v.row("acts", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
                 let new_b = button_style(mut v, false)
                 v.row("new", ui.Box { style: new_b, w: .Hug }) { mut v =>
@@ -234,16 +347,17 @@ pub fn sidechat_panel(s: App, mut v: ui.View<Msg>) {
                 let wide_btn = button_style(mut v, s.panel_wide)
                 v.row("wide", ui.Box { style: wide_btn, w: .Hug }) { mut v =>
                     v.on_click(.ToggleWide)
-                    v.text("t", if s.panel_wide { "↙" } else { "⤢" }, muted)
+                    draw_ui_icon(mut v, "t", if s.panel_wide { s.icons.shrink } else { s.icons.expand }, 13.0)
                 }
                 let close = button_style(mut v, false)
                 v.row("x", ui.Box { style: close, w: .Hug }) { mut v =>
                     v.on_click(.ToggleSideChat)
-                    v.text("t", "×", muted)
+                    draw_ui_icon(mut v, "t", s.icons.close, 14.0)
                 }
             }
         }
         v.text("ctx", "Context from ${if s.view.title.is_empty() { "this thread" } else { short(s.view.title, 44) }}", muted)
+        divider(mut v, "sc_div")
         v.scroll("sc_log", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
             if s.sidechat_view.blocks.is_empty() && !s.sidechat_view.busy {
                 v.text("empty", "Ask a quick side question without derailing the main thread.", muted)
@@ -309,70 +423,380 @@ fn summarize_history(rows: Vec<Spent>) -> Vec<AgentTotal> {
     out
 }
 
-/// Usage & Plan Limits page.
+priv struct ModelTotal {
+    agent: str
+    model: str
+    calls: i64
+    tokens: i64
+    cost_micros: i64
+}
+
+priv fn spent_cost(r: Spent) -> i64 { r.cost_input + r.cost_cached + r.cost_written + r.cost_output }
+priv fn spent_tokens(r: Spent) -> i64 { r.input + r.cached + r.written + r.output }
+
+priv fn pct_label(part: i64, whole: i64) -> str {
+    if whole <= 0 || part <= 0 { return "0%" }
+    let tenths = (part * 1000) / whole
+    if tenths == 0 { return "<0.1%" }
+    "${tenths / 10}.${tenths % 10}%"
+}
+
+priv fn summarize_models(rows: Vec<Spent>, by_cost: bool) -> Vec<ModelTotal> {
+    let out: Vec<ModelTotal> = []
+    for r in rows {
+        let idx: i64 = -1
+        let i: u64 = 0
+        while i < out.len() {
+            if out[i].agent == r.agent && out[i].model == r.model { idx = i.to_i64(); break }
+            i += 1
+        }
+        let c = spent_cost(r)
+        let t = spent_tokens(r)
+        if idx >= 0 {
+            let k = idx.to_u64()
+            out[k] = ModelTotal {
+                agent: out[k].agent.clone()
+                model: out[k].model.clone()
+                calls: out[k].calls + r.calls
+                tokens: out[k].tokens + t
+                cost_micros: out[k].cost_micros + c
+            }
+        } else {
+            out.push(ModelTotal { agent: r.agent.clone(), model: r.model.clone(), calls: r.calls, tokens: t, cost_micros: c })
+        }
+    }
+    // Simple selection sort descending by active metric
+    let a: u64 = 0
+    while a < out.len() {
+        let best = a
+        let b = a + 1
+        while b < out.len() {
+            let bv = if by_cost { out[b].cost_micros } else { out[b].tokens }
+            let mv = if by_cost { out[best].cost_micros } else { out[best].tokens }
+            if bv > mv { best = b }
+            b += 1
+        }
+        if best != a {
+            let tmp = out[a].clone()
+            out[a] = out[best].clone()
+            out[best] = tmp
+        }
+        a += 1
+    }
+    out
+}
+
+priv fn build_chart_slots(rows: Vec<Spent>, days: i64, by_cost: bool) -> Vec<ChartSlot> {
+    let max_hour: i64 = 0
+    for r in rows {
+        if r.hour > max_hour { max_hour = r.hour }
+    }
+    if max_hour == 0 { return [] }
+    let hourly = days == 1
+    let bucket_hours: i64 = if hourly { 1 } else if days <= 30 { 24 } else { 72 }
+    let count: i64 = if hourly { 24 } else if days <= 30 { days } else { 30 }
+    let start_h = max_hour - (count - 1) * bucket_hours
+    let slots: Vec<ChartSlot> = []
+    for _ in 0..count {
+        slots.push(ChartSlot {})
+    }
+    for r in rows {
+        if r.hour < start_h { continue }
+        let idx = (r.hour - start_h) / bucket_hours
+        if idx < 0 || idx >= count { continue }
+        let k = idx.to_u64()
+        let v = if by_cost { spent_cost(r) } else { spent_tokens(r) }
+        let cur = slots[k].clone()
+        slots[k] = match r.agent {
+            "claude" | "claude-code" => ChartSlot { claude: cur.claude + v, ..cur }
+            "antigravity" | "gemini" => ChartSlot { antigravity: cur.antigravity + v, ..cur }
+            "pi" => ChartSlot { pi: cur.pi + v, ..cur }
+            "codex" => ChartSlot { codex: cur.codex + v, ..cur }
+            _ => ChartSlot { opencode: cur.opencode + v, ..cur }
+        }
+    }
+    slots
+}
+
+/// Full Usage & Plan Limits dashboard ported from web/usage.js into pure Blood GPU UI.
 pub fn usage_view(s: App, mut v: ui.View<Msg>) {
     let title = v.style(words(FG, font(20.0, ui.FACE_SEMIBOLD)))
-    let head = v.style(words(MUTED, font(12.0, ui.FACE_SEMIBOLD)))
+    let hero_num = v.style(words(FG, font(30.0, ui.FACE_SEMIBOLD)))
+    let kpi_val = v.style(words(FG, font(18.0, ui.FACE_SEMIBOLD)))
+    let kpi_ok = v.style(words(0x9ccc8f, font(18.0, ui.FACE_SEMIBOLD)))
+    let head = v.style(words(MUTED, font(11.5, ui.FACE_SEMIBOLD)))
     let fg = v.style(words(FG, font(13.5)))
     let bold = v.style(words(FG, font(13.5, ui.FACE_SEMIBOLD)))
-    let muted = v.style(words(MUTED, font(12.5)))
-    let warn = v.style(words(BLOOD, font(12.5, ui.FACE_MEDIUM)))
+    let muted = v.style(words(MUTED, font(12.0)))
+    let ok = v.style(words(0x9ccc8f, font(12.0, ui.FACE_MEDIUM)))
+    let warn = v.style(words(BLOOD, font(12.5, ui.FACE_SEMIBOLD)))
+    let warn_small = v.style(words(BLOOD_HI, font(12.0)))
     let card = card_style(mut v)
     let btn = pill_style(mut v, false)
 
+    let by_cost = s.usage_metric == "cost"
+    // Filter rows by selected range (relative to latest indexed hour)
+    let max_h: i64 = 0
+    for r in s.history.rows {
+        if r.hour > max_h { max_h = r.hour }
+    }
+    let cutoff = max_h - s.usage_days * 24
+    let ranged: Vec<Spent> = []
+    for r in s.history.rows {
+        if max_h == 0 || r.hour >= cutoff {
+            ranged.push(r.clone())
+        }
+    }
+    // Filter by active agent (if one is isolated)
+    let rows: Vec<Spent> = []
+    for r in ranged {
+        if s.usage_agent.is_empty() || r.agent == s.usage_agent {
+            rows.push(r.clone())
+        }
+    }
+
+    let all_totals = summarize_history(ranged)
+    let whole_metric: i64 = 0
+    for t in all_totals {
+        whole_metric += if by_cost { t.cost_micros } else { t.tokens }
+    }
+
+    let sum_cost: i64 = 0
+    let sum_saved: i64 = 0
+    let sum_calls: i64 = 0
+    let sum_in: i64 = 0
+    let sum_cached: i64 = 0
+    let sum_written: i64 = 0
+    let sum_out: i64 = 0
+    let cost_in: i64 = 0
+    let cost_cached: i64 = 0
+    let cost_written: i64 = 0
+    let cost_out: i64 = 0
+    for r in rows {
+        sum_cost += spent_cost(r)
+        sum_saved += r.saved
+        sum_calls += r.calls
+        sum_in += r.input
+        sum_cached += r.cached
+        sum_written += r.written
+        sum_out += r.output
+        cost_in += r.cost_input
+        cost_cached += r.cost_cached
+        cost_written += r.cost_written
+        cost_out += r.cost_output
+    }
+    let sum_tokens = sum_in + sum_cached + sum_written + sum_out
+    let slots = build_chart_slots(rows, s.usage_days, by_cost)
+    let models = summarize_models(rows, by_cost)
+
+    // A canvas needs its size in points, so the page's width is worked out here.
+    let page = v.width() - (if s.sidebar_open { 269.0 } else { 0.0 }) - 56.0
+    let wide = if page > 940.0 { 940.0 } else if page < 560.0 { 560.0 } else { page }
+    let chart_w = wide - 300.0 - 16.0 - 34.0
+
     v.scroll("usage", ui.Box { h: .Fill }) { mut v =>
-        v.row("center", ui.Box { justify: .Center, pad: ui.Insets.xy(24.0, 24.0) }) { mut v =>
-            v.col("inner", ui.Box { max_w: 760.0, gap: 16.0 }) { mut v =>
-                v.row("top", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
-                    v.text("t", "Usage & Plan Limits", title)
-                    v.row("ref", ui.Box { style: btn, w: .Hug }) { mut v =>
-                        v.on_click(.RefreshLimits)
-                        v.text("t", "Refresh limits", fg)
+        v.row("center", ui.Box { justify: .Center, pad: ui.Insets.xy(28.0, 26.0) }) { mut v =>
+            v.col("inner", ui.Box { max_w: 940.0, gap: 18.0 }) { mut v =>
+                // Top bar: Title + Range segmented toggle + Cost/Tokens toggle + Refresh
+                v.row("top", ui.Box { align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                    v.row("tl", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                        draw_ui_icon(mut v, "ic", s.icons.usage_a, 18.0)
+                        v.text("t", "Usage", title)
+                    }
+                    v.row("ctrls", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        v.row("range", ui.Box { style: segments_style(mut v), w: .Hug }) { mut v =>
+                            for d in [1i64, 7, 30, 90] {
+                                segment(mut v, "d_$d", if d == 1 { "24h" } else { "${d}d" }, s.usage_days == d, .SetUsageDays { days: d })
+                            }
+                        }
+                        v.row("metric", ui.Box { style: segments_style(mut v), w: .Hug }) { mut v =>
+                            segment(mut v, "mc", "Cost", by_cost, .SetUsageMetric { metric: "cost" })
+                            segment(mut v, "mt", "Tokens", !by_cost, .SetUsageMetric { metric: "tokens" })
+                        }
+                        v.row("ref", ui.Box { style: btn, w: .Hug }) { mut v =>
+                            v.on_click(.RefreshLimits)
+                            v.text("t", "Refresh limits", fg)
+                        }
                     }
                 }
 
-                // Plan limits card
-                v.col("plans", ui.Box { style: card, gap: 10.0 }) { mut v =>
-                    v.text("h", "PLAN LIMITS", head)
-                    if s.limits.is_empty() {
-                        v.text("none", "No plan limits reported yet. Click Refresh limits to scan Claude, Codex, and Antigravity.", muted)
-                    } else {
-                        for p in s.limits {
-                            v.text("p_${p.id}", p.name, bold)
-                            for l in p.limits {
-                                let left = if l.used >= 100 { 0 } else { 100 - l.used }
-                                v.row("pl_${p.id}_${l.name}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
-                                    let label = if l.resets.is_empty() { l.name.clone() } else { "${l.name}  ·  resets ${l.resets}" }
-                                    v.text("n", label, muted)
-                                    v.row("r", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                                        vial(mut v, left)
-                                        v.text("pct", "$left% left", if l.used >= 85 { warn } else { fg })
+                // Lead row: Hero total + clickable agent filter cards on left, GPU stacked bar chart on right
+                v.row("lead", ui.Box { gap: 16.0, align: .Start }) { mut v =>
+                    v.col("lead_l", ui.Box { style: card, w: .Fixed { pt: 300.0 }, gap: 12.0 }) { mut v =>
+                        v.col("hero", ui.Box { gap: 2.0 }) { mut v =>
+                            v.text("h", if by_cost { "ESTIMATED API COST" } else { "TOTAL TOKENS" }, head)
+                            v.text("v", if by_cost { money(sum_cost) } else { short_count(sum_tokens) }, hero_num)
+                            v.text("sub", "${short_count(sum_calls)} calls${if s.usage_agent.is_empty() { "" } else { " · ${harness_name(s, s.usage_agent)} only" }}", muted)
+                        }
+                        divider(mut v, "adiv")
+                        if all_totals.is_empty() {
+                            v.text("noag", "No local usage logs in this range.", muted)
+                        } else {
+                            for t in all_totals {
+                                let picked = s.usage_agent == t.agent
+                                let row_st = button_style(mut v, picked)
+                                let part = if by_cost { t.cost_micros } else { t.tokens }
+                                v.row("af_${t.agent}", ui.Box { style: row_st, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                                    v.on_click(.ToggleUsageAgent { agent: t.agent.clone() })
+                                    v.row("l", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                        draw_brand(s, mut v, "ic", t.agent, 16.0)
+                                        v.col("nm", ui.Box { gap: 1.0 }) { mut v =>
+                                            v.text("n", harness_name(s, t.agent), bold)
+                                            v.text("sh", "${pct_label(part, whole_metric)} · ${short_count(t.calls)} calls", muted)
+                                        }
                                     }
+                                    v.text("val", if by_cost { money(t.cost_micros) } else { short_count(t.tokens) }, bold)
+                                }
+                            }
+                        }
+                    }
+
+                    v.col("lead_r", ui.Box { style: card, gap: 10.0 }) { mut v =>
+                        v.row("ch", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("h", if by_cost { if s.usage_days == 1 { "COST BY HOUR" } else { "COST BY DAY" } } else { if s.usage_days == 1 { "TOKENS BY HOUR" } else { "TOKENS BY DAY" } }, head)
+                            v.text("rg", if s.usage_days == 1 { "Last 24 hours" } else { "Last ${s.usage_days} days" }, muted)
+                        }
+                        if slots.is_empty() {
+                            v.text("noch", "No activity in this range.", muted)
+                        } else {
+                            usage_chart(mut v, "uchart", chart_w, 256.0, slots)
+                            v.row("ax", ui.Box { justify: .SpaceBetween }) { mut v =>
+                                v.text("a", if s.usage_days == 1 { "24 hours ago" } else { "${s.usage_days} days ago" }, muted)
+                                v.text("b", if s.usage_days == 1 { "Now" } else { "Today" }, muted)
+                            }
+                        }
+                        // Agent color legend
+                        v.row("leg", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+                            for total in all_totals {
+                                let ag = total.agent
+                                let sw = v.style(ui.Style { bg: .Some(ink(provider_color(ag))), radius: 2.5 })
+                                v.row("lg_$ag", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                                    v.rect("sw", ui.Box { style: sw, w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 } })
+                                    v.text("t", harness_name(s, ag), muted)
                                 }
                             }
                         }
                     }
                 }
 
-                // Token / cost summary from local agent logs
-                let totals = summarize_history(s.history.rows)
-                v.col("hist", ui.Box { style: card, gap: 10.0 }) { mut v =>
-                    v.text("h", "AGENT USAGE (LOCAL LOGS · API-EQUIVALENT)", head)
-                    if totals.is_empty() {
-                        v.text("none", "No usage history indexed yet.", muted)
+                // 5-tile KPI strip (matching web/usage.js)
+                v.row("kpis", ui.Box { gap: 10.0 }) { mut v =>
+                    v.col("k1", ui.Box { style: card, gap: 3.0 }) { mut v =>
+                        v.text("l", "TOKENS", head)
+                        v.text("v", short_count(sum_tokens), kpi_val)
+                    }
+                    v.col("k2", ui.Box { style: card, gap: 3.0 }) { mut v =>
+                        v.text("l", "FROM CACHE", head)
+                        v.text("v", short_count(sum_cached), kpi_val)
+                    }
+                    v.col("k3", ui.Box { style: card, gap: 3.0 }) { mut v =>
+                        v.text("l", "NEW INPUT", head)
+                        v.text("v", short_count(sum_in + sum_written), kpi_val)
+                    }
+                    v.col("k4", ui.Box { style: card, gap: 3.0 }) { mut v =>
+                        v.text("l", "OUTPUT", head)
+                        v.text("v", short_count(sum_out), kpi_val)
+                    }
+                    v.col("k5", ui.Box { style: card, gap: 3.0 }) { mut v =>
+                        v.text("l", "SAVED BY CACHE", head)
+                        v.text("v", money(sum_saved), kpi_ok)
+                    }
+                }
+
+                // Segmented breakdown bar: "What the money went to" / "What the tokens were"
+                if sum_tokens > 0 {
+                    let k_in = if by_cost { cost_in } else { sum_in }
+                    let k_ca = if by_cost { cost_cached } else { sum_cached }
+                    let k_wr = if by_cost { cost_written } else { sum_written }
+                    let k_ou = if by_cost { cost_out } else { sum_out }
+                    v.col("kinds", ui.Box { style: card, gap: 10.0 }) { mut v =>
+                        v.text("h", if by_cost { "WHAT THE MONEY WENT TO" } else { "WHAT THE TOKENS WERE" }, head)
+                        kinds_bar(mut v, "kbar", wide - 34.0, 12.0, k_in, k_ca, k_wr, k_ou)
+                        v.row("kleg", ui.Box { gap: 18.0, align: .Center }) { mut v =>
+                            let s_in = v.style(words(0x8ab8f0, font(12.0, ui.FACE_MEDIUM)))
+                            let s_ca = v.style(words(0x9ccc8f, font(12.0, ui.FACE_MEDIUM)))
+                            let s_wr = v.style(words(0xe5a86b, font(12.0, ui.FACE_MEDIUM)))
+                            let s_ou = v.style(words(BLOOD, font(12.0, ui.FACE_MEDIUM)))
+                            v.text("l1", "● New input ${if by_cost { money(k_in) } else { short_count(k_in) }}", s_in)
+                            v.text("l2", "● From cache ${if by_cost { money(k_ca) } else { short_count(k_ca) }}", s_ca)
+                            v.text("l3", "● Into cache ${if by_cost { money(k_wr) } else { short_count(k_wr) }}", s_wr)
+                            v.text("l4", "● Output ${if by_cost { money(k_ou) } else { short_count(k_ou) }}", s_ou)
+                        }
+                    }
+                }
+
+                // Live Plan Limits with group names, animated liquid bars & even-pace markers
+                v.col("plans", ui.Box { style: card, gap: 14.0 }) { mut v =>
+                    v.text("h", "LIVE PLAN LIMITS", head)
+                    if s.limits.is_empty() {
+                        v.text("none", "No plan limits reported yet. Click Refresh limits to scan Claude, Codex, and Antigravity.", muted)
                     } else {
-                        for t in totals {
-                            v.row("ag_${t.agent}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
-                                v.text("n", harness_name(s, t.agent), bold)
-                                v.row("nums", ui.Box { w: .Hug, gap: 14.0 }) { mut v =>
-                                    v.text("c", "${t.calls} calls", muted)
-                                    v.text("tok", "${short_count(t.tokens)} tok", muted)
-                                    v.text("cost", money(t.cost_micros), fg)
-                                    if t.saved_micros > 0 {
-                                        v.text("sav", "saved ${money(t.saved_micros)}", muted)
+                        let pi: u64 = 0
+                        for p in s.limits {
+                            if p.limits.is_empty() { continue }
+                            if pi > 0 { divider(mut v, "pdiv_$pi") }
+                            v.col("prov_${p.id}", ui.Box { gap: 10.0 }) { mut v =>
+                                v.row("ph", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+                                    draw_brand(s, mut v, "ic", p.id, 18.0)
+                                    v.text("pn", p.name, bold)
+                                }
+                                let li: u64 = 0
+                                for l in p.limits {
+                                    let left = if l.used >= 100 { 0 } else { 100 - l.used }
+                                    let title_lbl = if l.group.is_empty() { l.name.clone() } else { "${l.group} · ${l.name}" }
+                                    v.row("pl_${p.id}_$li", ui.Box { align: .Center, justify: .SpaceBetween, gap: 14.0 }) { mut v =>
+                                        v.col("lbl", ui.Box { gap: 2.0 }) { mut v =>
+                                            v.text("n", title_lbl, fg)
+                                            let wait = time_left(l.resets, s.now)
+                                            let even = even_left(l.name, l.resets, s.now)
+                                            let pace = if left == 0 { "Used up" } else if even < 0 || left >= 100 { "" } else if left >= even - 2 { "Lasts at this pace" } else { "Runs out early at this pace" }
+                                            let full = if wait.is_empty() || left >= 100 { "" } else { "full again in $wait" }
+                                            // An agent that hasn't run for a while tells of a limit that is over.
+                                            let old = !l.resets.is_empty() && wait.is_empty() && s.now > 0
+                                            let says = if old { "Has reset since it was last read" } else if pace.is_empty() { full } else if full.is_empty() { pace } else { "$pace, $full" }
+                                            if !says.is_empty() { v.text("rs", says, if pace.starts_with("Runs") && !old { warn_small } else { muted }) }
+                                        }
+                                        v.row("r", ui.Box { w: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                                            liquid_bar(mut v, "lb_${p.id}_$li", 260.0, 16.0, left, if left >= 100 { -1 } else { even_left(l.name, l.resets, s.now) })
+                                            v.col("pctw", ui.Box { w: .Fixed { pt: 68.0 }, align: .End }) { mut v =>
+                                                v.text("pct", "$left% left", if l.used >= 85 { warn } else if left >= 60 { ok } else { fg })
+                                            }
+                                        }
                                     }
+                                    li += 1
                                 }
                             }
+                            pi += 1
+                        }
+                    }
+                }
+
+                // Per-Model Breakdown table (sorted descending)
+                if !models.is_empty() {
+                    let denom = if by_cost { sum_cost } else { sum_tokens }
+                    v.col("models", ui.Box { style: card, gap: 10.0 }) { mut v =>
+                        v.text("h", "BREAKDOWN BY MODEL", head)
+                        let mi: u64 = 0
+                        for m in models {
+                            if mi >= 12 { break }
+                            if mi > 0 { divider(mut v, "mdiv_$mi") }
+                            let share = if by_cost { m.cost_micros } else { m.tokens }
+                            let bar_pct = if denom > 0 { let p = (share * 100) / denom; if p < 2 && share > 0 { 2 } else { p } } else { 0 }
+                            v.col("mod_$mi", ui.Box { gap: 5.0 }) { mut v =>
+                                v.row("top", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                                    v.row("l", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                        draw_brand(s, mut v, "ic", m.agent, 15.0)
+                                        v.text("nm", m.model, bold)
+                                    }
+                                    v.row("r", ui.Box { w: .Hug, gap: 16.0, align: .Center }) { mut v =>
+                                        v.text("cost", money(m.cost_micros), bold)
+                                        v.text("sh", pct_label(share, denom), muted)
+                                        v.text("tok", short_count(m.tokens), muted)
+                                    }
+                                }
+                                flat_bar(mut v, "mb_$mi", wide - 34.0, bar_pct, provider_color(m.agent))
+                            }
+                            mi += 1
                         }
                     }
                 }
@@ -384,7 +808,7 @@ pub fn usage_view(s: App, mut v: ui.View<Msg>) {
 /// Automations page: active schedules and one-click starter presets.
 pub fn automations_view(s: App, mut v: ui.View<Msg>) {
     let title = v.style(words(FG, font(20.0, ui.FACE_SEMIBOLD)))
-    let head = v.style(words(MUTED, font(12.0, ui.FACE_SEMIBOLD)))
+    let head = v.style(words(MUTED, font(11.5, ui.FACE_SEMIBOLD)))
     let fg = v.style(words(FG, font(13.5)))
     let bold = v.style(words(FG, font(13.5, ui.FACE_SEMIBOLD)))
     let muted = v.style(words(MUTED, font(12.0)))
@@ -392,58 +816,68 @@ pub fn automations_view(s: App, mut v: ui.View<Msg>) {
     let card = card_style(mut v)
 
     v.scroll("automations", ui.Box { h: .Fill }) { mut v =>
-        v.row("center", ui.Box { justify: .Center, pad: ui.Insets.xy(24.0, 24.0) }) { mut v =>
-            v.col("inner", ui.Box { max_w: 760.0, gap: 16.0 }) { mut v =>
-                v.text("t", "Automations", title)
-                v.text("sub", "Prompts that run on a schedule or on demand while Ichor is running.", muted)
+        v.row("center", ui.Box { justify: .Center, pad: ui.Insets.xy(28.0, 26.0) }) { mut v =>
+            v.col("inner", ui.Box { max_w: 860.0, gap: 18.0 }) { mut v =>
+                v.col("hdr", ui.Box { gap: 4.0 }) { mut v =>
+                    v.row("ht", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                        draw_ui_icon(mut v, "ic", s.icons.auto_a, 18.0)
+                        v.text("t", "Automations", title)
+                    }
+                    v.text("sub", "Prompts that run on a schedule or on demand while Ichor is running.", muted)
+                }
                 if !s.auto_note.is_empty() {
                     v.text("note", s.auto_note, ok)
                 }
 
                 if !s.automations.is_empty() {
-                    v.col("active", ui.Box { style: card, gap: 10.0 }) { mut v =>
+                    v.col("active", ui.Box { style: card, gap: 12.0 }) { mut v =>
                         v.text("h", "YOUR AUTOMATIONS (${s.automations.len()})", head)
+                        let ai: u64 = 0
                         for item in s.automations {
+                            if ai > 0 { divider(mut v, "ad_$ai") }
                             let a = item.automation
-                            let tog = pill_style(mut v, a.enabled == 1)
                             let run_btn = pill_style(mut v, false)
-                            v.row("a_${a.id}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
-                                v.col("info", ui.Box { gap: 2.0 }) { mut v =>
-                                    v.text("n", a.name, bold)
-                                    let where_ = if a.cwd.is_empty() { "" } else { " · ${folder_name(a.cwd)}" }
-                                    let sched = if a.cron.is_empty() { "Manual / webhook" } else { a.cron.clone() }
-                                    v.text("m", "$sched · ${harness_name(s, a.harness)}$where_", muted)
-                                }
-                                v.row("acts", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
-                                    v.row("tog", ui.Box { style: tog, w: .Hug }) { mut v =>
-                                        v.on_click(.ToggleAutomation { id: a.id.clone() })
-                                        v.text("t", if a.enabled == 1 { "On" } else { "Off" }, fg)
+                            v.row("a_${a.id}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                                v.row("al", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                                    draw_brand(s, mut v, "ic", a.harness, 16.0)
+                                    v.col("info", ui.Box { gap: 2.0 }) { mut v =>
+                                        v.text("n", a.name, bold)
+                                        let where_ = if a.cwd.is_empty() { "" } else { " · ${folder_name(a.cwd)}" }
+                                        let sched = if a.cron.is_empty() { "Manual / webhook" } else { a.cron.clone() }
+                                        v.text("m", "$sched · ${harness_name(s, a.harness)}$where_", muted)
                                     }
+                                }
+                                v.row("acts", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                                    switch(mut v, "tog", a.enabled == 1, .ToggleAutomation { id: a.id.clone() })
                                     v.row("run", ui.Box { style: run_btn, w: .Hug }) { mut v =>
                                         v.on_click(.RunAutomation { id: a.id.clone() })
                                         v.text("t", "Run", fg)
                                     }
                                 }
                             }
+                            ai += 1
                         }
                     }
                 }
 
                 if !s.presets.is_empty() {
-                    v.col("presets", ui.Box { style: card, gap: 10.0 }) { mut v =>
+                    v.col("presets", ui.Box { style: card, gap: 12.0 }) { mut v =>
                         v.text("h", "START FROM A PRESET", head)
+                        let pi: u64 = 0
                         for p in s.presets {
+                            if pi > 0 { divider(mut v, "pd_$pi") }
                             let add_btn = pill_style(mut v, false)
                             v.row("p_${p.id}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
                                 v.col("info", ui.Box { gap: 2.0 }) { mut v =>
                                     v.text("n", p.name, bold)
-                                    v.text("d", short(p.summary, 84), muted)
+                                    v.text("d", short(p.summary, 86), muted)
                                 }
                                 v.row("add", ui.Box { style: add_btn, w: .Hug }) { mut v =>
                                     v.on_click(.AddPreset { id: p.id.clone() })
                                     v.text("t", "+ Add", fg)
                                 }
                             }
+                            pi += 1
                         }
                     }
                 }
@@ -453,94 +887,261 @@ pub fn automations_view(s: App, mut v: ui.View<Msg>) {
 }
 
 /// Settings page: Agents (enable/disable), Global Instructions, and Paired Devices.
+/// Settings page with separate sub-pages in a clean left rail.
 pub fn settings_view(s: App, mut v: ui.View<Msg>) {
     let title = v.style(words(FG, font(20.0, ui.FACE_SEMIBOLD)))
-    let head = v.style(words(MUTED, font(12.0, ui.FACE_SEMIBOLD)))
+    let sub_title = v.style(words(FG, font(16.0, ui.FACE_SEMIBOLD)))
+    let head = v.style(words(MUTED, font(11.5, ui.FACE_SEMIBOLD)))
     let fg = v.style(words(FG, font(13.5)))
+    let soft = v.style(words(SOFT, font(13.0)))
     let bold = v.style(words(FG, font(13.5, ui.FACE_SEMIBOLD)))
     let muted = v.style(words(MUTED, font(12.0)))
     let ok = v.style(words(0x9ccc8f, font(12.0, ui.FACE_MEDIUM)))
     let card = card_style(mut v)
-    let field_st = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(LINE)), border_w: 1.0, radius: 7.0, pad: ui.Insets.xy(10.0, 6.0), font: font(13.5) })
-    let approve_btn = v.style(ui.Style { bg: .Some(ink(BLOOD)), hover_bg: .Some(ink(0xf0666f)), radius: 7.0, pad: ui.Insets.xy(12.0, 6.0) })
+    let rail_st = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.all(8.0) })
+    let field_st = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(LINE)), border_w: 1.0, radius: 7.0, pad: ui.Insets.xy(10.0, 7.0), font: font(13.5) })
+    let approve_btn = v.style(ui.Style { bg: .Some(ink(BLOOD)), hover_bg: .Some(ink(0xf0666f)), radius: 7.0, pad: ui.Insets.xy(14.0, 7.0) })
     let dark = v.style(words(0x190506, font(13.0, ui.FACE_SEMIBOLD)))
 
     v.scroll("settings", ui.Box { h: .Fill }) { mut v =>
-        v.row("center", ui.Box { justify: .Center, pad: ui.Insets.xy(24.0, 24.0) }) { mut v =>
-            v.col("inner", ui.Box { max_w: 760.0, gap: 16.0 }) { mut v =>
-                v.text("t", "Settings", title)
-
-                // Agents
-                v.col("agents", ui.Box { style: card, gap: 10.0 }) { mut v =>
-                    v.text("h", "AGENTS", head)
-                    if !s.default_mode.is_empty() {
-                        v.text("perm", "Permissions for new threads", bold)
-                        v.row("modes", ui.Box { gap: 8.0 }) { mut v =>
-                            for mode in ["ask", "edit", "full"] {
-                                let st = pill_style(mut v, mode == s.default_mode)
-                                v.row(mode, ui.Box { style: st, w: .Hug }) { mut v =>
-                                    v.on_click(.SetDefaultMode { mode: mode.clone() })
-                                    v.text("label", if mode == "ask" { "Ask first" } else if mode == "edit" { "Allow edits" } else { "Full access" }, fg)
-                                }
-                            }
-                        }
-                        v.text("hint", "Full access allows edits and commands without Ichor asking for approval.", muted)
-                    }
-                    for h in s.harnesses {
-                        let toggle_st = pill_style(mut v, h.enabled)
-                        v.row("ha_${h.id}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
-                            v.col("info", ui.Box { gap: 2.0 }) { mut v =>
-                                v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                                    v.text("n", h.name, bold)
-                                    let badge = if h.installed { "installed · ${h.protocol}" } else { "not installed" }
-                                    v.text("b", badge, if h.installed { ok } else { muted })
-                                }
-                                v.text("d", short(h.description, 78), muted)
-                            }
-                            v.row("tog", ui.Box { style: toggle_st, w: .Hug }) { mut v =>
-                                v.on_click(.ToggleAgent { id: h.id.clone(), enabled: !h.enabled })
-                                v.text("t", if h.enabled { "Enabled" } else { "Off" }, fg)
-                            }
-                        }
-                    }
+        v.row("center", ui.Box { justify: .Center, pad: ui.Insets.xy(28.0, 26.0) }) { mut v =>
+            v.col("wrap", ui.Box { max_w: 940.0, gap: 18.0 }) { mut v =>
+                v.row("hdr", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    draw_ui_icon(mut v, "ic", s.icons.settings_a, 18.0)
+                    v.text("t", "Settings", title)
                 }
 
-                // Global instructions
-                v.col("instructions", ui.Box { style: card, gap: 10.0 }) { mut v =>
-                    v.text("h", "GLOBAL INSTRUCTIONS", head)
-                    v.text("ihint", "Optional rules added to new turns across projects. Leave empty to use each agent's defaults.", muted)
-                    v.row("irow", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                        v.text_field("ginst", "No custom instructions…", s.global_instr, ui.FieldSpec { style: field_st }) { move change => .GlobalInstrDraft { change: move change } }
-                        v.on_key(.Enter, ui.Mods {}, .SaveGlobalInstr)
-                        v.row("save", ui.Box { style: approve_btn, w: .Hug }) { mut v =>
-                            v.on_click(.SaveGlobalInstr)
-                            v.text("t", "Save", dark)
+                v.row("layout", ui.Box { gap: 20.0, align: .Start }) { mut v =>
+                    // Left sub-page rail
+                    v.col("rail", ui.Box { style: rail_st, w: .Fixed { pt: 210.0 }, gap: 3.0 }) { mut v =>
+                        let tab_ag = button_style(mut v, s.settings_tab == .Agents)
+                        v.row("tab_agents", ui.Box { style: tab_ag, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.on_click(.SetSettingsTab { tab: .Agents })
+                            v.row("l", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                                draw_ui_icon(mut v, "ic", if s.settings_tab == .Agents { s.icons.agents_a } else { s.icons.agents_m }, 15.0)
+                                v.text("t", "Agents", if s.settings_tab == .Agents { bold } else { soft })
+                            }
+                            v.text("c", "${s.harnesses.len()}", muted)
                         }
-                    }
-                    if !s.instr_note.is_empty() {
-                        v.text("inote", s.instr_note, ok)
-                    }
-                }
 
-                // Devices
-                v.col("devices", ui.Box { style: card, gap: 10.0 }) { mut v =>
-                    v.text("h", "DEVICES & TAILSCALE PAIRING", head)
-                    v.row("pair", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                        v.text_field("code", "Enter 8-digit pairing code…", s.pair_code, ui.FieldSpec { style: field_st }) { move change => .PairDraft { change: move change } }
-                        v.on_key(.Enter, ui.Mods {}, .ApproveDevice)
-                        v.row("ok", ui.Box { style: approve_btn, w: .Hug }) { mut v =>
-                            v.on_click(.ApproveDevice)
-                            v.text("t", "Approve", dark)
+                        let tab_in = button_style(mut v, s.settings_tab == .Instructions)
+                        v.row("tab_instr", ui.Box { style: tab_in, align: .Center, gap: 9.0 }) { mut v =>
+                            v.on_click(.SetSettingsTab { tab: .Instructions })
+                            draw_ui_icon(mut v, "ic", if s.settings_tab == .Instructions { s.icons.instructions_a } else { s.icons.instructions_m }, 15.0)
+                            v.text("t", "Instructions", if s.settings_tab == .Instructions { bold } else { soft })
+                        }
+
+                        let tab_mcp = button_style(mut v, s.settings_tab == .Mcp)
+                        v.row("tab_mcp", ui.Box { style: tab_mcp, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.on_click(.SetSettingsTab { tab: .Mcp })
+                            v.row("l", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                                draw_ui_icon(mut v, "ic", if s.settings_tab == .Mcp { s.icons.mcp_a } else { s.icons.mcp_m }, 15.0)
+                                v.text("t", "MCP Hub", if s.settings_tab == .Mcp { bold } else { soft })
+                            }
+                            if !s.mcp_servers.is_empty() {
+                                v.text("c", "${s.mcp_servers.len()}", muted)
+                            }
+                        }
+
+                        let tab_sk = button_style(mut v, s.settings_tab == .Skills)
+                        v.row("tab_skills", ui.Box { style: tab_sk, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.on_click(.SetSettingsTab { tab: .Skills })
+                            v.row("l", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                                draw_ui_icon(mut v, "ic", if s.settings_tab == .Skills { s.icons.skills_a } else { s.icons.skills_m }, 15.0)
+                                v.text("t", "Skills", if s.settings_tab == .Skills { bold } else { soft })
+                            }
+                            if !s.skills.is_empty() {
+                                v.text("c", "${s.skills.len()}", muted)
+                            }
+                        }
+
+                        let tab_dev = button_style(mut v, s.settings_tab == .Devices)
+                        v.row("tab_devices", ui.Box { style: tab_dev, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.on_click(.SetSettingsTab { tab: .Devices })
+                            v.row("l", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                                draw_ui_icon(mut v, "ic", if s.settings_tab == .Devices { s.icons.devices_a } else { s.icons.devices_m }, 15.0)
+                                v.text("t", "Devices", if s.settings_tab == .Devices { bold } else { soft })
+                            }
+                            if !s.access.devices.is_empty() {
+                                v.text("c", "${s.access.devices.len()}", muted)
+                            }
                         }
                     }
-                    if !s.pair_note.is_empty() {
-                        v.text("pnote", s.pair_note, ok)
-                    }
-                    for d in s.access.devices {
-                        v.row("dev_${d.id}", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
-                            let label = if d.here == 1 { "${d.name} (this app)" } else { d.name.clone() }
-                            v.text("n", label, fg)
-                            v.text("st", if d.online == 1 { "online" } else { "paired" }, if d.online == 1 { ok } else { muted })
+
+                    // Active sub-page content
+                    v.col("pane", ui.Box { gap: 16.0 }) { mut v =>
+                        if s.settings_tab == .Agents {
+                            v.col("perm_card", ui.Box { style: card, gap: 10.0 }) { mut v =>
+                                v.text("h", "DEFAULT PERMISSIONS", head)
+                                v.text("perm", "Permissions for new personal threads", sub_title)
+                                if !s.default_mode.is_empty() {
+                                    v.row("modes", ui.Box { style: segments_style(mut v), w: .Hug }) { mut v =>
+                                        for mode in ["ask", "edit", "full"] {
+                                            segment(mut v, mode, if mode == "ask" { "Ask first" } else if mode == "edit" { "Allow edits" } else { "Full access" }, mode == s.default_mode, .SetDefaultMode { mode: mode.clone() })
+                                        }
+                                    }
+                                    v.text("hint", if s.default_mode == "ask" { "Agents look around freely, and ask before they change or run anything." } else if s.default_mode == "edit" { "Agents make project edits and run routine commands. Other actions may need your approval." } else { "Agents edit files and run commands without asking." }, muted)
+                                }
+                            }
+                            v.col("agents_card", ui.Box { style: card, gap: 12.0 }) { mut v =>
+                                v.text("h", "INSTALLED AGENTS", head)
+                                let hi: u64 = 0
+                                for h in s.harnesses {
+                                    if hi > 0 { divider(mut v, "hd_$hi") }
+                                    v.row("ha_${h.id}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                                        v.col("info", ui.Box { gap: 3.0 }) { mut v =>
+                                            v.row("top", ui.Box { gap: 9.0, align: .Center }) { mut v =>
+                                                draw_brand(s, mut v, "pd", h.id, 17.0)
+                                                v.text("n", h.name, bold)
+                                                let badge = if h.installed { if h.version.is_empty() { h.protocol.clone() } else { "v${h.version}" } } else { "not installed" }
+                                                v.text("b", badge, muted)
+                                            }
+                                            v.text("d", short(if h.installed || h.install_hint.is_empty() { h.description } else { h.install_hint }, 82), muted)
+                                        }
+                                        if h.installed { switch(mut v, "tog", h.enabled, .ToggleAgent { id: h.id.clone(), enabled: !h.enabled }) }
+                                    }
+                                    hi += 1
+                                }
+                            }
+                        } else if s.settings_tab == .Instructions {
+                            v.col("instructions", ui.Box { style: card, gap: 12.0 }) { mut v =>
+                                v.text("h", "GLOBAL INSTRUCTIONS", head)
+                                v.text("st", "Workspace-wide agent rules", sub_title)
+                                v.text("ihint", "Optional rules added to new turns across projects. Leave empty to keep prompts clean and use each agent's native defaults.", muted)
+                                v.row("irow", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                                    v.text_field("ginst", "No custom instructions…", s.global_instr, ui.FieldSpec { style: field_st }) { move change => .GlobalInstrDraft { change: move change } }
+                                    v.on_key(.Enter, ui.Mods {}, .SaveGlobalInstr)
+                                    v.row("save", ui.Box { style: approve_btn, w: .Hug }) { mut v =>
+                                        v.on_click(.SaveGlobalInstr)
+                                        v.text("t", "Save", dark)
+                                    }
+                                }
+                                if !s.instr_note.is_empty() {
+                                    v.text("inote", s.instr_note, ok)
+                                }
+                            }
+                        } else if s.settings_tab == .Mcp {
+                            v.col("mcp_hub", ui.Box { style: card, gap: 12.0 }) { mut v =>
+                                v.text("h", "MCP HUB · SHARED ACROSS ALL HARNESSES", head)
+                                v.text("st", "Connect once, use everywhere", sub_title)
+                                v.text("mhint", "Servers added here are automatically injected into Claude Code, Codex, ACP, and Pi whenever you run or switch providers.", muted)
+                                v.row("madd", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                                    v.col("mn", ui.Box { w: .Fixed { pt: 150.0 } }) { mut v =>
+                                        v.text_field("mcp_n", "name (e.g. github)", s.mcp_name, ui.FieldSpec { style: field_st }) { move change => .McpNameDraft { change: move change } }
+                                    }
+                                    v.text_field("mcp_c", "npx -y @modelcontextprotocol/server-... or https://...", s.mcp_cmd, ui.FieldSpec { style: field_st }) { move change => .McpCmdDraft { change: move change } }
+                                    v.on_key(.Enter, ui.Mods {}, .AddMcp)
+                                    v.row("add", ui.Box { style: approve_btn, w: .Hug }) { mut v =>
+                                        v.on_click(.AddMcp)
+                                        v.text("t", "Add", dark)
+                                    }
+                                }
+                                if !s.mcp_note.is_empty() {
+                                    v.text("mnote", s.mcp_note, ok)
+                                }
+                                if s.mcp_servers.is_empty() {
+                                    v.text("mempty", "No shared MCP servers configured yet.", muted)
+                                } else {
+                                    let mi: u64 = 0
+                                    for m in s.mcp_servers {
+                                        if mi > 0 { divider(mut v, "md_$mi") }
+                                        let del_st = pill_style(mut v, false)
+                                        v.row("mcp_${m.id}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                                            v.col("info", ui.Box { gap: 2.0 }) { mut v =>
+                                                v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                                                    v.text("n", m.name, bold)
+                                                    v.text("tr", m.transport, muted)
+                                                }
+                                                let detail = if m.transport == "http" { m.url.clone() } else { "${m.command} ${std.text.join(m.args, " ")}" }
+                                                v.text("d", short(detail, 74), muted)
+                                            }
+                                            v.row("acts", ui.Box { gap: 8.0, w: .Hug, align: .Center }) { mut v =>
+                                                switch(mut v, "tog", m.enabled, .ToggleMcp { id: m.id.clone(), enabled: !m.enabled })
+                                                v.row("del", ui.Box { style: del_st, w: .Hug }) { mut v =>
+                                                    v.on_click(.DeleteMcp { id: m.id.clone() })
+                                                    draw_ui_icon(mut v, "t", s.icons.trash_m, 14.0)
+                                                }
+                                            }
+                                        }
+                                        mi += 1
+                                    }
+                                }
+                            }
+                        } else if s.settings_tab == .Skills {
+                            v.col("skills_add", ui.Box { style: card, gap: 10.0 }) { mut v =>
+                                v.text("h", "CREATE SKILL · SYNCED TO HARNESSES", head)
+                                v.row("sadd", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                                    v.col("sn", ui.Box { w: .Fixed { pt: 150.0 } }) { mut v =>
+                                        v.text_field("sk_n", "skill name", s.skill_name, ui.FieldSpec { style: field_st }) { move change => .SkillNameDraft { change: move change } }
+                                    }
+                                    v.text_field("sk_d", "short description…", s.skill_desc, ui.FieldSpec { style: field_st }) { move change => .SkillDescDraft { change: move change } }
+                                    v.on_key(.Enter, ui.Mods {}, .AddSkill)
+                                    v.row("add", ui.Box { style: approve_btn, w: .Hug }) { mut v =>
+                                        v.on_click(.AddSkill)
+                                        v.text("t", "Add", dark)
+                                    }
+                                }
+                                if !s.skill_note.is_empty() {
+                                    v.text("snote", s.skill_note, ok)
+                                }
+                            }
+                            v.col("skills_list", ui.Box { style: card, gap: 10.0 }) { mut v =>
+                                v.row("shdr", ui.Box { align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                                    v.text("h", "INSTALLED SKILLS (${s.skills.len()})", head)
+                                    v.col("sf", ui.Box { w: .Fixed { pt: 220.0 } }) { mut v =>
+                                        v.text_field("sk_f", "Filter skills…", s.skill_filter, ui.FieldSpec { style: field_st }) { move change => .SkillFilterDraft { change: move change } }
+                                    }
+                                }
+                                let q = s.skill_filter.value.trim().lower()
+                                let shown: u64 = 0
+                                for sk in s.skills {
+                                    let hay = "${sk.name.lower()} ${sk.description.lower()} ${sk.source.lower()}"
+                                    if !q.is_empty() && !hay.contains(q) { continue }
+                                    if shown > 0 { divider(mut v, "skd_$shown") }
+                                    v.row("sk_${sk.name}_${sk.source}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                                        v.col("info", ui.Box { gap: 3.0 }) { mut v =>
+                                            v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                                                v.text("n", sk.reference, bold)
+                                                v.text("src", sk.source, ok)
+                                                v.text("tok", "~${sk.tokens} tok", muted)
+                                            }
+                                            if !sk.description.is_empty() {
+                                                v.text("d", short(sk.description, 88), muted)
+                                            }
+                                        }
+                                    }
+                                    shown += 1
+                                }
+                                if shown == 0 {
+                                    v.text("sempty", if s.skills.is_empty() { "No SKILL.md files found in ~/.agents, ~/.claude, ~/.codex, or project." } else { "No skills match \"${s.skill_filter.value.trim()}\"." }, muted)
+                                }
+                            }
+                        } else {
+                            v.col("devices", ui.Box { style: card, gap: 12.0 }) { mut v =>
+                                v.text("h", "DEVICES & TAILSCALE PAIRING", head)
+                                v.text("st", "Pair another device", sub_title)
+                                v.row("pair", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                                    v.text_field("code", "Enter 8-digit pairing code…", s.pair_code, ui.FieldSpec { style: field_st }) { move change => .PairDraft { change: move change } }
+                                    v.on_key(.Enter, ui.Mods {}, .ApproveDevice)
+                                    v.row("ok", ui.Box { style: approve_btn, w: .Hug }) { mut v =>
+                                        v.on_click(.ApproveDevice)
+                                        v.text("t", "Approve", dark)
+                                    }
+                                }
+                                if !s.pair_note.is_empty() {
+                                    v.text("pnote", s.pair_note, ok)
+                                }
+                                let di: u64 = 0
+                                for d in s.access.devices {
+                                    if di > 0 { divider(mut v, "dd_$di") }
+                                    v.row("dev_${d.id}", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                                        let label = if d.here == 1 { "${d.name} (this app)" } else { d.name.clone() }
+                                        v.text("n", label, fg)
+                                        v.text("st", if d.online == 1 { "online" } else { "paired" }, if d.online == 1 { ok } else { muted })
+                                    }
+                                    di += 1
+                                }
+                            }
                         }
                     }
                 }
@@ -549,36 +1150,118 @@ pub fn settings_view(s: App, mut v: ui.View<Msg>) {
     }
 }
 
-/// Modal overlay for Search (`Ctrl+K`).
+/// Modal overlay for Search & Command Palette (`Ctrl+K`).
 pub fn search_overlay(s: App, mut v: ui.View<Msg>) {
-    let backdrop = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.55)), overlay: true })
-    let modal = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.all(14.0) })
-    let field_st = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(LINE)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 7.0), font: font(14.0) })
+    let backdrop = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), hover_bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), pressed_bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), overlay: true })
+    let modal = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(PANEL)), pressed_bg: .Some(ink(PANEL)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 14.0, pad: ui.Insets.all(14.0), shadow_blur: 32.0, shadow_dy: 12.0, shadow_alpha: 0.4 })
+    let field_st = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(LINE)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 8.0), font: font(14.0) })
+    let head = v.style(words(MUTED, font(11.0, ui.FACE_SEMIBOLD)))
     let fg = v.style(words(FG, font(13.5)))
     let muted = v.style(words(MUTED, font(12.0)))
+    let q = s.search_query.value.trim().lower()
 
-    v.row("search_bg", ui.Box { style: backdrop, h: .Fill, align: .Start, justify: .Center, pad: ui.Insets { left: 20.0, top: 72.0, right: 20.0, bottom: 20.0 } }) { mut v =>
-        v.col("search_modal", ui.Box { style: modal, w: .Fixed { pt: 560.0 }, gap: 10.0 }) { mut v =>
+    v.row("search_bg", ui.Box { style: backdrop, w: .Fill, h: .Fill, align: .Start, justify: .Center, pad: ui.Insets { left: 20.0, top: 80.0, right: 20.0, bottom: 20.0 } }) { mut v =>
+        v.on_click(.Dismiss)
+        v.col("search_modal", ui.Box { style: modal, w: .Fixed { pt: 580.0 }, gap: 10.0 }) { mut v =>
+            v.on_click(.Nothing)
             v.row("sbar", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                v.text_field("sq", "Search threads and messages…", s.search_query, ui.FieldSpec { style: field_st }) { move change => .SearchDraft { change: move change } }
+                draw_ui_icon(mut v, "ic", s.icons.search_a, 15.0)
+                v.text_field("sq", "Search threads, messages, or jump to a view…", s.search_query, ui.FieldSpec { style: field_st }) { move change => .SearchDraft { change: move change } }
                 v.on_key(.Enter, ui.Mods {}, .RunSearch)
-                let go = pill_style(mut v, true)
-                v.row("sgo", ui.Box { style: go, w: .Hug }) { mut v =>
-                    v.on_click(.RunSearch)
-                    v.text("t", "Search", fg)
+                let close_st = button_style(mut v, false)
+                v.row("sclose", ui.Box { style: close_st, w: .Hug }) { mut v =>
+                    v.on_click(.Dismiss)
+                    v.text("t", "Esc", muted)
                 }
             }
-            v.scroll("shits", ui.Box { h: .Fixed { pt: 300.0 }, gap: 3.0 }) { mut v =>
-                if s.search_hits.is_empty() {
-                    v.text("empty", if s.search_query.value.trim().len() < 2 { "Type at least 2 characters and press Enter." } else { "No matching threads found." }, muted)
-                } else {
-                    for h in s.search_hits {
-                        let row = button_style(mut v, false)
-                        v.col("hit_${h.session_id}", ui.Box { style: row, gap: 2.0 }) { mut v =>
-                            v.on_click(.Open { id: h.session_id.clone() })
-                            v.text("t", thread_title(s, h.session_id), fg)
-                            v.text("snip", short(h.text, 78), muted)
+            divider(mut v, "sdiv")
+            v.scroll("shits", ui.Box { h: .Fixed { pt: 340.0 }, gap: 4.0 }) { mut v =>
+                if q.is_empty() {
+                    // Quick actions
+                    v.text("qa_h", "QUICK ACTIONS", head)
+                    let row_st = button_style(mut v, false)
+                    v.row("qa_new", ui.Box { style: row_st, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.on_click(.New)
+                        v.row("l", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                            draw_ui_icon(mut v, "ic", s.icons.plus_a, 15.0)
+                            v.text("t", "New thread", fg)
                         }
+                        v.text("k", "Ctrl+N", muted)
+                    }
+                    v.row("qa_sc", ui.Box { style: row_st, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.on_click(.NewScratch)
+                        v.row("l", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                            draw_ui_icon(mut v, "ic", s.icons.plus_m, 15.0)
+                            v.text("t", "New scratch thread (No project)", fg)
+                        }
+                        v.text("k", "Ctrl+Shift+N", muted)
+                    }
+                    v.row("qa_use", ui.Box { style: row_st, align: .Center, gap: 9.0 }) { mut v =>
+                        v.on_click(.Nav { page: .Usage })
+                        draw_ui_icon(mut v, "ic", s.icons.usage_m, 15.0)
+                        v.text("t", "Usage & Plan Limits", fg)
+                    }
+                    v.row("qa_set", ui.Box { style: row_st, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.on_click(.Nav { page: .Settings })
+                        v.row("l", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                            draw_ui_icon(mut v, "ic", s.icons.settings_m, 15.0)
+                            v.text("t", "Settings", fg)
+                        }
+                        v.text("k", "Ctrl+,", muted)
+                    }
+                    // Recent threads
+                    let shown: u64 = 0
+                    for t in s.threads {
+                        if t.archived != 0 || !t.parent_id.is_empty() { continue }
+                        if shown == 0 {
+                            divider(mut v, "rdiv")
+                            v.text("rt_h", "RECENT THREADS", head)
+                        }
+                        if shown >= 8 { break }
+                        v.row("rt_${t.id}", ui.Box { style: row_st, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                            v.on_click(.Open { id: t.id.clone() })
+                            v.row("l", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                                draw_brand(s, mut v, "ic", t.harness, 14.0)
+                                v.text("t", if t.title.is_empty() { "New thread" } else { short(t.title, 48) }, fg)
+                            }
+                            let loc = if t.scratch != 0 { "No project" } else { folder_name(t.cwd) }
+                            v.text("loc", short(loc, 18), muted)
+                        }
+                        shown += 1
+                    }
+                } else {
+                    // Instant local thread title matches + server full-text hits
+                    let row_st = button_style(mut v, false)
+                    let matched: u64 = 0
+                    for t in s.threads {
+                        let title_str = if t.title.is_empty() { "New thread" } else { t.title.clone() }
+                        let hay = "${title_str.lower()} ${folder_name(t.cwd).lower()} ${t.harness.lower()}"
+                        if !hay.contains(q) { continue }
+                        if matched == 0 { v.text("th_h", "THREADS", head) }
+                        v.row("tm_${t.id}", ui.Box { style: row_st, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                            v.on_click(.Open { id: t.id.clone() })
+                            v.row("l", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                                draw_brand(s, mut v, "ic", t.harness, 14.0)
+                                v.text("t", short(title_str, 50), fg)
+                            }
+                            v.text("loc", short(if t.scratch != 0 { "No project" } else { folder_name(t.cwd) }, 18), muted)
+                        }
+                        matched += 1
+                        if matched >= 8 { break }
+                    }
+                    if !s.search_hits.is_empty() {
+                        if matched > 0 { divider(mut v, "hdiv") }
+                        v.text("msg_h", "MESSAGES", head)
+                        for h in s.search_hits {
+                            v.col("hit_${h.session_id}", ui.Box { style: row_st, gap: 2.0 }) { mut v =>
+                                v.on_click(.Open { id: h.session_id.clone() })
+                                v.text("t", thread_title(s, h.session_id), fg)
+                                v.text("snip", short(h.text, 78), muted)
+                            }
+                        }
+                    }
+                    if matched == 0 && s.search_hits.is_empty() {
+                        v.text("empty", "No matching threads or messages found.", muted)
                     }
                 }
             }
@@ -588,19 +1271,21 @@ pub fn search_overlay(s: App, mut v: ui.View<Msg>) {
 
 /// Modal overlay for picking a project folder.
 pub fn folder_overlay(s: App, mut v: ui.View<Msg>) {
-    let backdrop = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.55)), overlay: true })
-    let modal = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.all(14.0) })
+    let backdrop = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), hover_bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), pressed_bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), overlay: true })
+    let modal = v.style(ui.Style { bg: .Some(ink(PANEL)), hover_bg: .Some(ink(PANEL)), pressed_bg: .Some(ink(PANEL)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 14.0, pad: ui.Insets.all(14.0), shadow_blur: 32.0, shadow_dy: 12.0, shadow_alpha: 0.4 })
     let head = v.style(words(FG, font(14.0, ui.FACE_SEMIBOLD)))
     let fg = v.style(words(FG, font(13.5)))
     let muted = v.style(words(MUTED, font(12.0)))
     let git_st = v.style(words(0x9ccc8f, font(11.5, ui.FACE_MEDIUM)))
-    let use_btn = v.style(ui.Style { bg: .Some(ink(BLOOD)), hover_bg: .Some(ink(0xf0666f)), radius: 7.0, pad: ui.Insets.xy(12.0, 6.0) })
+    let use_btn = v.style(ui.Style { bg: .Some(ink(BLOOD)), hover_bg: .Some(ink(0xf0666f)), radius: 8.0, pad: ui.Insets.xy(12.0, 6.0), animate: true })
     let dark = v.style(words(0x190506, font(13.0, ui.FACE_SEMIBOLD)))
 
-    v.row("folder_bg", ui.Box { style: backdrop, h: .Fill, align: .Start, justify: .Center, pad: ui.Insets { left: 20.0, top: 64.0, right: 20.0, bottom: 20.0 } }) { mut v =>
+    v.row("folder_bg", ui.Box { style: backdrop, w: .Fill, h: .Fill, align: .Start, justify: .Center, pad: ui.Insets { left: 20.0, top: 72.0, right: 20.0, bottom: 20.0 } }) { mut v =>
+        v.on_click(.Dismiss)
         v.col("folder_modal", ui.Box { style: modal, w: .Fixed { pt: 540.0 }, gap: 10.0 }) { mut v =>
+            v.on_click(.Nothing)
             v.row("fhead", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
-                v.text("t", "Choose Project Folder", head)
+                v.text("t", "Choose a project folder", head)
                 v.row("fbtns", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
                     let sc_btn = pill_style(mut v, s.scratch)
                     v.row("noproj", ui.Box { style: sc_btn, w: .Hug }) { mut v =>
@@ -621,12 +1306,16 @@ pub fn folder_overlay(s: App, mut v: ui.View<Msg>) {
                 }
             }
             v.text("cur", short(s.folders.path, 68), muted)
+            divider(mut v, "fdiv")
             v.scroll("flist", ui.Box { h: .Fixed { pt: 320.0 }, gap: 2.0 }) { mut v =>
                 for e in s.folders.entries {
                     let row = button_style(mut v, false)
                     v.row("fe_${e.path}", ui.Box { style: row, align: .Center, justify: .SpaceBetween }) { mut v =>
                         v.on_click(.BrowseFolder { path: e.path.clone() })
-                        v.text("n", e.name, fg)
+                        v.row("l", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                            draw_ui_icon(mut v, "ic", s.icons.folder, 14.0)
+                            v.text("n", e.name, fg)
+                        }
                         if e.git {
                             v.text("g", "git", git_st)
                         }
@@ -644,4 +1333,244 @@ pub fn thread_title(s: App, id: str) -> str {
         }
     }
     id.clone()
+}
+
+// --- In-thread Markdown Tables & Rich Widget Cards (metrics, charts, tables, choices) ---
+
+@derive(std.Json)
+priv struct MetricItem {
+    label: str = ""
+    value: str = ""
+    sub: str = ""
+    tone: str = "neutral"
+}
+
+@derive(std.Json)
+priv struct MetricsData {
+    items: Vec<MetricItem> = []
+}
+
+@derive(std.Json)
+priv struct ChartPoint {
+    label: str = ""
+    value: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct ChartData {
+    type: str = "bar"
+    unit: str = ""
+    items: Vec<ChartPoint> = []
+}
+
+@derive(std.Json)
+priv struct TableData {
+    columns: Vec<str> = []
+    rows: Vec<Vec<str>> = []
+}
+
+@derive(std.Json)
+priv struct ChoiceOpt {
+    label: str = ""
+    description: str = ""
+    reply: str = ""
+}
+
+@derive(std.Json)
+priv struct ChoicesData {
+    prompt: str = ""
+    options: Vec<ChoiceOpt> = []
+}
+
+@derive(std.Json)
+priv struct WidgetHeader {
+    kind: str = ""
+    title: str = ""
+}
+
+@derive(std.Json)
+priv struct MetricsWidget {
+    title: str = ""
+    data: MetricsData = MetricsData {}
+}
+
+@derive(std.Json)
+priv struct ChartWidget {
+    title: str = ""
+    data: ChartData = ChartData {}
+}
+
+@derive(std.Json)
+priv struct TableWidget {
+    title: str = ""
+    data: TableData = TableData {}
+}
+
+@derive(std.Json)
+priv struct ChoicesWidget {
+    title: str = ""
+    data: ChoicesData = ChoicesData {}
+}
+
+priv fn split_md_row(line: str) -> Vec<str> {
+    let s = line.trim()
+    if s.starts_with("|") { s = s[1..s.len()].clone() }
+    if s.ends_with("|") && !s.is_empty() { s = s[0..s.len() - 1].clone() }
+    let out: Vec<str> = []
+    for part in s.split("|") {
+        out.push(part.trim().replace("**", "").replace("`", ""))
+    }
+    out
+}
+
+priv fn is_md_sep(line: str) -> bool {
+    let s = line.trim()
+    if s.is_empty() { return false }
+    let has_dash = false
+    for ch in s.chars() {
+        if ch == '-' { has_dash = true }
+        else if ch != '|' && ch != ':' && ch != ' ' { return false }
+    }
+    has_dash
+}
+
+/// Renders a styled native table from either a markdown table or a widget table.
+priv fn draw_table_rows(key: str, title_text: str, cols: Vec<str>, rows: Vec<Vec<str>>, mut v: ui.View<Msg>) {
+    let box = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(14.0, 10.0) })
+    let hdr_bg = v.style(ui.Style { bg: .Some(ink(RAISE)), radius: 6.0, pad: ui.Insets.xy(8.0, 6.0) })
+    let row_pad = v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0) })
+    let head = v.style(words(FG, font(12.5, ui.FACE_SEMIBOLD)))
+    let cell = v.style(words(SOFT, font(13.0)))
+    let title_st = v.style(words(FG, font(13.5, ui.FACE_SEMIBOLD)))
+
+    v.col(key, ui.Box { style: box, gap: 6.0 }) { mut v =>
+        if !title_text.is_empty() {
+            v.text("wt", title_text, title_st)
+        }
+        if !cols.is_empty() {
+            v.row("th", ui.Box { style: hdr_bg, gap: 10.0 }) { mut v =>
+                let ci: u64 = 0
+                for col in cols {
+                    v.text_box("c$ci", col, .Fill, .Hug, head)
+                    ci += 1
+                }
+            }
+        }
+        let ri: u64 = 0
+        for row in rows {
+            if ri > 0 { divider(mut v, "td_$ri") }
+            v.row("tr_$ri", ui.Box { style: row_pad, gap: 10.0 }) { mut v =>
+                let ci: u64 = 0
+                for val in row {
+                    v.text_box("c$ci", val, .Fill, .Hug, cell)
+                    ci += 1
+                }
+            }
+            ri += 1
+        }
+    }
+}
+
+/// Renders a pipe-delimited Markdown table block natively.
+pub fn table_block(key: str, raw: str, mut v: ui.View<Msg>) {
+    let lines = raw.split("\n")
+    let cols: Vec<str> = []
+    let rows: Vec<Vec<str>> = []
+    let li: u64 = 0
+    for line in lines {
+        if is_md_sep(line) { li += 1; continue }
+        let cells = split_md_row(line)
+        if cols.is_empty() && li == 0 {
+            cols = cells
+        } else if !cells.is_empty() {
+            rows.push(cells)
+        }
+        li += 1
+    }
+    draw_table_rows(key, "", cols, rows, mut v)
+}
+
+/// Renders a rich in-thread widget (`metrics`, `chart`, `table`, `choices`, `html`/`svg` summary).
+pub fn widget_block(key: str, raw_json: str, mut v: ui.View<Msg>) {
+    let hdr = (try std.json.decode<WidgetHeader>(raw_json)).ok() ?? WidgetHeader {}
+    let card = card_style(mut v)
+    let tile_st = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(LINE)), border_w: 1.0, radius: 9.0, pad: ui.Insets.xy(12.0, 10.0) })
+    let title_st = v.style(words(FG, font(13.5, ui.FACE_SEMIBOLD)))
+    let muted = v.style(words(MUTED, font(11.5)))
+    let fg = v.style(words(FG, font(13.5)))
+    let val_fg = v.style(words(FG, font(18.0, ui.FACE_SEMIBOLD)))
+    let val_good = v.style(words(0x9ccc8f, font(18.0, ui.FACE_SEMIBOLD)))
+    let val_bad = v.style(words(BLOOD, font(18.0, ui.FACE_SEMIBOLD)))
+
+    if hdr.kind == "metrics" {
+        if (try std.json.decode<MetricsWidget>(raw_json)).ok() is .Some(w) {
+            v.col(key, ui.Box { style: card, gap: 10.0 }) { mut v =>
+                if !w.title.is_empty() { v.text("wt", w.title, title_st) }
+                v.row("mrow", ui.Box { gap: 10.0 }) { mut v =>
+                    let mi: u64 = 0
+                    for item in w.data.items {
+                        let vst = if item.tone == "good" { val_good } else if item.tone == "bad" { val_bad } else { val_fg }
+                        v.col("m$mi", ui.Box { style: tile_st, gap: 3.0 }) { mut v =>
+                            v.text("l", item.label, muted)
+                            v.text("v", item.value, vst)
+                            if !item.sub.is_empty() { v.text("s", item.sub, muted) }
+                        }
+                        mi += 1
+                    }
+                }
+            }
+            return
+        }
+    } else if hdr.kind == "chart" {
+        if (try std.json.decode<ChartWidget>(raw_json)).ok() is .Some(w) {
+            let vals: Vec<f64> = []
+            for p in w.data.items { vals.push(p.value) }
+            v.col(key, ui.Box { style: card, gap: 10.0 }) { mut v =>
+                v.row("ch", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("wt", if w.title.is_empty() { "Chart" } else { w.title.clone() }, title_st)
+                    if !w.data.unit.is_empty() { v.text("u", w.data.unit, muted) }
+                }
+                widget_chart(mut v, "wc", 680.0, 170.0, w.data.type == "line", vals)
+                v.row("clabs", ui.Box { justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                    let ci: u64 = 0
+                    for p in w.data.items {
+                        if ci < 10 {
+                            v.text("cl$ci", short(p.label, 12), muted)
+                        }
+                        ci += 1
+                    }
+                }
+            }
+            return
+        }
+    } else if hdr.kind == "table" {
+        if (try std.json.decode<TableWidget>(raw_json)).ok() is .Some(w) {
+            draw_table_rows(key, w.title, w.data.columns, w.data.rows, mut v)
+            return
+        }
+    } else if hdr.kind == "choices" {
+        if (try std.json.decode<ChoicesWidget>(raw_json)).ok() is .Some(w) {
+            v.col(key, ui.Box { style: card, gap: 10.0 }) { mut v =>
+                if !w.title.is_empty() { v.text("wt", w.title, title_st) }
+                if !w.data.prompt.is_empty() { v.text("pr", w.data.prompt, fg) }
+                let oi: u64 = 0
+                for opt in w.data.options {
+                    let btn = button_style(mut v, false)
+                    v.col("opt_$oi", ui.Box { style: btn, gap: 2.0 }) { mut v =>
+                        v.on_click(.QuickReply { text: if opt.reply.is_empty() { opt.label.clone() } else { opt.reply.clone() } })
+                        v.text("l", opt.label, title_st)
+                        if !opt.description.is_empty() { v.text("d", opt.description, muted) }
+                    }
+                    oi += 1
+                }
+            }
+            return
+        }
+    }
+
+    // Fallback for html/svg or unknown widget
+    v.col(key, ui.Box { style: card, gap: 4.0 }) { mut v =>
+        v.text("wt", if hdr.title.is_empty() { "Visual card" } else { hdr.title.clone() }, title_st)
+        v.text("wd", "Interactive ${hdr.kind} card", muted)
+    }
 }

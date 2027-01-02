@@ -19,6 +19,15 @@ pub enum Overlay {
     Folders
 }
 
+@derive(Eq, Copy)
+pub enum SettingsTab {
+    Agents
+    Instructions
+    Mcp
+    Skills
+    Devices
+}
+
 pub enum Msg {
     Tick
     Nav { page: Page }
@@ -36,8 +45,19 @@ pub enum Msg {
     Stop
     Answer { id: i64, allow: bool }
     Picking
-    Choose { harness: str, model: str }
-    Level { level: str }
+    Choose { key: str }
+    Level { key: str, level: str }
+    PickFilter { filter: str }
+    PickSearch { change: ui.FieldChange }
+    PickMove { by: i64 }
+    PickEnter
+    PickGroup
+    ToggleFavorite { key: str }
+    ScanModels { harness: str }
+    /// Puts the caret where typing goes now.
+    FocusField
+    /// For a pane that only keeps a press from reaching what lies under it.
+    Nothing
     SetDefaultMode { mode: str }
     ToggleChanges
     ToggleSideChat
@@ -65,7 +85,33 @@ pub enum Msg {
     AddPreset { id: str }
     GlobalInstrDraft { change: ui.FieldChange }
     SaveGlobalInstr
+    McpNameDraft { change: ui.FieldChange }
+    McpCmdDraft { change: ui.FieldChange }
+    AddMcp
+    ToggleMcp { id: str, enabled: bool }
+    DeleteMcp { id: str }
+    SkillNameDraft { change: ui.FieldChange }
+    SkillDescDraft { change: ui.FieldChange }
+    SkillFilterDraft { change: ui.FieldChange }
+    AddSkill
+    SetSettingsTab { tab: SettingsTab }
+    SetUsageDays { days: i64 }
+    SetUsageMetric { metric: str }
+    ToggleUsageAgent { agent: str }
+    ToggleDiffSplit
+    PickDiffLine { line: str }
+    ReviewDraft { change: ui.FieldChange }
+    AddReviewNote
+    RemoveReviewNote { index: u64 }
+    QuickReply { text: str }
     Dismiss
+}
+
+@derive(Eq)
+pub struct ReviewNote {
+    pub path: str
+    pub line: str
+    pub comment: str
 }
 
 /// The model the next message asks for. Empty until someone picks one, which leaves the choice to the agent.
@@ -96,7 +142,13 @@ pub struct App {
     pub view: ThreadView = ThreadView { rev: "" }
     pub draft: ui.TextField = ui.TextField {}
     pub choice: Choice = Choice {}
-    pub picking: bool = false
+    pub pick: Pick = Pick {}
+    pub prefs: Prefs = Prefs {}
+    /// As they were last written to disk.
+    pub saved: Prefs = Prefs {}
+    pub prices: Vec<ModelPrice> = []
+    /// Seconds since 1970.
+    pub now: i64 = 0
     pub show_changes: bool = false
     pub show_sidechat: bool = false
     pub panel_wide: bool = false
@@ -123,6 +175,25 @@ pub struct App {
     pub auto_note: str = ""
     pub global_instr: ui.TextField = ui.TextField {}
     pub instr_note: str = ""
+    pub mcp_servers: Vec<McpHubServer> = []
+    pub mcp_name: ui.TextField = ui.TextField {}
+    pub mcp_cmd: ui.TextField = ui.TextField {}
+    pub mcp_note: str = ""
+    pub skills: Vec<SkillItem> = []
+    pub skill_name: ui.TextField = ui.TextField {}
+    pub skill_desc: ui.TextField = ui.TextField {}
+    pub skill_filter: ui.TextField = ui.TextField {}
+    pub skill_note: str = ""
+    pub settings_tab: SettingsTab = .Agents
+    pub usage_days: i64 = 30
+    pub usage_metric: str = "cost"
+    pub usage_agent: str = ""
+    pub diff_split: bool = false
+    pub review_line: str = ""
+    pub review_draft: ui.TextField = ui.TextField {}
+    pub review_notes: Vec<ReviewNote> = []
+    pub busy_ticks: u64 = 0
+    pub icons: IconAtlas = IconAtlas {}
     pub search_query: ui.TextField = ui.TextField {}
     pub search_hits: Vec<SearchHit> = []
     pub folders: FolderListing = FolderListing {}
@@ -143,11 +214,11 @@ pub fn harness_name(s: App, id: str) -> str {
     if id == "pi" { "Pi" } else { id.clone() }
 }
 
-fn agent_of(s: App) -> str {
+pub fn agent_of(s: App) -> str {
     if s.open.is_empty() || !s.choice.model.id.is_empty() { s.choice.harness.clone() } else { s.view.harness.clone() }
 }
 
-fn level_name(level: str) -> str {
+pub fn level_name(level: str) -> str {
     if level == "xhigh" { return "Extra" }
     if level.is_empty() { return "Default" }
     "${level[0..1].upper()}${level[1..level.len()]}"
@@ -203,7 +274,7 @@ fn open_thread(mut s: App, id: str) needs { http.Client } fails { Trouble } {
     s.overlay = .None
     s.view = ThreadView { rev: "" }
     s.choice = Choice {}
-    s.picking = false
+    s.pick.open = false
     s.open_steps.clear()
     s.suggestion = ""
     s.suggestion_rev = ""
@@ -221,8 +292,18 @@ fn open_thread(mut s: App, id: str) needs { http.Client } fails { Trouble } {
 
 fn send_draft(mut s: App) needs { http.Client } fails { Trouble } {
     let text = s.draft.value.trim().clone()
-    if text.is_empty() {
+    if text.is_empty() && s.review_notes.is_empty() {
         return
+    }
+    let body = text.clone()
+    if !s.review_notes.is_empty() {
+        let notes: Vec<str> = []
+        for rn in s.review_notes {
+            let loc = if rn.line.is_empty() { rn.path.clone() } else { "${rn.path} (`${short(rn.line, 60)}`)" }
+            notes.push("- $loc: ${rn.comment}")
+        }
+        let prefix = "Review comments:\n${std.text.join(notes, "\n")}"
+        body = if text.is_empty() { prefix } else { "$prefix\n\n$text" }
     }
     let c = s.choice.clone()
     if s.open.is_empty() || s.page != .Thread {
@@ -239,9 +320,12 @@ fn send_draft(mut s: App) needs { http.Client } fails { Trouble } {
         switch_to(s.base, s.key, s.open, c.harness)?
     }
     let model = if c.model.id.is_empty() { "" } else { "${c.model.provider}/${c.model.id}" }
-    say(s.base, s.key, s.open, text, model, c.level)?
+    say(s.base, s.key, s.open, body, model, c.level)?
     // Only now: a message that didn't arrive stays in the field.
     s.draft.set("")
+    s.review_notes = []
+    s.review_line = ""
+    s.review_draft.set("")
     s.suggestion = ""
     s.to_end = true
     s.threads = threads(s.base, s.key)?
@@ -270,12 +354,18 @@ fn load_page_data(mut s: App, page: Page) needs { http.Client } fails { Trouble 
             if (try instructions(s.base, s.key)).ok() is .Some(iv) {
                 s.global_instr.set(iv.workspace)
             }
+            s.mcp_servers = (try mcp_hub(s.base, s.key)).ok() ?? s.mcp_servers
+            s.skills = (try skills_hub(s.base, s.key, s.folder, "")).ok() ?? s.skills
         }
         .Thread => ()
     }
 }
 
-fn new_choice(catalog: Catalog) -> Choice {
+/// The model used last, or the first agent there is.
+fn new_choice(catalog: Catalog, prefs: Prefs) -> Choice {
+    if entry_of(catalog, prefs.last) is .Some(e) {
+        return Choice { harness: e.harness.clone(), level: usual_level(prefs, e), model: e.model }
+    }
     for h in catalog.harnesses {
         if h.available { return Choice { harness: h.id.clone() } }
     }
@@ -283,6 +373,11 @@ fn new_choice(catalog: Catalog) -> Choice {
 }
 
 fn tick(mut s: App) needs { http.Client } fails { Trouble } {
+    if s.view.busy {
+        s.busy_ticks += 1
+    } else {
+        s.busy_ticks = 0
+    }
     // Often while an agent works, and now and then for what others do.
     if s.page == .Thread && (s.view.busy || s.ticks % 5 == 0) {
         load_view(mut s)?
@@ -291,6 +386,9 @@ fn tick(mut s: App) needs { http.Client } fails { Trouble } {
         if (try thread_view(s.base, s.key, s.sidechat_id, s.sidechat_view.rev)).ok() is .Some(got) {
             if !got.same { s.sidechat_view = got }
         }
+    }
+    if s.ticks % 3 == 0 && s.catalog.harnesses.any(|h| h.scanning) {
+        s.catalog = catalog(s.base, s.key)?
     }
     if s.ticks % 20 == 0 {
         s.threads = threads(s.base, s.key)?
@@ -301,7 +399,7 @@ fn tick(mut s: App) needs { http.Client } fails { Trouble } {
         if s.catalog.harnesses.is_empty() || s.ticks % 200 == 0 {
             s.catalog = catalog(s.base, s.key)?
             if s.open.is_empty() && !s.catalog.harnesses.any(|h| h.available && h.id == s.choice.harness) {
-                s.choice = new_choice(s.catalog)
+                s.choice = new_choice(s.catalog, s.prefs)
             }
         }
         if s.page == .Home || s.page == .Usage {
@@ -315,13 +413,24 @@ fn tick(mut s: App) needs { http.Client } fails { Trouble } {
     s.trouble = ""
 }
 
+/// Takes a model for the next message. Pressing the one in use closes the picker.
+fn choose(mut s: App, key: str) {
+    let .Some(e) = entry_of(s.catalog, key) else { return }
+    if !s.choice.model.id.is_empty() && model_key(s.choice.harness, s.choice.model) == key {
+        s.pick.open = false
+        return
+    }
+    s.choice = Choice { harness: e.harness.clone(), level: usual_level(s.prefs, e), model: e.model }
+    s.prefs.last = key.clone()
+}
+
 fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
     match move msg {
         .Tick => tick(mut s)?
         .Nav { page } => {
             s.page = page
             s.overlay = .None
-            s.picking = false
+            s.pick.open = false
             load_page_data(mut s, page)?
         }
         .Open { id } => open_thread(mut s, id)?
@@ -349,8 +458,8 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             s.page = .Home
             s.overlay = .None
             s.view = ThreadView { rev: "" }
-            s.choice = new_choice(s.catalog)
-            s.picking = false
+            s.choice = new_choice(s.catalog, s.prefs)
+            s.pick.open = false
             let _ = try load_page_data(mut s, .Home)
         }
         .NewScratch => {
@@ -359,8 +468,8 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             s.page = .Home
             s.overlay = .None
             s.view = ThreadView { rev: "" }
-            s.choice = new_choice(s.catalog)
-            s.picking = false
+            s.choice = new_choice(s.catalog, s.prefs)
+            s.pick.open = false
             let _ = try load_page_data(mut s, .Home)
         }
         .NewIn { folder } => {
@@ -370,8 +479,8 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             s.page = .Home
             s.overlay = .None
             s.view = ThreadView { rev: "" }
-            s.choice = new_choice(s.catalog)
-            s.picking = false
+            s.choice = new_choice(s.catalog, s.prefs)
+            s.pick.open = false
             let _ = try load_page_data(mut s, .Home)
         }
         .ToggleSidebar => {
@@ -398,27 +507,39 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             answer(s.base, s.key, s.open, id, allow)?
             load_view(mut s)?
         }
-        .Picking => s.picking = !s.picking
-        .Choose { harness, model } => {
-            for h in s.catalog.harnesses {
-                if h.id == harness {
-                    let found = Model { id: "" }
-                    for m in h.models {
-                        if m.id == model {
-                            found = m.clone()
-                        }
-                    }
-                    s.choice = Choice { harness: harness.clone(), model: found, level: "" }
-                }
-            }
-            if s.choice.model.levels.len() < 2 {
-                s.picking = false
+        .Picking => {
+            s.pick = Pick { open: !s.pick.open, first: agent_of(s) }
+            s.overlay = .None
+            if s.pick.open && s.prices.is_empty() {
+                s.prices = (try prices(s.base, s.key)).ok() ?? []
             }
         }
-        .Level { level } => {
-            s.choice.level = level
-            s.picking = false
+        .Choose { key } => choose(mut s, key)
+        .Level { key, level } => {
+            if entry_of(s.catalog, key) is .Some(e) {
+                s.choice = Choice { harness: e.harness, model: e.model, level: level.clone() }
+                s.prefs.last = key.clone()
+                remember_level(mut s.prefs, key, level)
+            }
         }
+        .PickFilter { filter } => {
+            s.pick.filter = filter
+            s.pick.at = ""
+        }
+        .PickSearch { change } => {
+            let _ = s.pick.query.apply_change(change)
+            let list = shown(s)
+            s.pick.at = if s.pick.query.value.trim().is_empty() || list.is_empty() { "" } else { list[0].key.clone() }
+        }
+        .PickMove { by } => pick_step(mut s, by)
+        .PickEnter => {
+            if !s.pick.at.is_empty() { choose(mut s, s.pick.at.clone()) }
+            s.pick.open = false
+        }
+        .PickGroup => s.prefs.by_vendor = !s.prefs.by_vendor
+        .ToggleFavorite { key } => toggle_favorite(mut s.prefs, key)
+        .ScanModels { harness } => s.catalog = scan_models(s.base, s.key, harness)?
+        .FocusField | .Nothing => ()
         .SetDefaultMode { mode } => {
             set_default_mode(s.base, s.key, mode)?
             s.default_mode = mode.clone()
@@ -514,11 +635,19 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             }
         }
         .OpenSearch => {
-            s.overlay = if s.overlay == .Search { .None } else { .Search }
-            s.picking = false
+            if s.overlay == .Search {
+                s.overlay = .None
+            } else {
+                s.overlay = .Search
+                s.search_query.set("")
+                s.search_hits = []
+            }
+            s.pick.open = false
         }
         .SearchDraft { change } => {
             let _ = s.search_query.apply_change(change)
+            let q = s.search_query.value.trim().clone()
+            s.search_hits = if q.len() >= 2 { (try search(s.base, s.key, q)).ok() ?? [] } else { [] }
         }
         .RunSearch => {
             let q = s.search_query.value.trim().clone()
@@ -526,7 +655,7 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         }
         .OpenFolders => {
             s.overlay = .Folders
-            s.picking = false
+            s.pick.open = false
             s.folders = folders(s.base, s.key, s.folder)?
         }
         .BrowseFolder { path } => {
@@ -552,7 +681,7 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             s.harnesses = harnesses(s.base, s.key)?
             s.catalog = catalog(s.base, s.key)?
             if s.open.is_empty() && !s.catalog.harnesses.any(|h| h.available && h.id == s.choice.harness) {
-                s.choice = new_choice(s.catalog)
+                s.choice = new_choice(s.catalog, s.prefs)
             }
         }
         .PairDraft { change } => {
@@ -601,8 +730,103 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             s.global_instr.set(iv.workspace)
             s.instr_note = "Saved"
         }
+        .McpNameDraft { change } => {
+            let _ = s.mcp_name.apply_change(change)
+            s.mcp_note = ""
+        }
+        .McpCmdDraft { change } => {
+            let _ = s.mcp_cmd.apply_change(change)
+            s.mcp_note = ""
+        }
+        .AddMcp => {
+            let name = s.mcp_name.value.trim().clone()
+            let cmd = s.mcp_cmd.value.trim().clone()
+            if !name.is_empty() && !cmd.is_empty() {
+                add_mcp_hub(s.base, s.key, name.clone(), cmd)?
+                s.mcp_name.set("")
+                s.mcp_cmd.set("")
+                s.mcp_note = "Added $name (active across all harnesses)"
+                s.mcp_servers = mcp_hub(s.base, s.key)?
+            }
+        }
+        .ToggleMcp { id, enabled } => {
+            s.mcp_servers = toggle_mcp_hub(s.base, s.key, id, enabled)?
+        }
+        .DeleteMcp { id } => {
+            s.mcp_servers = delete_mcp_hub(s.base, s.key, id)?
+            s.mcp_note = "Removed"
+        }
+        .SkillNameDraft { change } => {
+            let _ = s.skill_name.apply_change(change)
+            s.skill_note = ""
+        }
+        .SkillDescDraft { change } => {
+            let _ = s.skill_desc.apply_change(change)
+            s.skill_note = ""
+        }
+        .SkillFilterDraft { change } => {
+            let _ = s.skill_filter.apply_change(change)
+        }
+        .SetSettingsTab { tab } => {
+            s.settings_tab = tab
+        }
+        .SetUsageDays { days } => {
+            s.usage_days = days
+        }
+        .SetUsageMetric { metric } => {
+            s.usage_metric = metric
+        }
+        .ToggleUsageAgent { agent } => {
+            s.usage_agent = if s.usage_agent == agent { "" } else { agent }
+        }
+        .ToggleDiffSplit => {
+            s.diff_split = !s.diff_split
+        }
+        .PickDiffLine { line } => {
+            s.review_line = if s.review_line == line { "" } else { line }
+        }
+        .ReviewDraft { change } => {
+            let _ = s.review_draft.apply_change(change)
+        }
+        .AddReviewNote => {
+            let comment = s.review_draft.value.trim().clone()
+            if !comment.is_empty() && !s.diff.path.is_empty() {
+                s.review_notes.push(ReviewNote {
+                    path: s.diff.path.clone()
+                    line: s.review_line.clone()
+                    comment
+                })
+                s.review_draft.set("")
+                s.review_line = ""
+            }
+        }
+        .RemoveReviewNote { index } => {
+            let kept: Vec<ReviewNote> = []
+            let i: u64 = 0
+            for rn in s.review_notes {
+                if i != index { kept.push(rn.clone()) }
+                i += 1
+            }
+            s.review_notes = kept
+        }
+        .QuickReply { text } => {
+            if !s.open.is_empty() && !text.trim().is_empty() {
+                s.draft.set(text)
+                send_draft(mut s)?
+            }
+        }
+        .AddSkill => {
+            let name = s.skill_name.value.trim().clone()
+            if !name.is_empty() {
+                add_skill_hub(s.base, s.key, name.clone(), s.skill_desc.value.trim().clone())?
+                s.skill_name.set("")
+                s.skill_desc.set("")
+                s.skill_note = "Saved /$name and synced to harnesses"
+                s.skills = skills_hub(s.base, s.key, s.folder, "")?
+            }
+        }
         .Dismiss => {
-            s.picking = false
+            s.pick.open = false
             s.confirm_delete = false
             s.overlay = .None
             if s.draft.value.is_empty() { s.suggestion = "" }
@@ -613,7 +837,7 @@ fn act(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
 // ---- What it looks like ----
 
 pub fn button_style(mut v: ui.View<Msg>, on: bool) -> ui.StyleId {
-    v.style(ui.Style { pad: ui.Insets.xy(9.0, 5.0), radius: 7.0, bg: if on { .Some(ink(CHOSEN)) } else { .None }, hover_bg: .Some(ink(HOVER)) })
+    v.style(ui.Style { pad: ui.Insets.xy(9.0, 6.0), radius: 8.0, bg: if on { .Some(ink(CHOSEN)) } else { .None }, hover_bg: .Some(ink(HOVER)), animate: true })
 }
 
 pub fn toggle_collapsed(mut list: Vec<str>, cwd: str) {
@@ -654,7 +878,7 @@ pub fn project_groups(threads: Vec<Thread>) -> Vec<str> {
 
 fn thread_row(s: App, t: Thread, show_project: bool, mut v: ui.View<Msg>) {
     let on = s.page == .Thread && t.id == s.open
-    let box = v.style(ui.Style { pad: ui.Insets.xy(9.0, 6.0), radius: 8.0, bg: if on { .Some(ink(CHOSEN)) } else { .None }, hover_bg: .Some(ink(if on { CHOSEN } else { HOVER })) })
+    let box = v.style(ui.Style { pad: ui.Insets.xy(9.0, 6.5), radius: 8.0, bg: if on { .Some(ink(CHOSEN)) } else { .None }, hover_bg: .Some(ink(if on { CHOSEN } else { HOVER })), animate: true })
     let title = v.style(words(FG, font(13.5)))
     let small = v.style(words(MUTED, font(11.5)))
     let live = v.style(words(BLOOD, font(11.5, ui.FACE_MEDIUM)))
@@ -662,6 +886,7 @@ fn thread_row(s: App, t: Thread, show_project: bool, mut v: ui.View<Msg>) {
         v.on_click(.Open { id: t.id.clone() })
         v.text_box("title", if t.title.is_empty() { "New thread" } else { short(t.title, 30) }, .Fill, .Fixed { pt: 19.0 }, title)
         v.row("where", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            draw_brand(s, mut v, "pdot", t.harness, 13.0)
             let label = if show_project {
                 let name = if t.scratch != 0 { "No project" } else if !t.project_name.is_empty() { t.project_name.clone() } else { folder_name(t.cwd) }
                 "$name · ${harness_name(s, t.harness)}"
@@ -716,25 +941,29 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
     let proj_fg = v.style(words(FG, font(13.0, ui.FACE_SEMIBOLD)))
     let nav_fg = v.style(words(FG, font(13.0)))
     let nav_muted = v.style(words(MUTED, font(12.0)))
-    let new_btn = v.style(ui.Style { bg: .Some(ink(RAISE)), hover_bg: .Some(ink(HOVER)), border: .Some(ink(LINE)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 7.0) })
+    let new_btn = v.style(ui.Style { bg: .Some(ink(RAISE)), hover_bg: .Some(ink(HOVER)), border: .Some(ink(LINE)), border_w: 1.0, radius: 9.0, pad: ui.Insets.xy(10.0, 7.5), animate: true })
     let plus = button_style(mut v, false)
     let sign = v.style(words(MUTED, font(15.0)))
     v.col("side", ui.Box { style: side, w: .Fixed { pt: 268.0 }, h: .Fill, gap: 8.0 }) { mut v =>
         v.row("brand", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(6.0, 2.0) }) { mut v =>
             v.row("id", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                drop(mut v, "drop", 1.4, BLOOD)
+                draw_ichor_logo(s, mut v, "drop", 20.0)
                 let name = v.style(words(FG, font(14.5, ui.FACE_SEMIBOLD)))
                 v.text("name", "Ichor", name)
             }
             let srch = button_style(mut v, s.overlay == .Search)
-            v.row("find", ui.Box { style: srch, w: .Hug }) { mut v =>
+            v.row("find", ui.Box { style: srch, w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                 v.on_click(.OpenSearch)
-                v.text("t", "Search  Ctrl+K", nav_muted)
+                draw_ui_icon(mut v, "ic", if s.overlay == .Search { s.icons.search_a } else { s.icons.search_m }, 14.0)
+                v.text("t", "Ctrl+K", nav_muted)
             }
         }
         v.row("new_primary", ui.Box { style: new_btn, align: .Center, justify: .SpaceBetween }) { mut v =>
             v.on_click(.New)
-            v.text("t", "+ New thread", nav_fg)
+            v.row("l", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                draw_ui_icon(mut v, "ic", s.icons.plus_a, 14.0)
+                v.text("t", "New thread", nav_fg)
+            }
             v.text("k", "Ctrl+N", nav_muted)
         }
         v.scroll("list", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
@@ -757,7 +986,7 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
             for t in s.threads {
                 if t.archived == 0 && t.pinned == 0 && t.scratch != 0 && t.parent_id.is_empty() { scratch_list.push(t.clone()) }
             }
-            v.row("sec_scratch", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+            v.row("sec_scratch", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 6.0, top: 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
                 v.text("t", "NO PROJECT", sec)
                 v.row("new_sc", ui.Box { style: plus, w: .Hug }) { mut v =>
                     v.on_click(.NewScratch)
@@ -807,6 +1036,12 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
                                     shown += 1
                                 }
                             }
+                            if items.len() > 12 {
+                                v.row("older", ui.Box { style: button_style(mut v, false) }) { mut v =>
+                                    v.on_click(.OpenSearch)
+                                    v.text("t", "${items.len() - 12} older threads…", nav_muted)
+                                }
+                            }
                         }
                     }
                     gi += 1
@@ -814,27 +1049,37 @@ fn sidebar(s: App, mut v: ui.View<Msg>) {
             }
         }
         update_card(s, mut v)
-        // Bottom navigation: Home / Auto / Usage / Settings
-        v.row("nav", ui.Box { gap: 4.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        divider(mut v, "nav_div")
+        // Bottom navigation with crisp icons
+        let nav_active = v.style(words(FG, font(13.0, ui.FACE_MEDIUM)))
+        let nav_soft = v.style(words(SOFT, font(13.0)))
+        v.col("nav", ui.Box { gap: 2.0, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
             let b_home = button_style(mut v, s.page == .Home)
-            v.row("nhome", ui.Box { style: b_home, w: .Hug }) { mut v =>
+            v.row("nhome", ui.Box { style: b_home, align: .Center, gap: 9.0 }) { mut v =>
                 v.on_click(.Nav { page: .Home })
-                v.text("t", "Home", nav_fg)
+                draw_ui_icon(mut v, "ic", if s.page == .Home { s.icons.home_a } else { s.icons.home_m }, 15.0)
+                v.text("t", "Home", if s.page == .Home { nav_active } else { nav_soft })
             }
             let b_auto = button_style(mut v, s.page == .Automations)
-            v.row("nauto", ui.Box { style: b_auto, w: .Hug }) { mut v =>
+            v.row("nauto", ui.Box { style: b_auto, align: .Center, gap: 9.0 }) { mut v =>
                 v.on_click(.Nav { page: .Automations })
-                v.text("t", "Auto", nav_fg)
+                draw_ui_icon(mut v, "ic", if s.page == .Automations { s.icons.auto_a } else { s.icons.auto_m }, 15.0)
+                v.text("t", "Automations", if s.page == .Automations { nav_active } else { nav_soft })
             }
             let b_use = button_style(mut v, s.page == .Usage)
-            v.row("nusage", ui.Box { style: b_use, w: .Hug }) { mut v =>
+            v.row("nusage", ui.Box { style: b_use, align: .Center, gap: 9.0 }) { mut v =>
                 v.on_click(.Nav { page: .Usage })
-                v.text("t", "Usage", nav_fg)
+                draw_ui_icon(mut v, "ic", if s.page == .Usage { s.icons.usage_a } else { s.icons.usage_m }, 15.0)
+                v.text("t", "Usage", if s.page == .Usage { nav_active } else { nav_soft })
             }
             let b_set = button_style(mut v, s.page == .Settings)
-            v.row("nsettings", ui.Box { style: b_set, w: .Hug }) { mut v =>
+            v.row("nsettings", ui.Box { style: b_set, align: .Center, justify: .SpaceBetween }) { mut v =>
                 v.on_click(.Nav { page: .Settings })
-                v.text("t", "Settings", nav_fg)
+                v.row("l", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                    draw_ui_icon(mut v, "ic", if s.page == .Settings { s.icons.settings_a } else { s.icons.settings_m }, 15.0)
+                    v.text("t", "Settings", if s.page == .Settings { nav_active } else { nav_soft })
+                }
+                v.text("k", "Ctrl+,", nav_muted)
             }
         }
     }
@@ -942,6 +1187,10 @@ fn block(s: App, b: Block, i: u64, mut v: ui.View<Msg>) {
             v.text("m", b.mark, mark)
             v.text_box("t", b.text, .Fill, .Hug, text)
         }
+    } else if b.kind == "table" {
+        table_block(key, b.text, mut v)
+    } else if b.kind == "widget" {
+        widget_block(key, b.text, mut v)
     } else if b.kind == "code" {
         let box = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(LINE)), border_w: 1.0, radius: 9.0, pad: ui.Insets.xy(13.0, 10.0) })
         let code = v.style(words(SOFT, font(12.5, ui.FACE_MONO, 18.5)))
@@ -964,7 +1213,7 @@ fn block(s: App, b: Block, i: u64, mut v: ui.View<Msg>) {
         let style = v.style(words(if expanded { FG } else { MUTED }, font(13.0)))
         let item_st = v.style(words(MUTED, font(12.5, ui.FACE_MONO, 19.0)))
         let head_box = button_style(mut v, false)
-        let body_box = v.style(ui.Style { pad: ui.Insets { left: 14.0, top: 4.0, right: 0.0, bottom: 4.0 }, border: .Some(ink(LINE)), border_w: 1.0, radius: 8.0, bg: .Some(ink(PANEL)) })
+        let body_box = v.style(ui.Style { pad: ui.Insets.xy(12.0, 8.0), border: .Some(ink(LINE)), border_w: 1.0, radius: 8.0, bg: .Some(ink(PANEL)) })
         let chevron = if expanded { "▾" } else { "▸" }
         let label = if b.level > 1 { "$chevron  ${b.level} steps  ·  ${short(b.text, 78)}" } else { "$chevron  ${short(b.text, 90)}" }
         v.col(key, ui.Box { gap: 4.0 }) { mut v =>
@@ -982,8 +1231,15 @@ fn block(s: App, b: Block, i: u64, mut v: ui.View<Msg>) {
                 }
             }
         }
+    } else if b.kind == "quote" {
+        let bar_st = v.style(ui.Style { bg: .Some(ink_a(BLOOD, 0.55)), radius: 1.5 })
+        let q_st = v.style(words(SOFT, font(14.0, ui.FACE_REGULAR, 21.5)))
+        v.row(key, ui.Box { gap: 10.0, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
+            v.rect("qb", ui.Box { style: bar_st, w: .Fixed { pt: 2.5 }, h: .Fill })
+            v.text_box("qt", b.text, .Fill, .Hug, q_st)
+        }
     } else {
-        let color = if b.kind == "error" { BLOOD } else if b.kind == "note" { MUTED } else if b.kind == "quote" { SOFT } else { FG }
+        let color = if b.kind == "error" { BLOOD } else if b.kind == "note" { MUTED } else { FG }
         let style = v.style(words(color, font(14.5, ui.FACE_REGULAR, 22.0)))
         v.text_box(key, b.text, .Fill, .Hug, style)
     }
@@ -995,7 +1251,7 @@ fn transcript(s: App, mut v: ui.View<Msg>) {
             v.col("lines", ui.Box { max_w: 740.0, gap: 11.0 }) { mut v =>
                 if s.view.cut {
                     let old = v.style(words(MUTED, font(12.5)))
-                    v.text("cut", "Older messages are in the browser version.", old)
+                    v.text("cut", "Earlier messages are trimmed from this view.", old)
                 }
                 for i in 0..s.view.blocks.len() {
                     block(s, s.view.blocks[i], i, mut v)
@@ -1008,53 +1264,21 @@ fn transcript(s: App, mut v: ui.View<Msg>) {
     }
 }
 
-/// The line under a thread that is being worked on, with a drop that beats.
-fn working(s: App, mut v: ui.View<Msg>) {
-    let style = v.style(words(MUTED, font(13.0)))
-    v.row("working", ui.Box { gap: 9.0, align: .Center, h: .Fixed { pt: 24.0 } }) { mut v =>
-        drop(mut v, "beat", if s.ticks % 6 < 3 { 1.0 } else { 0.85 }, BLOOD)
-        v.text_box("doing", short(s.view.doing, 90), .Fill, .Hug, style)
-    }
+/// Formats elapsed ticks (120ms/tick while busy) as `14s` or `1m 22s`.
+pub fn elapsed_label(busy_ticks: u64) -> str {
+    let secs = (busy_ticks * 120) / 1000
+    if secs < 60 { "${secs}s" } else { "${secs / 60}m ${secs % 60}s" }
 }
 
-fn picker(s: App, mut v: ui.View<Msg>) {
-    let box = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(LINE)), border_w: 1.0, radius: 11.0, pad: ui.Insets.all(6.0) })
-    let head = v.style(words(MUTED, font(12.0, ui.FACE_MEDIUM)))
-    let name = v.style(words(FG, font(13.5)))
-    v.row("picker", ui.Box { style: box, h: .Fixed { pt: 330.0 }, gap: 6.0 }) { mut v =>
-        v.scroll("models", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
-            for h in s.catalog.harnesses {
-                if !h.available {
-                    continue
-                }
-                v.row("h${h.id}", ui.Box { pad: ui.Insets.xy(9.0, 7.0) }) { mut v => v.text("n", h.name, head) }
-                if h.models.is_empty() {
-                    let row = button_style(mut v, s.choice.harness == h.id)
-                    v.row("d${h.id}", ui.Box { style: row }) { mut v =>
-                        v.on_click(.Choose { harness: h.id.clone(), model: "" })
-                        v.text("n", "Default model", name)
-                    }
-                }
-                for m in h.models {
-                    let row = button_style(mut v, s.choice.harness == h.id && s.choice.model.id == m.id)
-                    v.row("m${h.id}/${m.id}", ui.Box { style: row }) { mut v =>
-                        v.on_click(.Choose { harness: h.id.clone(), model: m.id.clone() })
-                        v.text("n", m.name, name)
-                    }
-                }
-            }
-        }
-        if s.choice.model.levels.len() > 1 {
-            v.col("levels", ui.Box { w: .Fixed { pt: 170.0 }, gap: 1.0 }) { mut v =>
-                v.row("head", ui.Box { pad: ui.Insets.xy(9.0, 7.0) }) { mut v => v.text("n", "Effort", head) }
-                for l in s.choice.model.levels {
-                    let row = button_style(mut v, s.choice.level == l)
-                    v.row("l$l", ui.Box { style: row }) { mut v =>
-                        v.on_click(.Level { level: l.clone() })
-                        v.text("n", level_name(l), name)
-                    }
-                }
-            }
+/// The line under a thread that is being worked on, with a live elapsed timer.
+fn working(s: App, mut v: ui.View<Msg>) {
+    let style = v.style(words(MUTED, font(13.0)))
+    let timer = v.style(words(BLOOD, font(12.0, ui.FACE_MONO)))
+    v.row("working", ui.Box { gap: 9.0, align: .Center, h: .Fixed { pt: 24.0 } }) { mut v =>
+        drop(mut v, "beat", if s.ticks % 6 < 3 { 1.0 } else { 0.85 }, BLOOD)
+        v.text_box("doing", short(s.view.doing, 82), .Fill, .Hug, style)
+        if s.busy_ticks > 0 {
+            v.text("et", elapsed_label(s.busy_ticks), timer)
         }
     }
 }
@@ -1081,22 +1305,31 @@ fn asks(s: App, mut v: ui.View<Msg>) {
 }
 
 fn composer(s: App, mut v: ui.View<Msg>) {
-    let box = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(LINE)), border_w: 1.0, radius: 11.0, pad: ui.Insets.xy(8.0, 6.0) })
+    let box = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 13.0, pad: ui.Insets.xy(10.0, 7.0) })
     let field = v.style(ui.Style { bg: .Some(ink(RAISE)), font: font(14.5) })
-    let ready = !s.draft.value.trim().is_empty()
+    let ready = !s.draft.value.trim().is_empty() || !s.review_notes.is_empty()
     let go = v.style(ui.Style { bg: .Some(ink(if ready { BLOOD } else { CHOSEN })), radius: 8.0, animate: true })
-    let arrow = v.style(words(if ready { 0x190506 } else { MUTED }, font(15.0, ui.FACE_BOLD)))
-    let chip = button_style(mut v, s.picking)
+    let chip = button_style(mut v, s.pick.open)
     let model = v.style(words(FG, font(13.0, ui.FACE_MEDIUM)))
     let quiet = v.style(words(MUTED, font(13.0)))
     let bad = v.style(words(BLOOD, font(13.0)))
     let agent = harness_name(s, agent_of(s))
     v.row("foot", ui.Box { justify: .Center, pad: ui.Insets { left: 24.0, top: 4.0, right: 24.0, bottom: 12.0 } }) { mut v =>
         v.col("composer", ui.Box { max_w: 740.0, gap: 6.0 }) { mut v =>
-            if s.picking {
-                picker(s, mut v)
-            }
             asks(s, mut v)
+            if !s.review_notes.is_empty() {
+                v.row("rchips", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    let ri: u64 = 0
+                    for rn in s.review_notes {
+                        let chip_st = pill_style(mut v, true)
+                        v.row("rc_$ri", ui.Box { style: chip_st, w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                            v.on_click(.RemoveReviewNote { index: ri })
+                            v.text("t", "${folder_name(rn.path)}: ${short(rn.comment, 28)}  ×", model)
+                        }
+                        ri += 1
+                    }
+                }
+            }
             v.row("box", ui.Box { style: box, align: .Center, gap: 6.0 }) { mut v =>
                 let ghost_on = s.page == .Thread && !s.view.busy && s.draft.value.is_empty() && !s.suggestion.is_empty()
                 let hint = if s.view.busy { "Steer $agent while it works" } else if ghost_on { s.suggestion.clone() } else { "Ask $agent anything" }
@@ -1118,18 +1351,20 @@ fn composer(s: App, mut v: ui.View<Msg>) {
                 }
                 v.row("send", ui.Box { style: go, w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
                     v.on_click(.Send)
-                    v.text("t", "↑", arrow)
+                    draw_ui_icon(mut v, "t", if ready { s.icons.send_a } else { s.icons.send_m }, 16.0)
                 }
             }
             v.row("status", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
                 v.row("model", ui.Box { style: chip, w: .Hug, gap: 7.0, align: .Center }) { mut v =>
                     v.on_click(.Picking)
-                    let picked = !s.choice.model.id.is_empty()
-                    v.text("n", if picked { s.choice.model.name } else if s.view.model.is_empty() { agent } else { s.view.model }, model)
-                    let level = if picked { s.choice.level } else { s.view.level }
-                    if !level.is_empty() {
+                    draw_brand(s, mut v, "pi", agent_of(s), 14.0)
+                    let named = if chosen(s) is .Some(e) { if e.model.id.is_empty() { agent } else { model_label(e.model) } } else if s.page != .Thread || s.view.model.is_empty() { agent } else { s.view.model.clone() }
+                    v.text("n", named, model)
+                    let level = chosen_level(s)
+                    if !level.is_empty() && level != "off" {
                         v.text("l", level_name(level), quiet)
                     }
+                    draw_ui_icon(mut v, "ch", s.icons.chevron, 12.0)
                 }
                 if !s.trouble.is_empty() {
                     v.text("trouble", s.trouble, bad)
@@ -1153,7 +1388,7 @@ fn composer(s: App, mut v: ui.View<Msg>) {
 
 fn draw(s: App, mut v: ui.View<Msg>) {
     let page_st = v.style(ui.Style { bg: .Some(ink(BG)) })
-    let bar = v.style(ui.Style { pad: ui.Insets.xy(20.0, 12.0), border: .Some(ink(LINE)), border_w: 1.0 })
+    let bar = v.style(ui.Style { bg: .Some(ink(BG)), pad: ui.Insets.xy(22.0, 12.0) })
     let title = v.style(words(FG, font(14.5, ui.FACE_SEMIBOLD)))
     let where_ = v.style(words(MUTED, font(13.0)))
     let fg = v.style(words(FG, font(12.5)))
@@ -1161,6 +1396,7 @@ fn draw(s: App, mut v: ui.View<Msg>) {
     v.stack("frame", ui.Box { style: page_st, h: .Fill }) { mut v =>
         v.row("root", ui.Box { h: .Fill }) { mut v =>
             sidebar(s, mut v)
+            if s.sidebar_open { vdivider(mut v, "side_div") }
             let hide_main = s.page == .Thread && s.panel_wide && (s.show_changes || s.show_sidechat)
             if !hide_main {
                 v.col("main", ui.Box { h: .Fill }) { mut v =>
@@ -1173,31 +1409,42 @@ fn draw(s: App, mut v: ui.View<Msg>) {
                         .Usage => usage_view(s, mut v)
                         .Settings => settings_view(s, mut v)
                         .Thread => {
+                            // With a panel beside it there is room for the buttons' icons only.
+                            let side = if s.show_changes { 421.0 } else if s.show_sidechat { 401.0 } else { 0.0 }
+                            let room = v.width() - side - (if s.sidebar_open { 269.0 } else { 0.0 })
+                            let tight = room < 720.0
+                            let most: u64 = if room < 420.0 { 16 } else { ((room - (if tight { 260.0 } else { 440.0 })) / 8.2).to_u64() }
                             v.row("bar", ui.Box { style: bar, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
-                                v.row("left", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                                    v.text("title", if s.view.title.is_empty() { "New thread" } else { s.view.title }, title)
-                                    v.text("where", folder_name(s.view.folder), where_)
+                                v.row("left", ui.Box { w: .Hug, gap: 9.0, align: .Center }) { mut v =>
+                                    draw_brand(s, mut v, "pi", agent_of(s), 16.0)
+                                    v.text("title", if s.view.title.is_empty() { "New thread" } else { short(s.view.title, most) }, title)
+                                    v.text("where", if s.view.folder.contains("/.ichor/scratch/") { "No project" } else { short(folder_name(s.view.folder), 20) }, where_)
                                 }
                                 v.row("right_btns", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
                                     let sc_btn = pill_style(mut v, s.show_sidechat)
-                                    v.row("sidechat_btn", ui.Box { style: sc_btn, w: .Hug }) { mut v =>
+                                    v.row("sidechat_btn", ui.Box { style: sc_btn, w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                                         v.on_click(.ToggleSideChat)
-                                        v.text("t", "Side chat", fg)
+                                        draw_ui_icon(mut v, "ic", if s.show_sidechat { s.icons.sidechat_a } else { s.icons.sidechat_m }, 13.5)
+                                        if !tight { v.text("t", "Side chat", fg) }
                                     }
                                     let ch_btn = pill_style(mut v, s.show_changes)
-                                    v.row("changes_btn", ui.Box { style: ch_btn, w: .Hug }) { mut v =>
+                                    v.row("changes_btn", ui.Box { style: ch_btn, w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                                         v.on_click(.ToggleChanges)
+                                        draw_ui_icon(mut v, "ic", if s.show_changes { s.icons.changes_a } else { s.icons.changes_m }, 13.5)
                                         let n = s.changes.files.len()
-                                        v.text("t", if n > 0 { "Changes ($n)" } else { "Changes" }, fg)
+                                        if !tight { v.text("t", "Changes", fg) }
+                                        if n > 0 { v.text("n", "$n", fg) }
                                     }
                                     let del_btn = pill_style(mut v, s.confirm_delete)
                                     let del_txt = v.style(words(if s.confirm_delete { BLOOD } else { MUTED }, font(12.5, if s.confirm_delete { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })))
-                                    v.row("delete_btn", ui.Box { style: del_btn, w: .Hug }) { mut v =>
+                                    v.row("delete_btn", ui.Box { style: del_btn, w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                                         v.on_click(.DeleteThread { id: s.open.clone() })
-                                        v.text("t", if s.confirm_delete { "Confirm?" } else { "Delete" }, del_txt)
+                                        draw_ui_icon(mut v, "ic", if s.confirm_delete { s.icons.trash_a } else { s.icons.trash_m }, 13.5)
+                                        if s.confirm_delete { v.text("t", "Confirm?", del_txt) } else if !tight { v.text("t", "Delete", del_txt) }
                                     }
                                 }
                             }
+                            divider(mut v, "bar_div")
                             transcript(s, mut v)
                             composer(s, mut v)
                         }
@@ -1205,10 +1452,15 @@ fn draw(s: App, mut v: ui.View<Msg>) {
                 }
             }
             if s.page == .Thread && s.show_changes {
+                if !hide_main { vdivider(mut v, "ch_div") }
                 changes_panel(s, mut v)
             } else if s.page == .Thread && s.show_sidechat {
+                if !hide_main { vdivider(mut v, "sc_div") }
                 sidechat_panel(s, mut v)
             }
+        }
+        if s.pick.open && (s.page == .Home || s.page == .Thread) {
+            picker_overlay(s, mut v)
         }
         if s.overlay == .Search {
             search_overlay(s, mut v)
@@ -1284,6 +1536,14 @@ pub fn apply_deeplink(mut start: Started, raw: str) {
     }
 }
 
+/// The field that typing belongs to right now.
+fn field_id(s: App) -> ui.Id {
+    let frame = ui.key("frame")
+    if s.overlay == .Search { return frame.child("search_bg").child("search_modal").child("sbar").child("sq") }
+    if s.pick.open { return frame.child("pick").child("panes").child("main").child("head").child("query") }
+    frame.child("root").child("main").child("foot").child("composer").child("box").child("draft")
+}
+
 /// How far down the thread is scrolled.
 fn scrolled(mut r: ui.app.Runner<ui.app.Main, Msg>, log: ui.Id) -> f32 {
     let at: f32 = 0.0
@@ -1348,6 +1608,10 @@ pub fn main() -> u8 {
                     page: init_page
                     open: start.open.clone()
                 }
+                let kept = std.sys.Fs.read_text(prefs_path(home)) catch { _ => "" }
+                s.prefs = (try std.json.decode<Prefs>(kept)).ok() ?? Prefs {}
+                s.saved = s.prefs.clone()
+                s.now = std.time.wall_ns() / 1000000000
                 if s.key.is_empty() {
                     s.key = (std.sys.Fs.read_text(key_path(home)) catch { _ => "" }).trim().clone()
                 }
@@ -1370,7 +1634,12 @@ pub fn main() -> u8 {
                         sh.every("tick", std.time.millis(if s.view.busy { 120 } else { 400 }), .Tick)
                     },
                     { _, s, mut v => draw(s, mut v) },
-                    { mut s, move msg, mut _cmds =>
+                    { mut s, move msg, mut cmds =>
+                        s.now = std.time.wall_ns() / 1000000000
+                        let was = field_id(s)
+                        // Opening something puts the caret in its field. It is there once it has been drawn.
+                        if msg is .FocusField { cmds.focus(was) }
+                        if msg is .New | .NewScratch | .NewIn { .. } | .Open { .. } | .Dismiss { cmds.after(std.time.millis(30), .FocusField) }
                         match try act(mut s, move msg) {
                             .Ok(_) => ()
                             .Err(t) => {
@@ -1386,9 +1655,25 @@ pub fn main() -> u8 {
                                 }
                             }
                         }
+                        if field_id(s) != was { cmds.after(std.time.millis(30), .FocusField) }
+                        if s.prefs != s.saved {
+                            s.saved = s.prefs.clone()
+                            let _ = try std.sys.write_text(prefs_path(home), std.json.encode(s.prefs))
+                        }
                     },
                 ) {
+                    if !s.icons.ready {
+                        let _ = r.with_window(ui.app.MAIN) { mut win =>
+                            s.icons = upload_icons(mut win)
+                        }
+                        if s.icons.ready { r.invalidate(ui.app.MAIN) }
+                    }
                     let log = ui.key("frame").child("root").child("main").child("log")
+                    // What lies over the thread takes the wheel, so it waits until that is closed.
+                    let covered = s.pick.open || s.overlay != .None
+                    if covered {
+                        continue
+                    }
                     if s.follow || s.to_end {
                         if s.to_end || scrolled(mut r, log) >= end - 60.0 { pins = 3 }
                         s.follow = false

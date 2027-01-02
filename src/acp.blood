@@ -177,9 +177,17 @@ priv fn acp_mcp_servers_json(s: AcpSession) -> str {
         let auth = json_quote("Bearer ${s.mcp_token}")
         out.push("{\"type\":\"http\",\"name\":\"ichor\",\"url\":$url,\"headers\":[{\"name\":\"Authorization\",\"value\":$auth}]}")
     }
-    // Every ACP agent can start servers over stdio.
+    // Every ACP agent can start servers over stdio; HTTP MCPs are included when supported.
     for p in s.plugin_servers {
-        out.push("{\"name\":${json_quote(p.name)},\"command\":${json_quote(p.command)},\"args\":${std.json.encode(p.args)},\"env\":[]}")
+        if p.transport == "http" && !p.url.is_empty() {
+            if s.http_mcp_supported {
+                let hdrs = if p.acp_headers_json.is_empty() { "[]" } else { p.acp_headers_json.clone() }
+                out.push("{\"type\":\"http\",\"name\":${json_quote(p.name)},\"url\":${json_quote(p.url)},\"headers\":$hdrs}")
+            }
+        } else {
+            let envs = if p.acp_env_json.is_empty() { "[]" } else { p.acp_env_json.clone() }
+            out.push("{\"name\":${json_quote(p.name)},\"command\":${json_quote(p.command)},\"args\":${std.json.encode(p.args)},\"env\":$envs}")
+        }
     }
     "[${std.text.join(out, ",")}]"
 }

@@ -1,0 +1,257 @@
+namespace ichor
+
+// Unified MCP Hub: define an MCP server once in Ichor (stdio or HTTP, global or per-project),
+// and Ichor injects it into every harness (Claude Code, Codex, ACP, Pi) whenever a thread runs
+// or switches providers.
+
+@derive(std.Json, Eq, Show)
+pub struct McpPair {
+    pub key: str
+    pub value: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpHubServer {
+    pub id: str
+    pub name: str
+    pub transport: str = "stdio"
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub url: str = ""
+    pub headers: Vec<McpPair> = []
+    pub env: Vec<McpPair> = []
+    pub scope: str = ""
+    pub enabled: bool = true
+    pub updated_at: str = ""
+}
+
+@derive(std.Json)
+pub struct McpHubSave {
+    pub id: str = ""
+    pub name: str
+    pub transport: str = "stdio"
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub url: str = ""
+    pub headers: Vec<McpPair> = []
+    pub env: Vec<McpPair> = []
+    pub scope: str = ""
+    pub enabled: bool = true
+}
+
+@derive(std.Json)
+pub struct McpHubToggle {
+    pub id: str
+    pub enabled: bool
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct McpHubRow {
+    id: str
+    name: str
+    transport: str
+    command: str
+    args_json: str
+    url: str
+    headers_json: str
+    env_json: str
+    scope: str
+    enabled: i64
+    updated_at: str
+}
+
+priv fn mcp_slug(raw: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    for c in raw.trim().lower().chars() {
+        if count >= 40 { break }
+        let ok = (c >= 48u32 && c <= 57u32) || (c >= 97u32 && c <= 122u32) || c == 95u32 || c == 45u32
+        if ok {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(c.to_u8())
+            let s = (try b.to_str()).ok() ?? "-"
+            out.push(s)
+        } else {
+            out.push("-")
+        }
+        count += 1
+    }
+    out.trim_matches("-").clone()
+}
+
+priv fn decode_mcp_args(raw: str) -> Vec<str> {
+    (try std.json.decode<Vec<str>>(raw)).ok() ?? []
+}
+
+priv fn decode_mcp_pairs(raw: str) -> Vec<McpPair> {
+    (try std.json.decode<Vec<McpPair>>(raw)).ok() ?? []
+}
+
+priv fn row_to_mcp_hub(r: McpHubRow) -> McpHubServer {
+    McpHubServer {
+        id: r.id.clone()
+        name: r.name.clone()
+        transport: if r.transport == "http" { "http" } else { "stdio" }
+        command: r.command.clone()
+        args: decode_mcp_args(r.args_json)
+        url: r.url.clone()
+        headers: decode_mcp_pairs(r.headers_json)
+        env: decode_mcp_pairs(r.env_json)
+        scope: r.scope.clone()
+        enabled: r.enabled != 0
+        updated_at: r.updated_at.clone()
+    }
+}
+
+/// Encodes key/value pairs as a JSON object `{"K":"V"}` (for Claude Code and Codex).
+pub fn mcp_pairs_object_json(pairs: Vec<McpPair>) -> str {
+    if pairs.is_empty() { return "{}" }
+    let parts: Vec<str> = []
+    for p in pairs {
+        if !p.key.trim().is_empty() {
+            parts.push("${std.json.encode(p.key.trim())}:${std.json.encode(p.value)}")
+        }
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// Encodes key/value pairs as an ACP array `[{"name":"K","value":"V"}]`.
+pub fn mcp_pairs_acp_json(pairs: Vec<McpPair>) -> str {
+    if pairs.is_empty() { return "[]" }
+    let parts: Vec<str> = []
+    for p in pairs {
+        if !p.key.trim().is_empty() {
+            parts.push("{\"name\":${std.json.encode(p.key.trim())},\"value\":${std.json.encode(p.value)}}")
+        }
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// Lists all MCP servers configured in the workspace.
+pub fn list_mcp_hub(workspace_id: str) -> Vec<McpHubServer> needs { sql.Db } fails { RoamError } {
+    let rows = sql.query_as<McpHubRow>(
+        "SELECT id, name, transport, command, args_json, url, headers_json, env_json, scope, enabled, updated_at FROM mcp_hub_servers WHERE workspace_id = ? ORDER BY name ASC, id ASC",
+        [sql.text(workspace_id)],
+    ) catch { err => fail map_sql_err(err) }
+    let out: Vec<McpHubServer> = []
+    for r in rows {
+        out.push(row_to_mcp_hub(r))
+    }
+    out
+}
+
+/// Saves (creates or updates) an MCP server in the hub.
+pub fn save_mcp_hub(actor: Participant, body: McpHubSave) -> McpHubServer needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    if !participant_role(actor).can_admin() {
+        fail .Forbidden { message: "Only owners can edit MCP servers." }
+    }
+    let name = mcp_slug(body.name)
+    if name.is_empty() {
+        fail .BadRequest { message: "MCP server needs a name (letters, numbers, dashes)." }
+    }
+    if name == "ichor" || name.starts_with("plugin-") {
+        fail .BadRequest { message: "The name '$name' is reserved by Ichor." }
+    }
+    let transport = if body.transport.trim() == "http" { "http" } else { "stdio" }
+    let command = body.command.trim().clone()
+    let url = body.url.trim().clone()
+    if transport == "stdio" && command.is_empty() {
+        fail .BadRequest { message: "A stdio MCP server needs a command." }
+    }
+    if transport == "http" && !url.starts_with("http://") && !url.starts_with("https://") {
+        fail .BadRequest { message: "An HTTP MCP server needs an http:// or https:// URL." }
+    }
+    let id = if body.id.trim().is_empty() { "mcp_$name" } else { body.id.trim().clone() }
+    let scope = body.scope.trim().clone()
+    let now = now_iso()
+    let args_json = std.json.encode(body.args)
+    let headers_json = std.json.encode(body.headers)
+    let env_json = std.json.encode(body.env)
+    let enabled_i: i64 = if body.enabled { 1 } else { 0 }
+    let _ = sql.exec(
+        "INSERT OR REPLACE INTO mcp_hub_servers(id, workspace_id, name, transport, command, args_json, url, headers_json, env_json, scope, enabled, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            sql.text(id.clone())
+            sql.text(actor.workspace_id.clone())
+            sql.text(name.clone())
+            sql.text(transport.clone())
+            sql.text(command.clone())
+            sql.text(args_json)
+            sql.text(url.clone())
+            sql.text(headers_json)
+            sql.text(env_json)
+            sql.text(scope.clone())
+            sql.int(enabled_i)
+            sql.text(now.clone())
+        ],
+    ) catch { err => fail map_sql_err(err) }
+    McpHubServer {
+        id
+        name
+        transport
+        command
+        args: body.args.clone()
+        url
+        headers: body.headers.clone()
+        env: body.env.clone()
+        scope
+        enabled: body.enabled
+        updated_at: now
+    }
+}
+
+/// Enables or disables an MCP server in the hub.
+pub fn toggle_mcp_hub(actor: Participant, body: McpHubToggle) -> Vec<McpHubServer> needs { sql.Db, std.sys.Clock } fails { RoamError } {
+    if !participant_role(actor).can_admin() {
+        fail .Forbidden { message: "Only owners can toggle MCP servers." }
+    }
+    let enabled_i: i64 = if body.enabled { 1 } else { 0 }
+    let _ = sql.exec(
+        "UPDATE mcp_hub_servers SET enabled = ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
+        [sql.int(enabled_i), sql.text(now_iso()), sql.text(actor.workspace_id.clone()), sql.text(body.id)],
+    ) catch { err => fail map_sql_err(err) }
+    list_mcp_hub(actor.workspace_id)?
+}
+
+/// Deletes an MCP server from the hub.
+pub fn delete_mcp_hub(actor: Participant, id: str) -> Vec<McpHubServer> needs { sql.Db } fails { RoamError } {
+    if !participant_role(actor).can_admin() {
+        fail .Forbidden { message: "Only owners can delete MCP servers." }
+    }
+    let _ = sql.exec(
+        "DELETE FROM mcp_hub_servers WHERE workspace_id = ? AND id = ?",
+        [sql.text(actor.workspace_id.clone()), sql.text(id)],
+    ) catch { err => fail map_sql_err(err) }
+    list_mcp_hub(actor.workspace_id)?
+}
+
+/// Returns enabled MCP Hub servers applicable to `cwd` as `PluginServer`s so every harness
+/// (Claude Code, Codex, ACP, Pi) receives them automatically at launch and on harness switch.
+pub fn hub_mcp_as_plugin_servers(workspace_id: str, cwd: str) -> Vec<PluginServer> needs { sql.Db } fails { RoamError } {
+    let all = list_mcp_hub(workspace_id)?
+    let out: Vec<PluginServer> = []
+    for s in all {
+        if !s.enabled { continue }
+        if !s.scope.is_empty() && s.scope != cwd { continue }
+        out.push(PluginServer {
+            name: s.name.clone()
+            transport: s.transport.clone()
+            command: s.command.clone()
+            args: s.args.clone()
+            url: s.url.clone()
+            env_json: mcp_pairs_object_json(s.env.clone())
+            headers_json: mcp_pairs_object_json(s.headers.clone())
+            acp_env_json: mcp_pairs_acp_json(s.env)
+            acp_headers_json: mcp_pairs_acp_json(s.headers)
+        })
+    }
+    out
+}
+
+test "mcp_pairs encoding formats object and ACP array JSON" {
+    let pairs: Vec<McpPair> = [McpPair { key: "API_KEY", value: "secret" }]
+    assert mcp_pairs_object_json(pairs.clone()) == "{\"API_KEY\":\"secret\"}"
+    assert mcp_pairs_acp_json(pairs) == "[{\"name\":\"API_KEY\",\"value\":\"secret\"}]"
+    assert mcp_pairs_object_json([]) == "{}"
+    assert mcp_pairs_acp_json([]) == "[]"
+}
