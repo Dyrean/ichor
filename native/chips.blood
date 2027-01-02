@@ -1,0 +1,171 @@
+namespace native
+
+// Files that go along stand in the message where they were put: as a word such as `[image-1.png]`, over which a small
+// sign with the name is drawn. Whoever takes the word out of the text takes the file out of the message.
+
+/// A space that no line breaks at, so that the word has room for its sign.
+priv const ROOM: str = "\u{a0}"
+
+/// How a file is named in the text of the message. Pasted pictures get a number.
+pub fn mark_for(s: App, path: str, own: bool) -> str {
+    if own {
+        for n in 1..1000u64 {
+            let m = "[${ROOM}image-$n.png$ROOM]"
+            if !s.attached.any(|a| a.mark == m) { return m }
+        }
+    }
+    let name = ""
+    for c in short(folder_name(path), 40).chars() { if c == ' ' { name.push("-") } else if c != '[' && c != ']' { name.push_char(c) } }
+    let m = "[$ROOM$name$ROOM]"
+    for n in 2..1000u64 {
+        if !s.attached.any(|a| a.mark == m) { break }
+        m = "[$ROOM$n-$name$ROOM]"
+    }
+    m
+}
+
+/// The name in such a word.
+pub fn mark_name(mark: str) -> str { mark.replace(ROOM, "").replace("[", "").replace("]", "") }
+
+/// The text as it is sent.
+pub fn plain_marks(text: str) -> str { text.replace("[$ROOM", "[").replace("$ROOM]", "]") }
+
+/// Whether a file still goes along: its word is in the text, or it has none.
+pub fn goes(a: Carried, text: str) -> bool { a.mark.is_empty() || text.contains(a.mark) }
+
+pub fn any_goes(s: App) -> bool {
+    if s.attached.is_empty() { return false }
+    let text = s.draft.text()
+    s.attached.any(|a| goes(a, text))
+}
+
+/// The files that go along, in the order the message names them, by their place in the list.
+pub fn in_order(s: App) -> Vec<u64> {
+    let text = s.draft.text()
+    let at: Vec<u64> = []
+    let out: Vec<u64> = []
+    for i in 0..s.attached.len() {
+        let a = s.attached[i]
+        if !goes(a, text) { continue }
+        let here: u64 = if a.mark.is_empty() { text.len() + i } else { (try text.find(a.mark)).ok() ?? 0 }
+        let k: u64 = 0
+        while k < at.len() && at[k] <= here { k += 1 }
+        let _ = try at.insert(k, here)
+        let _ = try out.insert(k, i)
+    }
+    out
+}
+
+/// What is put into the text for a file, with spaces where it would touch a word.
+pub fn with_spaces(before: str, mark: str) -> str { "${if before.is_empty() || before.ends_with(" ") || before.ends_with("\n") { "" } else { " " }}$mark " }
+
+/// Deleting next to such a word takes all of it. Returns what to delete then.
+pub fn whole_mark(s: App, caret: u64, back: bool) -> Option<(u64, u64)> {
+    let text = s.draft.text()
+    if caret > text.len() { return .None }
+    for a in s.attached {
+        let n = a.mark.len()
+        if n == 0 { continue }
+        if back && caret >= n && text[0..caret].ends_with(a.mark) { return .Some((caret - n, caret)) }
+        if !back && text[caret..text.len()].starts_with(a.mark) { return .Some((caret, caret + n)) }
+    }
+    .None
+}
+
+/// Where a word is drawn.
+pub struct ChipAt { pub i: u64, pub x: f32, pub y: f32, pub w: f32 }
+
+/// Finds the words of files in a text that is broken at spaces to fit in `w`, as the text box does it. There are none
+/// when that can't be told.
+pub fn chips_in(text: str, files: Vec<Carried>, w: f32, line: f32, most: u64, mut v: ui.View<Msg>) -> Vec<ChipAt> {
+    let out: Vec<ChipAt> = []
+    let f = font(14.5, ui.FACE_REGULAR, 21.0)
+    let row: u64 = 0
+    for l in text.split("\n") {
+        let from: u64 = 0
+        let at: u64 = 0
+        for word in l.split(" ") {
+            let end = at + word.len()
+            if v.measure_text(word, f) > w { return [] }
+            if at > from && v.measure_text(l[from..end], f) > w {
+                from = at
+                row += 1
+            }
+            for i in 0..files.len() {
+                let m = files[i].mark
+                if m.is_empty() { continue }
+                if (try word.find(m)).ok() is .Some(k) { out.push(ChipAt { i, x: v.measure_text(l[from..at + k], f), y: line * row.to_f32(), w: v.measure_text(m, f) }) }
+            }
+            at = end + 1
+        }
+        row += 1
+    }
+    // A longer text is moved in its box, and then the words say it themselves.
+    if row > most { [] } else { out }
+}
+
+/// A sign with a name, as it stands in a line.
+pub fn chip(s: App, mut v: ui.View<Msg>, key: str, name: str, size: f32, w: ui.Sizing, h: f32) {
+    v.row(key, ui.Box { style: v.style(ui.Style { bg: .Some(ink(CHOSEN)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 6.0, clip_children: true, pad: ui.Insets.xy(5.0, 0.0) }), w, h: .Fixed { pt: h }, align: .Center, justify: .Center, gap: 4.0 }) { mut v =>
+        draw_ui_icon(mut v, "i", if is_picture(name) { s.icons.picture } else { s.icons.file }, 11.0)
+        v.text("t", name, v.style(words(FG, font(size, ui.FACE_MEDIUM))))
+    }
+}
+
+/// Draws the signs over the words in the message box.
+pub fn chips(s: App, mut v: ui.View<Msg>, wide: f32, most: u64) {
+    if s.attached.is_empty() { return }
+    for c in chips_in(s.draft.text(), s.attached, wide - 16.0, 21.0, most, mut v) {
+        let a = s.attached[c.i]
+        let under = v.style(ui.Style { bg: .Some(ink(PANEL)) })
+        at_(mut v, "chip${c.i}.${c.x}.${c.y}", 7.0 + c.x, 9.0 + c.y, c.w + 2.0, 22.0) { mut v =>
+            v.row("under", ui.Box { style: under, w: .Fill, h: .Fill, align: .Center }) { mut v => chip(s, mut v, "c", short(mark_name(a.mark), 42), 12.5, .Fill, 20.0) }
+            if is_picture(a.path) {
+                v.on_click(.ShowPicture { key: "mine:${a.path}" })
+                v.describe_click_label("Show ${mark_name(a.mark)}")
+            }
+        }
+    }
+}
+
+/// Cuts words such as `[image-1.png]` out of what a person wrote.
+pub fn with_files(pieces: Vec<Piece>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for p in pieces {
+        if !p.k.is_empty() { out.push(p.clone()); continue }
+        let rest = p.t.clone()
+        while (try rest.find("[")).ok() is .Some(a) {
+            let .Some(n) = (try rest[a..rest.len()].find("]")).ok() else { break }
+            let name = rest[a + 1..a + n].clone()
+            let after = rest[a + n + 1..rest.len()].clone()
+            let file = name.contains(".") && !name.contains(" ") && !name.contains("\n") && !after.starts_with("(") && name.len() < 60
+            if file {
+                if a > 0 { out.push(Piece { t: rest[0..a].clone() }) }
+                out.push(Piece { k: "p", t: "[$name]" })
+            } else { out.push(Piece { t: rest[0..a + n + 1].clone() }) }
+            rest = after
+        }
+        if !rest.is_empty() { out.push(Piece { t: rest }) }
+    }
+    out
+}
+
+test "files have a word in the text, which takes them along and out" {
+    let s = App { base: "", key: "", folder: "", draft: Area.new("chips") }
+    let one = mark_for(s, "/tmp/x/picture.png", true)
+    s.attached.push(Carried { path: "/a.png", own: true, mark: one.clone() })
+    let two = mark_for(s, "/tmp/y/picture.png", true)
+    s.attached.push(Carried { path: "/b.png", own: true, mark: two.clone() })
+    let doc = mark_for(s, "/home/me/my [new] plan.pdf", false)
+    assert mark_name(one) == "image-1.png" && mark_name(two) == "image-2.png" && mark_name(doc) == "my-new-plan.pdf"
+    s.draft.set("See $two and $one now")
+    assert in_order(s) == [1, 0] && any_goes(s) && plain_marks(s.draft.text()) == "See [image-2.png] and [image-1.png] now"
+    let end = 4 + two.len()
+    assert whole_mark(s, end, true) == .Some((4, end)) && whole_mark(s, 4, false) == .Some((4, end)) && whole_mark(s, 3, true) is .None
+    s.draft.set("See $one")
+    assert in_order(s) == [0]
+    s.draft.set("")
+    assert !any_goes(s) && with_spaces("a", one) == " $one " && with_spaces("", one) == "$one "
+    let p = with_files([Piece { t: "See [image-1.png], [a link](x.y) and [this one]" }])
+    assert p.len() == 4 && p[1].k == "p" && p[1].t == "[image-1.png]" && p[2].t == ", [a link]"
+}

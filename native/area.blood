@@ -57,6 +57,23 @@ pub fn Area.replace_before(mut a: Area, from: u64, new: str) {
     }
 }
 
+/// Takes a part out of the text, and puts the caret there.
+pub fn Area.take_out(mut a: Area, what: str) {
+    let text = a.text()
+    let .Some(at) = (try text.find(what)).ok() else { return }
+    let end = at + what.len()
+    // With one of the spaces that were round it.
+    if end < text.len() && text[end..end + 1] == " " { end += 1 }
+    a = Area.new(a.name, "${text[0..at]}${text[end..text.len()]}", a.made + 1)
+    if a.pane is .Some(p) {
+        let doc = std.mem.replace(mut a.doc, .None)
+        if move doc is .Some(d) {
+            let _ = d.position(p, 0, ui.doc.Selection { anchor: at, caret: at }, 0.0)
+            a.doc = .Some(move d)
+        }
+    }
+}
+
 pub fn Area.edit(mut a: Area, move change: ui.EditorChange) {
     let doc = std.mem.replace(mut a.doc, .None)
     if move doc is .Some(d) {

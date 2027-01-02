@@ -59,7 +59,7 @@ pub fn seg_font(k: str, size: f32, mono: bool) -> ui.Font {
 /// Puts a word into a line, together with what is before it when that is of the same kind.
 priv fn add(mut line: TextLine, k: str, t: str, w: f32) {
     let n = line.segs.len()
-    if n > 0 && k != "c" && line.segs[n - 1].k == k {
+    if n > 0 && k != "c" && k != "p" && line.segs[n - 1].k == k {
         line.segs[n - 1].t.push(t)
         line.segs[n - 1].w += w
         return
@@ -76,7 +76,7 @@ pub fn lay_out(runs: Vec<Piece>, mut v: ui.View<Msg>, size: f32, w: f32) -> Vec<
     for r in runs {
         let f = seg_font(r.k, size, false)
         // Code has room around it, and stays together while it fits.
-        let extra: f32 = if r.k == "c" { 9.0 } else { 0.0 }
+        let extra: f32 = if r.k == "c" { 9.0 } else if r.k == "p" { 13.0 } else { 0.0 }
         let first = true
         for part in r.t.split("\n") {
             if !first {
@@ -184,7 +184,7 @@ pub fn words_in(s: App, b: Block, n: u64, w: f32, size: f32, mut v: ui.View<Msg>
         "quote" => Prose { lines: lay_out(runs, mut v, size, w - 36.0), size, line }
         "you" => {
             let text = if start_of(b.text) is .Some(start) { if is_step_open(s.open_steps, n) { b.text.clone() } else { start } } else { b.text.clone() }
-            Prose { lines: lay_out(named(text), mut v, size, w * 0.82 - 34.0), size, line: size * 1.48 }
+            Prose { lines: lay_out(if b.items.is_empty() { named(text) } else { with_files(named(text)) }, mut v, size, w * 0.82 - 34.0), size, line: size * 1.48 }
         }
         "code" => {
             let rows = code_lines(b, mut v, code_width(w), 1000000)

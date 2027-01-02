@@ -1,0 +1,1620 @@
+namespace native
+
+// Mermaid diagrams, drawn here: what is written is read into boxes and lines, these get their places, and both are drawn
+// like everything else, in the colours of the theme. A kind that isn't known stays the code it is.
+
+/// A box. `lines` are its words; `head` of them stand above a line, as the name of a class does.
+pub struct DNode {
+    pub id: str
+    pub lines: Vec<str> = []
+    /// "box", "round", "pill", "circle", "diamond", "hex", "db", "start", "end", "way" (a bend of a long line) or "class".
+    pub shape: str = "box"
+    pub head: u64 = 0
+    /// The group it is in, or -1.
+    pub group: i64 = -1
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub layer: u64 = 0
+}
+
+/// A line from `a` to `b`. Ends are "", "arrow", "open", "tri", "diamond", "full", "dot" or "cross".
+pub struct DEdge {
+    pub a: u64
+    pub b: u64
+    pub label: Vec<str> = []
+    pub dash: bool = false
+    pub thick: bool = false
+    pub hidden: bool = false
+    pub from: str = ""
+    pub to: str = "arrow"
+    /// The boxes and bends it goes through, from the upper layer to the lower one. `back` when that is against it.
+    pub path: Vec<u64> = []
+    pub back: bool = false
+    pub near_a: str = ""
+    pub near_b: str = ""
+    /// The groups it was meant for, when it is drawn to a box in them, or -1.
+    pub to_a: i64 = -1
+    pub to_b: i64 = -1
+}
+
+pub struct DGroup {
+    pub id: str
+    pub title: str
+    pub up: i64 = -1
+}
+
+pub struct Graph {
+    pub nodes: Vec<DNode> = []
+    pub edges: Vec<DEdge> = []
+    pub groups: Vec<DGroup> = []
+    pub sideways: bool = false
+}
+
+/// What is drawn in the end, in points before it is made smaller.
+pub struct DShape { pub kind: str, pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+pub struct DLine { pub pts: Vec<(f32, f32)>, pub dash: bool = false, pub wide: f32 = 1.4, pub color: u32 = 0x7a7a8a }
+pub struct DWords { pub x: f32, pub y: f32, pub w: f32, pub text: str, pub size: f32 = 13.0, pub color: u32 = FG, pub strong: bool = false, pub patch: bool = false, pub left: bool = false }
+pub struct DArc { pub x: f32, pub y: f32, pub r: f32, pub from: f32, pub to: f32, pub color: u32 }
+
+pub struct Sketch {
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub shapes: Vec<DShape> = []
+    pub lines: Vec<DLine> = []
+    pub words: Vec<DWords> = []
+    pub arcs: Vec<DArc> = []
+}
+
+priv const ROW: f32 = 18.0
+
+// ---- Reading ----
+
+/// The lines that say something, without remarks and settings.
+priv fn told(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let front = false
+    let first = true
+    for l in text.replace("\r", "").split("\n") {
+        let t = l.trim()
+        if t == "---" && (first || front) {
+            front = !front
+            first = false
+            continue
+        }
+        if front || t.is_empty() || t.starts_with("%%") { continue }
+        first = false
+        out.push("${l.trim_end()}")
+    }
+    out
+}
+
+/// Words as they are meant: without quotes and tags, and with their line breaks.
+pub fn said_in(raw: str) -> Vec<str> {
+    let t = raw.trim().clone()
+    if t.len() > 1 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("`") && t.ends_with("`"))) { t = t[1..t.len() - 1].trim().clone() }
+    if t.len() > 1 && t.starts_with("`") && t.ends_with("`") { t = t[1..t.len() - 1].trim().clone() }
+    for br in ["<br/>", "<br>", "<br />", "\\n"] { t = t.replace(br, "\n") }
+    let bare = ""
+    let tag = false
+    for c in t.chars() {
+        if c == '<' { tag = true; bare.push_char(c); continue }
+        bare.push_char(c)
+        if c == '>' && tag {
+            // Only what looks like a tag goes.
+            let at = last_of(bare, "<")
+            let inner = bare[at + 1..bare.len() - 1].clone()
+            let named_ = !inner.is_empty() && (inner.starts_with("/") || "abcdefghijklmnopqrstuvwxyz".contains(inner[0..1].lower())) && inner.is_ascii()
+            if named_ { bare = bare[0..at].clone() }
+            tag = false
+        }
+    }
+    for pair in [("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("#quot;", "\""), ("#amp;", "&"), ("#35;", "#"), ("&nbsp;", " "), ("**", "")] {
+        let (from, to) = pair
+        bare = bare.replace(from, to)
+    }
+    let out: Vec<str> = []
+    for l in bare.split("\n") { out.push(l.trim().clone()) }
+    out
+}
+
+priv fn last_of(text: str, c: str) -> u64 {
+    let at: u64 = 0
+    let b = std.bytes.of_str(text)
+    let want = std.bytes.of_str(c)[0]
+    for i in 0..b.len() { if b[i] == want { at = i } }
+    at
+}
+
+priv fn in_id(c: u8) -> bool { (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 || c >= 128u8 }
+
+priv fn skip_space(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8) { i += 1 }
+    i
+}
+
+/// The box of this name. One that is new gets its name as its words.
+priv fn node_of(mut g: Graph, id: str, group: i64) -> u64 {
+    for i in 0..g.nodes.len() { if g.nodes[i].id == id { return i } }
+    g.nodes.push(DNode { id: id.clone(), lines: [id.clone()], group })
+    g.nodes.len() - 1
+}
+
+/// How the words of a box are held, from the longest sign to the shortest: what it starts and ends with, and its shape.
+priv fn holds() -> Vec<(str, str, str)> {
+    [("(((", ")))", "circle"), ("([", "])", "pill"), ("[[", "]]", "box"), ("[(", ")]", "db"), ("((", "))", "circle"), ("{{", "}}", "hex"), ("[/", "/]", "box"), ("[/", "\\]", "box"), ("[\\", "\\]", "box"), ("[\\", "/]", "box"), ("[", "]", "box"), ("(", ")", "round"), ("{", "}", "diamond"), (">", "]", "box")]
+}
+
+/// Reads boxes joined by `&` from `at`. Returns them, and where they end.
+priv fn read_nodes(mut g: Graph, line: str, at: u64, group: i64) -> (Vec<u64>, u64) {
+    let b = std.bytes.of_str(line)
+    let out: Vec<u64> = []
+    let i = skip_space(b, at)
+    loop {
+        let from = i
+        while i < b.len() && (in_id(b[i]) || ((b[i] == 45u8 || b[i] == 46u8) && i > from && i + 1 < b.len() && in_id(b[i + 1]) && !(b[i - 1] == 45u8))) { i += 1 }
+        if i == from { break }
+        let n = node_of(mut g, line[from..i].clone(), group)
+        if group >= 0 && g.nodes[n].group < 0 { g.nodes[n].group = group }
+        // `@{ shape: rounded, label: "Words" }`
+        if i + 1 < b.len() && b[i] == 64u8 && b[i + 1] == 123u8 {
+            let end = (try line[i..line.len()].find("}")).ok() ?? (line.len() - i - 1)
+            let inside = line[i + 2..i + end].clone()
+            for part in inside.split(",") {
+                let kv = part.split(":")
+                if kv.len() < 2 { continue }
+                let value = kv[1].trim().clone()
+                if kv[0].trim() == "label" { g.nodes[n].lines = said_in(value) }
+                if kv[0].trim() == "shape" { g.nodes[n].shape = match value { "rounded" | "event" => "round", "stadium" | "pill" | "terminal" => "pill", "circle" | "circ" => "circle", "diam" | "diamond" | "decision" => "diamond", "hex" | "hexagon" => "hex", "cyl" | "db" | "database" => "db", _ => "box" } }
+            }
+            i += end + 1
+        }
+        for h in holds() {
+            let (open, close, shape) = h
+            if !line[i..line.len()].starts_with(open) { continue }
+            let rest = line[i + open.len()..line.len()].clone()
+            // Within quotes any sign may stand.
+            let skip: u64 = if rest.trim_start().starts_with("\"") {
+                let q = (try rest.find("\"")).ok() ?? 0
+                let more = (try rest[q + 1..rest.len()].find("\"")).ok() ?? 0
+                q + 1 + more
+            } else { 0 }
+            let .Some(end) = (try rest[skip..rest.len()].find(close)).ok() else { continue }
+            g.nodes[n].lines = said_in(rest[0..skip + end])
+            g.nodes[n].shape = shape.clone()
+            i += open.len() + skip + end + close.len()
+            break
+        }
+        if line[i..line.len()].starts_with(":::") {
+            i += 3
+            while i < b.len() && (in_id(b[i]) || b[i] == 45u8) { i += 1 }
+        }
+        out.push(n)
+        let next = skip_space(b, i)
+        if next < b.len() && b[next] == 38u8 { i = skip_space(b, next + 1) } else { i = next; break }
+    }
+    (out, i)
+}
+
+priv fn is_dash(c: u8) -> bool { c == 45u8 || c == 61u8 || c == 46u8 || c == 126u8 }
+
+/// Reads a line between boxes from `at`, or nothing when there is none.
+priv fn read_edge(line: str, at: u64) -> Option<(DEdge, u64)> {
+    let b = std.bytes.of_str(line)
+    let i = at
+    let e = DEdge { a: 0, b: 0, to: "" }
+    if i >= b.len() { return .None }
+    if b[i] == 60u8 { e.from = "arrow"; i += 1 } else if i + 1 < b.len() && (b[i] == 111u8 || b[i] == 120u8) && is_dash(b[i + 1]) {
+        e.from = if b[i] == 111u8 { "dot" } else { "cross" }
+        i += 1
+    }
+    let from = i
+    while i < b.len() && is_dash(b[i]) { i += 1 }
+    if i - from < 2 { return .None }
+    let run = line[from..i].clone()
+    e.dash = run.contains(".")
+    e.thick = run.contains("=")
+    e.hidden = run.contains("~")
+    let headed = i < b.len() && b[i] == 62u8
+    // Words in the middle: `-- words -->`.
+    if !headed && run.len() == 2 {
+        let close = if e.dash { ".-" } else if e.thick { "==" } else { "--" }
+        let .Some(end) = (try line[i..line.len()].find(close)).ok() else { return .None }
+        e.label = said_in(line[i..i + end])
+        i += end
+        while i < b.len() && is_dash(b[i]) { i += 1 }
+    }
+    if i < b.len() && b[i] == 62u8 { e.to = "arrow"; i += 1 } else if i < b.len() && (b[i] == 111u8 || b[i] == 120u8) && (i + 1 >= b.len() || b[i + 1] == 32u8 || b[i + 1] == 124u8) {
+        e.to = if b[i] == 111u8 { "dot" } else { "cross" }
+        i += 1
+    }
+    i = skip_space(b, i)
+    if i < b.len() && b[i] == 124u8 {
+        let .Some(end) = (try line[i + 1..line.len()].find("|")).ok() else { return .None }
+        e.label = said_in(line[i + 1..i + 1 + end])
+        i += end + 2
+    }
+    .Some((e, i))
+}
+
+priv fn read_flow(lines: Vec<str>) -> Graph {
+    let g = Graph {}
+    let head = lines[0].trim().split(" ")
+    let way = if head.len() > 1 { head[1].replace(";", "") } else { "TB" }
+    g.sideways = way == "LR" || way == "RL"
+    let inside: Vec<i64> = [-1]
+    for n in 1..lines.len() {
+        for raw in parts_of(lines[n]) {
+            let l = raw.trim()
+            let here = inside[inside.len() - 1]
+            if l.is_empty() { continue }
+            if l == "end" {
+                if inside.len() > 1 { let _ = inside.pop() catch { std.NotFound { .. } => 0 } }
+                continue
+            }
+            if l.starts_with("subgraph") {
+                let rest = l[8..l.len()].trim()
+                let title = rest.clone()
+                let id = rest.clone()
+                if (try rest.find("[")).ok() is .Some(at) {
+                    if at > 0 && rest.ends_with("]") {
+                        id = rest[0..at].trim().clone()
+                        title = rest[at + 1..rest.len() - 1].clone()
+                    }
+                }
+                g.groups.push(DGroup { id, title: std.text.join(said_in(title), " "), up: here })
+                inside.push(g.groups.len().to_i64() - 1)
+                continue
+            }
+            let skip = false
+            for w in ["direction ", "style ", "classDef ", "class ", "linkStyle ", "click ", "accTitle", "accDescr"] { if l.starts_with(w) { skip = true } }
+            if skip { continue }
+            let (from, at) = read_nodes(mut g, l, 0, here)
+            while read_edge(l, at) is .Some((e, next)) {
+                let (to, end) = read_nodes(mut g, l, next, here)
+                if to.is_empty() { break }
+                for a in from { for z in to { g.edges.push(DEdge { a, b: z, label: e.label.clone(), dash: e.dash, thick: e.thick, hidden: e.hidden, from: e.from.clone(), to: e.to.clone() }) } }
+                from = to
+                at = end
+            }
+        }
+    }
+    // A line to a group goes to its first box, and the group is no box itself.
+    for k in 0..g.groups.len() {
+        let of: i64 = -1
+        for i in 0..g.nodes.len() { if g.nodes[i].id == g.groups[k].id { of = i.to_i64() } }
+        if of < 0 { continue }
+        let first: i64 = -1
+        for i in 0..g.nodes.len() { if first < 0 && i.to_i64() != of && within(g, g.nodes[i].group, k.to_i64()) { first = i.to_i64() } }
+        if first < 0 { continue }
+        for j in 0..g.edges.len() {
+            if g.edges[j].a.to_i64() == of { g.edges[j].a = last_in(g, k.to_i64(), first.to_u64()); g.edges[j].to_a = k.to_i64() }
+            if g.edges[j].b.to_i64() == of { g.edges[j].b = first.to_u64(); g.edges[j].to_b = k.to_i64() }
+        }
+        g.nodes[of.to_u64()].shape = "gone"
+    }
+    without_gone(g)
+}
+
+/// Takes boxes out that turned out to be none.
+priv fn without_gone(g: Graph) -> Graph {
+    let out = Graph { sideways: g.sideways }
+    for x in g.groups { out.groups.push(DGroup { id: x.id.clone(), title: x.title.clone(), up: x.up }) }
+    let now: Vec<u64> = []
+    for n in g.nodes {
+        now.push(out.nodes.len())
+        if n.shape != "gone" { out.nodes.push(DNode { id: n.id.clone(), lines: n.lines.clone(), shape: n.shape.clone(), head: n.head, group: n.group }) }
+    }
+    for e in g.edges {
+        if g.nodes[e.a].shape == "gone" || g.nodes[e.b].shape == "gone" { continue }
+        out.edges.push(DEdge { a: now[e.a], b: now[e.b], label: e.label.clone(), dash: e.dash, thick: e.thick, hidden: e.hidden, from: e.from.clone(), to: e.to.clone(), near_a: e.near_a.clone(), near_b: e.near_b.clone(), to_a: e.to_a, to_b: e.to_b })
+    }
+    out
+}
+
+/// The last box of a group, from which lines leave it.
+priv fn last_in(g: Graph, group: i64, other: u64) -> u64 {
+    let out = other
+    for i in 0..g.nodes.len() { if within(g, g.nodes[i].group, group) && g.nodes[i].shape != "gone" { out = i } }
+    out
+}
+
+/// Statements of a line, which `;` ends outside of quotes.
+priv fn parts_of(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = ""
+    let quoted = false
+    for c in line.chars() {
+        if c == '"' { quoted = !quoted }
+        if c == ';' && !quoted { out.push(std.mem.replace(mut now, "")) } else { now.push_char(c) }
+    }
+    out.push(now)
+    out
+}
+
+priv fn within(g: Graph, group: i64, of: i64) -> bool {
+    let at = group
+    for _ in 0..20u64 {
+        if at < 0 { return false }
+        if at == of { return true }
+        at = g.groups[at.to_u64()].up
+    }
+    false
+}
+
+priv fn read_states(lines: Vec<str>) -> Graph {
+    let g = Graph {}
+    let inside: Vec<i64> = [-1]
+    let note = false
+    for n in 1..lines.len() {
+        let l = lines[n].trim()
+        let here = inside[inside.len() - 1]
+        if note {
+            if l == "end note" { note = false }
+            continue
+        }
+        if l.starts_with("direction ") { if here < 0 { g.sideways = l.ends_with("LR") || l.ends_with("RL") }; continue }
+        if l.starts_with("note ") { note = !l.contains(":"); continue }
+        if l == "}" {
+            if inside.len() > 1 { let _ = inside.pop() catch { std.NotFound { .. } => 0 } }
+            continue
+        }
+        if l.starts_with("classDef") || l.starts_with("class ") || l == "--" { continue }
+        if l.starts_with("state ") {
+            let rest = l[6..l.len()].trim().clone()
+            let opens = rest.ends_with("{")
+            if opens { rest = rest[0..rest.len() - 1].trim().clone() }
+            let (id, title) = if (try rest.find(" as ")).ok() is .Some(at) { (rest[at + 4..rest.len()].trim().clone(), std.text.join(said_in(rest[0..at]), " ")) } else { (rest.clone(), rest.clone()) }
+            if opens {
+                g.groups.push(DGroup { id, title, up: here })
+                inside.push(g.groups.len().to_i64() - 1)
+                continue
+            }
+            let kind = if (try id.find("<<")).ok() is .Some(at) { let k = id[at..id.len()].clone(); id = id[0..at].trim().clone(); k } else { "" }
+            let at = node_of(mut g, id, here)
+            g.nodes[at].lines = if kind.is_empty() { [if title.contains("<<") { id.clone() } else { title }] } else { [] }
+            g.nodes[at].shape = if kind == "<<choice>>" { "diamond" } else if kind.is_empty() { "round" } else { "start" }
+            continue
+        }
+        if (try l.find("-->")).ok() is .Some(at) {
+            let rest = l[at + 3..l.len()].clone()
+            let (to, label) = if (try rest.find(":")).ok() is .Some(c) { (rest[0..c].trim().clone(), rest[c + 1..rest.len()].trim().clone()) } else { (rest.trim().clone(), "") }
+            let a = state_box(mut g, l[0..at].trim(), here, true)
+            let b = state_box(mut g, to, here, false)
+            g.edges.push(DEdge { a, b, label: if label.is_empty() { [] } else { said_in(label) } })
+            continue
+        }
+        if (try l.find(":")).ok() is .Some(at) {
+            let k = state_box(mut g, l[0..at].trim(), here, true)
+            g.nodes[k].lines = said_in(l[at + 1..l.len()])
+        } else if !l.contains(" ") { let _ = state_box(mut g, l, here, true) }
+    }
+    as_groups(g)
+}
+
+/// Lines to a group of states go to its first state.
+priv fn as_groups(g: Graph) -> Graph {
+    let w = Graph { sideways: g.sideways }
+    for x in g.groups { w.groups.push(DGroup { id: x.id.clone(), title: x.title.clone(), up: x.up }) }
+    for n in g.nodes { w.nodes.push(DNode { id: n.id.clone(), lines: n.lines.clone(), shape: n.shape.clone(), head: n.head, group: n.group }) }
+    let to: Vec<u64> = []
+    let out_of: Vec<u64> = []
+    let as_: Vec<i64> = []
+    for i in 0..g.nodes.len() {
+        let goes = i
+        let leaves = i
+        let group: i64 = -1
+        for k in 0..g.groups.len() {
+            if g.groups[k].id != g.nodes[i].id { continue }
+            for j in 0..g.nodes.len() { if goes == i && j != i && within(g, g.nodes[j].group, k.to_i64()) { goes = j } }
+            if goes != i {
+                w.nodes[i].shape = "gone"
+                leaves = last_in(g, k.to_i64(), goes)
+                group = k.to_i64()
+            }
+        }
+        to.push(goes)
+        out_of.push(leaves)
+        as_.push(group)
+    }
+    for e in g.edges { w.edges.push(DEdge { a: out_of[e.a], b: to[e.b], label: e.label.clone(), dash: e.dash, from: e.from.clone(), to: e.to.clone(), to_a: as_[e.a], to_b: as_[e.b] }) }
+    without_gone(w)
+}
+
+priv fn state_box(mut g: Graph, name: str, group: i64, first: bool) -> u64 {
+    if name == "[*]" {
+        let at = node_of(mut g, "${if first { "start" } else { "end" }}*$group", group)
+        g.nodes[at].shape = if first { "start" } else { "end" }
+        g.nodes[at].lines = []
+        return at
+    }
+    let new = !g.nodes.any(|n| n.id == name)
+    let at = node_of(mut g, name, group)
+    if new { g.nodes[at].shape = "round" }
+    if group >= 0 && g.nodes[at].group < 0 { g.nodes[at].group = group }
+    at
+}
+
+/// What stands at an end of a line between classes.
+priv fn class_end(sign: str) -> str { match sign { "<|" | "|>" => "tri", "*" => "full", "o" => "diamond", "<" | ">" => "arrow", _ => "" } }
+
+priv fn read_classes(lines: Vec<str>) -> Graph {
+    let g = Graph {}
+    let open: i64 = -1
+    for n in 1..lines.len() {
+        let l = lines[n].trim().clone()
+        if open >= 0 {
+            if l == "}" { open = -1 } else { g.nodes[open.to_u64()].lines.push(member(l)) }
+            continue
+        }
+        if l.starts_with("direction ") { g.sideways = l.ends_with("LR") || l.ends_with("RL"); continue }
+        if l == "}" || l.starts_with("note ") || l.starts_with("namespace ") || l.starts_with("style ") || l.starts_with("classDef ") || l.starts_with("click ") || l.starts_with("link ") || l.starts_with("callback ") { continue }
+        if l.starts_with("class ") {
+            let rest = l[6..l.len()].trim().clone()
+            let opens = rest.ends_with("{")
+            let name = if (try rest.find("{")).ok() is .Some(at) { rest[0..at].trim().clone() } else { rest.clone() }
+            let at = class_of(mut g, name)
+            if opens { open = at.to_i64() }
+            continue
+        }
+        // `A "1" <|-- "many" B : words`
+        let found = false
+        for mid in ["--", ".."] {
+            let .Some(at) = (try l.find(mid)).ok() else { continue }
+            if found { continue }
+            let (left, right) = (l[0..at].trim().clone(), l[at + 2..l.len()].trim().clone())
+            let label = ""
+            if (try right.find(" : ")).ok() is .Some(c) {
+                label = right[c + 3..right.len()].trim().clone()
+                right = right[0..c].trim().clone()
+            }
+            let e = DEdge { a: 0, b: 0, to: "", dash: mid == ".." }
+            for s in ["<|", "<", "*", "o"] { if e.from.is_empty() && left.ends_with(s) && (s != "o" || left.ends_with(" o")) { e.from = class_end(s); left = left[0..left.len() - s.len()].trim().clone() } }
+            for s in ["|>", ">", "*", "o"] { if e.to.is_empty() && right.starts_with(s) && (s != "o" || right.starts_with("o ")) { e.to = class_end(s); right = right[s.len()..right.len()].trim().clone() } }
+            if left.ends_with("\"") {
+                let inner = left[0..left.len() - 1].clone()
+                let q = last_of(inner, "\"")
+                e.near_a = inner[q + 1..inner.len()].clone()
+                left = left[0..q].trim().clone()
+            }
+            if right.starts_with("\"") {
+                let q = (try right[1..right.len()].find("\"")).ok() ?? 0
+                e.near_b = right[1..q + 1].clone()
+                right = right[q + 2..right.len()].trim().clone()
+            }
+            if left.is_empty() || right.is_empty() || left.contains(" ") || right.contains(" ") { continue }
+            e.a = class_of(mut g, left)
+            e.b = class_of(mut g, right)
+            if !label.is_empty() { e.label = said_in(label) }
+            g.edges.push(move e)
+            found = true
+        }
+        if found { continue }
+        if (try l.find(" : ")).ok() is .Some(at) {
+            let k = class_of(mut g, l[0..at].trim())
+            g.nodes[k].lines.push(member(l[at + 3..l.len()]))
+        }
+    }
+    g
+}
+
+priv fn member(text: str) -> str { text.trim().replace("~", "") }
+
+priv fn class_of(mut g: Graph, raw: str) -> u64 {
+    let name = raw.replace("`", "")
+    let title = name.clone()
+    if (try name.find("[")).ok() is .Some(at) {
+        title = std.text.join(said_in(name[at + 1..name.len()].clone().replace("]", "")), " ")
+        name = name[0..at].clone()
+    }
+    if (try name.find("~")).ok() is .Some(at) { title = "${name[0..at]}<${name[at + 1..name.len()].clone().replace("~", ">")}"; name = name[0..at].clone() }
+    if (try name.find(":::")).ok() is .Some(at) { name = name[0..at].clone(); title = name.clone() }
+    let new = !g.nodes.any(|n| n.id == name)
+    let at = node_of(mut g, name, -1)
+    if new {
+        g.nodes[at].shape = "class"
+        g.nodes[at].head = 1
+        g.nodes[at].lines = [title]
+    }
+    at
+}
+
+priv fn many_of(sign: str) -> str {
+    if sign.contains("{") || sign.contains("}") { if sign.contains("o") { "0..n" } else { "1..n" } } else if sign.contains("o") { "0..1" } else { "1" }
+}
+
+priv fn read_er(lines: Vec<str>) -> Graph {
+    let g = Graph {}
+    let open: i64 = -1
+    for n in 1..lines.len() {
+        let l = lines[n].trim().clone()
+        if open >= 0 {
+            if l == "}" { open = -1 } else {
+                let w: Vec<str> = []
+                for p in l.split(" ") { if !p.is_empty() && !p.starts_with("\"") { w.push(p.clone()) } }
+                if w.len() > 1 { g.nodes[open.to_u64()].lines.push("${w[1]}: ${w[0]}${if w.len() > 2 { "  ${w[2]}" } else { "" }}") }
+            }
+            continue
+        }
+        let mid = if l.contains("--") { "--" } else { ".." }
+        let .Some(at) = (try l.find(mid)).ok() else {
+            let name = if l.ends_with("{") { l[0..l.len() - 1].trim().clone() } else { l.clone() }
+            if name.is_empty() || name.contains(" ") { continue }
+            let k = class_of(mut g, name)
+            if l.ends_with("{") { open = k.to_i64() }
+            continue
+        }
+        let (left, right) = (l[0..at].trim().clone(), l[at + 2..l.len()].trim().clone())
+        let label = ""
+        if (try right.find(":")).ok() is .Some(c) {
+            label = right[c + 1..right.len()].trim().clone()
+            right = right[0..c].trim().clone()
+        }
+        let (name_a, sign_a) = halves_at(left, true)
+        let (name_b, sign_b) = halves_at(right, false)
+        if name_a.is_empty() || name_b.is_empty() { continue }
+        let a = class_of(mut g, name_a)
+        let b = class_of(mut g, name_b)
+        g.edges.push(DEdge { a, b, to: "", dash: mid == "..", label: if label.is_empty() { [] } else { said_in(label) }, near_a: many_of(sign_a), near_b: many_of(sign_b) })
+    }
+    g
+}
+
+/// The name and the sign of an end: `CUSTOMER ||` or `o{ ORDER`.
+priv fn halves_at(text: str, name_first: bool) -> (str, str) {
+    let w: Vec<str> = []
+    for p in text.split(" ") { if !p.is_empty() { w.push(p.clone()) } }
+    if w.len() != 2 { return ("", "") }
+    if name_first { (w[0].replace("\"", ""), w[1].clone()) } else { (w[1].replace("\"", ""), w[0].clone()) }
+}
+
+priv fn read_mind(lines: Vec<str>) -> Graph {
+    let g = Graph { sideways: true }
+    let over: Vec<(u64, u64)> = []
+    for n in 1..lines.len() {
+        let l = lines[n]
+        let deep = l.len() - l.trim_start().len()
+        let t = l.trim()
+        if t.starts_with("::icon") || t.starts_with(":::") { continue }
+        let at = g.nodes.len()
+        g.nodes.push(DNode { id: "$at", lines: [t.clone()], shape: "round" })
+        for h in holds() {
+            let (open, close, shape) = h
+            let .Some(i) = (try t.find(open)).ok() else { continue }
+            if !t.ends_with(close) || t.len() < i + open.len() + close.len() { continue }
+            g.nodes[at].lines = said_in(t[i + open.len()..t.len() - close.len()])
+            g.nodes[at].shape = if shape == "circle" { "pill" } else { shape.clone() }
+            break
+        }
+        while !over.is_empty() {
+            let (d, _) = over[over.len() - 1]
+            if d < deep { break }
+            let _ = over.pop() catch { std.NotFound { .. } => break }
+        }
+        if !over.is_empty() {
+            let (_, up) = over[over.len() - 1]
+            g.edges.push(DEdge { a: up, b: at, to: "" })
+        }
+        over.push((deep, at))
+    }
+    g
+}
+
+// ---- Places for boxes ----
+
+priv fn words_w(mut v: ui.View<Msg>, text: str, size: f32, strong: bool = false) -> f32 { v.measure_text(text, font(size, if strong { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })) }
+
+/// Breaks lines so that none is much wider than `most`.
+priv fn broken(lines: Vec<str>, most: f32, size: f32, mut v: ui.View<Msg>) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in lines {
+        let now = ""
+        for w in l.split(" ") {
+            let next = if now.is_empty() { w.clone() } else { "$now $w" }
+            if !now.is_empty() && words_w(mut v, next, size) > most {
+                out.push(now)
+                now = w.clone()
+            } else { now = next }
+        }
+        out.push(now)
+    }
+    out
+}
+
+priv fn size_boxes(mut g: Graph, mut v: ui.View<Msg>) {
+    for i in 0..g.nodes.len() {
+        let shape = g.nodes[i].shape.clone()
+        if shape == "start" || shape == "end" {
+            g.nodes[i].w = 16.0
+            g.nodes[i].h = 16.0
+            continue
+        }
+        let class = shape == "class"
+        if !class { g.nodes[i].lines = broken(g.nodes[i].lines, if shape == "diamond" { 110.0 } else { 150.0 }, 13.0, mut v) }
+        let wide: f32 = 0.0
+        for k in 0..g.nodes[i].lines.len() {
+            let w = words_w(mut v, g.nodes[i].lines[k], if class && k > 0 { 12.0 } else { 13.0 }, class && k == 0)
+            if w > wide { wide = w }
+        }
+        let tall = ROW * g.nodes[i].lines.len().to_f32()
+        let (w, h): (f32, f32) = match shape {
+            "diamond" => (wide * 1.35 + 44.0, tall * 1.5 + 34.0)
+            "circle" => { let d = (if wide > tall { wide } else { tall }) + 30.0; (d, d) }
+            "pill" => (wide + 40.0, tall + 18.0)
+            "hex" => (wide + 48.0, tall + 20.0)
+            "db" => (wide + 30.0, tall + 34.0)
+            "class" => (wide + 28.0, tall + (if g.nodes[i].lines.len() > 1 { 24.0 } else { 16.0 }))
+            _ => (wide + 28.0, tall + 20.0)
+        }
+        g.nodes[i].w = std.f32.ceil(if w < 46.0 { 46.0 } else { w })
+        g.nodes[i].h = std.f32.ceil(h)
+    }
+    for j in 0..g.edges.len() { if !g.edges[j].label.is_empty() { g.edges[j].label = broken(g.edges[j].label, 120.0, 12.0, mut v) } }
+}
+
+/// Turns lines that would go in a circle round, so that all go down. Then each box is one under the lowest before it.
+priv fn layers_of(mut g: Graph) {
+    let n = g.nodes.len()
+    let seen: Vec<u8> = []
+    for _ in 0..n { seen.push(0u8) }
+    for start in 0..n {
+        if seen[start] != 0u8 { continue }
+        // By hand, as a long chain would be deep: a box, and which of its lines is next.
+        let stack: Vec<(u64, u64)> = [(start, 0)]
+        seen[start] = 1u8
+        while !stack.is_empty() {
+            let top = stack.len() - 1
+            let (at, next) = stack[top]
+            let j = next
+            while j < g.edges.len() && (g.edges[j].a != at || g.edges[j].a == g.edges[j].b) { j += 1 }
+            if j >= g.edges.len() {
+                seen[at] = 2u8
+                let _ = stack.pop() catch { std.NotFound { .. } => break }
+                continue
+            }
+            stack[top] = (at, j + 1)
+            let to = g.edges[j].b
+            if seen[to] == 1u8 { g.edges[j].back = true } else if seen[to] == 0u8 {
+                seen[to] = 1u8
+                stack.push((to, 0))
+            }
+        }
+    }
+    for _ in 0..n {
+        let moved = false
+        for e in g.edges {
+            if e.a == e.b { continue }
+            let (up, down) = if e.back { (e.b, e.a) } else { (e.a, e.b) }
+            if g.nodes[down].layer < g.nodes[up].layer + 1 {
+                g.nodes[down].layer = g.nodes[up].layer + 1
+                moved = true
+            }
+        }
+        if !moved { break }
+    }
+    // One that nothing leads to stands right over what it leads to.
+    for i in 0..n {
+        let least: i64 = -1
+        let led = false
+        for e in g.edges {
+            if e.a == e.b { continue }
+            let (up, down) = if e.back { (e.b, e.a) } else { (e.a, e.b) }
+            if down == i { led = true }
+            if up == i && (least < 0 || g.nodes[down].layer.to_i64() < least) { least = g.nodes[down].layer.to_i64() }
+        }
+        if !led && least > 0 { g.nodes[i].layer = (least - 1).to_u64() }
+    }
+}
+
+/// The outermost group of a box, by which boxes stay together.
+priv fn root_group(g: Graph, group: i64) -> i64 {
+    let at = group
+    for _ in 0..20u64 {
+        if at < 0 || g.groups[at.to_u64()].up < 0 { return at }
+        at = g.groups[at.to_u64()].up
+    }
+    at
+}
+
+/// Gives every box its place, as if all went down. Returns how large it all is.
+priv fn place(mut g: Graph) {
+    layers_of(mut g)
+    // Long lines bend in the layers between.
+    for j in 0..g.edges.len() {
+        let (up, down) = if g.edges[j].back { (g.edges[j].b, g.edges[j].a) } else { (g.edges[j].a, g.edges[j].b) }
+        let path: Vec<u64> = [up]
+        if up != down {
+            for l in (g.nodes[up].layer + 1)..g.nodes[down].layer {
+                let both = if g.nodes[up].group == g.nodes[down].group { g.nodes[up].group } else { -1 }
+                g.nodes.push(DNode { id: "", shape: "way", layer: l, w: 10.0, h: 0.0, group: both })
+                path.push(g.nodes.len() - 1)
+            }
+            path.push(down)
+        }
+        g.edges[j].path = path
+    }
+    let n = g.nodes.len()
+    let many: u64 = 0
+    for i in 0..n { if g.nodes[i].layer + 1 > many { many = g.nodes[i].layer + 1 } }
+    let rows: Vec<Vec<u64>> = []
+    for l in 0..many {
+        let row: Vec<u64> = []
+        for i in 0..n { if g.nodes[i].layer == l { row.push(i) } }
+        rows.push(row)
+    }
+    // Who is joined to whom, one layer up and one down.
+    let over: Vec<Vec<u64>> = []
+    let under: Vec<Vec<u64>> = []
+    for _ in 0..n { over.push([]); under.push([]) }
+    for e in g.edges {
+        for k in 1..e.path.len() {
+            under[e.path[k - 1]].push(e.path[k])
+            over[e.path[k]].push(e.path[k - 1])
+        }
+    }
+    let spot: Vec<f64> = []
+    for _ in 0..n { spot.push(0.0) }
+    for l in 0..many { for k in 0..rows[l].len() { spot[rows[l][k]] = k.to_f64() } }
+    for round in 0..8u64 {
+        for step in 0..many {
+            let l = if round % 2 == 0 { step } else { many - 1 - step }
+            let want: Vec<(f64, f64, u64)> = []
+            for i in rows[l] {
+                let near = if round % 2 == 0 { over[i].clone() } else { under[i].clone() }
+                let sum: f64 = 0.0
+                for x in near { sum += spot[x] }
+                want.push((0.0, if near.is_empty() { spot[i] } else { sum / near.len().to_f64() }, i))
+            }
+            // Boxes of a group stay beside each other: they go by the middle of all of them first.
+            for a in 0..want.len() {
+                let (_, own, i) = want[a]
+                let of = root_group(g, g.nodes[i].group)
+                let (sum, count): (f64, f64) = (0.0, 0.0)
+                for b in 0..want.len() {
+                    let (_, other, k) = want[b]
+                    if of >= 0 && root_group(g, g.nodes[k].group) == of { sum += other; count += 1.0 }
+                }
+                want[a] = (if count > 0.0 { sum / count + of.to_f64() * 0.0001 } else { own }, own, i)
+            }
+            // By hand, so that equal ones keep their order.
+            for a in 1..want.len() {
+                let k = a
+                while k > 0 {
+                    let (g1, o1, i1) = want[k - 1]
+                    let (g2, o2, i2) = want[k]
+                    if g1 < g2 || (g1 == g2 && o1 <= o2) { break }
+                    want[k - 1] = (g2, o2, i2)
+                    want[k] = (g1, o1, i1)
+                    k -= 1
+                }
+            }
+            let row: Vec<u64> = []
+            for k in 0..want.len() {
+                let (_, _, i) = want[k]
+                spot[i] = k.to_f64()
+                row.push(i)
+            }
+            rows[l] = row
+        }
+    }
+    // Across: each wants to be in the middle of those it is joined to, and none may touch another.
+    for l in 0..many {
+        let x: f32 = 0.0
+        for k in 0..rows[l].len() {
+            let i = rows[l][k]
+            if k > 0 { x += space_between(g, rows[l][k - 1], i) }
+            g.nodes[i].x = x + g.nodes[i].w * 0.5
+            x += g.nodes[i].w
+        }
+        for i in rows[l] { g.nodes[i].x -= x * 0.5 }
+    }
+    for round in 0..14u64 {
+        for step in 0..many {
+            let l = if round % 2 == 0 { step } else { many - 1 - step }
+            let m = rows[l].len()
+            let want: Vec<f32> = []
+            for i in rows[l] {
+                let near = if round % 2 == 0 { over[i].clone() } else { under[i].clone() }
+                if round >= 12 { for x in (if round % 2 == 0 { under[i].clone() } else { over[i].clone() }) { near.push(x) } }
+                let sum: f32 = 0.0
+                for x in near { sum += g.nodes[x].x }
+                want.push(if near.is_empty() { g.nodes[i].x } else { sum / near.len().to_f32() })
+            }
+            let right = want.clone()
+            for k in 1..m {
+                let least = right[k - 1] + apart_by(g, rows[l][k - 1], rows[l][k])
+                if right[k] < least { right[k] = least }
+            }
+            let left = want.clone()
+            for back in 1..m {
+                let k = m - 1 - back
+                let most = left[k + 1] - apart_by(g, rows[l][k], rows[l][k + 1])
+                if left[k] > most { left[k] = most }
+            }
+            for k in 0..m { g.nodes[rows[l][k]].x = (right[k] + left[k]) * 0.5 }
+        }
+    }
+    // Down: a layer is as tall as its tallest, and words on lines need room between.
+    let y: f32 = 0.0
+    for l in 0..many {
+        let tall: f32 = 0.0
+        for i in rows[l] { if g.nodes[i].h > tall { tall = g.nodes[i].h } }
+        for i in rows[l] { g.nodes[i].y = y + tall * 0.5 }
+        let gap: f32 = 46.0
+        for e in g.edges {
+            if e.path.len() < 2 || e.label.is_empty() { continue }
+            if middle_gap(g, e) == l {
+                // The words are as tall here as they are wide when it all goes sideways.
+                let room = (if g.sideways { label_w(e) } else { 16.0 * e.label.len().to_f32() }) + 42.0
+                if room > gap { gap = room }
+            }
+        }
+        for e in g.edges {
+            for k in 1..e.path.len() {
+                if g.nodes[e.path[k - 1]].layer == l && g.nodes[e.path[k - 1]].group != g.nodes[e.path[k]].group && gap < 74.0 { gap = 74.0 }
+            }
+        }
+        y += tall + gap
+    }
+}
+
+/// About as wide as the words are; the room is only kept with it.
+priv fn label_w(e: DEdge) -> f32 {
+    let most: u64 = 0
+    for l in e.label { if l.str_width() > most { most = l.str_width() } }
+    most.to_f32() * 6.6
+}
+
+/// The layer under which the words of a line stand.
+priv fn middle_gap(g: Graph, e: DEdge) -> u64 { g.nodes[e.path[(e.path.len() - 2) / 2]].layer }
+
+priv fn space_between(g: Graph, a: u64, b: u64) -> f32 {
+    let way = g.nodes[a].shape == "way" || g.nodes[b].shape == "way"
+    (if way { 16.0 } else { 30.0 }) + (if g.nodes[a].group != g.nodes[b].group { 26.0 } else { 0.0 })
+}
+
+priv fn apart_by(g: Graph, a: u64, b: u64) -> f32 { (g.nodes[a].w + g.nodes[b].w) * 0.5 + space_between(g, a, b) }
+
+// ---- From places to what is drawn ----
+
+priv fn curve(from: (f32, f32), to: (f32, f32), sideways: bool) -> Vec<(f32, f32)> {
+    let (x0, y0) = from
+    let (x3, y3) = to
+    let (x1, y1, x2, y2) = if sideways { ((x0 + x3) * 0.5, y0, (x0 + x3) * 0.5, y3) } else { (x0, (y0 + y3) * 0.5, x3, (y0 + y3) * 0.5) }
+    let straight = if sideways { std.f32.abs(y0 - y3) < 1.0 } else { std.f32.abs(x0 - x3) < 1.0 }
+    if straight { return [from, to] }
+    let out: Vec<(f32, f32)> = []
+    for i in 0..15u64 {
+        let t = i.to_f32() / 14.0
+        let u = 1.0 - t
+        let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+        out.push((a * x0 + b * x1 + c * x2 + d * x3, a * y0 + b * y1 + c * y2 + d * y3))
+    }
+    out
+}
+
+/// Adds what stands at the end of a line, and returns where the line itself has to stop.
+priv fn ending(mut out: Sketch, kind: str, at: (f32, f32), before: (f32, f32), color: u32) -> f32 {
+    let (x, y) = at
+    let (px, py) = before
+    let len = std.f32.sqrt((x - px) * (x - px) + (y - py) * (y - py))
+    if kind.is_empty() || len < 0.01 { return 0.0 }
+    let (ux, uy) = ((x - px) / len, (y - py) / len)
+    match kind {
+        "tri" => {
+            out.lines.push(DLine { pts: [point_by(at, (ux, uy), 12.0, 7.0), at, point_by(at, (ux, uy), 12.0, -7.0), point_by(at, (ux, uy), 12.0, 7.0)], color })
+            12.0
+        }
+        "diamond" | "full" => {
+            out.lines.push(DLine { pts: [at, point_by(at, (ux, uy), 8.0, 5.0), point_by(at, (ux, uy), 16.0, 0.0), point_by(at, (ux, uy), 8.0, -5.0), at], color })
+            if kind == "full" { for s in [-3.0f32, -1.5, 0.0, 1.5, 3.0] { out.lines.push(DLine { pts: [point_by(at, (ux, uy), 8.0 - (5.0 - std.f32.abs(s)) * 1.4, s), point_by(at, (ux, uy), 8.0 + (5.0 - std.f32.abs(s)) * 1.4, s)], color, wide: 1.8 }) } }
+            16.0
+        }
+        "dot" => {
+            out.arcs.push(DArc { x: x - ux * 5.0, y: y - uy * 5.0, r: 4.0, from: 0.0, to: 6.2831853, color })
+            9.0
+        }
+        "cross" => {
+            out.lines.push(DLine { pts: [point_by(at, (ux, uy), 2.0, 4.0), point_by(at, (ux, uy), 10.0, -4.0)], color })
+            out.lines.push(DLine { pts: [point_by(at, (ux, uy), 2.0, -4.0), point_by(at, (ux, uy), 10.0, 4.0)], color })
+            6.0
+        }
+        _ => {
+            out.lines.push(DLine { pts: [point_by(at, (ux, uy), 7.0, 4.2), at, point_by(at, (ux, uy), 7.0, -4.2)], color, wide: 1.6 })
+            0.0
+        }
+    }
+}
+
+/// From the end of a line back along it, and to its side.
+priv fn point_by(at: (f32, f32), way: (f32, f32), back: f32, side: f32) -> (f32, f32) {
+    let (x, y) = at
+    let (ux, uy) = way
+    (x - ux * back - uy * side, y - uy * back + ux * side)
+}
+
+/// Shortens a line at its end, or at its start.
+priv fn cut_end(mut pts: Vec<(f32, f32)>, by: f32, end: bool) {
+    if by <= 0.0 || pts.len() < 2 { return }
+    let (i, j) = if end { (pts.len() - 1, pts.len() - 2) } else { (0u64, 1u64) }
+    let (x, y) = pts[i]
+    let (px, py) = pts[j]
+    let len = std.f32.sqrt((x - px) * (x - px) + (y - py) * (y - py))
+    if len > by { pts[i] = (x - (x - px) / len * by, y - (y - py) / len * by) } else { pts[i] = (px, py) }
+}
+
+priv fn sketch_graph(mut g: Graph, mut v: ui.View<Msg>) -> Sketch {
+    size_boxes(mut g, mut v)
+    let side = g.sideways
+    if side { for i in 0..g.nodes.len() { let w = g.nodes[i].w; g.nodes[i].w = g.nodes[i].h; g.nodes[i].h = w } }
+    place(mut g)
+    if side {
+        for i in 0..g.nodes.len() {
+            let (w, x) = (g.nodes[i].w, g.nodes[i].x)
+            g.nodes[i].w = g.nodes[i].h
+            g.nodes[i].h = w
+            g.nodes[i].x = g.nodes[i].y
+            g.nodes[i].y = x
+        }
+    }
+    let out = Sketch {}
+    // Groups lie round what is in them, the inner ones first.
+    let boxes: Vec<(f32, f32, f32, f32)> = []
+    for _ in g.groups { boxes.push((1000000.0, 1000000.0, -1000000.0, -1000000.0)) }
+    for back in 0..g.groups.len() {
+        let k = g.groups.len() - 1 - back
+        let (x1, y1, x2, y2) = boxes[k]
+        for n in g.nodes {
+            if n.group != k.to_i64() || n.shape == "way" { continue }
+            if n.x - n.w * 0.5 < x1 { x1 = n.x - n.w * 0.5 }
+            if n.y - n.h * 0.5 < y1 { y1 = n.y - n.h * 0.5 }
+            if n.x + n.w * 0.5 > x2 { x2 = n.x + n.w * 0.5 }
+            if n.y + n.h * 0.5 > y2 { y2 = n.y + n.h * 0.5 }
+        }
+        if x1 > x2 { continue }
+        let wide = words_w(mut v, g.groups[k].title, 12.0, true) + 24.0
+        x1 -= 12.0
+        x2 += 12.0
+        y1 -= 30.0
+        y2 += 12.0
+        if x2 - x1 < wide { let more = (wide - (x2 - x1)) * 0.5; x1 -= more; x2 += more }
+        boxes[k] = (x1, y1, x2, y2)
+        if g.groups[k].up >= 0 {
+            let u = g.groups[k].up.to_u64()
+            let (a1, b1, a2, b2) = boxes[u]
+            boxes[u] = (if x1 < a1 { x1 } else { a1 }, if y1 < b1 { y1 } else { b1 }, if x2 > a2 { x2 } else { a2 }, if y2 > b2 { y2 } else { b2 })
+        }
+    }
+    for k in 0..g.groups.len() {
+        let (x1, y1, x2, y2) = boxes[k]
+        if x1 > x2 { continue }
+        out.shapes.push(DShape { kind: "group", x: x1, y: y1, w: x2 - x1, h: y2 - y1 })
+        out.words.push(DWords { x: x1, y: y1 + 7.0, w: x2 - x1, text: g.groups[k].title.clone(), size: 12.0, color: MUTED, strong: true })
+    }
+    let marks: Vec<(f32, f32, f32, f32)> = []
+    for at in 0..g.edges.len() {
+        let e = g.edges[at]
+        if e.hidden { continue }
+        if e.a == e.b {
+            let n = g.nodes[e.a]
+            let (x, y) = (n.x + n.w * 0.5, n.y)
+            let pts: Vec<(f32, f32)> = []
+            for i in 0..13u64 { let a = -2.2 + 4.4 * i.to_f32() / 12.0; pts.push((x + 16.0 + 16.0 * std.f32.cos(a), y + 13.0 * std.f32.sin(a))) }
+            pts[0] = (x, y - 9.0)
+            pts[12] = (x, y + 9.0)
+            let _ = ending(mut out, e.to, pts[12], pts[11], 0x7a7a8a)
+            out.lines.push(DLine { pts, dash: e.dash })
+            for k in 0..e.label.len() { out.words.push(DWords { x: x + 36.0, y: y - 8.0 * e.label.len().to_f32() + 16.0 * k.to_f32(), w: words_w(mut v, e.label[k], 12.0) + 4.0, text: e.label[k].clone(), size: 12.0, color: SOFT, left: true }) }
+            continue
+        }
+        // Through the sides that look at each other.
+        let pts: Vec<(f32, f32)> = []
+        let last = e.path.len() - 1
+        let mid: (f32, f32) = (0.0, 0.0)
+        for k in 1..e.path.len() {
+            let (i, j) = (e.path[k - 1], e.path[k])
+            let (pa, pb) = (if k == 1 { port_of(g, at, true) } else { 0.0 }, if k == last { port_of(g, at, false) } else { 0.0 })
+            let from = if side { (g.nodes[i].x + g.nodes[i].w * 0.5, g.nodes[i].y + pa) } else { (g.nodes[i].x + pa, g.nodes[i].y + g.nodes[i].h * 0.5) }
+            let to = if side { (g.nodes[j].x - g.nodes[j].w * 0.5, g.nodes[j].y + pb) } else { (g.nodes[j].x + pb, g.nodes[j].y - g.nodes[j].h * 0.5) }
+            let part = curve(from, to, side)
+            if k - 1 == (last - 1) / 2 {
+                let (ax, ay) = from
+                let (bx, by) = to
+                mid = ((ax + bx) * 0.5, (ay + by) * 0.5)
+            }
+            for i in (if pts.is_empty() { 0u64 } else { 1u64 })..part.len() { pts.push(part[i]) }
+        }
+        if e.back { pts.reverse() }
+        if e.to_a >= 0 { pts = outside(pts, boxes[e.to_a.to_u64()], false) }
+        if e.to_b >= 0 { pts = outside(pts, boxes[e.to_b.to_u64()], true) }
+        if pts.len() < 2 { continue }
+        let n = pts.len()
+        let color: u32 = if e.thick { SOFT } else { 0x7a7a8a }
+        let cut_b = ending(mut out, e.to, pts[n - 1], pts[n - 2], color)
+        let cut_a = ending(mut out, e.from, pts[0], pts[1], color)
+        for near in [(e.near_a.clone(), pts[0], pts[1]), (e.near_b.clone(), pts[n - 1], pts[n - 2])] {
+            let (text, at, next) = near
+            if text.is_empty() { continue }
+            let (x, y) = at
+            let (_, ny) = next
+            out.words.push(DWords { x: x + 7.0, y: if ny > y { y + 3.0 } else { y - 18.0 }, w: words_w(mut v, text, 11.0) + 4.0, text: text.clone(), size: 11.0, color: MUTED, left: true })
+        }
+        cut_end(mut pts, cut_b, true)
+        cut_end(mut pts, cut_a, false)
+        out.lines.push(DLine { pts, dash: e.dash, wide: if e.thick { 2.4 } else { 1.4 }, color })
+        let (mx, my) = mid
+        let rows = e.label.len()
+        if rows > 0 {
+            // Words may not lie on those of another line.
+            let wide: f32 = 0.0
+            for l in e.label { let w = words_w(mut v, l, 12.0) + 8.0; if w > wide { wide = w } }
+            let high = 16.0 * rows.to_f32()
+            for _ in 0..6u64 {
+                let hit = false
+                for m in marks {
+                    let (x, y, w, h) = m
+                    if std.f32.abs(mx - x) < (w + wide) * 0.5 && std.f32.abs(my - y) < (h + high) * 0.5 {
+                        if side { my = y + (h + high) * 0.5 + 3.0 } else { mx = x + (w + wide) * 0.5 + 6.0 }
+                        hit = true
+                    }
+                }
+                if !hit { break }
+            }
+            marks.push((mx, my, wide, high))
+        }
+        for k in 0..rows {
+            let w = words_w(mut v, e.label[k], 12.0) + 8.0
+            out.words.push(DWords { x: mx - w * 0.5, y: my - 8.0 * rows.to_f32() + 16.0 * k.to_f32(), w, text: e.label[k].clone(), size: 12.0, color: SOFT, patch: true })
+        }
+    }
+    for n in g.nodes {
+        if n.shape == "way" { continue }
+        let (x, y) = (n.x - n.w * 0.5, n.y - n.h * 0.5)
+        let many = n.lines.len()
+        out.shapes.push(DShape { kind: n.shape.clone(), x, y, w: n.w, h: n.h })
+        if n.shape == "class" {
+            for k in 0..many { out.words.push(DWords { x: x + 14.0, y: y + 8.0 + ROW * k.to_f32() + (if k > 0 { 8.0 } else { 0.0 }), w: n.w - 28.0, text: n.lines[k].clone(), size: if k == 0 { 13.0 } else { 12.0 }, strong: k == 0, color: if k == 0 { FG } else { SOFT }, left: k > 0 }) }
+            if many > 1 { out.lines.push(DLine { pts: [(x, y + 8.0 + ROW + 4.0), (x + n.w, y + 8.0 + ROW + 4.0)], color: EDGE, wide: 1.0 }) }
+            continue
+        }
+        let top = n.y - ROW * 0.5 * many.to_f32() + (if n.shape == "db" { 6.0 } else { 0.0 })
+        for k in 0..many { out.words.push(DWords { x, y: top + ROW * k.to_f32(), w: n.w, text: n.lines[k].clone() }) }
+    }
+    whole(out)
+}
+
+/// How far from the middle of its box a line starts or ends, when several share that side: in the order of where they go.
+priv fn port_of(g: Graph, at: u64, upper: bool) -> f32 {
+    let e = g.edges[at]
+    let n = e.path.len()
+    let (i, next) = if upper { (e.path[0], e.path[1]) } else { (e.path[n - 1], e.path[n - 2]) }
+    let shape = g.nodes[i].shape
+    if shape == "diamond" || shape == "circle" || shape == "start" || shape == "end" { return 0.0 }
+    let side = g.sideways
+    let mine = if side { g.nodes[next].y } else { g.nodes[next].x }
+    let (before, all): (u64, u64) = (0, 0)
+    for k in 0..g.edges.len() {
+        let o = g.edges[k]
+        let m = o.path.len()
+        if m < 2 || o.hidden || (if upper { o.path[0] } else { o.path[m - 1] }) != i { continue }
+        all += 1
+        let to = if upper { o.path[1] } else { o.path[m - 2] }
+        let other = if side { g.nodes[to].y } else { g.nodes[to].x }
+        if other < mine - 0.01 || (std.f32.abs(other - mine) <= 0.01 && k < at) { before += 1 }
+    }
+    if all < 2 { return 0.0 }
+    let room = (if side { g.nodes[i].h } else { g.nodes[i].w }) - 16.0
+    let most: f32 = if shape == "class" { 34.0 } else { 18.0 }
+    let gap = if room / all.to_f32() < most { room / all.to_f32() } else { most }
+    (before.to_f32() - (all - 1).to_f32() * 0.5) * gap
+}
+
+/// The part of a line that is outside of a box, which its end, or its start, lies in.
+priv fn outside(pts: Vec<(f32, f32)>, box: (f32, f32, f32, f32), end: bool) -> Vec<(f32, f32)> {
+    let (x1, y1, x2, y2) = box
+    let p = pts.clone()
+    if end { p.reverse() }
+    let k: u64 = 0
+    while k < p.len() {
+        let (x, y) = p[k]
+        if x < x1 || x > x2 || y < y1 || y > y2 { break }
+        k += 1
+    }
+    if k == 0 || k >= p.len() { return pts.clone() }
+    // Where it crosses the border, found by halves.
+    let (ax, ay) = p[k - 1]
+    let (bx, by) = p[k]
+    for _ in 0..10u64 {
+        let (mx, my) = ((ax + bx) * 0.5, (ay + by) * 0.5)
+        if mx < x1 || mx > x2 || my < y1 || my > y2 { bx = mx; by = my } else { ax = mx; ay = my }
+    }
+    let out: Vec<(f32, f32)> = [(bx, by)]
+    for i in k..p.len() { out.push(p[i]) }
+    if end { out.reverse() }
+    out
+}
+
+/// Moves everything so that it begins at the corner, and says how large it is.
+priv fn whole(move out: Sketch) -> Sketch {
+    let (x1, y1, x2, y2): (f32, f32, f32, f32) = (1000000.0, 1000000.0, -1000000.0, -1000000.0)
+    for s in out.shapes {
+        if s.x < x1 { x1 = s.x }
+        if s.y < y1 { y1 = s.y }
+        if s.x + s.w > x2 { x2 = s.x + s.w }
+        if s.y + s.h > y2 { y2 = s.y + s.h }
+    }
+    for w in out.words {
+        if w.x < x1 { x1 = w.x }
+        if w.y < y1 { y1 = w.y }
+        if w.x + w.w > x2 { x2 = w.x + w.w }
+        if w.y + 16.0 > y2 { y2 = w.y + 16.0 }
+    }
+    for l in out.lines {
+        for p in l.pts {
+            let (x, y) = p
+            if x < x1 { x1 = x }
+            if y < y1 { y1 = y }
+            if x > x2 { x2 = x }
+            if y > y2 { y2 = y }
+        }
+    }
+    if x1 > x2 { return out }
+    let (dx, dy) = (4.0 - x1, 4.0 - y1)
+    for i in 0..out.shapes.len() { out.shapes[i].x += dx; out.shapes[i].y += dy }
+    for i in 0..out.words.len() { out.words[i].x += dx; out.words[i].y += dy }
+    for i in 0..out.arcs.len() { out.arcs[i].x += dx; out.arcs[i].y += dy }
+    for i in 0..out.lines.len() {
+        for k in 0..out.lines[i].pts.len() {
+            let (x, y) = out.lines[i].pts[k]
+            out.lines[i].pts[k] = (x + dx, y + dy)
+        }
+    }
+    out.w = x2 - x1 + 8.0
+    out.h = y2 - y1 + 8.0
+    out
+}
+
+// ---- Who says what to whom ----
+
+priv struct Actor { id: str, lines: Vec<str>, person: bool = false, x: f32 = 0.0, w: f32 = 0.0 }
+/// A message, a note, or the edge of a part: "say", "note", "open", "else" or "close".
+priv struct Turn_ { kind: str, a: u64 = 0, b: u64 = 0, text: Vec<str> = [], dash: bool = false, head: str = "arrow", side: i64 = 0 }
+
+priv fn actor_of(mut list: Vec<Actor>, id: str) -> u64 {
+    for i in 0..list.len() { if list[i].id == id { return i } }
+    list.push(Actor { id: id.clone(), lines: [id.clone()] })
+    list.len() - 1
+}
+
+priv fn sketch_talk(lines: Vec<str>, mut v: ui.View<Msg>) -> Sketch {
+    let who: Vec<Actor> = []
+    let turns: Vec<Turn_> = []
+    let deep: Vec<str> = []
+    let numbered = false
+    let count: i64 = 0
+    for n in 1..lines.len() {
+        let l = lines[n].trim().clone()
+        if l.starts_with("create ") { l = l[7..l.len()].clone() }
+        if l.starts_with("participant ") || l.starts_with("actor ") {
+            let person = l.starts_with("actor ")
+            let rest = l[(if person { 6u64 } else { 12u64 })..l.len()].trim()
+            let (id, name) = if (try rest.find(" as ")).ok() is .Some(at) { (rest[0..at].trim().clone(), rest[at + 4..rest.len()].clone()) } else { (rest.clone(), rest.clone()) }
+            let k = actor_of(mut who, id)
+            who[k].lines = said_in(name)
+            who[k].person = person
+            continue
+        }
+        if l.starts_with("autonumber") { numbered = true; continue }
+        if l.starts_with("activate ") || l.starts_with("deactivate ") || l.starts_with("destroy ") || l.starts_with("title") || l.starts_with("links ") || l.starts_with("link ") { continue }
+        if l.lower().starts_with("note ") {
+            let .Some(c) = (try l.find(":")).ok() else { continue }
+            let place_ = l[5..c].trim().clone()
+            let side: i64 = if place_.starts_with("left of") { -1 } else if place_.starts_with("right of") { 1 } else { 0 }
+            let names = place_.replace("left of", "").replace("right of", "").replace("over", "").trim().split(",")
+            let a = actor_of(mut who, names[0].trim())
+            let b = if names.len() > 1 { actor_of(mut who, names[1].trim()) } else { a }
+            turns.push(Turn_ { kind: "note", a: if a < b { a } else { b }, b: if a < b { b } else { a }, text: said_in(l[c + 1..l.len()]), side })
+            continue
+        }
+        let word = l.split(" ")[0].clone()
+        if has(["loop", "alt", "opt", "par", "critical", "break", "rect", "box"], word) {
+            deep.push(word.clone())
+            if word != "rect" && word != "box" { turns.push(Turn_ { kind: "open", text: [word.clone(), l[word.len()..l.len()].trim().clone()] }) }
+            continue
+        }
+        if word == "else" || word == "and" || word == "option" { turns.push(Turn_ { kind: "else", text: [l[word.len()..l.len()].trim().clone()] }); continue }
+        if l == "end" {
+            let was = deep.pop() catch { std.NotFound { .. } => continue }
+            if was != "rect" && was != "box" { turns.push(Turn_ { kind: "close" }) }
+            continue
+        }
+        for sign in ["<<-->>", "<<->>", "-->>", "->>", "--x", "-x", "--)", "-)", "-->", "->"] {
+            let .Some(at) = (try l.find(sign)).ok() else { continue }
+            let rest = l[at + sign.len()..l.len()].clone()
+            let c = (try rest.find(":")).ok() ?? rest.len()
+            let to = rest[0..c].trim().replace("+", "").clone()
+            if to.starts_with("-") { to = to[1..to.len()].clone() }
+            let a = actor_of(mut who, l[0..at].trim())
+            let b = actor_of(mut who, to.trim())
+            let text = if c < rest.len() { said_in(rest[c + 1..rest.len()]) } else { [] }
+            count += 1
+            if numbered && !text.is_empty() { text[0] = "$count. ${text[0]}" }
+            turns.push(Turn_ { kind: "say", a, b, text, dash: sign.contains("--"), head: if sign.ends_with("x") { "cross" } else if sign.ends_with(">>") || sign.ends_with(")") { "arrow" } else { "" } })
+            break
+        }
+    }
+    let out = Sketch {}
+    if who.is_empty() { return out }
+    let tall: f32 = 0.0
+    for i in 0..who.len() {
+        who[i].lines = broken(who[i].lines, 130.0, 13.0, mut v)
+        for l in who[i].lines { let w = words_w(mut v, l, 13.0, true) + 30.0; if w > who[i].w { who[i].w = w } }
+        if who[i].w < 76.0 { who[i].w = 76.0 }
+        let h = ROW * who[i].lines.len().to_f32() + 18.0
+        if h > tall { tall = h }
+    }
+    // Columns are as far from each other as what is said between them needs.
+    let gaps: Vec<f32> = []
+    for i in 1..who.len() { gaps.push((who[i - 1].w + who[i].w) * 0.5 + 26.0) }
+    for k in 0..turns.len() {
+        if turns[k].kind == "say" { turns[k].text = broken(turns[k].text, 210.0, 12.0, mut v) }
+        if turns[k].kind == "note" { turns[k].text = broken(turns[k].text, 190.0, 12.0, mut v) }
+        let wide: f32 = 0.0
+        for l in turns[k].text { let w = words_w(mut v, l, 12.0); if w > wide { wide = w } }
+        let (a, b) = (turns[k].a, turns[k].b)
+        if turns[k].kind == "say" && a != b {
+            let (x, y) = if a < b { (a, b) } else { (b, a) }
+            let now: f32 = 0.0
+            for i in x..y { now += gaps[i] }
+            let more = (wide + 30.0 - now) / (y - x).to_f32()
+            if more > 0.0 { for i in x..y { gaps[i] += more } }
+        }
+        if (turns[k].kind == "say" && a == b || turns[k].side > 0) && a < gaps.len() && gaps[a] < wide + 56.0 { gaps[a] = wide + 56.0 }
+        if turns[k].side < 0 && a > 0 && gaps[a - 1] < wide + 56.0 { gaps[a - 1] = wide + 56.0 }
+    }
+    let x = who[0].w * 0.5
+    for i in 0..who.len() {
+        if i > 0 { x += gaps[i - 1] }
+        who[i].x = x
+    }
+    let end = x + who[who.len() - 1].w * 0.5
+    let y = tall + 18.0
+    let parts: Vec<(f32, str, str, Vec<(f32, str)>)> = []
+    let frames: Vec<(f32, f32, str, str, Vec<(f32, str)>, u64)> = []
+    for t in turns {
+        let rows = t.text.len().to_f32()
+        match t.kind {
+            "open" => {
+                parts.push((y, t.text[0].clone(), t.text[1].clone(), []))
+                y += 30.0
+            }
+            "else" => if !parts.is_empty() {
+                let at = parts.len() - 1
+                let (from, name, say, cuts) = parts[at].clone()
+                cuts.push((y, t.text[0].clone()))
+                parts[at] = (from, name, say, cuts)
+                y += 26.0
+            }
+            "close" => {
+                let (from, name, say, cuts) = parts.pop() catch { std.NotFound { .. } => continue }
+                frames.push((from, y, name, say, cuts, parts.len()))
+                y += 12.0
+            }
+            "note" => {
+                let wide: f32 = 0.0
+                for l in t.text { let w = words_w(mut v, l, 12.0) + 24.0; if w > wide { wide = w } }
+                let span = who[t.b].x - who[t.a].x + 70.0
+                if t.a != t.b && span > wide { wide = span }
+                let mid = (who[t.a].x + who[t.b].x) * 0.5
+                let left = if t.side < 0 { who[t.a].x - wide - 10.0 } else if t.side > 0 { who[t.a].x + 10.0 } else { mid - wide * 0.5 }
+                out.shapes.push(DShape { kind: "note", x: left, y, w: wide, h: rows * 16.0 + 12.0 })
+                for k in 0..t.text.len() { out.words.push(DWords { x: left, y: y + 6.0 + 16.0 * k.to_f32(), w: wide, text: t.text[k].clone(), size: 12.0, color: SOFT }) }
+                y += rows * 16.0 + 26.0
+            }
+            _ => {
+                let (from, to) = (who[t.a].x, who[t.b].x)
+                if t.a == t.b {
+                    for k in 0..t.text.len() { out.words.push(DWords { x: from + 38.0, y: y + 16.0 * k.to_f32() + 4.0, w: words_w(mut v, t.text[k], 12.0) + 4.0, text: t.text[k].clone(), size: 12.0, color: SOFT, left: true }) }
+                    let low = y + (if rows * 16.0 > 20.0 { rows * 16.0 } else { 20.0 }) + 4.0
+                    let _ = ending(mut out, t.head, (from, low), (from + 30.0, low), 0x7a7a8a)
+                    out.lines.push(DLine { pts: [(from, y + 4.0), (from + 30.0, y + 4.0), (from + 30.0, low), (from, low)], dash: t.dash })
+                    y = low + 20.0
+                    continue
+                }
+                let left = if from < to { from } else { to }
+                let wide = std.f32.abs(from - to)
+                for k in 0..t.text.len() {
+                    let w = words_w(mut v, t.text[k], 12.0) + 8.0
+                    out.words.push(DWords { x: left + (wide - w) * 0.5, y: y + 16.0 * k.to_f32(), w, text: t.text[k].clone(), size: 12.0, color: SOFT, patch: true })
+                }
+                y += rows * 16.0 + 5.0
+                let _ = ending(mut out, t.head, (to, y), (from, y), 0x7a7a8a)
+                out.lines.push(DLine { pts: [(from, y), (to, y)], dash: t.dash })
+                y += 20.0
+            }
+        }
+    }
+    // Parts reach round all that is said in them.
+    for w in out.words { if w.x + w.w + 4.0 > end { end = w.x + w.w + 4.0 } }
+    for f in frames {
+        let (from, to, name, say, cuts, depth) = f
+        let inset = 8.0 * depth.to_f32()
+        out.shapes.push(DShape { kind: "frame", x: -10.0 + inset, y: from, w: end + 20.0 - inset * 2.0, h: to - from })
+        let w = words_w(mut v, name, 11.0, true) + 14.0
+        out.words.push(DWords { x: -4.0 + inset, y: from + 5.0, w, text: name.clone(), size: 11.0, strong: true, color: BLOOD_HI, left: true })
+        if !say.is_empty() { out.words.push(DWords { x: -4.0 + inset + w, y: from + 5.0, w: words_w(mut v, "[$say]", 11.0) + 4.0, text: "[$say]", size: 11.0, color: MUTED, left: true }) }
+        for c in cuts {
+            let (at, text) = c
+            out.lines.push(DLine { pts: [(-10.0 + inset, at), (end + 10.0 - inset, at)], dash: true, color: EDGE, wide: 1.0 })
+            if !text.is_empty() { out.words.push(DWords { x: -4.0 + inset, y: at + 5.0, w: words_w(mut v, "[$text]", 11.0) + 4.0, text: "[$text]", size: 11.0, color: MUTED, left: true }) }
+        }
+    }
+    let life: Vec<DLine> = []
+    for a in who {
+        life.push(DLine { pts: [(a.x, tall), (a.x, y)], color: EDGE, wide: 1.0 })
+        for top in [0.0f32, y] {
+            out.shapes.push(DShape { kind: if a.person { "pill" } else { "round" }, x: a.x - a.w * 0.5, y: top, w: a.w, h: tall })
+            let rows = a.lines.len().to_f32()
+            for k in 0..a.lines.len() { out.words.push(DWords { x: a.x - a.w * 0.5, y: top + (tall - ROW * rows) * 0.5 + ROW * k.to_f32(), w: a.w, text: a.lines[k].clone(), strong: true }) }
+        }
+    }
+    // The lines down lie under everything else.
+    for l in out.lines { life.push(DLine { pts: l.pts.clone(), dash: l.dash, wide: l.wide, color: l.color }) }
+    out.lines = life
+    whole(out)
+}
+
+// ---- Shares of a whole ----
+
+priv const PIE: [u32; 8] = [0xe4505a, 0x6b9bff, 0x4fb286, 0xe5a86b, 0xb388f5, 0x5cc4d6, 0xd97bb0, 0x9a9aa8]
+
+priv fn sketch_pie(lines: Vec<str>, mut v: ui.View<Msg>) -> Sketch {
+    let out = Sketch {}
+    let title = ""
+    if (try lines[0].find("title ")).ok() is .Some(at) { title = lines[0][at + 6..lines[0].len()].trim().clone() }
+    let parts: Vec<(str, f64)> = []
+    let sum: f64 = 0.0
+    for n in 1..lines.len() {
+        let l = lines[n].trim()
+        if l.starts_with("title ") { title = l[6..l.len()].trim().clone(); continue }
+        let c = last_of(l, ":")
+        if c == 0 { continue }
+        let value = std.num.parse_f64(l[c + 1..l.len()].trim()) catch { _ => continue }
+        if value <= 0.0 { continue }
+        parts.push((std.text.join(said_in(l[0..c]), " "), value))
+        sum += value
+    }
+    if parts.is_empty() { return out }
+    let top: f32 = if title.is_empty() { 0.0 } else { 32.0 }
+    if !title.is_empty() { out.words.push(DWords { x: 0.0, y: 0.0, w: words_w(mut v, title, 14.0, true) + 8.0, text: title, size: 14.0, strong: true, left: true }) }
+    let at: f32 = -1.5707963
+    let i: u64 = 0
+    for p in parts {
+        let (name, value) = p
+        let part = (value / sum).to_f32() * 6.2831853
+        out.arcs.push(DArc { x: 80.0, y: top + 80.0, r: 60.0, from: at, to: at + part - (if parts.len() > 1 { 0.03 } else { 0.0 }), color: PIE[i % 8] })
+        at += part
+        let y = top + 80.0 - 11.0 * parts.len().to_f32() + 22.0 * i.to_f32()
+        out.arcs.push(DArc { x: 186.0, y: y + 8.0, r: 4.0, from: 0.0, to: 6.2831853, color: PIE[i % 8] })
+        let text = "$name  ${(value / sum * 100.0 + 0.5).to_i64()}%"
+        out.words.push(DWords { x: 198.0, y, w: words_w(mut v, text, 13.0) + 6.0, text, left: true, color: SOFT })
+        i += 1
+    }
+    out.shapes.push(DShape { kind: "room", x: 0.0, y: top, w: 160.0, h: 160.0 })
+    whole(out)
+}
+
+// ---- All of them ----
+
+/// The diagram that a text says, or nothing when it is of a kind that isn't drawn here. `w` is the room there is: one
+/// that goes sideways and would get too small goes down instead.
+pub fn sketch_of(text: str, w: f32, mut v: ui.View<Msg>) -> Option<Sketch> {
+    let lines = told(text)
+    if lines.len() < 2 || text.len() > 30000 { return .None }
+    let kind = lines[0].trim().split(" ")[0].replace(";", "")
+    let out = match kind {
+        "sequenceDiagram" => sketch_talk(lines, mut v)
+        "pie" => sketch_pie(lines, mut v)
+        "flowchart" | "graph" | "flowchart-elk" | "stateDiagram" | "stateDiagram-v2" | "classDiagram" | "erDiagram" | "mindmap" => {
+            let g = graph_in(kind, lines)
+            if g.nodes.is_empty() || g.nodes.len() > 150 || g.edges.len() > 300 { return .None }
+            let side = g.sideways
+            let first = sketch_graph(mut g, mut v)
+            if side && first.w > w * 1.5 && kind != "mindmap" {
+                let again = graph_in(kind, lines)
+                again.sideways = false
+                let other = sketch_graph(mut again, mut v)
+                if other.w < first.w { other } else { first }
+            } else { first }
+        }
+        _ => return .None
+    }
+    if out.w <= 0.0 { .None } else { .Some(out) }
+}
+
+priv fn graph_in(kind: str, lines: Vec<str>) -> Graph {
+    match kind {
+        "stateDiagram" | "stateDiagram-v2" => read_states(lines)
+        "classDiagram" => read_classes(lines)
+        "erDiagram" => read_er(lines)
+        "mindmap" => read_mind(lines)
+        _ => read_flow(lines)
+    }
+}
+
+/// How much of its size a diagram is drawn at in a room.
+pub fn fits(d: Sketch, w: f32, h: f32, most: f32) -> f32 {
+    let by = if d.w > 0.0 { w / d.w } else { 1.0 }
+    if h > 0.0 && d.h > 0.0 && h / d.h < by { by = h / d.h }
+    if by > most { most } else { by }
+}
+
+priv fn at_(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: if x < 0.0 { 0.0 } else { x }, top: if y < 0.0 { 0.0 } else { y }, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("b", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v => body(mut v) }
+    }
+}
+
+/// Pieces of a line, as dashes when it has them.
+priv fn strokes_of(l: DLine) -> Vec<((f32, f32), (f32, f32))> {
+    let out: Vec<((f32, f32), (f32, f32))> = []
+    if !l.dash {
+        for i in 1..l.pts.len() { out.push((l.pts[i - 1], l.pts[i])) }
+        return out
+    }
+    let on = true
+    let left: f32 = 5.0
+    for i in 1..l.pts.len() {
+        let (x, y) = l.pts[i - 1]
+        let (tx, ty) = l.pts[i]
+        for _ in 0..400u64 {
+            let len = std.f32.sqrt((tx - x) * (tx - x) + (ty - y) * (ty - y))
+            if len < 0.01 { break }
+            let go = if len < left { len } else { left }
+            let (nx, ny) = (x + (tx - x) / len * go, y + (ty - y) / len * go)
+            if on { out.push(((x, y), (nx, ny))) }
+            x = nx
+            y = ny
+            left -= go
+            if left <= 0.01 {
+                on = !on
+                left = if on { 5.0 } else { 4.0 }
+            }
+        }
+    }
+    out
+}
+
+/// Draws it, `by` times its size.
+pub fn draw_sketch(d: Sketch, by: f32, ground: u32, mut v: ui.View<Msg>) {
+    let (w, h) = (std.f32.ceil(d.w * by), std.f32.ceil(d.h * by))
+    v.stack("drawing", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        // Groups and parts first, then lines, then boxes, and words over all.
+        for round in 0..2u64 {
+            if round == 1 { draw_lines(d, by, w, h, mut v) }
+            let i: u64 = 0
+            for s in d.shapes {
+                i += 1
+                let under = s.kind == "group" || s.kind == "frame"
+                if under != (round == 0) || s.kind == "room" { continue }
+                draw_shape(s, by, ground, "s$i", mut v)
+            }
+        }
+        let i: u64 = 0
+        for t in d.words {
+            i += 1
+            let f = font(t.size * by, if t.strong { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+            let tall = (t.size + 4.0) * by
+            at_(mut v, "w$i", t.x * by, t.y * by, t.w * by + 2.0, tall) { mut v =>
+                v.row("r", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: if t.left { .Start } else { .Center }, style: if t.patch { v.style(ui.Style { bg: .Some(ink(ground)), radius: 3.0 }) } else { ui.StyleId.none() } }) { mut v => v.text("t", t.text, v.style(words(t.color, f))) }
+            }
+        }
+    }
+}
+
+priv fn draw_lines(d: Sketch, by: f32, w: f32, h: f32, mut v: ui.View<Msg>) {
+    // One canvas only takes so many strokes.
+    let all: Vec<((f32, f32), (f32, f32), f32, u32)> = []
+    for l in d.lines { for s in strokes_of(l) { let (a, b) = s; all.push((a, b, l.wide, l.color)) } }
+    let from: u64 = 0
+    while from < all.len() && from < 6000 {
+        let to = if from + 250 < all.len() { from + 250 } else { all.len() }
+        v.canvas_static("l$from", ui.Size { w, h }) { mut c =>
+            for i in from..to {
+                let (a, b, wide, color) = all[i]
+                let (x, y) = a
+                let (tx, ty) = b
+                c.line(ui.canvas.Pt.new(x * by, y * by), ui.canvas.Pt.new(tx * by, ty * by), ui.canvas.StrokeStyle { width: wide * (if by < 0.75 { 0.75 } else { by }), ink: ink(color), caps: 3u32 })
+            }
+        }
+        from = to
+    }
+    if !d.arcs.is_empty() {
+        v.canvas_static("arcs", ui.Size { w, h }) { mut c =>
+            for a in d.arcs {
+                let small = a.r < 10.0
+                c.arc(ui.canvas.Pt.new(a.x * by, a.y * by), (if small { a.r * 0.5 } else { a.r }) * by, a.from, a.to, ui.canvas.StrokeStyle { width: (if small { a.r } else { 30.0 }) * by, ink: ink(a.color) })
+            }
+        }
+    }
+}
+
+priv fn draw_shape(s: DShape, by: f32, ground: u32, key: str, mut v: ui.View<Msg>) {
+    let (x, y, w, h) = (s.x * by, s.y * by, s.w * by, s.h * by)
+    let edge: u32 = 0x5a5a6a
+    match s.kind {
+        "diamond" | "hex" => v.canvas_static(key, ui.Size { w: x + w + 2.0, h: y + h + 2.0 }) { mut c =>
+            let cut = if s.kind == "hex" { 14.0 * by } else { w * 0.5 }
+            let pts: Vec<(f32, f32)> = if s.kind == "hex" { [(x + cut, y), (x + w - cut, y), (x + w, y + h * 0.5), (x + w - cut, y + h), (x + cut, y + h), (x, y + h * 0.5)] } else { [(x + cut, y), (x + w, y + h * 0.5), (x + cut, y + h), (x, y + h * 0.5)] }
+            for i in 0..pts.len() {
+                let (a, b) = pts[i]
+                let (p, q) = pts[(i + 1) % pts.len()]
+                c.line(ui.canvas.Pt.new(a, b), ui.canvas.Pt.new(p, q), ui.canvas.StrokeStyle { width: 1.3, ink: ink(0xe5a86b), caps: 3u32 })
+            }
+        }
+        "db" => {
+            at_(mut v, key, x, y, w, h) { mut v => v.rect("r", ui.Box { style: v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(edge)), border_w: 1.0, radius: 11.0 * by }), w: .Fill, h: .Fill }) }
+            v.canvas_static("${key}c", ui.Size { w: x + w + 2.0, h: y + h + 2.0 }) { mut c =>
+                for i in 0..12u64 {
+                    let a = 3.1415927 * i.to_f32() / 12.0
+                    let b = 3.1415927 * (i + 1).to_f32() / 12.0
+                    c.line(ui.canvas.Pt.new(x + w * 0.5 - w * 0.5 * std.f32.cos(a), y + 9.0 * by + 6.0 * by * std.f32.sin(a)), ui.canvas.Pt.new(x + w * 0.5 - w * 0.5 * std.f32.cos(b), y + 9.0 * by + 6.0 * by * std.f32.sin(b)), ui.canvas.StrokeStyle { width: 1.0, ink: ink(edge), caps: 3u32 })
+                }
+            }
+        }
+        "start" => at_(mut v, key, x, y, w, h) { mut v => v.rect("r", ui.Box { style: v.style(ui.Style { bg: .Some(ink(SOFT)), corners: .Circle }), w: .Fill, h: .Fill }) }
+        "end" => at_(mut v, key, x, y, w, h) { mut v =>
+            v.col("r", ui.Box { style: v.style(ui.Style { border: .Some(ink(SOFT)), border_w: 1.5, corners: .Circle, bg: .Some(ink(ground)) }), w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => v.rect("d", ui.Box { style: v.style(ui.Style { bg: .Some(ink(SOFT)), corners: .Circle }), w: .Fixed { pt: w * 0.5 }, h: .Fixed { pt: h * 0.5 } }) }
+        }
+        "group" => at_(mut v, key, x, y, w, h) { mut v => v.rect("r", ui.Box { style: v.style(ui.Style { bg: .Some(ink_a(CHOSEN, 0.4)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 11.0 * by }), w: .Fill, h: .Fill }) }
+        "frame" => at_(mut v, key, x, y, w, h) { mut v => v.rect("r", ui.Box { style: v.style(ui.Style { bg: .Some(ink_a(CHOSEN, 0.22)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 6.0 * by }), w: .Fill, h: .Fill }) }
+        "note" => at_(mut v, key, x, y, w, h) { mut v => v.rect("r", ui.Box { style: v.style(ui.Style { bg: .Some(ink(0x2c2618)), border: .Some(ink(0x5c4d2a)), border_w: 1.0, radius: 6.0 * by }), w: .Fill, h: .Fill }) }
+        _ => {
+            let st = if s.kind == "pill" { ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(edge)), border_w: 1.0, corners: .Capsule } } else if s.kind == "circle" { ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(edge)), border_w: 1.0, corners: .Circle } } else { ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(edge)), border_w: 1.0, radius: (if s.kind == "round" { 11.0 } else { 5.0 }) * by } }
+            at_(mut v, key, x, y, w, h) { mut v => v.rect("r", ui.Box { style: v.style(st), w: .Fill, h: .Fill }) }
+        }
+    }
+}
+
+/// One diagram over everything else, as large as the window lets it be.
+pub fn diagram_overlay(s: App, mut v: ui.View<Msg>) {
+    let (w, h) = (v.width() - 120.0, v.height() - 120.0)
+    let .Some(d) = sketch_of(s.diagram, w, mut v) else { return }
+    let dim = ui.Color.from_rgb(0x000000, 0.72)
+    let back = v.style(ui.Style { overlay: true, bg: .Some(dim), hover_bg: .Some(dim), pressed_bg: .Some(dim), fade_enter: true })
+    let pane = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 14.0, pad: ui.Insets.all(24.0) })
+    v.col("diagram", ui.Box { style: back, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(.Dismiss)
+        v.col("pane", ui.Box { style: pane, w: .Hug }) { mut v => draw_sketch(d, fits(d, w - 50.0, h - 50.0, 1.8), PANEL, mut v) }
+    }
+}
+
+test "flowcharts are read with their boxes, lines and groups" {
+    let g = read_flow(told("%% remark\nflowchart LR\n  U[\"User\"] --> H([\"Host (IDE / CLI)\"]); H <-->|\"stdio (local)\"| S{Go?}\n  subgraph C [\"Clients\"]\n    A[(Data)] & B((x)) -. maybe .-> D\n  end\n  H ==> C\n  S -- yes --> U\n  style U fill:#fff"))
+    assert g.sideways && g.nodes.len() == 6 && g.groups.len() == 1 && g.groups[0].title == "Clients"
+    assert g.nodes[1].lines == ["Host (IDE / CLI)"] && g.nodes[1].shape == "pill" && g.nodes[2].shape == "diamond" && g.nodes[3].shape == "db" && g.nodes[3].group == 0
+    assert g.edges.len() == 6 && g.edges[1].from == "arrow" && g.edges[1].label == ["stdio (local)"] && g.edges[2].dash && g.edges[2].label == ["maybe"]
+    assert g.edges[4].thick && g.nodes[g.edges[4].b].id == "A" && g.edges[5].label == ["yes"]
+    assert said_in("\"a<br/>b &amp; <b>c</b> 1 < 2\"") == ["a", "b & c 1 < 2"]
+}
+
+test "the other kinds are read too" {
+    let s = read_states(told("stateDiagram-v2\n[*] --> Idle\nIdle --> Busy : work\nstate Busy {\n  [*] --> Load\n}\nBusy --> [*]"))
+    assert s.groups.len() == 1 && s.edges.len() == 4 && s.nodes[s.edges[1].b].id.starts_with("start") && s.edges[1].label == ["work"]
+    let c = read_classes(told("classDiagram\nAnimal <|-- Dog\nclass Animal {\n  +name: str\n  +eat()\n}\nDog \"1\" --> \"many\" Toy : has"))
+    assert c.nodes.len() == 3 && c.nodes[0].lines.len() == 3 && c.edges[0].from == "tri" && c.edges[1].near_b == "many" && c.edges[1].label == ["has"]
+    let e = read_er(told("erDiagram\nCUSTOMER ||--o{ ORDER : places\nORDER {\n  int id PK\n}"))
+    assert e.nodes.len() == 2 && e.edges[0].near_b == "0..n" && e.nodes[1].lines[1] == "id: int  PK"
+    let m = read_mind(told("mindmap\n  root((Plan))\n    One\n      Deep\n    Two"))
+    assert m.nodes.len() == 4 && m.edges.len() == 3 && m.edges[2].a == 0
+}
+
+test "boxes go down in layers, also in a circle, and never lie on each other" {
+    let g = read_flow(told("graph TD\nA-->B\nA-->C\nB-->D\nC-->D\nD-->A\nA-->D"))
+    for i in 0..g.nodes.len() { g.nodes[i].w = 80.0; g.nodes[i].h = 40.0 }
+    place(mut g)
+    assert g.nodes[0].layer == 0 && g.nodes[1].layer == 1 && g.nodes[3].layer == 2 && g.edges[4].back && g.edges[5].path.len() == 3
+    for i in 0..g.nodes.len() { for k in (i + 1)..g.nodes.len() { if g.nodes[i].layer == g.nodes[k].layer { assert std.f32.abs(g.nodes[i].x - g.nodes[k].x) >= (g.nodes[i].w + g.nodes[k].w) * 0.5 + 15.0 } } }
+}

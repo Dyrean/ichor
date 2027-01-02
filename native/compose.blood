@@ -10,6 +10,8 @@ pub struct Carried {
     pub bytes: Vec<u8> = []
     /// A copy of the clipboard, which nobody else needs.
     pub own: bool = false
+    /// The word that stands for it in the message, or empty. See `chips.blood`.
+    pub mark: str = ""
 }
 
 pub fn is_picture(path: str) -> bool {
@@ -136,7 +138,8 @@ pub fn mentions_in(s: App, text: str) -> Vec<str> {
 pub fn send_files(mut s: App) -> (Vec<str>, str) needs { http.Client } fails { Trouble } {
     let pictures: Vec<str> = []
     let paths: Vec<str> = []
-    for a in s.attached {
+    for i in in_order(s) {
+        let a = s.attached[i].clone()
         let name = upload(s.base, s.key, s.open, if is_picture(a.path) { "" } else { folder_name(a.path) }, a.bytes)?
         if is_picture(a.path) { pictures.push(name) } else { paths.push("- $name") }
     }
@@ -221,18 +224,24 @@ pub fn mode_menu(s: App, mut v: ui.View<Msg>) {
 
 /// What is over the words in the message box: files that go along.
 pub fn attached_row(s: App, mut v: ui.View<Msg>) {
-    if s.attached.is_empty() { return }
-    v.row("files", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+    if !any_goes(s) { return }
+    v.row("files", ui.Box { gap: 8.0, align: .Center }) { mut v =>
         let n: u64 = 0
-        for a in s.attached {
-            if n < 5 && is_picture(a.path) {
-                let at = n
-                v.row("f$n", ui.Box { style: pill_style(mut v, false), w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                    picture(s, mut v, "p", "mine:${a.path}", 110.0, 54.0)
-                    icon_button(s, mut v, "x", s.icons.close, "Leave it out", .Unattach { index: at })
+        for at in in_order(s) {
+            let a = s.attached[at]
+            if n < 8 && is_picture(a.path) {
+                let tile = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 10.0, clip_children: true })
+                v.stack("f$n", ui.Box { w: .Fixed { pt: 62.0 }, h: .Fixed { pt: 62.0 } }) { mut v =>
+                    v.row("tile", ui.Box { style: tile, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => picture(s, mut v, "p", "mine:${a.path}", 56.0, 56.0) }
+                    at_(mut v, "x", 41.0, 3.0, 18.0, 18.0) { mut v =>
+                        v.row("b", ui.Box { style: v.style(ui.Style { bg: .Some(ink_a(0x000000, 0.78)), hover_bg: .Some(ink(BLOOD)), corners: .Circle }), w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            v.on_click(.Unattach { index: at })
+                            v.describe_click_label("Leave it out")
+                            draw_ui_icon(mut v, "i", s.icons.close, 10.0)
+                        }
+                    }
                 }
-            } else if n < 5 {
-                let at = n
+            } else if n < 8 {
                 v.row("f$n", ui.Box { style: pill_style(mut v, false), w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
                     v.on_click(.Unattach { index: at })
                     v.describe_click_label("Leave it out")
@@ -243,7 +252,7 @@ pub fn attached_row(s: App, mut v: ui.View<Msg>) {
             }
             n += 1
         }
-        if n > 5 { v.text("more", "and ${n - 5} more", v.style(words(MUTED, font(12.5)))) }
+        if n > 8 { v.text("more", "and ${n - 8} more", v.style(words(MUTED, font(12.5)))) }
     }
 }
 
@@ -533,12 +542,17 @@ pub fn take_picked(mut s: App) needs { std.sys.Fs } {
 /// Takes files along with the next message.
 pub fn carry(mut s: App, got: Vec<str>) needs { std.sys.Fs } {
     for path in got {
-        if s.attached.len() >= 10 {
+        if in_order(s).len() + s.marks_due.len() >= 10 {
             tell(mut s, "10 files at most.")
             break
         }
         match try std.sys.Fs.read_regular_bounded_nofollow(path, 8000000) {
-            .Ok(bytes) => s.attached.push(Carried { path: path.clone(), bytes: bytes.into_vec(), own: s.picking != "files" })
+            .Ok(bytes) => {
+                let own = s.picking != "files"
+                let mark = mark_for(s, path, own)
+                s.attached.push(Carried { path: path.clone(), bytes: bytes.into_vec(), own, mark: mark.clone() })
+                s.marks_due.push(mark)
+            }
             .Err(_) => tell(mut s, "${folder_name(path)} can't be read, or is larger than 8 MB.")
         }
     }

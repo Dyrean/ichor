@@ -965,3 +965,34 @@ test "themes, apps, shared Captains and the order of threads" {
         assert keys_of(s.prefs, "usage") == "Alt+U" && s.recording.is_empty()
     }
 }
+
+test "a picture's word is deleted as a whole, comes back with undo, and a diagram is drawn or shown as code" {
+    provide { http.Client.Stub(.empty()) } {
+        let s = sample()
+        s.open = "s1"
+        s.page = .Thread
+        s.view = ThreadView { rev: "1", blocks: [Block { kind: "code", mark: "mermaid", text: "graph TD\nA-->B" }, Block { kind: "code", mark: "mermaid", text: "gantt\ntitle x" }] }
+        let w = ui.Scene.open<Msg>(8192, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let lines = lines_id(false)
+        assert w.rect_of(lines.child("b0").child("diagram")) is .Some(_) && w.rect_of(lines.child("b1").child("code")) is .Some(_)
+        for m in pressed(s, lines.child("b0").child("diagram").child("bar").child("acts").child("code")) { act(mut s, m.clone())? }
+        let (x, y) = middle(w, field_id(s))
+        feed(mut w, mut s, [.Down { x, y }, .Up { x, y }, .Commit { text: "See" }])
+        assert w.rect_of(lines.child("b0").child("code")) is .Some(_)
+        let m = mark_for(s, "/tmp/picture.png", true)
+        s.attached = [Carried { path: "/a.png", own: true, mark: m.clone() }]
+        paste_words(mut w, mut s, with_spaces(s.draft.before_caret(), m))
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert s.draft.text() == "See $m " && any_goes(s)
+        // The space first, and then all of the word.
+        feed(mut w, mut s, [.Key { key: .Backspace }, .Key { key: .Backspace }])
+        assert s.draft.text() == "See " && !any_goes(s)
+        feed(mut w, mut s, [.Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } }])
+        assert s.draft.text().contains(m) && any_goes(s)
+        act(mut s, .Unattach { index: 0 })?
+        assert s.draft.text().trim() == "See" && s.attached.is_empty()
+    }
+}

@@ -219,6 +219,7 @@ pub enum Msg {
     SendSecret
     DeclineSecret
     ShowPicture { key: str }
+    ShowDiagram { text: str }
     StepPicture { by: i64 }
     /// A part of the screen: for the next message, or for the clipboard.
     Screenshot { copy: bool }
@@ -340,6 +341,8 @@ pub struct App {
     pub outside: str = ""
     pub hint: Hint = Hint {}
     pub attached: Vec<Carried> = []
+    /// Words of files that go into the message box next.
+    pub marks_due: Vec<str> = []
     /// What is written elsewhere and not sent, and where the message box is now: a thread, or empty for a new one.
     pub drafts: Vec<Draft_> = []
     pub draft_of: str = ""
@@ -365,6 +368,8 @@ pub struct App {
     pub pics: Vec<Pic> = []
     /// The picture that is shown large.
     pub picture: str = ""
+    /// The diagram that is shown large.
+    pub diagram: str = ""
     pub past: Vec<PastSession> = []
     pub past_read: bool = false
     pub past_find: ui.TextField = ui.TextField {}
@@ -649,8 +654,8 @@ pub fn open_thread(mut s: App, id: str) needs { http.Client } fails { Trouble } 
 
 /// Sends what is in the message box. With `later` it waits until the agent is done.
 fn send_draft(mut s: App, later: bool) needs { http.Client } fails { Trouble } {
-    let text = s.draft.text().trim().clone()
-    if text.is_empty() && s.review_notes.is_empty() && s.attached.is_empty() {
+    let text = plain_marks(s.draft.text()).trim().clone()
+    if text.is_empty() && s.review_notes.is_empty() && !any_goes(s) {
         return
     }
     if text.is_empty() && s.review_notes.is_empty() { text = "Have a look at this." }
@@ -928,6 +933,11 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             }
         }
         .Draft { change } => {
+            // Next to the word of a file, deleting takes all of it.
+            let one = change.change.selection
+            if one.anchor == one.caret && (change.change.operation is .Backspace | .ForwardDelete) {
+                if whole_mark(s, one.caret, change.change.operation is .Backspace) is .Some((from, to)) { change.change.selection = ui.doc.Selection { anchor: from, caret: to } }
+            }
             s.draft.edit(move change)
             suggest(mut s)
         }
@@ -1471,6 +1481,7 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         .Paste => s.want_paste = true
         .PickTick => ()
         .Unattach { index } => {
+            if index < s.attached.len() && !s.attached[index].mark.is_empty() { s.draft.take_out(s.attached[index].mark) }
             let rest: Vec<Carried> = []
             for i in 0..s.attached.len() { if i != index { rest.push(s.attached[i].clone()) } }
             s.attached = rest
@@ -1630,6 +1641,7 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
         .SendSecret => answer_secret(mut s, false)?
         .DeclineSecret => answer_secret(mut s, true)?
         .ShowPicture { key } => s.picture = key
+        .ShowDiagram { text } => s.diagram = text
         .StepPicture { by } => step_picture(mut s, by)
         .Screenshot { copy } => {
             s.want_pick = true
@@ -1748,8 +1760,9 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
                 return
             }
             // Escape takes the suggestion away only when nothing else was there to close.
-            let other = !s.menu.id.is_empty() || s.sheet.kind != .None || s.pick.open || s.overlay != .None || !s.picture.is_empty()
+            let other = !s.menu.id.is_empty() || s.sheet.kind != .None || s.pick.open || s.overlay != .None || !s.picture.is_empty() || !s.diagram.is_empty()
             s.picture = ""
+            s.diagram = ""
             s.menu = Menu {}
             s.sheet = Sheet {}
             s.pick.open = false
@@ -2094,7 +2107,7 @@ pub fn main_width(s: App, mut v: ui.View<Msg>) -> f32 {
 /// Where messages are written, with what they go to: on Home larger, and with the project.
 pub fn message_box(s: App, home: bool, mut v: ui.View<Msg>) {
     let box = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 14.0, pad: ui.Insets { left: 9.0, top: 4.0, right: 9.0, bottom: 9.0 }, shadow_blur: if home { 30.0 } else { 0.0 }, shadow_dy: 10.0, shadow_alpha: if home { 0.35 } else { 0.0 } })
-    let ready = !s.draft.is_empty() || !s.review_notes.is_empty() || !s.attached.is_empty()
+    let ready = !s.draft.is_empty() || !s.review_notes.is_empty() || any_goes(s)
     let go = v.style(ui.Style { bg: .Some(ink(if ready { BLOOD } else { CHOSEN })), hover_bg: .Some(ink(if ready { 0xf0666f } else { CHOSEN })), radius: 9.0 })
     let chip = button_style(mut v, s.pick.open)
     let plain = button_style(mut v, false)
@@ -2146,6 +2159,7 @@ pub fn message_box(s: App, home: bool, mut v: ui.View<Msg>) {
                         }
                         if ghost_on { v.on_key(.Tab, ui.Mods {}, .AcceptSuggestion) }
                         v.on_key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .Paste)
+                        chips(s, mut v, wide, 10)
                     }
                 }
                 v.row("bar", ui.Box { align: .Center, gap: 3.0 }) { mut v =>
@@ -2353,6 +2367,7 @@ fn draw(s: App, mut v: ui.View<Msg>) {
         if s.sheet.kind != .None { sheet_overlay(s, mut v) }
         if s.menu.page == "meter" { meter_card(s, mut v) } else if s.menu.page == "mode" { mode_menu(s, mut v) } else if !s.menu.id.is_empty() { menu_overlay(s, mut v) }
         if !s.picture.is_empty() { picture_overlay(s, mut v) }
+        if !s.diagram.is_empty() { diagram_overlay(s, mut v) }
         sure_overlay(s, mut v)
         toast(s, mut v)
         hint_overlay(s, mut v)
@@ -2806,6 +2821,22 @@ pub fn main() -> u8 {
                         } else if s.pick_dir.is_empty() {
                             s.picking = "clip"
                             s.pick_dir = start_pick("clip")
+                        }
+                        r.invalidate(ui.app.MAIN)
+                    }
+                    if !s.marks_due.is_empty() {
+                        let due = std.mem.replace(mut s.marks_due, [])
+                        for m in due {
+                            let say = with_spaces(s.draft.before_caret(), m)
+                            if r.find_slot(ui.app.MAIN) is .Some(ix) {
+                                let leased = r.take_slot(ix)
+                                if move leased is .Some(slot) {
+                                    defer r.restore_slot(ix, move slot)
+                                    if s.page == .Home || s.page == .Thread { paste_words(mut slot.session.scene, mut s, say) }
+                                }
+                            }
+                            // When the message box doesn't have the keyboard.
+                            if !s.draft.text().contains(m) { s.draft.replace_before(s.draft.before_caret().len(), say) }
                         }
                         r.invalidate(ui.app.MAIN)
                     }

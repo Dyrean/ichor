@@ -28,6 +28,8 @@ pub fn rich(s: App, side: bool, i: u64, mut v: ui.View<Msg>, key: str, ws: Prose
                             v.spacer("s$at", .Fixed { pt: g.w }, .Fixed { pt: 1.0 })
                         } else if g.k == "c" {
                             v.row("c$at", ui.Box { style: code, w: .Hug, h: .Fixed { pt: ws.line - 3.0 }, align: .Center }) { mut v => v.text("t", g.t, inside) }
+                        } else if g.k == "p" {
+                            chip(s, mut v, "f$at", mark_name(g.t), size - 1.5, .Fixed { pt: g.w }, ws.line - 2.0)
                         } else if g.k.starts_with("a:") {
                             v.row("a$at", ui.Box { style: bare, w: .Hug }) { mut v =>
                                 v.on_click(.OpenUrl { url: g.k[2..g.k.len()].clone() })
@@ -386,7 +388,10 @@ priv fn code(s: App, b: Block, side: bool, i: u64, n: u64, w: f32, mut v: ui.Vie
     v.col("code", ui.Box { style: box }) { mut v =>
         v.row("bar", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 14.0, top: 5.0, right: 6.0, bottom: 3.0 } }) { mut v =>
             v.text("lang", if b.mark.is_empty() { "text" } else { short(b.mark, 40) }, muted)
-            copy_button(s, mut v, "copy", "Copy", .CopyText { text: b.text.clone() })
+            v.row("acts", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+                if b.mark.lower() == "mermaid" && is_step_open(s.open_steps, DIAGRAM + n) { copy_button_plain(mut v, "draw", "Show the diagram", .ToggleStep { index: DIAGRAM + n }) }
+                copy_button(s, mut v, "copy", "Copy", .CopyText { text: b.text.clone() })
+            }
         }
         divider(mut v, "l")
         // Where its letters are is only worth knowing once some of them are marked.
@@ -415,6 +420,31 @@ priv fn code(s: App, b: Block, side: bool, i: u64, n: u64, w: f32, mut v: ui.Vie
                 v.text("t", if open { "Show less" } else { "Show all ${rows.len()} lines" }, muted)
             }
         }
+    }
+}
+
+/// Told apart from steps and long messages by this: a diagram that shows its code.
+priv const DIAGRAM: u64 = 20000000000
+
+/// A diagram in place of its code. What can't be drawn stays code.
+priv fn diagram(s: App, b: Block, side: bool, i: u64, n: u64, w: f32, mut v: ui.View<Msg>) {
+    let .Some(d) = sketch_of(b.text, w - 30.0, mut v) else {
+        code(s, b, side, i, n, w, mut v)
+        return
+    }
+    let box = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, radius: 10.0, clip_children: true })
+    let by = fits(d, w - 30.0, 900.0, 1.0)
+    v.col("diagram", ui.Box { style: box }) { mut v =>
+        v.row("bar", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 14.0, top: 5.0, right: 6.0, bottom: 3.0 } }) { mut v =>
+            v.text("lang", "Diagram", v.style(words(MUTED, font(12.0))))
+            v.row("acts", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+                icon_button(s, mut v, "large", s.icons.expand, "Show it large", .ShowDiagram { text: b.text.clone() })
+                copy_button_plain(mut v, "code", "Code", .ToggleStep { index: DIAGRAM + n })
+                copy_button(s, mut v, "copy", "Copy", .CopyText { text: b.text.clone() })
+            }
+        }
+        divider(mut v, "l")
+        v.row("in", ui.Box { justify: .Center, pad: ui.Insets.xy(14.0, 14.0) }) { mut v => draw_sketch(d, by, PANEL, mut v) }
     }
 }
 
@@ -569,7 +599,7 @@ priv fn block(s: App, b: Block, side: bool, i: u64, n: u64, last: bool, reply: s
         "table" => table_block("table", b.text, mut v)
         "widget" => widget_block(s, "widget", b.text, w, reply, mut v)
         "artifact" => artifact_card(s, b, mut v)
-        "code" => code(s, b, side, i, n, w, mut v)
+        "code" => if b.mark.lower() == "mermaid" && !last && !is_step_open(s.open_steps, DIAGRAM + n) { diagram(s, b, side, i, n, w, mut v) } else { code(s, b, side, i, n, w, mut v) }
         "rule" => v.col("rule", ui.Box { pad: ui.Insets.xy(0.0, 8.0) }) { mut v => divider(mut v, "l") }
         "steps" => steps(s, b, n, last, w, mut v)
         "quote" => {
