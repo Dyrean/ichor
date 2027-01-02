@@ -9,6 +9,8 @@ pub enum Want {
     Undo { text: str }
     Redo
     CommitWords
+    /// The checks tell how they go with the thread itself.
+    Checks
     HubRepo
     HubList
     HubItem
@@ -22,6 +24,8 @@ pub enum Want {
 pub struct Asked {
     pub id: str
     pub since: i64
+    /// The thread that was open.
+    pub open: str = ""
     pub want: Want
 }
 
@@ -44,7 +48,7 @@ priv struct WordsSaid { message: str = "" }
 pub fn expect(mut s: App, want: Want) -> str {
     s.ask_n += 1
     let id = "native-${s.started}-${s.ask_n}"
-    s.asked.push(Asked { id: id.clone(), since: s.now, want: want.clone() })
+    s.asked.push(Asked { id: id.clone(), since: s.now, open: s.open.clone(), want: want.clone() })
     id
 }
 
@@ -70,7 +74,7 @@ pub fn take_answers(mut s: App) needs { http.Client } fails { Trouble } {
     for a in open {
         let got = (try raw_get(s.base, s.key, "/api/answers/${a.id}")).ok() ?? "\"waiting\""
         if got.starts_with("\"") {
-            let most: i64 = if a.want is .CommitWords { 620 } else { 110 }
+            let most: i64 = if a.want is .CommitWords | .Checks { 620 } else { 110 }
             if s.now - a.since < most { s.asked.push(a.clone()) } else { problem = "That took too long. Try again." }
             continue
         }
@@ -84,6 +88,8 @@ pub fn take_answers(mut s: App) needs { http.Client } fails { Trouble } {
             } else { problem = why }
             continue
         }
+        // What belongs to another thread must not land in this one.
+        if a.open != s.open && a.want is .UndoLook { .. } | .Undo { .. } | .Redo | .CommitWords { continue }
         match a.want {
             .UndoLook { run, text } => {
                 s.undoing = Undoing { run: run.clone(), text: text.clone(), look: std.json.decode<UndoLook>(data) catch { std.json.Bad { .. } => UndoLook {} } }
@@ -107,6 +113,7 @@ pub fn take_answers(mut s: App) needs { http.Client } fails { Trouble } {
                 let said = std.json.decode<WordsSaid>(data) catch { std.json.Bad { .. } => WordsSaid {} }
                 s.commit_msg.set(said.message.split("\n")[0].trim().clone())
             }
+            .Checks => load_view(mut s)?
             _ => hub_answer(mut s, a.want, data)?
         }
     }
@@ -145,6 +152,7 @@ pub fn answer_secret(mut s: App, decline: bool) needs { http.Client } fails { Tr
     let _ = raw_post(s.base, s.key, "/api/sessions/${s.open}/secrets/${a.id}", std.json.encode(SecretBody { decline, values }))?
     s.view.secret = .None
     ready_secrets(mut s)
+    if !decline { tell(mut s, "It runs now. The agent hears how it went.") }
     s.to_end = true
     load_view(mut s)?
 }
@@ -160,16 +168,27 @@ pub fn secret_card(s: App, mut v: ui.View<Msg>) {
     v.col("secret", ui.Box { style: box, gap: 11.0 }) { mut v =>
         v.row("h", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
             draw_ui_icon(mut v, "i", s.icons.key, 16.0)
-            v.text_box("t", "${harness_name(s, s.view.harness)} needs something private", .Fill, .Hug, head)
+            v.text_box("t", "Run this for ${harness_name(s, s.view.harness)}?", .Fill, .Hug, head)
             if !a.url.is_empty() { quiet(mut v, "url", "Get it at ${short(a.url[8..a.url.len()].clone().split("/")[0], 30)}", .OpenUrl { url: a.url.clone() }) }
         }
         v.text_box("why", a.reason, .Fill, .Hug, soft)
+        let well = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(LINE)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(12.0, 9.0) })
+        v.scroll("cmd", ui.Box { style: well, max_h: 150.0 }) { mut v => v.text_box("t", a.command, .Fill, .Hug, v.style(words(FG, font(12.5, ui.FACE_MONO, 18.5)))) }
+        for i in 0..a.notes.len() {
+            v.row("n$i", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.rect("d", ui.Box { style: v.style(ui.Style { bg: .Some(ink(0xe5a86b)), corners: .Circle }), w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 } })
+                v.text_box("t", a.notes[i], .Fill, .Hug, v.style(words(0xe5a86b, font(12.5))))
+            }
+        }
         for i in 0..a.fields.len() {
             if i >= s.secret_lines.len() { break }
             let f = a.fields[i]
             let line = s.secret_lines[i]
             v.row("f$i", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-                v.row("l", ui.Box { w: .Fixed { pt: 150.0 } }) { mut v => v.text_box("t", short(if f.optional { "${f.label} (optional)" } else { f.label }, 26), .Fill, .Hug, muted) }
+                v.col("l", ui.Box { w: .Fixed { pt: 168.0 } }) { mut v =>
+                    v.text_box("t", short(if f.optional { "${f.label} (optional)" } else { f.label }, 28), .Fill, .Hug, v.style(words(FG, font(12.5))))
+                    v.text_box("e", short(f.name, 24), .Fill, .Hug, v.style(words(MUTED, font(11.0, ui.FACE_MONO))))
+                }
                 v.stack("s", ui.Box { h: .Fixed { pt: 34.0 } }) { mut v =>
                     v.text_field("f", if line.value.is_empty() { if f.placeholder.is_empty() { " " } else { f.placeholder } } else { " " }, line, ui.FieldSpec { style: if f.show { plain } else { hidden } }) { move change => .SecretLine { at: i, change: move change } }
                     v.on_key(.Enter, ui.Mods {}, .SendSecret)
@@ -188,9 +207,9 @@ pub fn secret_card(s: App, mut v: ui.View<Msg>) {
             }
         }
         v.row("do", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
-            v.text_box("w", "The agent gets a file to use, not the value. It is deleted in 15 minutes.", .Fill, .Hug, muted)
-            quiet(mut v, "no", "Don't give it", .DeclineSecret)
-            primary(mut v, "yes", "Hand it over", .SendSecret)
+            v.text_box("w", "Runs once. The agent sees the output, with the values blanked out.", .Fill, .Hug, muted)
+            quiet(mut v, "no", "Don't run it", .DeclineSecret)
+            primary(mut v, "yes", "Run it once", .SendSecret)
         }
     }
 }

@@ -219,6 +219,14 @@ pub enum Msg {
     OpenHub { number: i64 }
     Resize { side: bool, to: i64 }
     SetTheme { id: str }
+    SetNotes { on: bool }
+    RunChecks
+    /// Opens a check's output, or closes it.
+    ShowCheck { name: str }
+    FixCheck { name: str }
+    ForkAt { message: i64 }
+    ClearTimers
+    Hook { on: bool }
     LinkDevice
     RemoveDevice { id: str }
     SheetField { at: u64, change: ui.FieldChange }
@@ -299,6 +307,18 @@ pub struct App {
     pub outside: str = ""
     pub hint: Hint = Hint {}
     pub attached: Vec<Carried> = []
+    /// What is written elsewhere and not sent, and where the message box is now: a thread, or empty for a new one.
+    pub drafts: Vec<Draft_> = []
+    pub draft_of: str = ""
+    /// Threads as they were last, to tell what changed.
+    pub known: Vec<Known> = []
+    pub looked: bool = false
+    /// Whether the window has the keyboard.
+    pub focused: bool = false
+    /// The check whose output is open.
+    pub check: str = ""
+    /// The address of an automation that was just made. It can't be shown again.
+    pub hook: str = ""
     /// Questions that the server still works on.
     pub asked: Vec<Asked> = []
     pub ask_n: i64 = 0
@@ -510,6 +530,7 @@ pub fn tell(mut s: App, text: str) {
 
 /// The page for a new thread in `folder`.
 pub fn act_new(mut s: App, folder: str, scratch: bool) {
+    swap_draft(mut s, "")
     if !folder.is_empty() { s.folder = folder.clone() }
     s.open = ""
     s.scratch = scratch
@@ -525,6 +546,7 @@ priv fn is_captain(s: App) -> bool {
 }
 
 pub fn open_thread(mut s: App, id: str) needs { http.Client } fails { Trouble } {
+    swap_draft(mut s, id)
     s.open = id.clone()
     s.page = .Thread
     s.overlay = .None
@@ -580,6 +602,8 @@ fn send_draft(mut s: App, later: bool) needs { http.Client } fails { Trouble } {
         }
         s.scratch = false
         s.open = made.id
+        // What is being sent goes along to its thread.
+        s.draft_of = s.open.clone()
         s.page = .Thread
         s.view = ThreadView { rev: "", harness: c.harness.clone() }
         if !s.next_mode.is_empty() && s.next_mode != s.default_mode { set_mode(s.base, s.key, s.open, s.next_mode)? }
@@ -1501,6 +1525,35 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             // Signs are pictures, which have to be made again in the new colours.
             s.icons.ready = false
         }
+        .RunChecks => ask_thread(mut s, "run_checks", "", .Checks)?
+        .ShowCheck { name } => s.check = if s.check == name { "" } else { name }
+        .FixCheck { name } => if s.view.checks is .Some(c) {
+            for r in c.results {
+                if r.name != name { continue }
+                let text = "Check \"${r.name}\" (`${r.command}`) failed with exit code ${r.code}. Please fix it:\n\n```\n${if r.output.is_empty() { "(no output)" } else { r.output }}\n```"
+                say(s.base, s.key, s.open, text, "", "")?
+                s.check = ""
+                s.to_end = true
+                s.view.rev = ""
+                load_view(mut s)?
+                break
+            }
+        }
+        .ForkAt { message } => {
+            let made = fork_thread(s.base, s.key, s.open, message)?
+            s.threads = threads(s.base, s.key)?
+            open_thread(mut s, made.id)?
+        }
+        .ClearTimers => {
+            clear_timers(s.base, s.key, s.open)?
+            s.threads = threads(s.base, s.key)?
+        }
+        .Hook { on } => {
+            let secret = set_hook(s.base, s.key, s.sheet.id, on)?
+            s.hook = if on && !secret.is_empty() { "${s.base}/api/hooks/$secret" } else { "" }
+            s.automations = automations(s.base, s.key)?
+        }
+        .SetNotes { on } => s.prefs.quiet = !on
         .LinkDevice => {
             s.copy = "${s.base}/#join=${device_link(s.base, s.key)?}"
             s.pair_note = "The link is on your clipboard. It signs in one device with full access, once, in the next 10 minutes."
@@ -1966,6 +2019,7 @@ fn composer(s: App, mut v: ui.View<Msg>) {
             captain_panel(s, mut v)
             secret_card(s, mut v)
             plan_card(s, mut v)
+            checks_bar(s, mut v)
             asks(s, mut v)
             queue_list(s, mut v)
             message_box(s, false, mut v)
@@ -2383,6 +2437,7 @@ pub fn main() -> u8 {
                     open: start.open.clone()
                 }
                 s.draft = Area.new("draft")
+                s.draft_of = s.open.clone()
                 s.sidechat_draft = Area.new("side")
                 s.global_instr = Area.new("instructions")
                 let kept = std.sys.Fs.read_text(prefs_path(home)) catch { _ => "" }
@@ -2483,6 +2538,11 @@ pub fn main() -> u8 {
                     } else if side_pins > 0 {
                         side_pins -= 1
                         let _ = to_newest(mut r, mut s, beside)
+                    }
+                    if r.window(ui.app.MAIN) is .Some(w) { s.focused = w.focused }
+                    for n in news_of(mut s) {
+                        let (title, text) = n
+                        if !s.prefs.quiet { show_note(title, text) }
                     }
                     if load_pics(mut s, mut r) { r.invalidate(ui.app.MAIN) }
                     let (wide, tall) = window_size(mut r)

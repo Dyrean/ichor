@@ -330,6 +330,39 @@ pub fn plan_card(s: App, mut v: ui.View<Msg>) {
     }
 }
 
+/// How the project's checks went after the last turn.
+pub fn checks_bar(s: App, mut v: ui.View<Msg>) {
+    let .Some(c) = s.view.checks else { return }
+    if c.results.is_empty() && c.status != "running" { return }
+    let box = v.style(ui.Style { bg: .Some(ink(PANEL)), border: .Some(ink(LINE)), border_w: 1.0, radius: 11.0, pad: ui.Insets { left: 13.0, top: 6.0, right: 6.0, bottom: 6.0 } })
+    let muted = v.style(words(MUTED, font(12.5, ui.FACE_MEDIUM)))
+    v.col("checks", ui.Box { style: box, gap: 8.0 }) { mut v =>
+        v.row("h", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.text("t", "Checks", muted)
+            v.spacer("s", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
+            for r in c.results {
+                v.row("r${r.name}", ui.Box { style: button_style(mut v, s.check == r.name), w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                    v.on_click(.ShowCheck { name: r.name.clone() })
+                    v.rect("d", ui.Box { style: v.style(ui.Style { bg: .Some(ink(if r.ok { GOOD } else { BLOOD })), corners: .Circle }), w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 } })
+                    v.text("n", short(r.name, 22), v.style(words(if r.ok { SOFT } else { BLOOD_HI }, font(12.5))))
+                }
+            }
+            if c.status == "running" {
+                spinner(mut v, "w", 12.0)
+                v.text("c", short(c.current, 24), v.style(words(MUTED, font(12.5))))
+            }
+            v.spacer("g", .Fill, .Fixed { pt: 1.0 })
+            if c.status != "running" && !s.view.busy { small(mut v, "again", "Run again", .RunChecks) }
+        }
+        for r in c.results {
+            if r.name != s.check { continue }
+            let well = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(LINE)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(12.0, 8.0) })
+            v.scroll("out", ui.Box { style: well, max_h: 180.0 }) { mut v => v.text_box("t", "$$ ${r.command}\n${if r.output.is_empty() { "(no output)" } else { r.output }}", .Fill, .Hug, v.style(words(0xa9a9b6, font(12.0, ui.FACE_MONO, 17.5)))) }
+            if !r.ok { v.row("do", ui.Box { justify: .End, gap: 7.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 6.0, bottom: 4.0 } }) { mut v => primary(mut v, "fix", "Have the agent fix it", .FixCheck { name: r.name.clone() }) } }
+        }
+    }
+}
+
 // ---- Files of the project ----
 
 pub fn files_panel(s: App, mut v: ui.View<Msg>) {

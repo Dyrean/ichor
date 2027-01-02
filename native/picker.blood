@@ -48,6 +48,8 @@ pub struct Prefs {
     pub chat_w: i64 = 400
     pub panel_w: i64 = 560
     pub theme: str = ""
+    /// No news on the desktop.
+    pub quiet: bool = false
 }
 
 pub fn prefs_path(home: str) -> str { std.path.join(home, ".ichor/native.json") }

@@ -201,6 +201,8 @@ pub service PiRpc default PiRpc.Disabled {
     fn read_history()
     /// Runs `gh` in a folder. The browsers of the workspace get what it says as the answer to `qid`.
     fn read_github(workspace_id: str, qid: str, cwd: str, args: Vec<str>) fails { RoamError }
+    /// Runs a command that has private values, in a process of its own. How it went comes with `deliver_secret_results`.
+    fn run_secret(workspace_id: str, session_id: str, job: SecretJob) fails { RoamError }
     /// Starts asking which release of Ichor is the newest. The answer goes to `note_release`.
     fn read_prices()
     fn read_release()
@@ -241,6 +243,7 @@ pub layer PiRpc.Disabled: PiRpc {
     fn read_pull(_read: PullRead) { () }
     fn read_history() { () }
     fn read_github(_workspace_id: str, _qid: str, _cwd: str, _args: Vec<str>) fails { RoamError } { () }
+    fn run_secret(_workspace_id: str, _session_id: str, _job: SecretJob) fails { RoamError } { () }
     fn read_prices() { () }
     fn read_release() { () }
     fn update_ichor(_actor: Participant) fails { RoamError } { () }
@@ -269,6 +272,8 @@ priv enum Scan {
     Files(FilesJob)
     /// The checks of a project, for whoever asked or, without `qid`, for a turn that ended.
     Checks(Asker)
+    /// A command with private values for the agent of this session.
+    Secret(Asker)
     /// A question for an agent outside of the thread, by the command that asked it: see `ask_pi.blood`.
     Quiz(Asker, str)
 }
@@ -302,6 +307,7 @@ priv fn scan_id(scan: Scan, harness: str) -> str {
         .Version => "scan-version-$harness"
         .Files(job) => "scan-files-${job.asker.session_id}-${job.what}"
         .Checks(asker) => "scan-checks-${asker.session_id}"
+        .Secret(asker) => "scan-secret-${asker.session_id}"
         .Quiz(asker, what) => "scan-$what-${asker.session_id}"
     }
 }
@@ -938,6 +944,7 @@ priv fn scan_time(scan: Scan) -> u64 {
     match scan {
         // The first time there can be gigabytes of logs to read.
         .History => SCAN_NS * 10
+        .Secret(_) => (SECRET_SECONDS + 20) * 1000000000
         .Checks(_) => (CHECK_SECONDS + 5) * MAX_CHECKS * 1000000000
         .Quiz(_, _) => ASK_NS + SCAN_NS
         _ => SCAN_NS
@@ -1452,6 +1459,10 @@ priv fn poll_scans(mu: std.sync.Mutex<PiPool>, config: PiConfig) needs { std.sys
                         pool.scans[i].listed = true
                         take_files_answer(mut pool, config, job, line)
                     }
+                    .Secret(asker) => if kind == "secret" && !pool.scans[i].listed {
+                        pool.scans[i].listed = true
+                        note_secret_done(asker.workspace_id, asker.session_id, line)
+                    }
                     .Checks(asker) => if kind == "checks_state" {
                         pool.scans[i].listed = !line.contains("\"status\":\"running\"")
                         take_checks(mut pool, asker, line)
@@ -1488,6 +1499,7 @@ priv fn poll_scans(mu: std.sync.Mutex<PiPool>, config: PiConfig) needs { std.sys
                 // It ended without an answer, and someone may wait for one.
                 match scan {
                     .Files(job) => take_files_answer(mut pool, config, job, "")
+                    .Secret(asker) => note_secret_done(asker.workspace_id, asker.session_id, "")
                     .Checks(asker) => take_checks(mut pool, asker, "{\"type\":\"checks_state\",\"status\":\"failed\"}")
                     .Quiz(asker, what) => take_quiz(mut pool, asker, what, "")
                     _ => ()
@@ -1775,6 +1787,7 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
                 .Some(i) => {
                     let now = pool.procs[i].live.clone()
                     now.busy = pool.procs[i].busy
+                    now.checks = pool.procs[i].checks_json.clone()
                     match pool.procs[i].acp {
                         .Some(acp) => {
                             now.level = acp.current_level.clone()
@@ -1854,6 +1867,11 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
         }
     }
 
+    fn run_secret(workspace_id: str, session_id: str, job: SecretJob) fails { RoamError } {
+        let started = mu.with { mut pool => start_job(mut pool, config, .Secret(Asker { session_id: session_id.clone(), workspace_id: workspace_id.clone(), qid: "" }), "job-secret", std.json.encode(job)) }
+        if !started { fail .Conflict { message: "Another private command of this thread still runs." } }
+    }
+
     fn read_history() {
         if config.program.is_empty() {
             return
@@ -1916,9 +1934,7 @@ pub layer PiRpc.Live(config: PiConfig): PiRpc needs { std.sys.Stdio, std.sys.Fs,
                 }
             }
             total += p.lines.len()
-            for said in p.lines {
-                // Nothing of a secret is kept or shown, should an agent print one.
-                let line = hide_secrets(p.session_id, said)
+            for line in p.lines {
                 let event = parse_pi_event(line)
                 let ends_run = event.event_type == "agent_settled"
                     || (event.command == "prompt" && (!event.success || event.disposition == "handled" || event.disposition == "finished"))

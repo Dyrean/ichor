@@ -65,6 +65,12 @@ priv fn general(s: App, mut v: ui.View<Msg>) {
             segments(mut v, "modes", [("ask", "Ask"), ("edit", "Edit"), ("full", "Full")], s.default_mode) { id => .SetDefaultMode { mode: id.clone() } }
         }
     }
+    block_of(mut v, "notes", "Notifications", "") { mut v =>
+        setting(mut v, "n", true) { mut v =>
+            names(mut v, "Tell me on the desktop", "", "When an agent is done, stops early or needs you, unless you are looking at it.")
+            switch(mut v, "tog", !s.prefs.quiet, .SetNotes { on: s.prefs.quiet })
+        }
+    }
     block_of(mut v, "look", "Theme", "") { mut v => theme_choice(s, mut v) }
     block_of(mut v, "version", "Ichor", "") { mut v =>
         setting(mut v, "v", true) { mut v =>

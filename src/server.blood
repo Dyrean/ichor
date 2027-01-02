@@ -465,6 +465,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
             } else if !(std.sys.Fs.exists(s.cwd) catch { std.sys.IoError { .. } => false }) {
                 s.folder_gone = 1
             }
+            s.needs = if !PiRpc.live(s.id).asks.is_empty() { "asks for permission" } else if secret_ask(s.id)?.is_some() { "needs something private" } else if get_session_plan(s.id)?.plan is .Some(p) && p.status == "draft" { "has a plan for you" } else { "" }
         }
         return .Reply(http.Response.json(200, sessions))
     }
@@ -922,10 +923,12 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     }
     if rid == ROUTE_SECRET {
         require_decide(actor, "answer for the owner")?
-        let id = get_session(actor, req.param(0) ?? "")?.id
+        let thread = get_session(actor, req.param(0) ?? "")?
         let ask = std.num.parse_i64(req.param(1) ?? "") catch { std.Malformed { .. } | std.Overflow { .. } => fail .BadRequest { message: "not a question" } }
-        let told = answer_secret(id, ask, decode_json_body<SecretBody>(req)?)?
-        let _ = send_message(actor, id, told, ModelChoice {}, [])?
+        match answer_secret(thread.id, session_root(thread)?, ask, decode_json_body<SecretBody>(req)?)? {
+            .Some(job) => PiRpc.run_secret(actor.workspace_id, thread.id, job)?
+            .None => { let _ = send_message(actor, thread.id, "I won't run that with something private. Go on without it, or tell me another way.", ModelChoice {}, [])? }
+        }
         publish_sync(actor.workspace_id, "message.created")
         return .Reply(http.Response.json(200, "ok"))
     }
@@ -1296,6 +1299,7 @@ priv fn follow_clock() needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env, s
                 woken.push(w.clone())
             }
         }
+        for w in deliver_secret_results()? { if !woken.contains(w) { woken.push(w.clone()) } }
         for w in run_due_automations()? {
             if !woken.contains(w) {
                 woken.push(w.clone())
@@ -1361,7 +1365,6 @@ pub layer RoamTicker: http.Ticker needs { sql.Db, std.sys.Clock, std.sys.Fs, std
         }
         if clock {
             follow_clock()
-            sweep_secrets(false)
             // Reports that waited for a larger budget go on without an agent having said something.
             mu.with { mut t => t.due = true }
         }

@@ -97,7 +97,8 @@ pub fn home_view(s: App, mut v: ui.View<Msg>) {
     let rest: Vec<Thread> = []
     for t in s.threads {
         if !current(s, t) { continue }
-        if works(s, t) { busy.push(t.clone()) }
+        if !t.needs.is_empty() { asks.push(t.clone()) }
+        else if works(s, t) { busy.push(t.clone()) }
         else if failed(t) { asks.push(t.clone()) }
         else if t.is_lead == 0 && t.parent_id.is_empty() && rest.len() < 6 { rest.push(t.clone()) }
     }

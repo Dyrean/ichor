@@ -68,6 +68,8 @@ pub struct ThreadView {
     pub secret: Option<SecretAsk> = .None
     /// Whether the last undo can be put back.
     pub redo: bool = false
+    /// How the project's checks went after the last turn.
+    pub checks: Option<ChecksState> = .None
 }
 
 /// What an agent has said and done since its last finished message.
@@ -83,6 +85,8 @@ pub struct LiveTurn {
     pub level: str = ""
     /// What the agent offers after a `/`.
     pub commands: Vec<AcpCommandInfo> = []
+    /// How the project's checks went last, as `ChecksState`, or empty.
+    pub checks: str = ""
 }
 
 @derive(Eq, Show)
@@ -500,7 +504,7 @@ priv fn said_by_person(m: Message) -> Block {
     // The skills that it names, which the agent got the paths of.
     if (try text.find(SKILLS_MARK)).ok() is .Some(at) { text = text[0..at].clone() }
     // By its run it can be taken back.
-    Block { kind: "you", text, items, mark: m.run_id.clone() }
+    Block { kind: "you", text, items, mark: m.run_id.clone(), level: m.id }
 }
 
 @derive(sql.Row)
@@ -688,11 +692,14 @@ pub fn thread_view(actor: Participant, session_id: str, have: str) -> str needs 
     let secret: Option<SecretAsk> = if participant_role(actor).can_decide() { secret_ask(session_id)? } else { .None }
     let secret_id: i64 = match secret { .Some(a) => a.id, .None => 0 }
     let redo = !live.busy && last_undone(session_id)?.is_some()
+    let checks: Option<ChecksState> = if live.checks.is_empty() { .None } else { (try std.json.decode<ChecksState>(live.checks)).ok() }
+    let checks_rev: i64 = 0
+    for b in std.bytes.of_str(live.checks) { checks_rev = (checks_rev * 31 + b.to_i64()) % 1000003 }
     let waiting: i64 = 0
     for q in queue { waiting = (waiting * 31 + q.id) % 1000003 }
     let plan_rev: i64 = if planned.mode { 1 } else { 0 }
     if planned.plan is .Some(p) { for b in std.bytes.of_str(std.json.encode(p)) { plan_rev = (plan_rev * 31 + b.to_i64()) % 1000003 } }
-    let rev = "$secret_id.$redo.$waiting.$plan_rev.$again.$left.${usage.total}.${usage.used}.$newest.${msgs.len()}.${live.seq}.${live.busy}.${session.harness}.${session.mode}.${session.run_status}"
+    let rev = "$checks_rev.$secret_id.$redo.$waiting.$plan_rev.$again.$left.${usage.total}.${usage.used}.$newest.${msgs.len()}.${live.seq}.${live.busy}.${session.harness}.${session.mode}.${session.run_status}"
     if rev == have {
         return "{\"rev\":${std.json.encode(rev)},\"same\":true}"
     }
@@ -742,6 +749,7 @@ pub fn thread_view(actor: Participant, session_id: str, have: str) -> str needs 
         ended
         secret
         redo
+        checks
     })
 }
 
@@ -801,7 +809,7 @@ test "results find their calls, and cards and artifacts stand for themselves" {
 
 test "files that came with a message are named apart from its words" {
     let m = Message { id: 1, session_id: "s", author: "Me", author_kind: "human", body: "Look\n\nAttached files:\n- /x/a b.txt\n- /y/c.pdf", created_at: "", run_id: "", images: "a.png" }
-    assert said_by_person(m) == Block { kind: "you", text: "Look", items: ["picture:a.png", "a b.txt", "c.pdf"] }
+    assert said_by_person(m) == Block { kind: "you", text: "Look", items: ["picture:a.png", "a b.txt", "c.pdf"], level: 1 }
     assert without_tags("a <!-- x\n--> <b>b</b><br>c é\n```\n<i>\n```\n1 < 2 <https://x.y>") == "a  b\nc é\n```\n<i>\n```\n1 < 2 <https://x.y>"
     m.body = "Look\n\nAttached files:\nnone"
     assert said_by_person(m).items.len() == 1 && said_by_person(m).text == m.body

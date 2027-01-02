@@ -19,6 +19,8 @@ pub enum SheetKind {
     Undo
     Project
     Agent
+    /// A pull request to be woken by.
+    Watch
 }
 
 @derive(Eq, Copy)
@@ -179,6 +181,7 @@ pub fn open_sheet(mut s: App, kind: SheetKind, id: str) needs { http.Client } fa
     s.menu = Menu {}
     s.overlay = .None
     s.pick.open = false
+    s.hook = ""
     let k = blank(s, kind, id)
     let t = thread_of(s, id)
     match kind {
@@ -265,6 +268,7 @@ pub fn open_sheet(mut s: App, kind: SheetKind, id: str) needs { http.Client } fa
             k.body = std.text.join(a.command, " ")
         }
         .SaveFile | .AddPlugin | .Branch | .Undo | .None => ()
+        .Watch => if t is .Some(x) { k.name.set(x.pull_url) }
     }
     s.sheet = move k
 }
@@ -357,6 +361,10 @@ pub fn save_sheet(mut s: App) needs { http.Client } fails { Trouble } {
             if name.is_empty() { fail Trouble { say: "Give the project a name." } }
             promote_thread(base, key, id, name)?
             tell(mut s, "Made a project. The files stayed where they are.")
+        }
+        .Watch => {
+            watch_pull(base, key, id, name)?
+            tell(mut s, if name.is_empty() { "It watches no pull request any more." } else { "Watching it." })
         }
         .Undo => {
             let u = s.undoing
@@ -639,12 +647,13 @@ pub fn sheet_overlay(s: App, mut v: ui.View<Msg>) {
         .AddPlugin => if k.found.status == "ready" { (k.found.title.clone(), k.found.description.clone(), "Add") } else { ("Add a plugin", "From a Git repository or a folder on this computer. You see what is in it before anything of it is used.", "Look inside") }
         .PluginSettings => (plugin_title(s, k.id), "", "Save")
         .Undo => ("Take this message back?", "It and everything after it leave the conversation, and your words go back into the message box. You can put it all back until you send something new.", "Take it back")
+        .Watch => ("Watch a pull request", "The thread goes on when its checks fail or pass, when someone reviews or comments, and when it no longer merges. Leave it empty to stop.", "Save")
         .Project => ("Project settings", "For every agent that works in this folder. They are kept in Ichor, not in the project.", "Save")
         .Agent => (if k.id.is_empty() { "Add an agent" } else { "Set up ${harness_name(s, k.id)}" }, if k.id.is_empty() { "Any agent that speaks ACP." } else { "Leave things empty to start it as usual." }, "Save")
         .Branch => ("New branch", "Starts from where the project is now, and switches the folder to it for every thread that uses it.", "Create and switch")
         .None => return
     }
-    let small = k.kind == .Rename || k.kind == .Promote || k.kind == .Limits || k.kind == .SaveFile || k.kind == .Branch || k.kind == .Undo
+    let small = k.kind == .Rename || k.kind == .Promote || k.kind == .Limits || k.kind == .SaveFile || k.kind == .Branch || k.kind == .Undo || k.kind == .Watch
     v.col("sheet", ui.Box { style: back, w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
         // A press beside it does nothing: what was written would be lost.
         v.on_click(.Nothing)
@@ -680,6 +689,7 @@ pub fn sheet_overlay(s: App, mut v: ui.View<Msg>) {
                     .AddPlugin => add_plugin_body(s, mut v)
                     .PluginSettings => plugin_settings_body(s, mut v)
                     .Undo => undo_body(s, mut v)
+                    .Watch => label(mut v, "name", "Address", "") { mut v => line(mut v, "f", "https://github.com/owner/repo/pull/12", k.name, .Name) }
                     .Project => {
                         label(mut v, "memory", "Notes for agents", "How tests and builds run, quirks, conventions") { mut v => words_box(mut v, "b", "Run the tests with: make check", k.plan, .Plan, 5) }
                         label(mut v, "checks", "Checks", "Run when an agent says it is done. One on a line, as name: command") { mut v => words_box(mut v, "b", "Tests: make check", k.rules, .Rules, 3) }
@@ -870,5 +880,22 @@ priv fn automation_body(s: App, mut v: ui.View<Msg>) {
     tick_line(s, mut v, "single", "Go on in the same thread", if k.single { "Each run remembers the last." } else { "Each run starts a thread of its own." }, k.single)
     label(mut v, "most", "Most runs a day", "Empty for no limit") { mut v =>
         v.col("w", ui.Box { w: .Fixed { pt: 110.0 } }) { mut v => line(mut v, "f", "No limit", k.most, .Most) }
+    }
+    if !k.id.is_empty() {
+        let has = s.automations.any(|x| x.automation.id == k.id && x.automation.hook != 0)
+        label(mut v, "hook", "Webhook", "A POST to this address starts it. The agent sees what was sent, as information") { mut v =>
+            if !s.hook.is_empty() {
+                v.row("url", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    let well = v.style(ui.Style { bg: .Some(ink(BG)), border: .Some(ink(LINE)), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(12.0, 8.0) })
+                    v.col("w", ui.Box { style: well }) { mut v => v.text_box("t", s.hook, .Fill, .Hug, v.style(words(FG, font(12.0, ui.FACE_MONO, 17.0)))) }
+                    quiet(mut v, "copy", "Copy", .CopyText { text: s.hook.clone() })
+                }
+                v.text("once", "It is shown only now. Whoever has it can start this.", v.style(words(0xe5a86b, font(12.5))))
+            }
+            v.row("do", ui.Box { gap: 7.0 }) { mut v =>
+                quiet(mut v, "new", if has { "Make a new address" } else { "Make an address" }, .Hook { on: true })
+                if has { quiet(mut v, "off", "Take it away", .Hook { on: false }) }
+            }
+        }
     }
 }

@@ -199,6 +199,7 @@ pub fn main() -> u8 {
                 let _ = answer_checks(first_line())
                 return 0
             }
+            if cmd == "job-secret" { return write_out_line("${std.json.encode(run_secret_job(first_line()))}\n") }
             if cmd == "job-ask" {
                 return write_out_line("${std.json.encode(answer_quiz(first_line()))}\n")
             }

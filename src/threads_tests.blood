@@ -264,7 +264,7 @@ test "a notice reaches the Inbox, with the way back to its thread" {
         let empty = handle_mcp_request(owner, s, r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"notify_person","arguments":{"title":" "}}}"#)
         assert empty is .Some(why) && why.contains("needs a title")
         // A question for something private shows in the thread, and is no message.
-        let asked = handle_mcp_request(owner, s, r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"request_secret","arguments":{"reason":"To publish","fields":[{"name":"token","label":"npm token"}]}}}"#)
+        let asked = handle_mcp_request(owner, s, r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"request_secret","arguments":{"reason":"To publish","command":"npm publish $NPM_TOKEN","fields":[{"name":"NPM_TOKEN","label":"npm token"}]}}}"#)
         assert asked is .Some(told) && told.contains("End your turn")
         assert thread_view(owner, s.id, "")?.contains("\"label\":\"npm token\"")
         assert list_objects(owner.workspace_id, .Some("inbox"))?.len() == 1

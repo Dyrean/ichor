@@ -736,3 +736,30 @@ test "the line beside the sidebar makes it wider" {
         assert s.prefs.side_w == 200
     }
 }
+
+test "checks are shown, run again and given back to the agent" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/sessions/s1/messages", 202, "null")
+        http.ClientStubCtrl.on_post("/api/sessions/s1/fork", 201, r#"{"id":"s9","title":"Fork: One"}"#)
+        http.ClientStubCtrl.on_get("/api/sessions", 200, r#"[{"id":"s1","title":"One"},{"id":"s9","title":"Fork: One"}]"#)
+        http.ClientStubCtrl.on_get("/api/sessions/s1/view", 200, r#"{"rev":"2"}"#)
+        http.ClientStubCtrl.on_get("/api/sessions/s9/view", 200, r#"{"rev":"1"}"#)
+        let s = sample()
+        s.open = "s1"
+        s.page = .Thread
+        s.view = ThreadView { rev: "1", checks: .Some(Checks { status: "failed", results: [CheckDone { name: "Tests", command: "make", code: 2, output: "no" }] }) }
+        let bar = ui.key("frame").child("root").child("main").child("foot").child("composer").child("checks")
+        assert pressed(s, bar.child("h").child("rTests"))[0] is .ShowCheck { name: "Tests" }
+        assert pressed(s, bar.child("h").child("again"))[0] is .RunChecks
+        act(mut s, .ShowCheck { name: "Tests" })?
+        assert pressed(s, bar.child("do").child("fix"))[0] is .FixCheck { name: "Tests" }
+        act(mut s, .FixCheck { name: "Tests" })?
+        assert s.view.rev == "2" && s.check.is_empty()
+        s.draft_of = "s1"
+        s.draft.set("mine")
+        act(mut s, .ForkAt { message: 4 })?
+        assert s.open == "s9" && s.draft.text().is_empty()
+        act(mut s, .GoBack { by: -1 })?
+        assert s.open == "s1" && s.draft.text() == "mine"
+    }
+}

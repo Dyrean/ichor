@@ -343,13 +343,21 @@ pub fn init_schema() needs { sql.Db } fails { RoamError } {
         created_at TEXT NOT NULL,
         seen_at TEXT NOT NULL
     );
-    CREATE TABLE IF NOT EXISTS secret_asks (
+    DROP TABLE IF EXISTS secret_asks;
+    CREATE TABLE IF NOT EXISTS secret_commands (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         session_id TEXT NOT NULL,
         reason TEXT NOT NULL,
+        command TEXT NOT NULL,
         url TEXT NOT NULL,
         fields_json TEXT NOT NULL,
         created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS secret_results (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        body TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS answers (
         id TEXT PRIMARY KEY,
@@ -552,7 +560,7 @@ priv fn visible_sessions(actor: Participant, id: Option<str>) -> Vec<Session> ne
                 OR EXISTS (SELECT 1 FROM automations a WHERE a.session_id = s.id AND a.enabled = 1)
                 OR EXISTS (SELECT 1 FROM session_plans p WHERE p.session_id = s.id AND p.plan_json <> 'null')
                 OR EXISTS (SELECT 1 FROM thread_parents t WHERE t.parent_id = s.id)) AS pending_work,
-               COALESCE((SELECT h.harness FROM session_harnesses h WHERE h.session_id = s.id), 'pi') AS harness
+               COALESCE((SELECT h.harness FROM session_harnesses h WHERE h.session_id = s.id), 'pi') AS harness, '' AS needs
         FROM sessions s LEFT JOIN session_dirs d ON d.session_id = s.id LEFT JOIN pulls g ON g.session_id = s.id
         LEFT JOIN scratch_folders f ON f.workspace_id = s.workspace_id AND f.cwd = d.cwd
         WHERE s.workspace_id = ?
@@ -565,7 +573,7 @@ priv fn visible_sessions(actor: Participant, id: Option<str>) -> Vec<Session> ne
                '' AS about,
                '' AS timer_at,
                '' AS pull_url, 0 AS pull_number, '' AS pull_status, '' AS goal, -1.0 AS goal_share, 0 AS proposed,
-               0 AS settled, 0 AS snoozed_until, 0 AS tokens_used, 0 AS pending_work, 'pi' AS harness
+               0 AS settled, 0 AS snoozed_until, 0 AS tokens_used, 0 AS pending_work, 'pi' AS harness, '' AS needs
         FROM pi_index i
         WHERE ? = 1 AND i.id <> '' AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = i.id)
         """
@@ -659,7 +667,6 @@ pub fn delete_session(actor: Participant, session_id: str) needs { sql.Db, std.s
     }
     PiRpc.forget(session_id)
     forget_ties(session_id)?
-    forget_secrets(session_id)
     for dir in [images_dir(), files_dir()] {
         std.sys.Fs.remove_tree(std.path.join(dir, session_id)) catch { std.sys.IoError { .. } => fail .Storage { message: "could not delete this session's files" } }
     }
@@ -672,7 +679,7 @@ pub fn delete_session(actor: Participant, session_id: str) needs { sql.Db, std.s
     ] {
         let _ = sql.exec(statement, [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     }
-    for table in ["documents", "queued", "undone_messages", "session_modes", "session_rules", "messages", "agent_runs", "session_entries", "pi_imports", "session_dirs", "archived_sessions", "thread_organization", "session_harnesses", "pi_parked", "session_artifacts", "session_plans", "mcp_tokens", "secret_asks"] {
+    for table in ["documents", "queued", "undone_messages", "session_modes", "session_rules", "messages", "agent_runs", "session_entries", "pi_imports", "session_dirs", "archived_sessions", "thread_organization", "session_harnesses", "pi_parked", "session_artifacts", "session_plans", "mcp_tokens", "secret_commands", "secret_results"] {
         let _ = sql.exec("DELETE FROM $table WHERE session_id = ?", [sql.text(session_id)]) catch { err => fail map_sql_err(err) }
     }
     // Remove an unpromoted scratch folder once no threads use it anymore.

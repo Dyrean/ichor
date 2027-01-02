@@ -37,11 +37,14 @@ pub struct Thread {
     pub goal: str = ""
     pub goal_share: f64 = -1.0
     pub timer_at: str = ""
+    pub pull_url: str = ""
     pub pull_number: i64 = 0
     pub pull_status: str = ""
     pub settled: i64 = 0
     /// In milliseconds since 1970.
     pub snoozed_until: i64 = 0
+    /// What its agent waits for, such as `asks for permission`.
+    pub needs: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -90,6 +93,8 @@ pub struct Automation {
     pub enabled: i64 = 1
     pub single: i64 = 0
     pub max_per_day: i64 = 0
+    /// 1 when an address starts it.
+    pub hook: i64 = 0
 }
 
 @derive(std.Json, Eq, Show)
@@ -343,7 +348,19 @@ pub struct ThreadView {
     pub secret: Option<SecretAsk> = .None
     /// Whether the message that was taken back last can come back.
     pub redo: bool = false
+    pub checks: Option<Checks> = .None
 }
+
+/// How a project's checks went: `running`, `passed` or `failed`.
+@derive(std.Json, Eq, Show)
+pub struct Checks {
+    pub status: str = ""
+    pub current: str = ""
+    pub results: Vec<CheckDone> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CheckDone { pub name: str = "", pub command: str = "", pub ok: bool = false, pub code: i64 = 0, pub output: str = "" }
 
 @derive(std.Json, Eq, Show)
 pub struct SecretField {
@@ -359,6 +376,10 @@ pub struct SecretField {
 pub struct SecretAsk {
     pub id: i64
     pub reason: str = ""
+    /// What runs with the values. The agent sees what it prints, without them.
+    pub command: str = ""
+    /// What to look at first.
+    pub notes: Vec<str> = []
     pub url: str = ""
     pub fields: Vec<SecretField> = []
 }
@@ -688,8 +709,9 @@ pub fn promote_thread(base: str, key: str, id: str, title: str) needs { http.Cli
     let _ = send<TitleBody>(base, "/api/sessions/$id/promote", key, TitleBody { title: title.clone() })?
 }
 
-pub fn fork_thread(base: str, key: str, id: str) -> Thread needs { http.Client } fails { Trouble } {
-    let made = send<ForkBody>(base, "/api/sessions/$id/fork", key, ForkBody { message_id: 0 })?
+/// `message` is the last one that goes along, or 0 for all.
+pub fn fork_thread(base: str, key: str, id: str, message: i64 = 0) -> Thread needs { http.Client } fails { Trouble } {
+    let made = send<ForkBody>(base, "/api/sessions/$id/fork", key, ForkBody { message_id: message })?
     std.json.decode<Thread>(made) catch { std.json.Bad { .. } => fail Trouble { say: "Could not read the new thread." } }
 }
 
@@ -1220,4 +1242,18 @@ pub fn save_agent(base: str, key: str, a: AgentSetup) needs { http.Client } fail
 pub fn device_link(base: str, key: str) -> str needs { http.Client } fails { Trouble } {
     let raw = raw_post(base, key, "/api/devices/link", "{}")?
     std.json.decode<str>(raw) catch { std.json.Bad { .. } => fail Trouble { say: "No link could be made." } }
+}
+
+@derive(std.Json)
+struct UrlBody { url: str }
+
+/// Wakes the thread when the pull request needs something. An empty address ends that.
+pub fn watch_pull(base: str, key: str, id: str, url: str) needs { http.Client } fails { Trouble } { let _ = send<UrlBody>(base, "/api/sessions/$id/pull", key, UrlBody { url: url.clone() })? }
+
+pub fn clear_timers(base: str, key: str, id: str) needs { http.Client } fails { Trouble } { raw_delete(base, key, "/api/sessions/$id/timers")? }
+
+/// Makes a new secret address that starts an automation, or takes it away. Returns its secret part.
+pub fn set_hook(base: str, key: str, id: str, on: bool) -> str needs { http.Client } fails { Trouble } {
+    let raw = send<OnBody>(base, "/api/automations/$id/hook", key, OnBody { on })?
+    std.json.decode<str>(raw) catch { std.json.Bad { .. } => "" }
 }

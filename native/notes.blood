@@ -1,0 +1,96 @@
+namespace native
+
+// What is told on the desktop while someone looks elsewhere: an agent is done, stopped early, or needs them.
+
+/// How a thread was when it was last looked at.
+@derive(Eq)
+pub struct Known {
+    pub id: str
+    pub status: str
+    pub needs: str
+}
+
+/// What is new since the last time: a title and a text each. The first look tells nothing.
+pub fn news_of(mut s: App) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let now: Vec<Known> = []
+    for t in s.threads {
+        now.push(Known { id: t.id.clone(), status: t.run_status.clone(), needs: t.needs.clone() })
+        // Someone who looks at the thread sees it anyway. A crew reports to its Captain.
+        if !s.looked || !t.parent_id.is_empty() || t.archived != 0 || (s.focused && s.page == .Thread && s.open == t.id) { continue }
+        let was = Known { id: "", status: t.run_status.clone(), needs: "" }
+        for k in s.known { if k.id == t.id { was = k.clone() } }
+        let agent = harness_name(s, t.harness)
+        if !t.needs.is_empty() && t.needs != was.needs { out.push((title_of(t), "$agent ${t.needs}.")) } else if was.status == "running" && t.run_status == "completed" { out.push((title_of(t), "$agent is done.")) } else if was.status == "running" && (t.run_status == "failed" || t.run_status == "interrupted") { out.push((title_of(t), "$agent stopped early.")) }
+    }
+    s.known = now
+    s.looked = true
+    out
+}
+
+/// Shows it with what the desktop has for that.
+pub fn show_note(title: str, text: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    for a in ["-c", r#"if command -v notify-send >/dev/null 2>&1; then notify-send -a Ichor -i ichor -- "$1" "$2"; elif command -v osascript >/dev/null 2>&1; then osascript -e 'on run a' -e 'display notification (item 2 of a) with title (item 1 of a)' -e 'end run' "$1" "$2"; fi >/dev/null 2>&1 </dev/null &"#, "sh", title.clone(), text.clone()] { cmd.args.push(a.clone()) }
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+// ---- What is written in each thread and not sent yet ----
+
+pub struct Draft_ {
+    pub of: str
+    pub text: str
+    pub attached: Vec<Carried> = []
+    pub mentioned: Vec<(str, str)> = []
+}
+
+/// Puts away what is in the message box for where it was written, and takes out what was written for `to`: a thread, or
+/// empty for a new one.
+pub fn swap_draft(mut s: App, to: str) {
+    if s.draft_of == to { return }
+    let rest: Vec<Draft_> = []
+    let next = Draft_ { of: to.clone(), text: "" }
+    for d in s.drafts {
+        if d.of == to { next = d.clone() } else if d.of != s.draft_of { rest.push(d.clone()) }
+    }
+    let text = s.draft.text()
+    if !text.trim().is_empty() || !s.attached.is_empty() { rest.push(Draft_ { of: s.draft_of.clone(), text, attached: s.attached.clone(), mentioned: s.mentioned.clone() }) }
+    s.drafts = rest
+    s.draft_of = to.clone()
+    s.draft.set(next.text)
+    s.attached = next.attached.clone()
+    s.mentioned = next.mentioned.clone()
+    s.options = []
+}
+
+test "what is written stays with its thread" {
+    let s = App { base: "", key: "", folder: "", draft: Area.new("draft") }
+    s.draft.set("for a new one")
+    swap_draft(mut s, "a")
+    assert s.draft.text().is_empty()
+    s.draft.set("for a")
+    s.attached = [Carried { path: "/x.png" }]
+    swap_draft(mut s, "b")
+    assert s.draft.text().is_empty() && s.attached.is_empty()
+    swap_draft(mut s, "a")
+    assert s.draft.text() == "for a" && s.attached.len() == 1
+    swap_draft(mut s, "")
+    assert s.draft.text() == "for a new one" && s.attached.is_empty() && s.drafts.len() == 1
+}
+
+test "only news is told, and not about what one looks at" {
+    let s = App { base: "", key: "", folder: "" }
+    s.threads = [Thread { id: "a", title: "A", run_status: "running" }, Thread { id: "b", title: "B", run_status: "running" }, Thread { id: "c", parent_id: "a", run_status: "running" }]
+    assert news_of(mut s).is_empty()
+    for i in 0..3u64 { s.threads[i].run_status = "completed" }
+    s.page = .Thread
+    s.open = "b"
+    s.focused = true
+    let told = news_of(mut s)
+    assert told.len() == 1 && told[0].0 == "A" && told[0].1.contains("done") && news_of(mut s).is_empty()
+    s.threads[1].needs = "asks for permission"
+    assert news_of(mut s).is_empty()
+    s.focused = false
+    s.threads[0].needs = "asks for permission"
+    assert news_of(mut s).len() == 1
+}

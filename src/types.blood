@@ -159,6 +159,8 @@ pub struct Session {
     pub snoozed_until: i64 = 0
     /// Which harness runs this session: `pi`, `antigravity`, `opencode`, `claude`, or `codex`.
     pub harness: str = "pi"
+    /// What its agent waits for a person with, in a few words that go after its name. Only lists of threads have it.
+    pub needs: str = ""
 }
 
 /// A message in a session. `author_kind` is `human`, `agent` (plain text), `error`, `output` (of a

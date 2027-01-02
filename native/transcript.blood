@@ -442,6 +442,7 @@ priv fn yours(s: App, b: Block, side: bool, i: u64, n: u64, w: f32, size: f32, m
         if near {
             icon_button(s, mut v, "copy", s.icons.copy, "Copy", .CopyText { text: b.text.clone() })
             if !side && !b.mark.is_empty() && !s.view.busy { icon_button(s, mut v, "undo", s.icons.restore, "Take it back", .UndoMessage { run: b.mark.clone(), text: b.text.clone() }) }
+            if !side && b.level > 0 { icon_button(s, mut v, "fork", s.icons.fork, "Fork the thread from here", .ForkAt { message: b.level }) }
         }
         v.col("bubble", ui.Box { style: bubble, w: .Hug, max_w: w * 0.82, gap: 6.0 }) { mut v =>
             let ws = words_in(s, b, n, w, size, mut v)
@@ -634,6 +635,15 @@ pub fn transcript(s: App, mut v: ui.View<Msg>) {
                         }
                     }
                     transcript_of(s, s.view, false, w, mut v)
+                    if thread_of(s, s.open) is .Some(t) {
+                        let wake = time_left(t.timer_at, s.now)
+                        if !wake.is_empty() && !s.view.busy {
+                            v.row("timer", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                                v.text("t", "Goes on by itself in $wake.", v.style(words(MUTED, font(13.0))))
+                                quiet(mut v, "no", "Don't", .ClearTimers)
+                            }
+                        }
+                    }
                     if s.view.redo {
                         v.row("redo", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
                             v.text("t", "You took back a message and what followed.", v.style(words(MUTED, font(13.0))))

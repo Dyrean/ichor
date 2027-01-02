@@ -71,6 +71,7 @@ pub fn captains_of(s: App) -> Vec<Thread> {
 
 /// What to say about a thread in a few words, or empty.
 pub fn said_of(s: App, t: Thread) -> str {
+    if !t.needs.is_empty() { return "${harness_name(s, t.harness)} ${t.needs}" }
     if works(s, t) { return if t.id == s.open && !s.view.doing.is_empty() { s.view.doing.clone() } else { "Working" } }
     if t.run_status == "failed" { return "Stopped early" }
     if t.run_status == "interrupted" { return "Interrupted" }
@@ -119,7 +120,9 @@ pub fn thread_row(s: App, t: Thread, show_project: bool, mut v: ui.View<Msg>) {
         v.on_click(.Open { id: t.id.clone() })
         mark_of(s, t, mut v, if t.is_lead != 0 { 16.0 } else { 14.0 })
         v.text_box("title", short(title_of(t), if show_project { 20 } else { 25 }), .Fill, .Fixed { pt: 18.0 }, title)
-        if works(s, t) {
+        if !t.needs.is_empty() {
+            v.rect("ask", ui.Box { style: v.style(ui.Style { bg: .Some(ink(0xe5a86b)), corners: .Circle }), w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 } })
+        } else if works(s, t) {
             spinner(mut v, "live", 12.0)
         } else if failed(t) {
             v.rect("bad", ui.Box { style: v.style(ui.Style { bg: .Some(ink(BLOOD)), corners: .Circle }), w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 } })
@@ -243,6 +246,7 @@ pub fn menu_overlay(s: App, mut v: ui.View<Msg>) {
                 if t.scratch != 0 { item(mut v, "promote", s.icons.folder, "Turn into a project…", .OpenSheet { kind: .Promote, id: id.clone() }) }
                 gap_line(mut v, "g2")
                 item(mut v, "copyid", s.icons.copy, "Copy ID", .Do { id: id.clone(), act: .CopyId })
+                item(mut v, "watch", s.icons.pull, if t.pull_url.is_empty() { "Watch a pull request…" } else { "Watching #${t.pull_number}…" }, .OpenSheet { kind: .Watch, id: id.clone() })
                 item(mut v, "project", s.icons.tune_m, "Project settings…", .OpenSheet { kind: .Project, id: id.clone() })
                 item(mut v, "editor", s.icons.open, "Open in your editor", .OpenEditor { id: id.clone() })
                 item(mut v, "copydir", s.icons.copy, "Copy folder path", .Do { id: id.clone(), act: .CopyFolder })
