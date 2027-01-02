@@ -185,7 +185,7 @@ pub fn compose_buttons(s: App, tight: bool, mut v: ui.View<Msg>) {
         if on && !tight { v.text("t", "Plan", v.style(words(BLOOD_HI, font(13.0)))) }
     }
     hint_on(s, mut v, if on { "Plan mode is on: you approve a plan first" } else { "Make a plan before changing anything" })
-    icon_button(s, mut v, "attach", s.icons.clip, "Attach files. Ctrl+Shift+V pastes a picture", .PickFiles)
+    icon_button(s, mut v, "attach", s.icons.clip, "Attach files. Ctrl+V pastes a screenshot", .PickFiles)
 }
 
 /// What an agent may do, to choose from.
@@ -224,13 +224,19 @@ pub fn attached_row(s: App, mut v: ui.View<Msg>) {
     v.row("files", ui.Box { gap: 6.0, align: .Center }) { mut v =>
         let n: u64 = 0
         for a in s.attached {
-            if n < 5 {
+            if n < 5 && is_picture(a.path) {
+                let at = n
+                v.row("f$n", ui.Box { style: pill_style(mut v, false), w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    picture(s, mut v, "p", "mine:${a.path}", 110.0, 54.0)
+                    icon_button(s, mut v, "x", s.icons.close, "Leave it out", .Unattach { index: at })
+                }
+            } else if n < 5 {
                 let at = n
                 v.row("f$n", ui.Box { style: pill_style(mut v, false), w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
                     v.on_click(.Unattach { index: at })
                     v.describe_click_label("Leave it out")
-                    draw_ui_icon(mut v, "i", if is_picture(a.path) { s.icons.picture } else { s.icons.file }, 13.0)
-                    v.text("t", if a.own { "Pasted picture" } else { short(folder_name(a.path), 22) }, v.style(words(FG, font(12.5))))
+                    draw_ui_icon(mut v, "i", s.icons.file, 13.0)
+                    v.text("t", short(folder_name(a.path), 22), v.style(words(FG, font(12.5))))
                     draw_ui_icon(mut v, "x", s.icons.close, 10.0)
                 }
             }
@@ -452,9 +458,12 @@ d=$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/ichor-pick.XXXXXX") || exit 1
 (
   if [ "$1" = clip ]; then
     p="$d/picture.png"
-    if command -v wl-paste >/dev/null 2>&1 && [ -n "$WAYLAND_DISPLAY" ]; then timeout 3 wl-paste -t image/png >"$p" 2>/dev/null
-    elif command -v xclip >/dev/null 2>&1; then timeout 3 xclip -selection clipboard -t image/png -o >"$p" 2>/dev/null
-    elif command -v osascript >/dev/null 2>&1; then osascript -e 'set f to open for access POSIX file "'"$p"'" with write permission' -e 'write (the clipboard as «class PNGf») to f' -e 'close access f' >/dev/null 2>&1; fi
+    if command -v wl-paste >/dev/null 2>&1 && [ -n "$WAYLAND_DISPLAY" ]; then
+      for t in png jpeg webp gif; do p="$d/picture.$t"; timeout 5 wl-paste -t image/$t >"$p" 2>/dev/null; [ -s "$p" ] && break; done
+    elif command -v xclip >/dev/null 2>&1; then
+      for t in png jpeg webp gif; do p="$d/picture.$t"; timeout 5 xclip -selection clipboard -t image/$t -o >"$p" 2>/dev/null; [ -s "$p" ] && break; done
+    elif command -v osascript >/dev/null 2>&1; then osascript -e 'set f to open for access POSIX file "'"$p"'" with write permission' -e 'write (the clipboard as «class PNGf») to f' -e 'close access f' >/dev/null 2>&1
+    else echo none >"$d/missing"; fi
     [ -s "$p" ] && printf '%s\n' "$p" >"$d/got"
   elif command -v kdialog >/dev/null 2>&1; then kdialog --title "Attach files" --multiple --separate-output --getopenfilename "$HOME" >"$d/got" 2>/dev/null
   elif command -v zenity >/dev/null 2>&1; then zenity --file-selection --multiple --separator="
@@ -477,8 +486,14 @@ printf %s "$d"
 pub fn take_picked(mut s: App) needs { std.sys.Fs } {
     let dir = s.pick_dir.clone()
     let .Some(got) = picked_files(dir) else { return }
-    if (try std.sys.Fs.exists(std.path.join(dir, "missing"))).ok() ?? false { tell(mut s, "Install kdialog or zenity to choose files.") }
-    if s.pasting && got.is_empty() { tell(mut s, "There is no picture on the clipboard.") }
+    if (try std.sys.Fs.exists(std.path.join(dir, "missing"))).ok() ?? false { tell(mut s, if s.pasting { "Install wl-clipboard or xclip to paste pictures." } else { "Install kdialog or zenity to choose files." }) } else if s.pasting && got.is_empty() { tell(mut s, "There is no picture on the clipboard.") }
+    carry(mut s, got)
+    if dir.contains("/ichor-pick.") { let _: Option<()> = try std.sys.Fs.remove_tree(dir) }
+    s.pick_dir = ""
+}
+
+/// Takes files along with the next message.
+pub fn carry(mut s: App, got: Vec<str>) needs { std.sys.Fs } {
     for path in got {
         if s.attached.len() >= 10 {
             tell(mut s, "10 files at most.")
@@ -489,8 +504,42 @@ pub fn take_picked(mut s: App) needs { std.sys.Fs } {
             .Err(_) => tell(mut s, "${folder_name(path)} can't be read, or is larger than 8 MB.")
         }
     }
-    if dir.contains("/ichor-pick.") { let _: Option<()> = try std.sys.Fs.remove_tree(dir) }
-    s.pick_dir = ""
+}
+
+/// Whether a text is nothing but places of files, as a file manager gives them next to the files themselves.
+pub fn are_places(text: str) -> bool {
+    for l in text.trim().split("\n") { if !l.starts_with("/") && !l.starts_with("file://") { return false } }
+    true
+}
+
+/// Files that were copied in a file manager.
+pub fn copied_files() -> Vec<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    let script = r#"
+if command -v wl-paste >/dev/null 2>&1 && [ -n "$WAYLAND_DISPLAY" ]; then
+  wl-paste -l 2>/dev/null | grep -qx text/uri-list && timeout 2 wl-paste -n -t text/uri-list
+elif command -v xclip >/dev/null 2>&1; then
+  xclip -selection clipboard -t TARGETS -o 2>/dev/null | grep -qx text/uri-list && timeout 2 xclip -selection clipboard -t text/uri-list -o
+fi
+exit 0
+"#
+    for a in ["-c", script] { cmd.args.push(a.clone()) }
+    cmd.stderr = .Null
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => places_in(out.stdout)
+        .Err(_) => []
+    }
+}
+
+pub fn places_in(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in list.replace("\r", "").split("\n") {
+        if !l.starts_with("file:///") { continue }
+        // A plus stands for itself here, and not for a space.
+        let line = l.replace("+", "%2B")
+        out.push(url_decode(line[7..line.len()].clone()))
+    }
+    out
 }
 
 priv fn picked_files(dir: str) -> Option<Vec<str>> needs { std.sys.Fs } {
@@ -515,5 +564,6 @@ test "lists help with what is before the caret" {
     assert mentions_in(s, "as in #Fix login") == ["b"] && mentions_in(s, "no").is_empty()
     s.known_skills = [SkillItem { name: "pdf", path: "/s/pdf/SKILL.md" }]
     assert options_for(s, "use $$pd")[0].text == "$$pdf " && skills_in(s, "use $$pdf, now") == "\n\nSkills to use:\n- pdf: /s/pdf/SKILL.md" && skills_in(s, "costs $$5").is_empty()
+    assert are_places("/x/a.png\nfile:///y") && !are_places("see /x") && places_in("# copied\r\nfile:///x/a%20b+c.png\r\n") == ["/x/a b+c.png"]
     assert is_picture("/x/A.PNG") && !is_picture("/x/a.pdf")
 }

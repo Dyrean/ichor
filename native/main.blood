@@ -170,6 +170,8 @@ pub enum Msg {
     /// Files and pictures for the next message.
     PickFiles
     PastePicture
+    /// Whatever is on the clipboard: words where the caret is, or a picture or files that go along.
+    Paste
     PickTick
     Unattach { index: u64 }
     OpenMode { x: f32, y: f32 }
@@ -350,6 +352,7 @@ pub struct App {
     /// The folder that a file dialog writes into, while one is open.
     pub pick_dir: str = ""
     pub want_pick: bool = false
+    pub want_paste: bool = false
     pub pasting: bool = false
     /// The list over the message box, and what it is made from: files and commands of the thread `known_of`.
     pub options: Vec<Offer> = []
@@ -1369,6 +1372,7 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             s.want_pick = true
             s.pasting = true
         }
+        .Paste => s.want_paste = true
         .PickTick => ()
         .Unattach { index } => {
             let rest: Vec<Carried> = []
@@ -1973,6 +1977,7 @@ pub fn message_box(s: App, home: bool, mut v: ui.View<Msg>) {
                             v.on_key(.Down, ui.Mods {}, .MoveOption { by: 1 })
                         }
                         if ghost_on { v.on_key(.Tab, ui.Mods {}, .AcceptSuggestion) }
+                        v.on_key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .Paste)
                     }
                 }
                 v.row("bar", ui.Box { align: .Center, gap: 3.0 }) { mut v =>
@@ -2194,8 +2199,8 @@ fn draw(s: App, mut v: ui.View<Msg>) {
     v.key(.Left, ui.Mods { opt: true }, .GoBack { by: -1 })
     v.key(.Right, ui.Mods { opt: true }, .GoBack { by: 1 })
     v.key(.Char { ch: 'v' }, ui.Mods { cmd: true, shift: true }, .PastePicture)
-    // A text box takes this itself when there is text to paste.
-    v.key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .PastePicture)
+    // Other text boxes take this themselves. The message box leaves it to the app, which also knows pictures.
+    v.key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .Paste)
     if s.page == .Thread && !s.open.is_empty() { v.key(.Char { ch: 'e' }, ui.Mods { cmd: true, shift: true }, .OpenFiles) }
     v.key(.Char { ch: 'n' }, ui.Mods { cmd: true, shift: true }, .NewScratch)
     v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .OpenSearch)
@@ -2389,6 +2394,16 @@ pub fn look_at(mut s: App, w: ui.Scene<Msg>, log: ui.Id) -> bool {
         }
     }
     changed
+}
+
+/// Writes words where the caret is, as if they were typed at once, so that they can be undone at once too.
+pub fn paste_words(mut w: ui.Scene<Msg>, mut s: App, text: str) needs { http.Client } {
+    let heard: Vec<Msg> = []
+    w.input_with(mut heard, .Commit { text: text.clone() }, { _, mut v => draw(s, mut v) }, { mut heard, move m, move c =>
+        heard.push(move m)
+        move c
+    })
+    for m in heard { let _ = try act(mut s, m.clone()) }
 }
 
 /// How long a jump to another message takes, and how softly it lands.
@@ -2611,6 +2626,27 @@ pub fn main() -> u8 {
                     for n in news_of(mut s) {
                         let (title, text) = n
                         if !s.prefs.quiet { show_note(title, text) }
+                    }
+                    if s.want_paste {
+                        s.want_paste = false
+                        let text = ui.engine.host_clipboard_read(r.window_handle(ui.app.MAIN)) ?? ""
+                        let copied = if text.is_empty() || are_places(text) { copied_files() } else { [] }
+                        if !copied.is_empty() {
+                            s.pasting = false
+                            carry(mut s, copied)
+                        } else if !text.is_empty() {
+                            if r.find_slot(ui.app.MAIN) is .Some(ix) {
+                                let leased = r.take_slot(ix)
+                                if move leased is .Some(slot) {
+                                    defer r.restore_slot(ix, move slot)
+                                    paste_words(mut slot.session.scene, mut s, text)
+                                }
+                            }
+                        } else if s.pick_dir.is_empty() {
+                            s.pasting = true
+                            s.pick_dir = start_pick(true)
+                        }
+                        r.invalidate(ui.app.MAIN)
                     }
                     if load_pics(mut s, mut r) { r.invalidate(ui.app.MAIN) }
                     let (wide, tall) = window_size(mut r)

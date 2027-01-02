@@ -6,6 +6,8 @@ pub struct Pic {
     /// The thread and the name, or the place of a file that is about to be sent.
     pub key: str
     pub image: ui.ImageId = ui.ImageId.none()
+    /// The same, made smaller with care, for where it is drawn small.
+    pub small: ui.ImageId = ui.ImageId.none()
     pub w: f32 = 0.0
     pub h: f32 = 0.0
 }
@@ -20,6 +22,7 @@ pub fn pic_key(session: str, item: str) -> str { "$session/${item[8..item.len()]
 /// The pictures that should be there now and aren't.
 pub fn pics_wanted(s: App) -> Vec<str> {
     let out: Vec<str> = []
+    if s.page == .Thread || s.page == .Home { for a in s.attached { if is_picture(a.path) { out.push("mine:${a.path}") } } }
     if s.page == .Thread {
         for b in s.view.blocks {
             if b.kind != "you" { continue }
@@ -40,6 +43,8 @@ pub fn load_pics(mut s: App, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool nee
         if want.contains(p.key) { stay.push(p.clone()) } else {
             let id = p.image
             if !id.is_none() { let _ = r.with_window(ui.app.MAIN) { mut win => win.release_image(id) } }
+            let id = p.small
+            if !id.is_none() { let _ = r.with_window(ui.app.MAIN) { mut win => win.release_image(id) } }
         }
     }
     s.pics = stay
@@ -50,11 +55,24 @@ pub fn load_pics(mut s: App, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool nee
             let at = (try key.find("/")).ok() ?? 5
             "/api/sessions/${key[5..at]}/file?image=1&path=${url_encode(key[at + 1..key.len()])}"
         } else { "/api/sessions/${key.replace("/", "/images/")}" }
-        if (try raw_bytes(s.base, s.key, path)).ok() is .Some(bytes) {
+        let mine: Option<Vec<u8>> = .None
+        for a in s.attached { if key == "mine:${a.path}" { mine = .Some(a.bytes.clone()) } }
+        let got = if mine is .Some(_) { mine } else { (try raw_bytes(s.base, s.key, path)).ok() }
+        if got is .Some(bytes) {
             if (try image.decode(bytes.view_of(), image.Caps {})).ok() is .Some(pic) {
                 let new = ui.ImageId.none()
                 let _ = r.with_window(ui.app.MAIN) { mut win => new = win.replace_image(ui.ImageId.none(), pic.pixels.view_of(), pic.w.to_u64(), pic.h.to_u64()) }
                 made.image = new
+                // Twice as large as it is drawn, for screens with fine pixels.
+                let most: (u64, u64) = if mine is .Some(_) { (220, 108) } else { (480, 340) }
+                let (most_w, most_h) = most
+                let by = less_by(pic.w.to_u64(), pic.h.to_u64(), most_w, most_h)
+                if by > 1 {
+                    let (px, w, h) = made_smaller(pic.pixels.view_of(), pic.w.to_u64(), pic.h.to_u64(), by)
+                    let less = ui.ImageId.none()
+                    let _ = r.with_window(ui.app.MAIN) { mut win => less = win.replace_image(ui.ImageId.none(), px.view_of(), w, h) }
+                    made.small = less
+                }
                 made.w = pic.w.to_f32()
                 made.h = pic.h.to_f32()
             }
@@ -64,6 +82,47 @@ pub fn load_pics(mut s: App, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool nee
         return true
     }
     false
+}
+
+/// How many pixels become one, so that it still fills the room.
+fn less_by(w: u64, h: u64, most_w: u64, most_h: u64) -> u64 {
+    let (a, b) = (w / most_w, h / most_h)
+    if a > b { a } else { b }
+}
+
+/// Makes each square of `by` pixels one, of their mean colour. Without that, thin lines and letters fall apart.
+pub fn made_smaller(px: [u8], w: u64, h: u64, by: u64) -> (Vec<u8>, u64, u64) {
+    let (nw, nh) = (if w / by == 0 { 1 } else { w / by }, if h / by == 0 { 1 } else { h / by })
+    let out: Vec<u8> = []
+    for y in 0..nh {
+        for x in 0..nw {
+            let (r, g, b, a, n) = (0u64, 0u64, 0u64, 0u64, 0u64)
+            for j in 0..by {
+                for i in 0..by {
+                    let (sx, sy) = (x * by + i, y * by + j)
+                    if sx >= w || sy >= h { continue }
+                    let at = (sy * w + sx) * 4
+                    r += px[at].to_u64()
+                    g += px[at + 1].to_u64()
+                    b += px[at + 2].to_u64()
+                    a += px[at + 3].to_u64()
+                    n += 1
+                }
+            }
+            for c in [r, g, b, a] { out.push((c / n).to_u8()) }
+        }
+    }
+    (out, nw, nh)
+}
+
+test "a picture is made smaller by the mean of its pixels" {
+    let px: Vec<u8> = []
+    for i in 0..8u64 { for c in [if i % 2 == 0 { 200u8 } else { 100u8 }, 0u8, 50u8, 255u8] { px.push(c) } }
+    let (got, w, h) = made_smaller(px.view_of(), 4, 2, 2)
+    assert w == 2 && h == 1 && got == [150u8, 0u8, 50u8, 255u8, 150u8, 0u8, 50u8, 255u8]
+    let (thin, w, h) = made_smaller(px.view_of(), 8, 1, 2)
+    assert w == 4 && h == 1 && thin.len() == 16
+    assert less_by(1920, 1080, 480, 340) == 4 && less_by(100, 50, 480, 340) == 0
 }
 
 /// A picture in a message, no larger than `most`. A press shows all of it.
@@ -78,7 +137,7 @@ pub fn picture(s: App, mut v: ui.View<Msg>, key: str, of: str, most_w: f32, most
             v.row(key, ui.Box { style: round, w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
                 v.on_click(.ShowPicture { key: of.clone() })
                 v.describe_click_label("Show the picture")
-                v.image("i", ui.Size { w, h }, p.image)
+                v.image("i", ui.Size { w, h }, if p.small.is_none() { p.image } else { p.small })
             }
             return
         }
