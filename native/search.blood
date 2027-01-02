@@ -11,6 +11,7 @@ pub enum Found {
     Automation
     Side
     Report
+    Keys
     Thread { id: str }
     Said { id: str, text: str }
 }
@@ -54,6 +55,7 @@ pub fn found(s: App) -> Vec<Hit> {
         Hit { group: "Go to", title: "Old sessions", what: .Page { page: .Past } }
         Hit { group: "Actions", title: "Report a problem or an idea", what: .Report }
         Hit { group: "Go to", title: "Usage and limits", what: .Page { page: .Usage } }
+        Hit { group: "Go to", title: "Keyboard shortcuts", what: .Keys }
         Hit { group: "Go to", title: "Settings", more: keys_of(s.prefs, "settings"), what: .Page { page: .Settings } }
     ]
     for h in todo {
@@ -76,6 +78,7 @@ pub fn go_to(what: Found) -> Msg {
         .Automation => .OpenSheet { kind: .Automation, id: "" }
         .Side => .ToggleSidebar
         .Report => .OpenSheet { kind: .Report, id: "" }
+        .Keys => .ShowKeys
         .Thread { id } | .Said { id, .. } => .Open { id: id.clone() }
     }
 }
@@ -92,6 +95,7 @@ priv fn icon_of(s: App, what: Found, mut v: ui.View<Msg>) {
         .Automation => draw_ui_icon(mut v, "mark", s.icons.auto_m, 15.0)
         .Side => draw_ui_icon(mut v, "mark", s.icons.layers, 15.0)
         .Report => draw_ui_icon(mut v, "mark", s.icons.report, 15.0)
+        .Keys => draw_ui_icon(mut v, "mark", s.icons.key_m, 15.0)
     }
 }
 

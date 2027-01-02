@@ -89,7 +89,7 @@ pub fn rail_card(s: App, mut v: ui.View<Msg>) {
     let box = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 12.0, pad: ui.Insets.xy(14.0, 11.0), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.4, fade_enter: true })
     let w: f32 = 320.0
     let f = font(13.0, ui.FACE_REGULAR, 19.0)
-    let lines = lay_out([Piece { t: t.answer.clone() }], mut v, 13.0, w - 34.0)
+    let lines = lay_out(s, [Piece { t: t.answer.clone() }], mut v, 13.0, w - 34.0)
     let rows = if t.answer.is_empty() { 0 } else if lines.len() > 3 { 3 } else { lines.len() }
     let tall = 46.0 + 19.0 * rows.to_f32()
     let y = s.rail_y - tall * 0.5

@@ -20,6 +20,7 @@ pub fn rich(s: App, side: bool, i: u64, mut v: ui.View<Msg>, key: str, ws: Prose
         for n in 0..ws.lines.len() {
             let on = mark_on(s, side, i, ws, n, mut v)
             v.stack("l$n", ui.Box { w: wide, h: .Fixed { pt: ws.line } }) { mut v =>
+                found_marks(s, side, i, ws, n, mut v)
                 if on is .Some((x1, x2)) { mark(mut v, x1, x2, ws.line) }
                 v.row("r", ui.Box { w: wide, h: .Fixed { pt: ws.line }, align: .Center }) { mut v =>
                     let at: u64 = 0
@@ -395,11 +396,12 @@ priv fn code(s: App, b: Block, side: bool, i: u64, n: u64, w: f32, mut v: ui.Vie
         }
         divider(mut v, "l")
         // Where its letters are is only worth knowing once some of them are marked.
-        let ws = if s.sel.on && s.sel.side == side { words_in(s, b, n, w, 0.0, mut v) } else { Prose {} }
+        let ws = if (s.sel.on && s.sel.side == side) || marks_in(s, side, i) { words_in(s, b, n, w, 0.0, mut v) } else { Prose {} }
         v.col("t", ui.Box { pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
             for at in 0..shown {
                 let on: Option<(f32, f32)> = if at < ws.lines.len() { mark_on(s, side, i, ws, at, mut v) } else { .None }
                 v.stack("l$at", ui.Box { h: .Fixed { pt: 18.5 } }) { mut v =>
+                    if at < ws.lines.len() { found_marks(s, side, i, ws, at, mut v) }
                     if on is .Some((x1, x2)) { mark(mut v, x1, x2, 18.5) }
                     v.row("r", ui.Box { h: .Fixed { pt: 18.5 } }) { mut v =>
                         let j: u64 = 0
@@ -424,7 +426,7 @@ priv fn code(s: App, b: Block, side: bool, i: u64, n: u64, w: f32, mut v: ui.Vie
 }
 
 /// Told apart from steps and long messages by this: a diagram that shows its code.
-priv const DIAGRAM: u64 = 20000000000
+pub const DIAGRAM: u64 = 20000000000
 
 /// A diagram in place of its code. What can't be drawn stays code.
 priv fn diagram(s: App, b: Block, side: bool, i: u64, n: u64, w: f32, mut v: ui.View<Msg>) {
@@ -685,7 +687,8 @@ pub fn transcript_of(s: App, view: ThreadView, side: bool, w: f32, mut v: ui.Vie
                 }
             }
         }
-        v.col("b$i", ui.Box {}) { mut v => block(s, b, side, i, base + i, view.busy && i + 1 == n, reply, w, size, mut v) }
+        let here = if is_hit_block(s, side, i) && view.blocks.len() == s.view.blocks.len() { v.style(ui.Style { border: .Some(ink(0xa8651c)), border_w: 1.5, radius: 11.0 }) } else { ui.StyleId.none() }
+        v.col("b$i", ui.Box { style: here }) { mut v => block(s, b, side, i, base + i, view.busy && i + 1 == n, reply, w, size, mut v) }
         // An answer ends before the next message, or at the end when nobody works on it.
         let ends = b.kind != "you" && b.kind != "note" && !view.rev.is_empty() && (if i + 1 == n { !view.busy } else { view.blocks[i + 1].kind == "you" }) && (b.kind != "steps" || (i > 0 && view.blocks[i - 1].kind != "you"))
         if ends {
@@ -751,6 +754,7 @@ pub fn transcript(s: App, mut v: ui.View<Msg>) {
             }
         }
         turn_rail(s, mut v)
+        find_bar(s, mut v)
         if s.away {
             let pill = v.style(ui.Style { bg: .Some(ink(CHOSEN)), hover_bg: .Some(ink(EDGE)), border: .Some(ink(0x4a4a58)), border_w: 1.0, corners: .Capsule, pad: ui.Insets.xy(13.0, 6.0), shadow_blur: 16.0, shadow_dy: 5.0, shadow_alpha: 0.35 })
             v.col("newest", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 10.0 } }) { mut v =>

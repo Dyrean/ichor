@@ -1,0 +1,78 @@
+namespace native
+
+// How wide words are. The toolkit remembers a thousand pieces of text and guesses the rest, which is too few for a long
+// thread: its lines would break too early, and marks would lie beside their words. So each letter is measured once, and
+// how much closer two of them stand together, and a word is what its letters add up to.
+
+/// From the space to `~`.
+priv const MANY: u64 = 95
+
+pub struct Letters {
+    pub ready: bool = false
+    /// For the regular face and the semibold one, at a size of 100.
+    priv wide: Vec<f32> = []
+    /// For two letters of a face, by the first and then the second: how the width of both differs from their sum.
+    priv near: Vec<f32> = []
+    priv mono: f32 = 60.0
+    priv window: u64 = 0
+}
+
+priv fn host_w(window: u64, text: str, face: u8) -> f32 needs { ui.WindowHost } {
+    let b = std.bytes.of_str(text)
+    ui.WindowHost.measure_text(window, b, 100.0, face.to_u64(), b[0..0])
+}
+
+/// Measures the next ones, for a few thousandths of a second. Returns whether there is more to do.
+pub fn Letters.measure(mut l: Letters, window: u64) -> bool needs { ui.WindowHost, std.sys.Clock } {
+    if window == 0 || (l.ready && l.window == window) { return false }
+    if l.window != window { l = Letters { window } }
+    let faces = [ui.FACE_REGULAR, ui.FACE_SEMIBOLD]
+    if l.wide.is_empty() {
+        for face in faces {
+            l.wide.push(host_w(window, "a b", face) - host_w(window, "ab", face))
+            for c in 1..MANY { l.wide.push(host_w(window, std.text.from_scalar(c.to_u32() + 32u32), face)) }
+        }
+        l.mono = host_w(window, "mmmmmmmmmm", ui.FACE_MONO) / 10.0
+    }
+    let began = std.time.wall_ns()
+    while l.near.len() < 2 * MANY * MANY {
+        let at = l.near.len()
+        let (f, a, b) = (at / (MANY * MANY), at / MANY % MANY, at % MANY)
+        // Nothing is closer to a space.
+        if a == 0 || b == 0 { l.near.push(0.0) } else {
+            let both = host_w(window, "${std.text.from_scalar(a.to_u32() + 32u32)}${std.text.from_scalar(b.to_u32() + 32u32)}", faces[f])
+            l.near.push(both - l.wide[f * MANY + a] - l.wide[f * MANY + b])
+        }
+        if at % 64 == 0 && std.time.wall_ns() - began > 8000000 { return true }
+    }
+    l.ready = true
+    true
+}
+
+/// How wide a text is in a line.
+pub fn text_w(s: App, text: str, f: ui.Font, mut v: ui.View<Msg>) -> f32 {
+    if !s.letters.ready || (f.face != ui.FACE_REGULAR && f.face != ui.FACE_SEMIBOLD && f.face != ui.FACE_MONO) { return v.measure_text(text, f) }
+    if f.face == ui.FACE_MONO { return text.str_width().to_f32() * s.letters.mono * f.size_pt / 100.0 }
+    let face: u64 = if f.face == ui.FACE_REGULAR { 0 } else { 1 }
+    let b = std.bytes.of_str(text)
+    let sum: f32 = 0.0
+    let other: f32 = 0.0
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] >= 32u8 && b[i] < 127u8 {
+            let c = b[i].to_u64() - 32
+            sum += s.letters.wide[face * MANY + c] + s.letters.near[(face * MANY + last) * MANY + c]
+            last = c
+            i += 1
+            continue
+        }
+        // There are few others in a thread, so the toolkit knows them.
+        let end = i + 1
+        while end < b.len() && b[end] >= 128u8 && b[end] < 192u8 { end += 1 }
+        if b[i] >= 128u8 { other += v.measure_text(text[i..end], f) }
+        last = 0
+        i = end
+    }
+    sum * f.size_pt / 100.0 + other
+}

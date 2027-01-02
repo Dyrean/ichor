@@ -88,6 +88,11 @@ pub enum Msg {
     AskAside { text: str }
     RailAt { at: i64, x: f32, y: f32 }
     JumpTo { block: u64 }
+    /// Opens the search in the thread, or closes it.
+    OpenFind
+    ShowKeys
+    FindWords { change: ui.FieldChange }
+    FindStep { by: i64 }
     /// The answer that ends at block `to`.
     CopyAnswer { side: bool, to: u64 }
     OpenUrl { url: str }
@@ -418,6 +423,8 @@ pub struct App {
     /// The block of the message that the thread is scrolled to.
     pub turn_now: i64 = -1
     pub jump: Option<u64> = .None
+    pub find: Find = Find {}
+    pub letters: Letters = Letters {}
     pub sheet: Sheet = Sheet {}
     pub kits: Vec<CaptainKit> = []
     /// Of the open thread, when it is a Captain.
@@ -533,12 +540,13 @@ fn load_view(mut s: App) needs { http.Client } fails { Trouble } {
     if s.open.is_empty() {
         return
     }
-    let got = thread_view(s.base, s.key, s.open, s.view.rev)?
+    let got = thread_view(s.base, s.key, s.open, s.view.rev, s.find.all)?
     if !got.same {
         s.follow = s.follow || got.blocks != s.view.blocks
         s.to_end = s.to_end || s.view.rev.is_empty()
         s.view = got
         ready_secrets(mut s)
+        if s.find.on { look_for(mut s) }
     }
     if s.view.busy {
         s.suggestion = ""
@@ -631,6 +639,7 @@ pub fn open_thread(mut s: App, id: str) needs { http.Client } fails { Trouble } 
     s.open_steps.clear()
     s.suggestion = ""
     s.suggestion_rev = ""
+    s.find = Find {}
     s.sidechat_id = ""
     s.sidechat_view = ThreadView { rev: "" }
     s.sidechat_draft.set("")
@@ -984,6 +993,35 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
             s.rail_y = y
         }
         .JumpTo { block } => s.jump = .Some(block)
+        .ShowKeys => {
+            act_on(mut s, .Nav { page: .Settings })?
+            s.settings_tab = .Shortcuts
+        }
+        .OpenFind => {
+            s.find.on = !s.find.on
+            if s.find.on {
+                s.find.words.select_all()
+                // All of the thread is needed for that, and not only its end.
+                if s.view.cut && !s.find.all {
+                    s.find.all = true
+                    let had = s.view.blocks.len()
+                    let turn = s.turn_now
+                    load_view(mut s)?
+                    // What is seen stays where it is, though more stands before it now.
+                    if s.view.blocks.len() > had {
+                        s.open_steps.clear()
+                        if s.away && turn >= 0 { s.jump = .Some(turn.to_u64() + s.view.blocks.len() - had) } else { s.to_end = true }
+                    }
+                }
+                if !what_of(s).is_empty() { find_first(mut s) }
+            }
+        }
+        .FindWords { change } => {
+            let was = what_of(s)
+            let _ = s.find.words.apply_change(change)
+            if what_of(s) != was { find_first(mut s) }
+        }
+        .FindStep { by } => find_step(mut s, by)
         .CopyAnswer { side, to } => {
             s.copy = if side { answer_text(s.sidechat_view.blocks, to) } else { answer_text(s.view.blocks, to) }
             tell(mut s, "Copied the answer.")
@@ -1754,6 +1792,11 @@ fn act_on(mut s: App, move msg: Msg) needs { http.Client } fails { Trouble } {
                 s.sure = .None
                 return
             }
+            // The search goes before the suggestion, and after what lies over the thread.
+            if s.find.on && s.page == .Thread && s.menu.id.is_empty() && s.sheet.kind == .None && !s.pick.open && s.overlay == .None && s.picture.is_empty() && s.diagram.is_empty() && s.options.is_empty() {
+                s.find.on = false
+                return
+            }
             // First only the list over the message box goes.
             if !s.options.is_empty() {
                 s.options = []
@@ -2458,6 +2501,7 @@ fn field_id(s: App) -> ui.Id {
     }
     if s.overlay == .Search { return frame.child("search").child("pane").child("bar").child("q") }
     if s.pick.open { return frame.child("pick").child("panes").child("main").child("head").child("query") }
+    if s.page == .Thread && s.find.on { return frame.child("root").child("main").child("view").child("findbar").child("pane").child("f") }
     if s.page == .Thread && s.show_sidechat && s.side_typing { return frame.child("root").child("sidechat").child("foot").child("box").child("draft").child("edit") }
     let main = frame.child("root").child("main")
     let at = if s.page == .Home { main.child("home").child("page").child("center").child("inner") } else { main.child("foot").child("composer") }
@@ -2557,6 +2601,7 @@ pub fn look_at(mut s: App, w: ui.Scene<Msg>, log: ui.Id) -> bool {
         }
     }
     if w.rect_of(log) is .Some(area) {
+        if s.find.on && look_near(mut s, w, area) { changed = true }
         let now: i64 = -1
         for i in 0..s.view.blocks.len() {
             if s.view.blocks[i].kind != "you" { continue }
@@ -2597,13 +2642,13 @@ fn scroll_to(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, log: ui.Id, wha
     r.invalidate(ui.app.MAIN)
 }
 
-pub fn glide(mut w: ui.Scene<Msg>, mut s: App, log: ui.Id, what: Option<ui.Id>) {
+pub fn glide(mut w: ui.Scene<Msg>, mut s: App, log: ui.Id, what: Option<ui.Id>, room: f32 = 8.0) {
     let .Some(area) = w.rect_of(log) else { return }
     let far: f32 = 1000000.0
     if what is .Some(id) {
         let .Some(b) = w.rect_of(id) else { return }
         // A notch counts from where the last one goes, and not from where the thread is now.
-        far = b.y - area.y - 8.0 + w.eph.scroll_at(log, w.now_ns).x - w.scroll_of(log)
+        far = b.y - area.y - room + w.eph.scroll_at(log, w.now_ns).x - w.scroll_of(log)
     }
     // It goes on from the jump that is still under way, without a stop.
     let from = w.eph.scroll_at(log, w.now_ns).x.to_f64()
@@ -2803,6 +2848,10 @@ pub fn main() -> u8 {
                         let (title, text) = n
                         if !s.prefs.quiet { show_note(title, text) }
                     }
+                    let letters = std.mem.replace(mut s.letters, Letters {})
+                    let more = letters.measure(r.window_handle(ui.app.MAIN))
+                    s.letters = move letters
+                    if more { r.invalidate(ui.app.MAIN) }
                     if s.want_paste {
                         s.want_paste = false
                         let text = ui.engine.host_clipboard_read(r.window_handle(ui.app.MAIN)) ?? ""
@@ -2879,6 +2928,23 @@ pub fn main() -> u8 {
                         pins = 0
                         s.follow = false
                         scroll_to(mut r, mut s, log, .Some(lines_id(false).child("b$block")))
+                    }
+                    if s.find.go > 0 {
+                        s.find.go -= 1
+                        if s.find.go == 0 {
+                            pins = 0
+                            s.follow = false
+                            if r.find_slot(ui.app.MAIN) is .Some(ix) {
+                                let leased = r.take_slot(ix)
+                                if move leased is .Some(slot) {
+                                    defer r.restore_slot(ix, move slot)
+                                    let to = hit_node(s, slot.session.scene)
+                                    // With what comes before it in sight.
+                                    if to is .Some(_) { glide(mut slot.session.scene, mut s, log, to, tall * 0.3) }
+                                }
+                            }
+                        }
+                        r.invalidate(ui.app.MAIN)
                     }
                     if s.glide_end {
                         s.glide_end = false

@@ -100,6 +100,8 @@ pub struct LivePart {
 
 /// Messages of a thread that are sent; the rest is only said to exist.
 priv const SHOWN_MESSAGES: u64 = 160
+/// The same for one who searches the thread.
+priv const MOST_MESSAGES: u64 = 3000
 
 priv fn field(cur: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
     cur.opt_field(key) catch { std.json.Bad { .. } => .None }
@@ -685,7 +687,7 @@ pub fn message_blocks(msgs: Vec<Message>) -> Vec<Block> {
 }
 
 /// The thread, or only its `rev` when that is the one the client has.
-pub fn thread_view(actor: Participant, session_id: str, have: str) -> str needs { std.sys.Clock, sql.Db, PiRpc, std.sys.Env, std.sys.Fs } fails { RoamError } {
+pub fn thread_view(actor: Participant, session_id: str, have: str, all: bool = false) -> str needs { std.sys.Clock, sql.Db, PiRpc, std.sys.Env, std.sys.Fs } fails { RoamError } {
     let session = get_session(actor, session_id)?
     let usage = thread_usage(session_id, session.harness)?
     let live = PiRpc.live(session_id)
@@ -710,11 +712,12 @@ pub fn thread_view(actor: Participant, session_id: str, have: str) -> str needs 
     for q in queue { waiting = (waiting * 31 + q.id) % 1000003 }
     let plan_rev: i64 = if planned.mode { 1 } else { 0 }
     if planned.plan is .Some(p) { for b in std.bytes.of_str(std.json.encode(p)) { plan_rev = (plan_rev * 31 + b.to_i64()) % 1000003 } }
-    let rev = "$checks_rev.$secret_id.$redo.$waiting.$plan_rev.$again.$left.${usage.total}.${usage.used}.$newest.${msgs.len()}.${live.seq}.${live.busy}.${session.harness}.${session.mode}.${session.run_status}"
+    let rev = "$checks_rev.$secret_id.$redo.$waiting.$plan_rev.$again.$left.${usage.total}.${usage.used}.$newest.${msgs.len()}.${live.seq}.${live.busy}.${session.harness}.${session.mode}.${session.run_status}${if all { ".all" } else { "" }}"
     if rev == have {
         return "{\"rev\":${std.json.encode(rev)},\"same\":true}"
     }
-    let first: u64 = if msgs.len() > SHOWN_MESSAGES { msgs.len() - SHOWN_MESSAGES } else { 0 }
+    let most = if all { MOST_MESSAGES } else { SHOWN_MESSAGES }
+    let first: u64 = if msgs.len() > most { msgs.len() - most } else { 0 }
     let shown: Vec<Message> = []
     for i in first..msgs.len() {
         shown.push(msgs[i].clone())

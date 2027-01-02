@@ -68,11 +68,11 @@ priv fn add(mut line: TextLine, k: str, t: str, w: f32) {
 }
 
 /// Breaks words of several kinds into lines that fit in `w`.
-pub fn lay_out(runs: Vec<Piece>, mut v: ui.View<Msg>, size: f32, w: f32) -> Vec<TextLine> {
+pub fn lay_out(s: App, runs: Vec<Piece>, mut v: ui.View<Msg>, size: f32, w: f32) -> Vec<TextLine> {
     let out: Vec<TextLine> = []
     let line = TextLine {}
     let x: f32 = 0.0
-    let space = v.measure_text("a b", font(size)) - v.measure_text("ab", font(size))
+    let space = text_w(s, "a b", font(size), mut v) - text_w(s, "ab", font(size), mut v)
     for r in runs {
         let f = seg_font(r.k, size, false)
         // Code has room around it, and stays together while it fits.
@@ -84,7 +84,7 @@ pub fn lay_out(runs: Vec<Piece>, mut v: ui.View<Msg>, size: f32, w: f32) -> Vec<
                 x = 0.0
             }
             first = false
-            let list: Vec<str> = if r.k == "c" && v.measure_text(part, f) + extra <= w { [part.clone()] } else { part.split(" ") }
+            let list: Vec<str> = if r.k == "c" && text_w(s, part, f, mut v) + extra <= w { [part.clone()] } else { part.split(" ") }
             for i in 0..list.len() {
                 // Between two words there was a space.
                 let gap = i > 0 && x > 0.0
@@ -96,7 +96,7 @@ pub fn lay_out(runs: Vec<Piece>, mut v: ui.View<Msg>, size: f32, w: f32) -> Vec<
                     }
                     continue
                 }
-                let wide = v.measure_text(word, f) + extra
+                let wide = text_w(s, word, f, mut v) + extra
                 if x > 0.0 && x + (if gap { space } else { 0.0 }) + wide > w {
                     out.push(std.mem.replace(mut line, TextLine { before: " " }))
                     x = 0.0
@@ -112,7 +112,7 @@ pub fn lay_out(runs: Vec<Piece>, mut v: ui.View<Msg>, size: f32, w: f32) -> Vec<
                     add(mut line, r.k, word[0..cut].clone(), w)
                     out.push(std.mem.replace(mut line, TextLine { before: "" }))
                     word = word[cut..word.len()].clone()
-                    wide = v.measure_text(word, f) + extra
+                    wide = text_w(s, word, f, mut v) + extra
                 }
                 add(mut line, r.k, word, wide)
                 x += wide
@@ -124,7 +124,7 @@ pub fn lay_out(runs: Vec<Piece>, mut v: ui.View<Msg>, size: f32, w: f32) -> Vec<
 }
 
 /// The same as `wrapped`, for code: which lines go on from the one before.
-priv fn code_lines(b: Block, mut v: ui.View<Msg>, most: u64, shown: u64) -> Vec<TextLine> {
+priv fn code_lines(s: App, b: Block, mut v: ui.View<Msg>, most: u64, shown: u64) -> Vec<TextLine> {
     let all: Vec<Vec<Piece>> = []
     if b.lines.is_empty() { for l in b.text.split("\n") { all.push([Piece { t: l.clone() }]) } } else { for l in b.lines { all.push(l.clone()) } }
     let f = seg_font("", 0.0, true)
@@ -134,7 +134,7 @@ priv fn code_lines(b: Block, mut v: ui.View<Msg>, most: u64, shown: u64) -> Vec<
         for row in wrapped([l.clone()], most) {
             if out.len() >= shown { return out }
             let line = TextLine { before: if first { "\n" } else { "" } }
-            for p in row { line.segs.push(Seg { k: "", t: p.t.clone(), w: v.measure_text(p.t, f) }) }
+            for p in row { line.segs.push(Seg { k: "", t: p.t.clone(), w: text_w(s, p.t, f, mut v) }) }
             out.push(line)
             first = false
         }
@@ -178,21 +178,21 @@ pub fn words_in(s: App, b: Block, n: u64, w: f32, size: f32, mut v: ui.View<Msg>
         "heading" => {
             let big = if b.level == 1 { size + 5.5 } else if b.level == 2 { size + 2.5 } else { size + 0.5 }
             for i in 0..runs.len() { if runs[i].k.is_empty() { runs[i].k = "b" } }
-            Prose { lines: lay_out(runs, mut v, big, w - 8.0), size: big, line: big * 1.4 }
+            Prose { lines: lay_out(s, runs, mut v, big, w - 8.0), size: big, line: big * 1.4 }
         }
-        "item" => Prose { lines: lay_out(runs, mut v, size, w - 20.0 * (b.level - 1).to_f32() - (if b.mark != "•" { 29.0 } else { 22.0 }) - 8.0), size, line }
-        "quote" => Prose { lines: lay_out(runs, mut v, size, w - 36.0), size, line }
+        "item" => Prose { lines: lay_out(s, runs, mut v, size, w - 20.0 * (b.level - 1).to_f32() - (if b.mark != "•" { 29.0 } else { 22.0 }) - 8.0), size, line }
+        "quote" => Prose { lines: lay_out(s, runs, mut v, size, w - 36.0), size, line }
         "you" => {
             let text = if start_of(b.text) is .Some(start) { if is_step_open(s.open_steps, n) { b.text.clone() } else { start } } else { b.text.clone() }
-            Prose { lines: lay_out(if b.items.is_empty() { named(text) } else { with_files(named(text)) }, mut v, size, w * 0.82 - 34.0), size, line: size * 1.48 }
+            Prose { lines: lay_out(s, if b.items.is_empty() { named(text) } else { with_files(named(text)) }, mut v, size, w * 0.82 - 34.0), size, line: size * 1.48 }
         }
         "code" => {
-            let rows = code_lines(b, mut v, code_width(w), 1000000)
-            if !is_step_open(s.open_steps, n) && rows.len() > LONG_CODE + 6 { rows = code_lines(b, mut v, code_width(w), LONG_CODE) }
+            let rows = code_lines(s, b, mut v, code_width(w), 1000000)
+            if !is_step_open(s.open_steps, n) && rows.len() > LONG_CODE + 6 { rows = code_lines(s, b, mut v, code_width(w), LONG_CODE) }
             Prose { lines: rows, size: 12.5, line: 18.5, mono: true, px: 14.0, py: 10.0 }
         }
         "table" | "widget" | "artifact" | "rule" | "steps" | "error" | "note" => Prose {}
-        _ => Prose { lines: lay_out(runs, mut v, size, w - 8.0), size, line }
+        _ => Prose { lines: lay_out(s, runs, mut v, size, w - 8.0), size, line }
     }
 }
 
@@ -244,7 +244,7 @@ priv fn nearest(cuts: Vec<(u64, f32)>, to: f32) -> u64 {
 }
 
 /// The marked part of a line: from where to where, and its words. Ends go to the nearest letter, or round whole words.
-priv fn part_of(l: TextLine, mut v: ui.View<Msg>, size: f32, mono: bool, from: f32, to: f32, whole: bool) -> (f32, f32, str) {
+priv fn part_of(s: App, l: TextLine, mut v: ui.View<Msg>, size: f32, mono: bool, from: f32, to: f32, whole: bool) -> (f32, f32, str) {
     let (x1, x2): (f32, f32) = (-1.0, 0.0)
     let text = ""
     let x: f32 = 0.0
@@ -266,7 +266,7 @@ priv fn part_of(l: TextLine, mut v: ui.View<Msg>, size: f32, mono: bool, from: f
                 let letter = ""
                 letter.push_char(c)
                 at += letter.len()
-                cuts.push((at, x + pad + v.measure_text(g.t[0..at], f)))
+                cuts.push((at, x + pad + text_w(s, g.t[0..at], f, mut v)))
             }
             let (ci, cj) = (nearest(cuts, from), nearest(cuts, to))
             if whole {
@@ -312,7 +312,7 @@ pub fn mark_on(s: App, side: bool, i: u64, ws: Prose, nth: u64, mut v: ui.View<M
     let p = spot_of(s.sel, side, i)?
     let (from, to) = span_of(s.sel, p.x + ws.px, p.y + ws.py + ws.line * nth.to_f32(), ws.line)?
     let word = s.sel.clicks == 2
-    let (x1, x2, text) = part_of(ws.lines[nth], mut v, ws.size, ws.mono, from, if word && to < from + 1.0 { from + 1.0 } else { to }, word)
+    let (x1, x2, text) = part_of(s, ws.lines[nth], mut v, ws.size, ws.mono, from, if word && to < from + 1.0 { from + 1.0 } else { to }, word)
     if text.is_empty() { .None } else { .Some((x1, x2)) }
 }
 
@@ -360,7 +360,7 @@ pub fn marked_text(s: App, mut v: ui.View<Msg>) -> str {
         for n in 0..ws.lines.len() {
             let .Some((from, to)) = span_of(s.sel, p.x + ws.px, p.y + ws.py + ws.line * n.to_f32(), ws.line) else { continue }
             let word = s.sel.clicks == 2
-            let (x1, _, t) = part_of(ws.lines[n], mut v, ws.size, ws.mono, from, if word && to < from + 1.0 { from + 1.0 } else { to }, word)
+            let (x1, _, t) = part_of(s, ws.lines[n], mut v, ws.size, ws.mono, from, if word && to < from + 1.0 { from + 1.0 } else { to }, word)
             if n == 0 && x1 < 1.0 && !t.is_empty() { from_start = true }
             if !text.is_empty() { text.push(ws.lines[n].before) }
             text.push(t)

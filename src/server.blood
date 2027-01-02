@@ -772,7 +772,7 @@ priv fn handle_exchange_req(meta: http.RequestMeta, req: http.Request) -> http.O
     }
     if rid == ROUTE_VIEW {
         let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }
-        return .Reply(http.Response.text(200, thread_view(actor, session_id, query_param(req, "rev") ?? "")?).with_content_type("application/json"))
+        return .Reply(http.Response.text(200, thread_view(actor, session_id, query_param(req, "rev") ?? "", query_param(req, "all") == .Some("1"))?).with_content_type("application/json"))
     }
     if rid == ROUTE_SWITCH {
         let session_id = req.param(0) ?? fail .BadRequest { message: "missing session id" }

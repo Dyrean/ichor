@@ -1,0 +1,262 @@
+namespace native
+
+// Ctrl+F: words in the open thread. Every place is marked, and one goes from one to the next. What is folded, such as
+// the steps of an agent, is searched too, and opened when one comes to it.
+
+/// A place: the block, and how many before it in the same block.
+@derive(Eq, Copy)
+pub struct Hit_ { pub block: u64, pub nth: u64 }
+
+pub struct Find {
+    pub on: bool = false
+    pub words: ui.TextField = ui.TextField {}
+    pub hits: Vec<Hit_> = []
+    pub at: u64 = 0
+    /// All of the thread was asked for, which stays so until another one is opened.
+    pub all: bool = false
+    /// The blocks near what is seen. Only they are marked: letters can't be measured exactly for a whole long thread.
+    pub from: u64 = 0
+    pub to: u64 = 40
+    /// Frames until the thread moves to the place: what was folded has to be drawn first.
+    pub go: u64 = 0
+}
+
+/// Whether the words of a block are laid out here, so that each place in them can be marked.
+priv fn in_words(kind: str) -> bool { !has(["steps", "table", "widget", "artifact", "error", "note", "rule"], kind) }
+
+/// What a block says, for searching.
+pub fn words_of(b: Block) -> str {
+    if b.kind == "steps" {
+        let out: Vec<str> = []
+        for c in b.calls { out.push("${c.tool} ${c.about}\n${c.diff}\n${c.out}") }
+        return std.text.join(out, "\n")
+    }
+    if b.kind == "widget" { return "" }
+    if b.runs.is_empty() || b.kind == "code" { return b.text.clone() }
+    let out = ""
+    for r in b.runs { out.push(r.t) }
+    out
+}
+
+/// Where `what` begins in `text`, without regard to large and small letters.
+pub fn places(text: str, what: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let low = text.lower()
+    // Letters that change their length when they are made small would shift all that follows.
+    if low.len() != text.len() { low = text.clone() }
+    let from: u64 = 0
+    while from < low.len() && out.len() < 2000 {
+        let .Some(at) = (try low[from..low.len()].find(what)).ok() else { break }
+        out.push(from + at)
+        from += at + what.len()
+    }
+    out
+}
+
+pub fn what_of(s: App) -> str { if s.find.on { s.find.words.value.trim().lower() } else { "" } }
+
+/// Looks again, as after typing or when more was said. The place one is at stays when it is still there.
+pub fn look_for(mut s: App) {
+    let what = what_of(s)
+    let was: Option<Hit_> = if s.find.at < s.find.hits.len() { .Some(s.find.hits[s.find.at]) } else { .None }
+    s.find.hits = []
+    if what.is_empty() { return }
+    for i in 0..s.view.blocks.len() {
+        let n = places(words_of(s.view.blocks[i]), what).len()
+        // Folded things count once, for only they themselves can be shown.
+        let n = if n > 0 && !in_words(s.view.blocks[i].kind) { 1 } else { n }
+        for nth in 0..n { s.find.hits.push(Hit_ { block: i, nth }) }
+    }
+    s.find.at = 0
+    if was is .Some(h) { for i in 0..s.find.hits.len() { if s.find.hits[i] == h { s.find.at = i } } }
+}
+
+/// After typing: the first place from where one is in the thread.
+pub fn find_first(mut s: App) {
+    s.find.hits = []
+    look_for(mut s)
+    if s.find.hits.is_empty() { return }
+    // Typing on starts at what is seen; the newest is at the end.
+    let from = if s.turn_now > 0 { s.turn_now.to_u64() } else { 0 }
+    s.find.at = s.find.hits.len() - 1
+    for back in 0..s.find.hits.len() {
+        let i = s.find.hits.len() - 1 - back
+        if s.find.hits[i].block >= from { s.find.at = i }
+    }
+    open_hit(mut s)
+}
+
+pub fn find_step(mut s: App, by: i64) {
+    let n = s.find.hits.len().to_i64()
+    if n == 0 { return }
+    s.find.at = ((s.find.at.to_i64() + by + n) % n).to_u64()
+    open_hit(mut s)
+}
+
+/// Unfolds what the place is in, and asks to be taken there.
+priv fn open_hit(mut s: App) {
+    let h = s.find.hits[s.find.at]
+    let b = s.view.blocks[h.block].clone()
+    let what = what_of(s)
+    let open: Vec<u64> = []
+    if b.kind == "steps" {
+        if b.calls.len() > 1 { open.push(h.block) }
+        for k in 0..b.calls.len() {
+            let c = b.calls[k]
+            if "${c.about}\n${c.diff}\n${c.out}".lower().contains(what) { open.push(call_index(h.block, k)); break }
+        }
+    } else if b.kind == "code" {
+        open.push(h.block)
+        if b.mark.lower() == "mermaid" { open.push(DIAGRAM + h.block) }
+    } else if b.kind == "you" && start_of(b.text) is .Some(_) { open.push(h.block) }
+    for k in open { if !is_step_open(s.open_steps, k) { toggle_open_step(mut s.open_steps, k) } }
+    s.find.go = 2
+}
+
+/// Whether the words of a block are marked now.
+pub fn marks_in(s: App, side: bool, i: u64) -> bool {
+    !side && s.find.on && !s.find.hits.is_empty() && ((i >= s.find.from && i <= s.find.to) || (s.find.at < s.find.hits.len() && s.find.hits[s.find.at].block == i))
+}
+
+/// Notes which blocks are on the screen, or a screen away. Returns whether that changed.
+pub fn look_near(mut s: App, w: ui.Scene<Msg>, area: ui.Rect) -> bool {
+    let (from, to): (u64, u64) = (1000000, 0)
+    for i in 0..s.view.blocks.len() {
+        let .Some(b) = w.rect_of(lines_id(false).child("b$i")) else { continue }
+        if b.y + b.h < area.y - area.h * 0.5 || b.y > area.y + area.h * 1.5 { continue }
+        if i < from { from = i }
+        if i > to { to = i }
+    }
+    let changed = from != s.find.from || to != s.find.to
+    s.find.from = from
+    s.find.to = to
+    changed
+}
+
+/// The places in a line that was laid out, in points, and which of them one is at. A place that goes over the end of a
+/// line is in both.
+pub fn found_on(s: App, side: bool, i: u64, ws: Prose, nth: u64, mut v: ui.View<Msg>) -> Vec<(f32, f32, bool)> {
+    let out: Vec<(f32, f32, bool)> = []
+    let what = what_of(s)
+    if !marks_in(s, side, i) || what.is_empty() || i >= s.view.blocks.len() { return out }
+    // The letters of the lines before it, and its own.
+    let all = ""
+    let (from, to): (u64, u64) = (0, 0)
+    for n in 0..ws.lines.len() {
+        if n > 0 { all.push(ws.lines[n].before) }
+        if n == nth { from = all.len() }
+        for g in ws.lines[n].segs { all.push(g.t) }
+        if n == nth { to = all.len() }
+    }
+    let k: u64 = 0
+    for p in places(all, what) {
+        let end = p + what.len()
+        if p < to && end > from {
+            let a = if p > from { p - from } else { 0 }
+            let b = (if end < to { end } else { to }) - from
+            let now = s.find.at < s.find.hits.len() && s.find.hits[s.find.at] == Hit_ { block: i, nth: k }
+            out.push((x_of(s, ws.lines[nth], a, ws, mut v), x_of(s, ws.lines[nth], b, ws, mut v), now))
+        }
+        k += 1
+    }
+    out
+}
+
+/// Where a letter stands in a line.
+priv fn x_of(s: App, l: TextLine, at: u64, ws: Prose, mut v: ui.View<Msg>) -> f32 {
+    let x: f32 = 0.0
+    let left = at
+    for g in l.segs {
+        if left >= g.t.len() {
+            left -= g.t.len()
+            x += g.w
+            if left == 0 { return x }
+            continue
+        }
+        let pad: f32 = if g.k == "c" && !ws.mono { 4.5 } else { 0.0 }
+        return x + (if left == 0 { 0.0 } else { pad + text_w(s, g.t[0..g.t.floor_char_boundary(left)], seg_font(g.k, ws.size, ws.mono), mut v) })
+    }
+    x
+}
+
+/// Draws the marks behind a line.
+pub fn found_marks(s: App, side: bool, i: u64, ws: Prose, nth: u64, mut v: ui.View<Msg>) {
+    let n: u64 = 0
+    for f in found_on(s, side, i, ws, nth, mut v) {
+        let (x1, x2, now) = f
+        // By its name the thread finds the one to go to.
+        v.row(if now { "hit" } else { "found$n" }, ui.Box { w: .Hug, pad: ui.Insets { left: x1, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.rect("m", ui.Box { style: v.style(ui.Style { bg: .Some(ink(if now { 0xa8651c } else { 0x4d3d1c })), radius: 3.0 }), w: .Fixed { pt: x2 - x1 }, h: .Fixed { pt: ws.line } })
+        }
+        n += 1
+    }
+}
+
+/// The node to go to: the mark itself, or the block when it has none.
+pub fn hit_node(s: App, w: ui.Scene<Msg>) -> Option<ui.Id> {
+    if s.find.at >= s.find.hits.len() { return .None }
+    let h = s.find.hits[s.find.at]
+    let lines = lines_id(false)
+    let b = s.view.blocks[h.block]
+    if b.kind == "steps" {
+        for k in 0..b.calls.len() {
+            let c = b.calls[k]
+            let call = lines.child("b${h.block}").child("steps").child("c$k")
+            if "${c.about}\n${c.diff}\n${c.out}".lower().contains(what_of(s)) && w.rect_of(call) is .Some(_) { return .Some(call) }
+        }
+    }
+    let text = words_id(lines, b.kind, h.block)
+    for n in 0..3000u64 {
+        let line = text.child("l$n")
+        if w.rect_of(line) is .None { break }
+        let mark = line.child("hit")
+        if w.rect_of(mark) is .Some(_) { return .Some(mark) }
+    }
+    .Some(lines.child("b${h.block}"))
+}
+
+/// Whether a block that can't mark its words is the place one is at.
+pub fn is_hit_block(s: App, side: bool, i: u64) -> bool {
+    !side && s.find.on && s.find.at < s.find.hits.len() && s.find.hits[s.find.at].block == i && i < s.view.blocks.len() && !in_words(s.view.blocks[i].kind)
+}
+
+pub fn find_bar(s: App, mut v: ui.View<Msg>) {
+    if !s.find.on { return }
+    let pane = v.style(ui.Style { bg: .Some(ink(RAISE)), border: .Some(ink(EDGE)), border_w: 1.0, radius: 11.0, pad: ui.Insets { left: 12.0, top: 5.0, right: 6.0, bottom: 5.0 }, shadow_blur: 22.0, shadow_dy: 7.0, shadow_alpha: 0.4, fade_enter: true })
+    let bare = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: font(13.5) })
+    let n = s.find.hits.len()
+    v.col("findbar", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { left: 16.0, top: 12.0, right: 20.0, bottom: 0.0 } }) { mut v =>
+        v.row("pane", ui.Box { style: pane, w: .Fixed { pt: 360.0 }, align: .Center, gap: 4.0 }) { mut v =>
+            v.on_click(.Nothing)
+            draw_ui_icon(mut v, "i", s.icons.search_m, 14.0)
+            v.text_field("f", "Find in this thread", s.find.words, ui.FieldSpec { style: bare }) { move change => .FindWords { change: move change } }
+            v.on_key(.Enter, ui.Mods {}, .FindStep { by: 1 })
+            v.on_key(.Enter, ui.Mods { shift: true }, .FindStep { by: -1 })
+            v.on_key(.Down, ui.Mods {}, .FindStep { by: 1 })
+            v.on_key(.Up, ui.Mods {}, .FindStep { by: -1 })
+            if !what_of(s).is_empty() { v.text("n", if n == 0 { "Nothing" } else { "${s.find.at + 1} of $n" }, v.style(words(if n == 0 { BLOOD_HI } else { MUTED }, font(12.5)))) }
+            icon_button(s, mut v, "up", s.icons.up, "The one before  Shift+Enter", .FindStep { by: -1 })
+            icon_button(s, mut v, "down", s.icons.down, "The next one  Enter", .FindStep { by: 1 })
+            icon_button(s, mut v, "x", s.icons.close, "Close  Escape", .OpenFind)
+        }
+    }
+}
+
+test "words are found in any size of letters, and in what is folded" {
+    assert places("Ab ab AB", "ab") == [0, 3, 6] && places("none", "x").is_empty()
+    let s = App { base: "", key: "", folder: "" }
+    s.find.on = true
+    s.view.blocks = [
+        Block { kind: "you", text: "Fix the login" }, Block { kind: "steps", calls: [Call { tool: "read", about: "a.rs" }, Call { tool: "bash", about: "ls", out: "login.rs\nlogin2.rs" }] }
+        Block { kind: "text", text: "**Login** and login", runs: [Piece { k: "b", t: "Login" }, Piece { t: " and login" }] }, Block { kind: "code", mark: "mermaid", text: "graph TD\nlogin-->B" }
+    ]
+    s.find.words.set("LOGIN")
+    find_first(mut s)
+    assert s.find.hits.len() == 5 && s.find.at == 0 && s.find.go == 2
+    find_step(mut s, 1)
+    assert is_step_open(s.open_steps, 1) && is_step_open(s.open_steps, call_index(1, 1)) && is_hit_block(s, false, 1)
+    find_step(mut s, -2)
+    assert s.find.at == 4 && is_step_open(s.open_steps, DIAGRAM + 3)
+    find_step(mut s, 1)
+    assert s.find.at == 0
+}

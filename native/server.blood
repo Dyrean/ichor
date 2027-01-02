@@ -613,8 +613,8 @@ pub fn prices(base: str, key: str) -> Vec<ModelPrice> needs { http.Client } fail
     read<Vec<ModelPrice>>(base, "/api/prices", key)?
 }
 
-pub fn thread_view(base: str, key: str, id: str, rev: str) -> ThreadView needs { http.Client } fails { Trouble } {
-    read<ThreadView>(base, "/api/sessions/$id/view?rev=$rev", key)?
+pub fn thread_view(base: str, key: str, id: str, rev: str, all: bool = false) -> ThreadView needs { http.Client } fails { Trouble } {
+    read<ThreadView>(base, "/api/sessions/$id/view?rev=$rev${if all { "&all=1" } else { "" }}", key)?
 }
 
 pub fn suggestion(base: str, key: str, id: str) -> Suggestion needs { http.Client } fails { Trouble } {

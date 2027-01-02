@@ -28,6 +28,7 @@ pub fn binds() -> Vec<Bind> {
         Bind { id: "changes", label: "Changes", keys: "Ctrl+Shift+G" }
         Bind { id: "side", label: "Side chat", keys: "Ctrl+Shift+S" }
         Bind { id: "files", label: "Files", keys: "Ctrl+Shift+E" }
+        Bind { id: "find", label: "Find in the thread", keys: "Ctrl+F" }
         Bind { id: "model", label: "Choose a model" }
         Bind { id: "shot", label: "Take a screenshot" }
         Bind { id: "stop", label: "Stop the agent" }
@@ -47,6 +48,7 @@ priv fn does(id: str) -> Msg {
         "changes" => .ToggleChanges
         "side" => .ToggleSideChat
         "files" => .OpenFiles
+        "find" => .OpenFind
         "model" => .Picking
         "shot" => .Screenshot { copy: false }
         "stop" => .Stop
@@ -92,7 +94,7 @@ priv const SIGNS: str = ",./;[]-="
 pub fn listen(s: App, mut v: ui.View<Msg>) {
     if s.recording.is_empty() {
         for b in binds() {
-            if (b.id == "changes" || b.id == "side" || b.id == "files" || b.id == "stop") && (s.page != .Thread || s.open.is_empty()) { continue }
+            if (b.id == "changes" || b.id == "side" || b.id == "files" || b.id == "find" || b.id == "stop") && (s.page != .Thread || s.open.is_empty()) { continue }
             if (b.id == "shot" || b.id == "model") && s.page != .Thread && s.page != .Home { continue }
             if chord_in(keys_of(s.prefs, b.id)) is .Some((key, mods)) { v.key(key, mods, does(b.id)) }
         }
